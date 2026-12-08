@@ -443,7 +443,27 @@ void RethrowFatalProbeError(std::exception &ex) {
 
 //! `type` as a parsed type: the extension's alias types in it (TIMESTAMP_NTZ, the interval ranges) by their qualified
 //! name, which binds them wherever they are nested
+void QualifySparkTypeNames(ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::TYPE) {
+		auto &type = expr.Cast<TypeExpression>();
+		if (type.GetSchema().empty() && StringUtil::StartsWith(type.GetTypeName().GetIdentifierName(), "spark_")) {
+			type.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), type.GetTypeName());
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, [](ParsedExpression &child) { QualifySparkTypeNames(child); });
+}
+
 LogicalType ParsedType(const LogicalType &type) {
+	if (type.id() == LogicalTypeId::STRUCT && TypeExpression::CanRepresent(type) &&
+	    TypeVisitor::Contains(type, [](const LogicalType &t) {
+		    return t.HasAlias() && StringUtil::StartsWith(t.GetAlias(), "spark_");
+	    })) {
+		// a STRUCT with an extension alias type in it (STRUCT<f: INTERVAL DAY>): the whole type as a parsed type
+		// expression, the aliases by their qualified name (a STRUCT of unbound field types does not bind)
+		auto expr = TypeExpression::FromLogicalType(type);
+		QualifySparkTypeNames(*expr);
+		return LogicalType::UNBOUND(std::move(expr));
+	}
 	if (type.HasAlias() && StringUtil::StartsWith(type.GetAlias(), "spark_")) {
 		return LogicalType::UNBOUND(make_uniq<TypeExpression>(
 		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(type.GetAlias())),

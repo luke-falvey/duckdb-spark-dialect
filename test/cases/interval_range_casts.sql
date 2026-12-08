@@ -212,14 +212,12 @@ SELECT greatest(x, y, NULL), least(y, x), greatest(CAST(NULL AS INTERVAL DAY), x
 
 SELECT greatest(INTERVAL '1-11' YEAR TO MONTH, INTERVAL '2' YEAR), least(INTERVAL '13' MONTH, INTERVAL '1' YEAR);
 
--- a table stores DuckDB's INTERVAL for the ranges, like CREATE TABLE t (x INTERVAL DAY), so the database stays usable
--- without the extension; Spark keeps the range in the table schema
+-- a table keeps the interval ranges of its columns, as Spark's table schema does (decision D6: the extension's alias
+-- types are stored)
 CREATE TABLE ivr_ctas USING parquet AS SELECT INTERVAL '1' DAY AS d, INTERVAL '2' HOUR AS h, INTERVAL '1-2' YEAR TO MONTH AS ym;
 
--- @xfail interval-range-table-column DuckDB binds the stored INTERVAL before any dialect scan-type hook; Spark's parquet schema retains the range
 SELECT typeof(d), typeof(h), typeof(ym), d, h, ym FROM ivr_ctas;
 
--- @xfail interval-range-table-column DuckDB binds arithmetic on the stored INTERVAL; Spark binds it on the parquet column's interval range
 SELECT d + h, d > h FROM ivr_ctas;
 
 SELECT count(*) FROM ivr_ctas WHERE d IN (SELECT h + INTERVAL '22' HOUR FROM ivr_ctas);

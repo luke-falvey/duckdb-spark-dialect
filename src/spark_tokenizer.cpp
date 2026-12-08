@@ -149,6 +149,7 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 	idx_t last_string_start = DConstants::INVALID_INDEX;
 	idx_t last_string_end = DConstants::INVALID_INDEX;
 	bool first = true, config_assignment = false, first_config_token = false, after_set_time = false;
+	idx_t config_key_start = 0;
 	while (i < n) {
 		char c = sql[i];
 		if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
@@ -206,6 +207,7 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			auto key = sql.substr(i, end - i);
 			if (first_config_token) {
 				first_config_token = false;
+				config_key_start = i;
 				config_assignment = !StringUtil::CIEquals(key, "current_dialect");
 				after_set_time = StringUtil::CIEquals(key, "TIME");
 			} else {
@@ -223,6 +225,58 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			}
 			if (start < n && sql[start] != '`' && sql[start] != ';') {
 				auto end = sql.find(';', start);
+				// a ';' inside a string literal of the value ('a;b', 'a'';', concat('a', ';'), E'a;b'), before the first
+				// ';' outside one: literals as Spark's lexer reads them (backslash escapes); a quote inside a word
+				// (it's) starts none
+				bool semicolon_in_literal = false;
+				idx_t close = string::npos;
+				for (idx_t k = start; k < n && sql[k] != ';'; k++) {
+					auto ch = sql[k];
+					if (ch != '\'' && ch != '"') {
+						continue;
+					}
+					bool prefixed = k >= 1 && (sql[k - 1] == 'E' || sql[k - 1] == 'e' || sql[k - 1] == 'r' ||
+					                           sql[k - 1] == 'R' || sql[k - 1] == 'X' || sql[k - 1] == 'x');
+					auto word_before = [&](idx_t at) { return at >= 1 && IsWordChar(sql[at - 1]); };
+					if (word_before(k) && !(prefixed && !word_before(k - 1))) {
+						continue;
+					}
+					idx_t m = k + 1;
+					for (; m < n && sql[m] != ch; m++) {
+						if (sql[m] == '\\') {
+							m++;
+						} else if (sql[m] == ';') {
+							semicolon_in_literal = true;
+						}
+					}
+					if (m >= n) {
+						break;
+					}
+					close = m;
+					k = m;
+					if (semicolon_in_literal) {
+						break;
+					}
+				}
+				if (semicolon_in_literal && close != string::npos) {
+					// a quoted value with a ';' inside ('a;b'): Spark parses the whole input as one SET, whose value
+					// may hold a ';' only in backquotes (SparkSqlAstBuilder.visitSetConfiguration)
+					auto key = sql.substr(config_key_start, i - config_key_start);
+					StringUtil::Trim(key);
+					if (!key.empty() && key[0] == '`') {
+						auto bare = key.size() >= 2 ? key.substr(1, key.size() - 2) : key;
+						auto value = sql.substr(start, close + 1 - start);
+						throw ParserException(QueryLocation(start, close + 1 - start),
+						                      "[INVALID_PROPERTY_VALUE] \"%s\" is an invalid property value, please use "
+						                      "quotes, e.g. SET \"%s\"=\"%s\"",
+						                      value, bare, value);
+					}
+					throw ParserException(
+					    QueryLocation(config_key_start, i - config_key_start),
+					    "[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to "
+					    "include special characters in key, or include semicolon in value, please use backquotes, e.g., "
+					    "SET `key`=`value`.");
+				}
 				i = end == string::npos ? n : end;
 				// RewriteStatement reads from this token's source offset to the semicolon.
 				// A single-byte placeholder is never a quoted identifier (not even for SET k="").
@@ -474,11 +528,87 @@ static thread_local vector<pair<idx_t, idx_t>> pending_variables;
 //! the source spans [start, end) of the statements of the last tokenized SQL
 static thread_local vector<pair<idx_t, idx_t>> statement_spans;
 
+//! The pending state of each tokenized SQL text, keyed by the text the tokens index into (the ParseIterator's string,
+//! which TokenIterator::Source() returns while its statements are transformed) and its size. A statement that runs
+//! while a multi-statement text is transformed can parse other SQL (a PRAGMA's query, a view's definition): it gets
+//! its own entry, so the later statements of the outer text keep theirs. Few texts are in flight at once; an entry is
+//! replaced when its text is tokenized again and the oldest is dropped past the limit.
+struct SparkPendingState {
+	const string *source = nullptr;
+	//! the text's buffer and size as well: a dead text's address reused by another text that this tokenizer did not
+	//! tokenize (a statement after SET current_dialect in the same input) is not mistaken for it
+	const char *data = nullptr;
+	idx_t size = 0;
+	//! the order in which the texts were tokenized (SparkPendingStateGuard drops the ones after its own)
+	idx_t sequence = 0;
+	vector<pair<idx_t, string>> names;
+	vector<pair<idx_t, idx_t>> variables;
+	vector<pair<idx_t, idx_t>> spans;
+};
+static thread_local vector<SparkPendingState> pending_states;
+static thread_local idx_t pending_sequence = 0;
+static constexpr idx_t MAX_PENDING_STATES = 16;
+
+//! (the entry found moves to the back: the oldest entry, dropped past the limit, is one no text in flight looked up last)
+static const SparkPendingState *PendingStateOf(const string *source) {
+	if (!source) {
+		return nullptr;
+	}
+	for (idx_t i = 0; i < pending_states.size(); i++) {
+		auto &state = pending_states[i];
+		if (state.source == source && state.data == source->data() && state.size == source->size()) {
+			if (i + 1 < pending_states.size()) {
+				std::rotate(pending_states.begin() + NumericCast<int64_t>(i),
+				            pending_states.begin() + NumericCast<int64_t>(i + 1), pending_states.end());
+			}
+			return &pending_states.back();
+		}
+	}
+	return nullptr;
+}
+
+static void ForgetPendingState(const string *source) {
+	for (idx_t i = 0; i < pending_states.size(); i++) {
+		if (pending_states[i].source == source) {
+			pending_states.erase(pending_states.begin() + NumericCast<int64_t>(i));
+			return;
+		}
+	}
+}
+
+//! file the lists the last tokenize filled under its text (none when it found nothing pending)
+static void StorePendingState(const string &source) {
+	ForgetPendingState(&source);
+	if (pending_quoted_names.empty() && pending_variables.empty() && statement_spans.empty()) {
+		return;
+	}
+	if (pending_states.size() >= MAX_PENDING_STATES) {
+		pending_states.erase(pending_states.begin());
+	}
+	SparkPendingState state;
+	state.source = &source;
+	state.data = source.data();
+	state.size = source.size();
+	state.sequence = ++pending_sequence;
+	state.names = std::move(pending_quoted_names);
+	state.variables = std::move(pending_variables);
+	state.spans = std::move(statement_spans);
+	pending_states.push_back(std::move(state));
+	pending_quoted_names.clear();
+	pending_variables.clear();
+	statement_spans.clear();
+}
+
 //! the statement whose span starts at start (spans are recorded in source order, only for SQL with a `${`)
-bool SparkStatementSpan(idx_t start, idx_t &end) {
-	auto it = std::lower_bound(statement_spans.begin(), statement_spans.end(), start,
+bool SparkStatementSpan(const string *source, idx_t start, idx_t &end) {
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return false;
+	}
+	auto &spans = state->spans;
+	auto it = std::lower_bound(spans.begin(), spans.end(), start,
 	                           [](const pair<idx_t, idx_t> &span, idx_t offset) { return span.first < offset; });
-	if (it == statement_spans.end() || it->first != start) {
+	if (it == spans.end() || it->first != start) {
 		return false;
 	}
 	end = it->second;
@@ -492,18 +622,28 @@ idx_t SparkTokenizedStatements() {
 	return tokenized_statements;
 }
 
-vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end) {
+vector<pair<idx_t, idx_t>> SparkPendingVariables(const string *source, idx_t start, idx_t end) {
 	vector<pair<idx_t, idx_t>> result;
-	for (auto &entry : pending_variables) {
-		if (entry.first >= start && entry.first < end) {
-			result.push_back(entry);
-		}
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return result;
+	}
+	// (recorded in source order)
+	auto &variables = state->variables;
+	auto it = std::lower_bound(variables.begin(), variables.end(), start,
+	                           [](const pair<idx_t, idx_t> &entry, idx_t offset) { return entry.first < offset; });
+	for (; it != variables.end() && it->first < end; ++it) {
+		result.push_back(*it);
 	}
 	return result;
 }
 
-bool SparkPendingQuotedName(idx_t start, idx_t end, string &text) {
-	for (auto &entry : pending_quoted_names) {
+bool SparkPendingQuotedName(const string *source, idx_t start, idx_t end, string &text) {
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return false;
+	}
+	for (auto &entry : state->names) {
 		if (entry.first >= start && entry.first < end) {
 			text = entry.second;
 			return true;
@@ -512,14 +652,14 @@ bool SparkPendingQuotedName(idx_t start, idx_t end, string &text) {
 	return false;
 }
 
-SparkPendingStateGuard::SparkPendingStateGuard()
-    : names(pending_quoted_names), variables(pending_variables), spans(statement_spans) {
+SparkPendingStateGuard::SparkPendingStateGuard() : sequence(pending_sequence) {
 }
 
 SparkPendingStateGuard::~SparkPendingStateGuard() {
-	pending_quoted_names = std::move(names);
-	pending_variables = std::move(variables);
-	statement_spans = std::move(spans);
+	// (Parser::ParseQuery tokenizes a copy of its text, so the inner entries are found by their order, not their text)
+	pending_states.erase(std::remove_if(pending_states.begin(), pending_states.end(),
+	                                    [&](const SparkPendingState &state) { return state.sequence > sequence; }),
+	                     pending_states.end());
 }
 
 SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
@@ -679,6 +819,7 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		statement_spans.clear();
 		tokenized_statements = 0;
 		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
+		StorePendingState(behavior.sql);
 	}
 	if (debug_tokens) {
 		string joined;
@@ -6732,7 +6873,16 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	};
 	if (WordAt(ts, 0, "RESET")) {
 		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
-		if (key.empty() || key.find('.') != string::npos || key.find(':') != string::npos || strict) {
+		if (key.find("${") != string::npos && current_sql) {
+			// a key written with ${...} is substituted before Spark matches it, so its text is taken as written (the
+			// tokens joined would run `x ${k}` together into one key)
+			auto begin = ts[1].offset, end = ts.back().offset + ts.back().length;
+			if (end <= current_sql->size() && begin < end) {
+				key = current_sql->substr(begin, end - begin);
+			}
+		}
+		if (key.empty() || key.find('.') != string::npos || key.find(':') != string::npos ||
+		    key.find("${") != string::npos || strict) {
 			ts = Lex("RESET " + DuckStringLiteral(key), offset);
 			return true;
 		}
@@ -6831,12 +6981,14 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		// Spark stores any key=value; spark_strict never passes a setting on to DuckDB
 		bool quoted_key = !raw_key.empty() && (raw_key[0] == '\'' || (strict && raw_key[0] == '"'));
 		// a key with '.' or ':' (Spark's variable namespaces, SET hivevar:x = ...) is never a DuckDB setting
-		bool spark_key = strict || quoted_key || key.find('.') != string::npos || key.find(':') != string::npos ||
-		                 StringUtil::StartsWith(key, "-");
+		// (a key written with ${...} is substituted when the setting is stored: SET ${k} = v)
+		bool variable_key = !backquoted_key && raw_key.find("${") != string::npos;
+		bool spark_key = strict || quoted_key || variable_key || key.find('.') != string::npos ||
+		                 key.find(':') != string::npos || StringUtil::StartsWith(key, "-");
 		if (key.empty() || !spark_key) {
 			return false;
 		}
-		if (!backquoted_key) {
+		if (!backquoted_key && !variable_key) {
 			// an unquoted key is letters, digits, '_', '.', ':' and '\'; a double quoted one is a syntax error
 			if (raw_key[0] == '"') {
 				throw ParserException(QueryLocation(ts[1].offset, ts[1].length),
@@ -6869,7 +7021,23 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 			StringUtil::Trim(value);
 		}
-		if (value.size() >= 2 && value.front() == '`' && value.back() == '`') {
+		bool backquoted_value = value.size() >= 2 && value.front() == '`' && value.back() == '`';
+		if (!backquoted_value && value.find(';') != string::npos) {
+			// a ';' in the value ('a;b'): Spark parses the whole input as one SET, whose value may hold a ';' only in
+			// backquotes (SparkSqlAstBuilder.visitSetConfiguration; spark_strict's lexer stops at it first)
+			if (backquoted_key) {
+				throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+				                      "[INVALID_PROPERTY_VALUE] \"%s\" is an invalid property value, please use quotes, "
+				                      "e.g. SET \"%s\"=\"%s\"",
+				                      value, key, value);
+			}
+			throw ParserException(
+			    QueryLocation(ts[0].offset, ts[0].text.size()),
+			    "[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to include "
+			    "special characters in key, or include semicolon in value, please use backquotes, e.g., SET "
+			    "`key`=`value`.");
+		}
+		if (backquoted_value) {
 			value = StringUtil::Replace(value.substr(1, value.size() - 2), "``", "`");
 		}
 		ts = Lex("SET " + DuckStringLiteral(key) + " = " + DuckStringLiteral(value), offset);

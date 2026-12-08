@@ -11,14 +11,10 @@
     },
     "B": {
       "name": "Type identity",
-      "entries": 16,
-      "ids": 3,
-      "cases": 197,
-      "by_id": {
-        "interval-typing": 176,
-        "interval-values": 16,
-        "types-interval": 5
-      }
+      "entries": 0,
+      "ids": 0,
+      "cases": 0,
+      "by_id": {}
     },
     "C": {
       "name": "ANSI mode",
@@ -38,20 +34,22 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 18,
-      "ids": 3,
-      "cases": 78,
+      "entries": 21,
+      "ids": 5,
+      "cases": 82,
       "by_id": {
         "grammar-lenient-dml": 4,
         "grammar-out-of-scope": 71,
-        "strict-double-quoted-relation": 3
+        "strict-double-quoted-relation": 3,
+        "strict-unbound-parameters": 2,
+        "table-argument": 2
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 39,
-      "ids": 20,
-      "cases": 139,
+      "entries": 41,
+      "ids": 21,
+      "cases": 143,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-one-distinct-plan": 33,
@@ -71,6 +69,7 @@
         "spark-defect-to-timestamp-numeric-format": 11,
         "spark-defect-values-subquery": 4,
         "spark-jvm-identity-hash": 14,
+        "strict-routine-before-relation": 4,
         "struct-empty-field-name": 5,
         "timestamp-extreme-instants": 12
       }
@@ -90,26 +89,26 @@
     }
   },
   "xfail": {
-    "entries": 94,
+    "entries": 83,
     "ids": 32,
-    "cases": 575
+    "cases": 386
   },
   "run": {
     "spark": {
-      "PASS": 79394,
-      "LENIENT": 8173,
-      "PHASE": 2201,
+      "PASS": 79496,
+      "LENIENT": 8090,
+      "PHASE": 2209,
       "FAIL": 0,
-      "XFAIL": 216,
-      "XPASS": 0
+      "XFAIL": 181,
+      "XPASS": 33
     },
     "spark_strict": {
-      "PASS": 89590,
+      "PASS": 89611,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 394,
-      "XPASS": 0
+      "XFAIL": 289,
+      "XPASS": 109
     }
   },
   "functions": {
@@ -118,19 +117,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46589,
-    "match": 46570,
+    "compared": 46629,
+    "match": 46610,
     "differ": 19
   },
   "error_class": {
-    "compared": 41092,
-    "agree": 40995,
-    "disagree": 97
+    "compared": 41181,
+    "agree": 41078,
+    "disagree": 103
   },
   "sqlstate": {
-    "compared": 41092,
-    "agree": 41002,
-    "disagree": 90
+    "compared": 41181,
+    "agree": 41085,
+    "disagree": 96
   },
   "corpus": {
     "statements": 11089,
