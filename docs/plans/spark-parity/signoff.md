@@ -400,8 +400,8 @@ nullable, Spark raises as the dialect does. Since round 7 `gen.setup_statements(
 all-NULL row that `WHERE c0 IS NOT NULL` removes again, so `t` and `u` keep their 12 and 8 rows and no column is
 non-nullable (live 3.5.10, analyzed and optimized plans); the dialect reads the same views. Phase 3b's other
 nullability-driven rewrites (`coalesce` truncation, `IS NULL` folding) were checked to give the same answers. Before /
-after on the build of round 7: CI smoke seed 1 has 0 failing findings both ways, and seed 9003 (budget 3,000) the
-same findings both ways.
+after on the build of round 7 (budget 3,000): CI smoke seed 1 has 0 failing findings both ways, seed 9003 1 and seed
+9004 3, the same signatures and statements both ways.
 
 ### A lookup in a map written in place (SimplifyExtractValueOps)
 
