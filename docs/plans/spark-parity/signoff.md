@@ -2,7 +2,7 @@
 
 Audit of every id left in `test/xfail.toml` against plan phase 8
 ([full-parity-then-performance.md](../full-parity-then-performance.md), sections 2 to 4). Written 2026-12-08 on the
-integration branch at `d6a1e7b` (740 cases, 41 ids), DuckDB v2.0.1, pyspark 3.5.10 on OpenJDK 17.0.21.
+integration branch at `d6a1e7b` (740 cases, 41 ids). The two ids that phase 2c added at `014e391` were then audited the same way, and the counts below are those of the merged base (747 cases, 44 ids), DuckDB v2.0.1, pyspark 3.5.10 on OpenJDK 17.0.21.
 
 ## Method
 
@@ -31,15 +31,15 @@ and were not audited.
 
 | classification | ids | cases |
 |---|---:|---:|
-| CONFIRMED residual | 14 | 70 |
+| CONFIRMED residual | 15 | 75 |
 | FIXABLE (the whole id, or the part named in its row) | 13 | 82 |
-| DECISION (new D7 / D8) | 6 | 159 |
+| DECISION (new D7 / D8) | 7 | 163 |
 | owner decision already open (D1, D4, D6) | 7 | 280 |
-| in flight in other sessions (not audited) | 6 | 148 |
-| **total** | **46** | **739** |
+| in flight in other sessions (not audited) | 6 | 147 |
+| **total** | **48** | **747** |
 
-An id that is split across classes is counted once per class, so the ids add up to more than the 42 ids of the
-scoreboard. The cases add up to its 739.
+An id that is split across classes is counted once per class, so the ids add up to more than the 44 ids of the
+scoreboard. The cases add up to its 747.
 
 The audit changes:
 
@@ -61,7 +61,7 @@ column for grammar ids, marked "PEG:". U-numbers refer to [upstream_drafts.md](u
 | `error-class-spark-classcast-defect` | 118 | Spark defect | Confirmed: a deterministic `ClassCastException` at analysis with no error class, with ANSI on or off. **`get`**: `Get` is replaced by `GetArrayItem` (`collectionOperations.scala:2262`), whose `inputTypes` take `AnyDataType` (`complexTypeExtractors.scala:247`), and whose `dataType` casts the child to `ArrayType` (`:255`). It triggers for any non-array first argument with an integral or NULL second argument. **`schema_of_csv` / `schema_of_json`**: `checkInputDataTypes` evaluates the child as `UTF8String` (`csvExpressions.scala:183/186`, `jsonExpressions.scala:794/797`). It triggers for a foldable, non-null, non-string argument. Fixed on `branch-4.1`, still present on `branch-4.0`. The recorded "before its type check" is wrong: `get` has no child type check, and `schema_of_*` fails inside its check | n/a (dialect only) | none | **DECISION D7**: once decided, FIXABLE in spark_strict (2 to 3 h). Reproduce the unclassified analysis error for exactly these trigger sets, and keep `get`'s ordinal DATATYPE_MISMATCH and `schema_of_*`'s UNEXPECTED_NULL / NON_FOLDABLE_INPUT precedence |
 | `error-class-spark-unwrapped-jdk` | 18 | Spark defect | Confirmed, deterministic for these cases (case 984's other row decrypts). `new GCMParameterSpec` throws `IllegalArgumentException` (`ExpressionImplUtils.java:167`), and the catch at `:238` takes only `GeneralSecurityException`. Boundaries: GCM input under 12 bytes raises an IAE; 12 to 27 bytes a `ProviderException` (inferred from 12 and 13); CBC under 16 bytes an IAE; ECB is classed. Fixed on `branch-4.1` / `master` | n/a | none | **DECISION D7**: once decided, FIXABLE in strict (about 2 h) |
 | `error-class-spark-internal-error` | 4 | Spark defect | **Split.** The 3 `explode` / `posexplode` of an array holding a window function: deterministic INTERNAL_ERROR at analysis (`CheckAnalysis.scala:826`, an unresolved operator). The 1 `array_sort` comparator case (`settings__legacy_allowNullComparisonResultInArraySort.sql` 17): an NPE at `higherOrderFunctions.scala:456`. It is INTERNAL_ERROR only because `ConvertToLocalRelation` evaluates the `VALUES` plan in the optimizer; a `range()` input gives an unclassified job abort. **Plan-dependent** | n/a | none | 3 cases: **DECISION D7**, then FIXABLE (1 to 2 h). 1 case: **CONFIRMED** (plan-dependent; kind corrected) |
-| `names-open`, `names-analyzer-type-coercion`, `names-resolution-annotations`, `names-subquery-outer-references`, `error-class-open` | 36 / 38 / 11 / 1 / 60 | open work | in flight (phase 7 / 3b sessions) | | | not audited. Catch-alls: `names-open` and `error-class-open` (in flight) |
+| `names-open`, `names-analyzer-type-coercion`, `names-resolution-annotations`, `names-subquery-outer-references`, `error-class-open` | 35 / 38 / 11 / 1 / 60 | open work | in flight (phase 7 / 3b sessions) | | | not audited. Catch-alls: `names-open` and `error-class-open` (in flight) |
 
 ### Group F: engine limits, Spark defects, partition- and plan-dependent results
 
@@ -86,6 +86,8 @@ column for grammar ids, marked "PEG:". U-numbers refer to [upstream_drafts.md](u
 | `duckdb-zero-column-result` | 2 | engine limit | Confirmed (`UnresolvedRegex.expand`, `unresolved.scala:508-515`) | **ENGINE LIMIT confirmed**. `bind_select_node.cpp:552`. `ExpressionExecutor::Execute` asserts a non-empty list, and `DataChunk::DeriveSize` is 0 without columns. `LogicalDummyScan` adds a column, and table functions and Arrow scans need one | U16 (accurate, additions) | **CONFIRMED** |
 | `duckdb-lateral-alias-before-outer-reference` | 1 | engine limit | Confirmed genuine. **Text error**: Spark prefers a lateral alias over an outer reference (`Analyzer.scala:1672-1677`). The point is that an item's own alias is not visible to itself (`ColumnResolutionHelper.scala:312-324`) | **FIXABLE**, 4 to 6 h (engine). `SelectBinder::TryResolveAliasReference` throws for a self or forward alias. On exactly that error, `OnPlanningError` renames the alias and binds again. Also needs the duplicate-names fix (names c1, c2, c1, c1) | U17 (rewritten) | **FIXABLE** (4 to 6 h, after `duckdb-derived-duplicate-names`) |
 | `spark-defect-element-at-ansi-null-index` | 1 | Spark defect | **Kind wrong: plan-dependent.** The nullability bug is real (`complexTypeExtractors.scala:349` ignores `ordinal.nullable`), but the value depends on the plan: `0` from the golden's `VALUES` (`ConvertToLocalRelation`), `3` without it, `3` on a `range()` codegen plan, and `NULL` without codegen | n/a | none | **CONFIRMED** (kind corrected; the dialect keeps NULL) |
+| `spark-defect-values-subquery` (added by 2c) | 4 | Spark defect | Confirmed, deterministic at analysis on every master and setting. `ResolveSubquery` (`Analyzer.scala:2538-2556`) has no case for `UnresolvedInlineTable`, so CheckAnalysis checks the raw subquery plan (`CheckAnalysis.scala:382-383` → `checkSubqueryExpression` `:941` → `:1008`). Spark's outcome depends on the subquery's syntax: a subquery reading a table gives TABLE_OR_VIEW_NOT_FOUND (even when the table exists); an unknown column gives UNRESOLVED_COLUMN; any other unresolved node (an unaliased item, a function, a cast, a TVF) gives INTERNAL_ERROR, which is cases 72-75; a subquery already resolved as parsed (`(SELECT 1 AS a)`) gives `INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE`, the dialect's answer (an `IN` gives UNSUPPORTED_IN_EXISTS_SUBQUERY). `branch-4.0` rejects a scalar subquery in VALUES (SCALAR_SUBQUERY_IN_VALUES). The recorded text implied every subquery is INTERNAL_ERROR | n/a | none | **DECISION D7**: once decided, FIXABLE with the four-way rule above |
+| `spark-defect-join-condition-correlated-subquery` (added by 2c) | 5 | Spark defect | Confirmed, but the **error is plan-dependent**. Every correlated `EXISTS` / `IN` in an `ON` clause fails, for any join type and setting, but how it fails varies: with codegen, INTERNAL_ERROR "Cannot generate code" (the predicate is pushed into one side); without codegen, a stage failure ("Cannot evaluate expression"); with a broadcast, an `awaitResult` failure; and an unclassified `ClassCastException` while planning when the predicate stays in the join condition (FULL JOIN, or a LEFT JOIN whose subquery reads both sides, not only FULL JOIN as recorded). The optimizer cause is `PullupCorrelatedPredicates` / `RewritePredicateSubquery` ignoring `Join`. Fixed in `branch-4.0` (`decorrelatePredicateSubqueriesInJoinPredicate.enabled`) | n/a | none | **CONFIRMED** (not a D7 candidate; the dialect's standard-semantics result is Spark 4.0's) |
 | `regex-lookbehind`, `regex-lookahead-count` | 7 / 1 | decision | not audited (D4) | | | owner decision **D4** |
 
 ### Group E: commands and catalog
@@ -134,7 +136,7 @@ estimates.
 | `timestamp-extreme-instants` (1027, 1028 under LA) | 2 | saturate in int64 and apply the offset in the kernel | 3 to 5 h |
 | `float-signed-zero-ties` 599 | 2 | floating-point `min` / `max` that keep the first of equal values | a few hours, plus a plan-cost check |
 | `decimal-sum-distinct-partitions` 220 / 221 | 2 | decide the overflow class by whether the DISTINCT column is the summed one | 2 to 4 h |
-| after D7 is decided: `error-class-spark-classcast-defect`, `error-class-spark-unwrapped-jdk`, the 3 generator cases of `error-class-spark-internal-error`, and possibly `spark-defect-to-timestamp-numeric-format` / `spark-defect-range-runtime-replaceable` | 139 (+16) | reproduce Spark's actual outcome in spark_strict for the enumerated trigger sets | 1 day in all |
+| after D7 is decided: `error-class-spark-classcast-defect`, `error-class-spark-unwrapped-jdk`, the 3 generator cases of `error-class-spark-internal-error`, and possibly `spark-defect-to-timestamp-numeric-format` / `spark-defect-range-runtime-replaceable` / `spark-defect-values-subquery` (four-way rule) | 139 (+20) | reproduce Spark's actual outcome in spark_strict for the enumerated trigger sets | 1 day in all |
 
 Not on the xfail list:
 
@@ -152,7 +154,7 @@ Not on the xfail list:
 | D4 | a second, Java-compatible regex engine | `regex-lookbehind` (7), `regex-lookahead-count` (1) |
 | D5 | approximate and partition-dependent aggregates: is "within error / for some partitioning" enough? The audit adds that `var_pop` and `histogram_numeric` are not approximate aggregates, so D5 as written does not cover them | `histogram-numeric-partitions` (9), `central-moment-partitions` (2) |
 | D6 | store interval ranges as alias types | `interval-typing` (176), `interval-values` (16), `types-interval` (5) |
-| **D7 (new)** | Where Spark 3.5.10 fails with an unclassified exception or INTERNAL_ERROR, deterministically and with a trigger the source enumerates, should spark_strict reproduce that outcome or raise the class Spark intends? Precedent: strict already reproduces SPARK-47070. The Spark expert recommends reproducing it, in strict only, and not for plan-dependent cases. The harness counts "both without a class" as agreement | `error-class-spark-classcast-defect` (118), `error-class-spark-unwrapped-jdk` (18), `error-class-spark-internal-error` (3 of 4), `spark-defect-to-timestamp-numeric-format` (11), `spark-defect-range-runtime-replaceable` (5) |
+| **D7 (new)** | Where Spark 3.5.10 fails with an unclassified exception or INTERNAL_ERROR, deterministically and with a trigger the source enumerates, should spark_strict reproduce that outcome or raise the class Spark intends? Precedent: strict already reproduces SPARK-47070. The Spark expert recommends reproducing it, in strict only, and not for plan-dependent cases. The harness counts "both without a class" as agreement | `error-class-spark-classcast-defect` (118), `error-class-spark-unwrapped-jdk` (18), `error-class-spark-internal-error` (3 of 4), `spark-defect-to-timestamp-numeric-format` (11), `spark-defect-range-runtime-replaceable` (5), `spark-defect-values-subquery` (4) |
 | **D8 (new)** | Results that are deterministic under Spark's *default* configuration but depend on the physical plan or the sorter: emulate the default plan's outcome, or mask the values as Spark's own suite does? | `float-signed-zero-ties` 595 / 600 (4), `parquet-file-statistics` (7; Spark's `SQLQueryTestHelper` masks bytes and `transient_lastDdlTime`) |
 | **D9 (new)** | spark_strict and the Python relation API. duckdb-python generates `AS "<user name>"` / `FROM "<user name>"`, which strict rejects as Spark's lexer would. Options: document it (strict is for SQL text); exempt the relation layer's exact statement shapes (brittle); or file the change against duckdb-python (U18) | `strict-double-quoted-relation` (3), plus `set_alias`, `join`, `from_df` with no test case |
 

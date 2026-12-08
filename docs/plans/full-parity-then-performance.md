@@ -447,8 +447,8 @@ Added by the phase 8 audit ([spark-parity/signoff.md](spark-parity/signoff.md)):
 - **D7. Spark defects in `spark_strict`.** Spark 3.5.10 sometimes fails with an exception that has no error class,
   or with `INTERNAL_ERROR`, deterministically and with a trigger the source enumerates. Examples: `get` /
   `schema_of_*` of a wrong type, a short `aes_decrypt` input, a window function inside a generator,
-  `to_timestamp(<number>, <format>)`, `range(nvl(...))`. Should `spark_strict` reproduce that outcome, as it already
-  does for SPARK-47070, or raise the class Spark intends? 155 cases. The Spark expert recommends reproducing it, in
+  `to_timestamp(<number>, <format>)`, `range(nvl(...))`, a subquery in `VALUES`. Should `spark_strict` reproduce
+  that outcome, as it already does for SPARK-47070, or raise the class Spark intends? 159 cases. The Spark expert recommends reproducing it, in
   strict only.
 - **D8. Default-plan results.** Some results are deterministic under Spark's default configuration but come from
   its physical plan or sorter: the order of `-0.0` / `0.0` ties, and parquet file sizes and `transient_lastDdlTime`,
