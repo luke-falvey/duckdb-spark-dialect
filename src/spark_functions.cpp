@@ -10517,6 +10517,72 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 	(*children)[0] = std::move(constant);
 }
 
+//! count(...) / count_if(...) / count(*) are never NULL: Spark's NullPropagation folds `count(...) IS [NOT] NULL` to
+//! false / true (expressions.scala:828-829) before the aggregate is computed, so its argument is never evaluated
+//! (HAVING count_if(exists(slice(ai, 3, -1), ...)) IS NOT NULL returns the groups instead of slice's error,
+//! differential seed 9002). Folded here, in a filter / projection right above the aggregate; DuckDB then drops it.
+//! The aggregates whose output reaches `op` unchanged in nullability: `op`'s children that are aggregates, or are
+//! reached through filters only. Above a join (a scalar subquery's count is flattened into a LEFT JOIN, where it can be
+//! NULL) a reference is nullable and is not folded.
+void CollectDirectAggregates(LogicalOperator &op, unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+	for (auto &child : op.children) {
+		LogicalOperator *current = child.get();
+		while (current->type == LogicalOperatorType::LOGICAL_FILTER && current->children.size() == 1) {
+			current = current->children[0].get();
+		}
+		if (current->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			auto &aggregate = current->Cast<LogicalAggregate>();
+			aggregates[aggregate.aggregate_index.index] = &aggregate;
+		}
+	}
+}
+
+bool IsCountReference(const Expression &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+	auto entry = aggregates.find(binding.table_index.index);
+	if (entry == aggregates.end() || binding.column_index >= entry->second->expressions.size()) {
+		return false;
+	}
+	auto &aggregate = *entry->second->expressions[binding.column_index];
+	if (aggregate.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+		return false;
+	}
+	auto &name = aggregate.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
+	return name == "count" || name == "count_star";
+}
+
+void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { FoldCountNullTests(child, aggregates); });
+	auto type = expr->GetExpressionType();
+	if ((type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL) ||
+	    expr->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
+		return;
+	}
+	auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
+	if (children.size() != 1 || !IsCountReference(*children[0], aggregates)) {
+		return;
+	}
+	expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(type == ExpressionType::OPERATOR_IS_NOT_NULL));
+}
+
+void FoldCountNullTestsPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		FoldCountNullTestsPlan(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER && op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	unordered_map<idx_t, LogicalAggregate *> aggregates;
+	CollectDirectAggregates(op, aggregates);
+	if (aggregates.empty()) {
+		return;
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates); });
+}
+
 void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CountOfConstructorPlan(context, *child);
@@ -14169,6 +14235,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	ScalarSubqueryErrorPlan(*plan);
 	CountOfConstructorPlan(input.context, *plan);
+	FoldCountNullTestsPlan(*plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
@@ -19818,10 +19885,31 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		}
 		auto map_type = LogicalType::MAP(LogicalType::SQLNULL, ListType::GetChildType(values->GetReturnType()));
 		empty = BoundCastExpression::AddCastToType(input.context, std::move(empty), map_type);
+		// keys of type array<void> that are not empty are all NULL (map(NULL, x), map_from_arrays(array(NULL), ...)):
+		// ArrayBasedMapBuilder raises NULL_MAP_KEY for the row, after putAll's length check (map_from_arrays)
+		auto key_count = b.Call("len", keys->Copy());
+		auto raise_message = make_uniq<BoundConstantExpression>(Value("[NULL_MAP_KEY] Cannot use null as map key."));
+		ExprP raise = b.Cast(b.Call("error", std::move(raise_message)), map_type);
+		if (check_lengths) {
+			auto length_message = make_uniq<BoundConstantExpression>(
+			    Value("[_LEGACY_ERROR_TEMP_2128] The key array and value array of MapData must have the same length."));
+			auto differ = b.Compare(ExpressionType::COMPARE_NOTEQUAL, key_count->Copy(), b.Call("len", values->Copy()));
+			raise = make_uniq<BoundCaseExpression>(std::move(differ),
+			                                       b.Cast(b.Call("error", std::move(length_message)), map_type),
+			                                       std::move(raise));
+		}
+		auto has_keys = b.Compare(ExpressionType::COMPARE_GREATERTHAN, std::move(key_count),
+		                          make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
 		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 		is_null->GetChildrenMutable().push_back(std::move(values));
-		return make_uniq<BoundCaseExpression>(std::move(is_null), make_uniq<BoundConstantExpression>(Value(map_type)),
-		                                      std::move(empty));
+		ExprP result = make_uniq<BoundCaseExpression>(std::move(has_keys), std::move(raise), std::move(empty));
+		result = make_uniq<BoundCaseExpression>(std::move(is_null), make_uniq<BoundConstantExpression>(Value(map_type)),
+		                                        std::move(result));
+		// a NULL keys array is a NULL map too (len(NULL) > 0 is NULL: the empty map branch), before the values check
+		auto keys_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+		keys_null->GetChildrenMutable().push_back(std::move(keys));
+		return make_uniq<BoundCaseExpression>(std::move(keys_null),
+		                                      make_uniq<BoundConstantExpression>(Value(map_type)), std::move(result));
 	}
 	if (check_lengths && keys->GetReturnType().id() == LogicalTypeId::LIST &&
 	    values->GetReturnType().id() == LogicalTypeId::LIST) {
