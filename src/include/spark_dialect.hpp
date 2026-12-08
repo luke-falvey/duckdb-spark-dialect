@@ -160,8 +160,6 @@ bool SparkAnsiEnabled(ClientContext &context);
 //! ANSI: the decimal sum / avg of an ungrouped aggregate or a window raises NUMERIC_VALUE_OUT_OF_RANGE (not
 //! ARITHMETIC_OVERFLOW) when its total does not fit; the plan pass swaps the function for that variant
 void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function, bool ansi);
-//! a decimal sum / avg beside one DISTINCT column set of an ungrouped aggregate: summed per distinct key first
-bool SparkKeyedDecimalAggregate(BoundAggregateFunction &function, const vector<LogicalType> &key_types, bool ansi);
 void SparkCollectSetDistinctInput(BoundAggregateFunction &function, const LogicalType &type);
 //! Spark's XxHash64Function.hash(value, type, 42) per row (spark_library.cpp); valid[i] is false for a NULL row
 void SparkXxHash64Rows(Vector &input, idx_t count, uint64_t *hashes, bool *valid);

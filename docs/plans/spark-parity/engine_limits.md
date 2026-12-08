@@ -33,7 +33,7 @@ source. The table shows the corrected kinds; [signoff.md](signoff.md) has the ev
 | `regex-lookbehind` | 7 | decision | Java regex lookbehind. Not audited. | D4 |
 | `regex-lookahead-count` | 1 | decision | Java regex lookahead in `regexp_count`. Not audited. | D4 |
 | `central-moment-partitions` | 2 | partition-dependent | `local[2]`, two 2-row partitions, gives 2.5 (the golden); `local[1]` and `local[4]` give 2.5000000049670534. `var_pop` / `stddev_pop` now use the dialect's CentralMomentAgg (as `var_samp`) and give 2.5000000049670534, Spark's `local[1]` value. | D5 |
-| `decimal-sum-distinct-partitions` | 3 | plan-dependent | `CheckOverflowInSum` raises at final evaluation. The class depends on whether the sum went through an UnsafeRow buffer: AQE and the shuffle partitions decide, never the master. (220 and 221 fixed: a sum beside one DISTINCT column set is summed per distinct key.) | none |
+| `decimal-sum-distinct-partitions` | 5 | plan-dependent (3); **fixable** (2) | `CheckOverflowInSum` raises at final evaluation. The class depends on whether the sum went through an UnsafeRow buffer: AQE and the shuffle partitions decide, never the master. 220 and 221 are deterministic, and the dialect raises the opposite classes. | none |
 | `histogram-numeric-partitions` | 9 | partition-dependent | `local[1]` gives the dialect's bins, `local[2]` and `[4]` the golden's. | D5 |
 | `float-signed-zero-ties` | 4 | plan-dependent (595); default-plan deterministic (600) | `min` / `max` keep the first of equal values for every partitioning; the dialect's float `max` / `min` now do too (599 fixed: a first-wins aggregate keeping DuckDB's name and statistics). The order of an ORDER BY tie depends on AQE and the partition count; a window's tie order is stable. | D8 |
 | `spark-jvm-identity-hash` | 14 | not reproducible | `[B@` plus the identity hash, different in every run, even within one session. | none |
@@ -56,14 +56,6 @@ DuckDB is given offset 0 for those rows), `duckdb-zero-length-identifier` (a pla
 `IDENTIFIER('``')` and empty generated names, renamed to `""` after binding, in DESCRIBE, SHOW COLUMNS, type text and
 generated names too; only a struct field's name in a result type keeps the placeholder, `struct-empty-field-name`) and `duckdb-lateral-alias-before-outer-reference` (an item of a derived table
 without FROM that reads its own alias's name gets a placeholder alias; the derived table's column list restores it).
-Also fixed: the two deterministic `decimal-sum-distinct-partitions` cases (220, 221). Spark plans an ungrouped
-aggregate with one DISTINCT column set and no FILTER on it as hash aggregates grouped by the distinct columns, so a
-decimal sum / avg beside it is summed per distinct key first, checked on every row (ARITHMETIC_OVERFLOW under ANSI,
-NULL otherwise, once a key's partial passes the sum width), and the partials are then added exactly
-(NUMERIC_VALUE_OUT_OF_RANGE for a total that does not fit). The plan pass gives such a DECIMAL(29-38) sum / avg the
-distinct columns as more arguments and a keyed aggregate (`KeyedDecimalImpl`, `src/spark_aggregates.cpp`); Spark expert
-ruling, live 3.5.10 under COALESCE(1) (`test/cases/decimal_sum_beside_distinct.sql` and its ANSI twin). With more
-partitions, AQE or interpreted aggregation Spark's class for a total overflow can change, which stays plan-dependent.
 
 Fixed during the phase 8 review: `membership-null-map-evaluation`. Spark expert ruling (3.5.10, live): MapContainsKey
 is `ArrayContains(MapKeys(m), k)`, a BinaryExpression that skips the lookup for a NULL map, interpreted and in

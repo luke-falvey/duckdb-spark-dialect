@@ -695,11 +695,11 @@ cases = [17]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
-reason = "plan-dependent in Spark for cases 211-212 (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions): CheckOverflowInSum raises ARITHMETIC_OVERFLOW when the over-precision sum went through an UnsafeRow buffer and NUMERIC_VALUE_OUT_OF_RANGE when it stayed in the final codegen buffer (decimalExpressions.scala:157-197). (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+reason = "plan-dependent in Spark for cases 211-212 (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions): CheckOverflowInSum raises ARITHMETIC_OVERFLOW when the over-precision sum went through an UnsafeRow buffer and NUMERIC_VALUE_OUT_OF_RANGE when it stayed in the final codegen buffer (decimalExpressions.scala:157-197). Cases 220-221 are deterministic in all 54 settings (220 NUMERIC_VALUE_OUT_OF_RANGE, 221 ARITHMETIC_OVERFLOW: the DISTINCT column decides where the overflow happens); the dialect decides by GROUP BY and raises the opposite classes: fixable, not a residual (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "ansi__values_exact_ansi.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["211-212"]
+cases = ["211-212", "220-221"]
 
 [[xfail]]
 id = "error-class-spark-classcast-defect"

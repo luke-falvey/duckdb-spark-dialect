@@ -8959,27 +8959,18 @@ void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 				}
 				auto &bound = expr->Cast<BoundAggregateExpression>();
 				// a DISTINCT sum / avg is summed in the final, ungrouped aggregate (single-partition Spark; with
-				// more partitions its partial sums are grouped too). With Expand the others are summed in one
-				// group (the grouped variant); next to one distinct column set without FILTER they are summed per
-				// distinct key first (the keyed variant, given the distinct columns as more arguments).
+				// more partitions its partial sums are grouped too). Next to one distinct column set without FILTER
+				// the class of the others depends on the data (a partial sum of one distinct key that overflows is
+				// the grouped class, a total that does not fit the ungrouped one): the sum of the distinct column
+				// itself (count(DISTINCT x), sum(x)) is taken as grouped, others as ungrouped.
+				bool grouped = false;
 				if (!bound.IsDistinct() && !key_sets.empty()) {
-					if (expand) {
-						continue;
-					}
-					auto &keys = key_sets[0]->GetChildren();
-					vector<LogicalType> key_types;
-					for (auto &key : keys) {
-						key_types.push_back(key->GetReturnType());
-					}
-					if (bound.StateExportMode() == AggregateStateExportMode::NONE &&
-					    SparkKeyedDecimalAggregate(bound.FunctionMutable(), key_types, ansi)) {
-						for (auto &key : keys) {
-							bound.GetChildrenMutable().push_back(key->Copy());
-						}
-						continue;
-					}
+					grouped = expand || (bound.GetChildren().size() == 1 &&
+					                     same_set(bound.GetChildren(), key_sets[0]->GetChildren()));
 				}
-				SparkUngroupedDecimalAggregate(bound.FunctionMutable(), ansi);
+				if (!grouped) {
+					SparkUngroupedDecimalAggregate(bound.FunctionMutable(), ansi);
+				}
 			}
 		}
 	}
