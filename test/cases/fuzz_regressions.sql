@@ -293,3 +293,11 @@ SELECT g, sum(map(s, v)[g]) AS n FROM VALUES ('a', 'a', 1), ('a', NULL, 2), ('b'
 
 -- a lookup made only of literals is constant-folded first, which builds the map
 SELECT map('x', 1, 'x', 2)['x'];
+
+-- ===== call forms the documented examples never show (test/fuzz/manual_seeds.sql) =====
+-- regexp_instr's group index only makes a NULL: any value, even out of range, gives the match position
+SELECT regexp_instr('user@spark.apache.org', '@[^.]*', x) AS a FROM VALUES (CAST(NULL AS INT)), (0), (7) AS t(x);
+
+-- sentences with a NULL language or country splits with Locale.US; only a NULL string is NULL
+SELECT sentences('Hi there! Good morning.', NULL) AS a, sentences('Hi there! Good morning.', NULL, 'US') AS b,
+  sentences('Hi there! Good morning.', 'en', NULL) AS c, sentences(CAST(NULL AS STRING), 'en', 'US') AS d;

@@ -3423,11 +3423,13 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	ScalarFunction sentences(Identifier("sentences"), {LogicalType::VARCHAR},
 	                         LogicalType::LIST(LogicalType::LIST(LogicalType::VARCHAR)), SentencesKernel);
 	RegisterFallible(loader, sentences);
-	RegisterFallible(loader, ScalarFunction(Identifier("sentences"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                                       LogicalType::LIST(LogicalType::LIST(LogicalType::VARCHAR)), SentencesKernel));
-	RegisterFallible(loader, ScalarFunction(Identifier("sentences"),
-	                                       {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                                       LogicalType::LIST(LogicalType::LIST(LogicalType::VARCHAR)), SentencesKernel));
+	// a NULL language or country is Locale.US in Spark (Sentences.eval), not a NULL result: only `str` is null-intolerant
+	for (idx_t arity = 2; arity <= 3; arity++) {
+		ScalarFunction localized(Identifier("sentences"), vector<LogicalType>(arity, LogicalType::VARCHAR),
+		                         LogicalType::LIST(LogicalType::LIST(LogicalType::VARCHAR)), SentencesKernel);
+		localized.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		RegisterFallible(loader, localized);
+	}
 	RegisterFallible(loader, ScalarFunction(Identifier("bitmap_from_positions"), {LogicalType::LIST(LogicalType::BIGINT)},
 	                                       LogicalType::BLOB, BitmapFromPositionsKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("bitmap_or_list"), {LogicalType::LIST(LogicalType::BLOB)},

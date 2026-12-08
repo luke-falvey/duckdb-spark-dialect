@@ -406,7 +406,7 @@ def main():
     spark = Spark()
     record = Record()
     record.seeding = True
-    seeds = load_seeds() + EXTRA_SEEDS
+    seeds = load_seeds(manual=False) + EXTRA_SEEDS  # documented examples: the recorded rules stay as they are
     only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
     if only:
         # re-extract these functions from their documented examples and merge them into the existing file

@@ -390,3 +390,27 @@ above, not a fuzz target). All 8 statements and 8 hand-written shapes (NULL key,
 casts, a missing key) match live Spark 3.5.10; four Spark-recorded cases went into `fuzz_regressions.sql`, and the
 `map(...)['x']` known difference is gone.
 
+### Call forms the documented examples never show
+
+Phase D6b found `trim(trimStr, str)` (and `ltrim` / `rtrim`) reaching DuckDB's `trim(string, characters)` with
+the arguments swapped. No sweep could see it: `args_sweep.py` varies the values of the documented examples, never
+their arity, and no example has the 2-argument form. To close the class, every function `SHOW SYSTEM FUNCTIONS`
+lists was called in live 3.5.10 with 0 to 8 NULL arguments; an arity counts as accepted unless analysis fails with
+an arity error (`WRONG_NUM_ARGS`, `REQUIRED_PARAMETER_NOT_FOUND`, ...; every other error class was checked to be a
+type error; window functions retried with `OVER`). Of the 414 functions callable by name, 56 had about 80 accepted
+(function, arity) pairs no seed exercised. `test/fuzz/manual_seeds.sql` (named by the sweep, never created) now holds
+70 seeds for them: 2-argument `trim` / `ltrim` / `rtrim`, 1-argument `round` / `bround` / `log` / `sort_array`,
+the optional arguments of the `regexp_*` functions, `sentences`, `percentile`, `make_*_interval`, the cast aliases
+(`int(x)`, `date(x)`, ...), `and` / `or` / `not` / `div` / `extract` / `overlay` called as functions, the `hll_*`
+options, `lag` / `lead` / `ntile`, `map` / `named_struct` sizes, `try_aes_decrypt` modes and the 4-argument
+`window`. What stays unswept is excluded on purpose: nondeterministic or session-dependent functions, error raisers
+and `reflect`. The seeds feed the value sweep only; `--types --emit` keeps the documented examples, so the C6 case
+file is unchanged. Their first sweep (seed 7, both dialects) found, besides D6b's trim: `regexp_instr(s, re, NULL)`
+returned the position instead of NULL and `sentences(s, NULL[, country])` returned NULL where Spark uses
+`Locale.US` (both fixed here, Spark-recorded cases in `fuzz_regressions.sql`); `unbase64` raises on characters
+outside the alphabet that Spark's MIME decoder skips (routed to D6b); `and` / `or` / `not` do not exist as
+functions and the 4-argument `window` does not bind (routed to P7). The differential generator gets the 2-argument
+trim signatures together with D6b's fix, so that the CI smoke seed stays green.
+`scripts/dev/arity_coverage.py` repeats the probe and lists any accepted (function, arity) without a seed (none
+now); run it after adding a function or moving to another Spark release.
+
