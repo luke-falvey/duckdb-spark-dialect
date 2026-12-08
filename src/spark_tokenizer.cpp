@@ -5146,14 +5146,49 @@ void QuotedNameChains(Tokens &ts) {
 	}
 }
 
+//! A replacement of ts[start, end) that StrictSparkSyntax applies after its scan, all in one pass: replacing each in
+//! place would move every token after it, quadratic in a statement of many (`FROM range(TABLE(t)), range(...), ...`)
+struct DeferredTokenEdit {
+	idx_t start;
+	idx_t end;
+	Tokens tokens;
+};
+
+//! Apply `edits` (ascending, not overlapping) to `ts` in one pass
+static void ApplyDeferredTokenEdits(Tokens &ts, vector<DeferredTokenEdit> &edits) {
+	if (edits.empty()) {
+		return;
+	}
+	Tokens result;
+	result.reserve(ts.size());
+	idx_t k = 0;
+	for (auto &edit : edits) {
+		for (; k < edit.start; k++) {
+			result.push_back(std::move(ts[k]));
+		}
+		for (auto &token : edit.tokens) {
+			result.push_back(std::move(token));
+		}
+		k = edit.end;
+	}
+	for (; k < ts.size(); k++) {
+		result.push_back(std::move(ts[k]));
+	}
+	ts = std::move(result);
+	edits.clear();
+}
+
 //! spark_strict: TABLE t / TABLE(t) as an argument of a table-valued function in FROM (`range(TABLE(t))`,
 //! `explode(collection => TABLE(v))`). Spark 3.5 passes the relation's rows as a struct, which range and the
 //! generators reject once the relation resolves (Spark expert, live 3.5.10): range's UNEXPECTED_INPUT_TYPE, a
 //! generator's DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; a relation no catalog has is TABLE_OR_VIEW_NOT_FOUND first.
-//! The call becomes spark_table_command_error(relation, message), which resolves the relation and raises. `end` is the
-//! index after the replacement. Not for TABLE(query) (no relation to resolve) or another function.
+//! The call becomes spark_table_command_error(relation, message), which resolves the relation and raises: an edit in
+//! `edits`, applied after the scan (ts is unchanged here). `end` is the index of the call's ')'. Not for TABLE(query)
+//! (no relation to resolve) or another function. `comma_from` caches, per ',' already looked at, whether the item
+//! after it is a FROM item (the walk back stops at such a comma: linear in a list of many).
 template <class ENCLOSING>
-static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t &end) {
+static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t &end,
+                                vector<DeferredTokenEdit> &edits, unordered_map<idx_t, bool> &comma_from) {
 	auto open = enclosing(i);
 	if (open == DConstants::INVALID_INDEX || open < 2 || !IsNameToken(ts[open - 1])) {
 		return false;
@@ -5163,6 +5198,13 @@ static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t
 		// `FROM a, range(...)`: the nearest clause word before it at the same parenthesis depth is FROM
 		int64_t depth = 0;
 		for (idx_t m = open - 2; m-- > 0;) {
+			if (depth == 0 && OpAt(ts, m, ",")) {
+				auto cached = comma_from.find(m);
+				if (cached != comma_from.end()) {
+					from_item = cached->second;
+					break;
+				}
+			}
 			if (OpAt(ts, m, ")")) {
 				depth++;
 			} else if (OpAt(ts, m, "(")) {
@@ -5180,6 +5222,7 @@ static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t
 				}
 			}
 		}
+		comma_from[open - 2] = from_item;
 	}
 	if (!from_item) {
 		return false;
@@ -5226,9 +5269,8 @@ static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t
 	for (auto &token : call) {
 		token.length = 0; // (no text of the statement: error positions point at the call's start)
 	}
-	auto size = call.size();
-	Replace(ts, open - 1, close, call);
-	end = open - 1 + size - 1;
+	edits.push_back(DeferredTokenEdit {open - 1, close, std::move(call)});
+	end = close - 1;
 	return true;
 }
 
@@ -5332,6 +5374,9 @@ void StrictSparkSyntax(Tokens &ts) {
 	// the names each WINDOW clause defines, raw (Spark compares the names' text), built when OVER first needs them;
 	// `opaque` when a WINDOW clause is not a list of `name AS ...` (WINDOW IDENTIFIER('w') AS ...: a syntax error)
 	WindowNames window_names;
+	// the table-argument calls to replace, applied after the scan (StrictTableArgument)
+	vector<DeferredTokenEdit> deferred_edits;
+	unordered_map<idx_t, bool> comma_from;
 	bool command = WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "USE") ||
 	               WordAt(ts, 0, "ADD") || WordAt(ts, 0, "LIST");
 	for (idx_t i = 0; i < ts.size(); i++) {
@@ -5354,9 +5399,8 @@ void StrictSparkSyntax(Tokens &ts) {
 			if (letter == 'T' && size == 5 && IsWord(ts[i], "TABLE") && i > 0 &&
 			    (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ",") || OpAt(ts, i - 1, "=>"))) {
 				idx_t end;
-				if (StrictTableArgument(ts, i, enclosing, end)) {
-					// (the call was replaced: positions after it moved)
-					enclosing_table.clear();
+				if (StrictTableArgument(ts, i, enclosing, end, deferred_edits, comma_from)) {
+					// (the call is replaced after the scan: its arguments are not looked at)
 					i = end;
 					continue;
 				}
@@ -5369,6 +5413,12 @@ void StrictSparkSyntax(Tokens &ts) {
 			if (letter == '`' && StringUtil::CIEquals(ts[i].text, "`IDENTIFIER`") && OpAt(ts, i + 1, "(")) {
 				auto close = SkipParens(ts, i + 1);
 				if (OpAt(ts, close, "(")) {
+					// (the deferred edits, all before i, first: positions after them move)
+					idx_t shift_from = ts.size();
+					ApplyDeferredTokenEdits(ts, deferred_edits);
+					i += ts.size() - shift_from;
+					close += ts.size() - shift_from;
+					comma_from.clear();
 					Erase(ts, close, SkipParens(ts, close));
 					enclosing_table.clear();
 				}
@@ -5613,6 +5663,7 @@ void StrictSparkSyntax(Tokens &ts) {
 			}
 		}
 	}
+	ApplyDeferredTokenEdits(ts, deferred_edits);
 }
 
 void RejectHiveNativeCommand(const Tokens &ts) {
