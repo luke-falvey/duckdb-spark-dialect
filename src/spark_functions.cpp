@@ -17416,6 +17416,12 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	{
 		// both dialects (owner decision D11 for the lenient one): Spark's concat takes strings, binaries or arrays (all
 		// of them arrays, or none)
+		bool arrays = true; // (a fixed-size ARRAY is a Spark array too)
+		for (idx_t j = 0; j < input.children.size(); j++) {
+			auto other = ArgType(input, j).id();
+			arrays = arrays && (other == LogicalTypeId::LIST || other == LogicalTypeId::ARRAY ||
+			                    other == LogicalTypeId::SQLNULL);
+		}
 		for (idx_t i = 0; i < input.children.size(); i++) {
 			auto type = ArgType(input, i);
 			if (type.id() == LogicalTypeId::MAP || type.id() == LogicalTypeId::STRUCT) {
@@ -17423,12 +17429,6 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 				                      "%llu requires the (\"STRING\" or \"BINARY\" or \"ARRAY\") type, however it has "
 				                      "the type \"%s\".",
 				                      (unsigned long long)(i + 1), StringUtil::Upper(SparkTypeName(type)));
-			}
-			bool arrays = true; // (a fixed-size ARRAY is a Spark array too)
-			for (idx_t j = 0; j < input.children.size(); j++) {
-				auto other = ArgType(input, j).id();
-				arrays = arrays && (other == LogicalTypeId::LIST || other == LogicalTypeId::ARRAY ||
-				                    other == LogicalTypeId::SQLNULL);
 			}
 			if ((type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) && !arrays) {
 				throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"concat\": input to "
