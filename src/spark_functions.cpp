@@ -13,6 +13,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "spark_jdk17_fold.hpp"
 #include "spark_round.hpp"
+#include "spark_fdlibm_atan.hpp"
 #include "spark_type_coercion.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/function/window/value_functions.hpp"
@@ -3391,6 +3392,22 @@ ScalarFunction DoubleToIntegralFunction(const LogicalType &target) {
 //===----------------------------------------------------------------------===//
 // String parsing kernels (Spark's UTF8String.toLong / toInt and friends)
 //===----------------------------------------------------------------------===//
+//! String.trim() as Java's Double.parseDouble / new BigDecimal(s.trim) apply it before reading a number: the characters
+//! up to U+0020 (ASCII controls and the space; not DEL, not Unicode white space) at both ends
+void JavaTrimKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
+		auto data = s.GetData();
+		idx_t begin = 0, end = s.GetSize();
+		while (begin < end && static_cast<unsigned char>(data[begin]) <= 0x20) {
+			begin++;
+		}
+		while (end > begin && static_cast<unsigned char>(data[end - 1]) <= 0x20) {
+			end--;
+		}
+		return StringVector::AddString(result, data + begin, end - begin);
+	});
+}
+
 bool IsSparkWhitespace(char c) {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (unsigned char)c <= 0x20;
 }
@@ -6283,7 +6300,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (IsFloating(target)) {
 		if (IsString(source)) {
-			return b.Cast(b.Call("trim", std::move(e)), target, true);
+			return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)), target, true);
 		}
 		if (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ) {
 			if (source.id() == LogicalTypeId::TIMESTAMP) {
@@ -6299,7 +6316,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		if (IsString(source)) {
 			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
 			                                       LogicalType::VARCHAR, WideDecimalGuardKernel),
-			                        b.Call("trim", std::move(e)));
+			                        b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)));
 			vector<ExprP> options;
 			options.push_back(b.Cast(trimmed->Copy(), target, true));
 			options.push_back(b.Cast(b.Cast(std::move(trimmed), LogicalType::DOUBLE, true), target, true));
@@ -10110,6 +10127,35 @@ bool AtMostOneRow(const LogicalOperator &op) {
 	}
 }
 
+//! Spark's OptimizeOneRowPlan drops the DISTINCT of an aggregate over at most one row, but RewriteDistinctAggregates
+//! runs first and keeps it (expanding the input) when there are two distinct argument sets or a distinct aggregate has
+//! a FILTER: then a DISTINCT over a map fails to plan even over one row (Spark expert, live 3.5.10)
+bool OneRowDropsDistinct(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op.children.size() != 1 ||
+	    !AtMostOneRow(*op.children[0])) {
+		return false;
+	}
+	unordered_set<string> distinct_sets;
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		if (!aggregate.IsDistinct()) {
+			continue;
+		}
+		if (aggregate.GetFilter()) {
+			return false;
+		}
+		string key;
+		for (auto &child : aggregate.GetChildren()) {
+			key += child->ToString() + "\x1f";
+		}
+		distinct_sets.insert(key);
+	}
+	return distinct_sets.size() <= 1;
+}
+
 void CalendarDistinctPlan(LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CalendarDistinctPlan(*child);
@@ -10397,27 +10443,66 @@ bool IsSparkMapConstructor(const Expression &expr) {
 	return is_list(*keys) && is_list(*map.GetChildren()[1]);
 }
 
+//! A constructor Spark knows is never NULL: map(...) (above), named_struct / struct (struct_pack), array (list_value)
+bool IsSparkConstructor(const Expression &expr) {
+	if (IsSparkMapConstructor(expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+	return name == "struct_pack" || name == "list_value";
+}
+
+//! A non-NULL value of a LIST / MAP / STRUCT type (empty, or with NULL fields); NULL for any other type
+Value NonNullValueOf(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return Value::LIST(ListType::GetChildType(type), vector<Value>());
+	case LogicalTypeId::MAP:
+		return Value::MAP(MapType::KeyType(type), MapType::ValueType(type), vector<Value>(), vector<Value>());
+	case LogicalTypeId::STRUCT: {
+		vector<Value> fields;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			fields.push_back(Value(child.second));
+		}
+		return Value::STRUCT(type, std::move(fields));
+	}
+	default:
+		return Value(type);
+	}
+}
+
 //! Count.updateExpressions counts a row without evaluating a child that is not nullable, and NullPropagation rewrites
 //! count(<not nullable>) to count(1) before anything runs: count(map(s, 1)) over a NULL s is 1, not NULL_MAP_KEY
 //! (live 3.5.10, any plan). DuckDB already counts array / struct constructors without evaluating them (count_star);
 //! a map constructor's argument of a (non-DISTINCT) aggregate count becomes an empty map constant
-void CountOfConstructorExpression(ClientContext &context, ExprP &expr) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CountOfConstructorExpression(context, child); });
+//! one_row: the aggregate's input has at most one row, where OptimizeOneRowPlan drops DISTINCT before the count is
+//! planned (count(DISTINCT map(s, 1)) over a one-row VALUES with a NULL s is 1; over more rows Spark fails to plan a
+//! DISTINCT map, see PlanningErrors)
+void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row); });
 	vector<ExprP> *children = nullptr;
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
-		if (aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct()) {
+		if (aggregate.Function().GetName().GetIdentifierName() == "count" && (one_row || !aggregate.IsDistinct())) {
 			children = &aggregate.GetChildrenMutable();
 		}
 	}
 	// (not a window's count: ExtractWindowExpressions moves its argument into a Project below the Window, which
 	// evaluates it; count(map(s, 1)) OVER (...) raises in Spark)
-	if (!children || children->size() != 1 || !IsSparkMapConstructor(*(*children)[0])) {
+	if (!children || children->size() != 1 ||
+	    !(one_row ? IsSparkConstructor(*(*children)[0]) : IsSparkMapConstructor(*(*children)[0]))) {
 		return;
 	}
 	auto type = (*children)[0]->GetReturnType();
-	auto empty = Value::MAP(MapType::KeyType(type), MapType::ValueType(type), vector<Value>(), vector<Value>());
-	ExprP constant = make_uniq<BoundConstantExpression>(empty);
+	auto value = NonNullValueOf(type);
+	if (value.IsNull()) {
+		return;
+	}
+	ExprP constant = make_uniq<BoundConstantExpression>(value);
 	if (constant->GetReturnType() != type) {
 		constant = BoundCastExpression::AddCastToType(context, std::move(constant), type);
 	}
@@ -10428,7 +10513,9 @@ void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CountOfConstructorPlan(context, *child);
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr); });
+	bool one_row = OneRowDropsDistinct(op);
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row); });
 }
 
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
@@ -13614,7 +13701,7 @@ void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 			}
 			auto &aggregate = expr->Cast<BoundAggregateExpression>();
 			// over at most one row Spark's optimizer (OptimizeOneRowPlan) removes the aggregate before planning it
-			if (!aggregate.IsDistinct() || (op.children.size() == 1 && AtMostOneRow(*op.children[0]))) {
+			if (!aggregate.IsDistinct() || OneRowDropsDistinct(op)) {
 				continue;
 			}
 			if (aggregate.Function().GetName() == "list" || aggregate.Function().GetName() == "collect_set") {
@@ -14121,7 +14208,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 ExprP NumericOperand(Builder &b, ExprP e) {
 	auto type = Normalize(e->GetReturnType());
 	if (IsString(type)) {
-		return b.Cast(b.Call("trim", std::move(e)), LogicalType::DOUBLE, true);
+		return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)), LogicalType::DOUBLE, true);
 	}
 	if (IsNull(type)) {
 		return b.Cast(std::move(e), LogicalType::INTEGER);
@@ -18725,6 +18812,14 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 		}
 		throw BinderException("No such struct field %s in %s", name, SparkTypeName(type));
 	}
+	if (type.id() != LogicalTypeId::STRUCT && type.id() != LogicalTypeId::MAP && type.id() != LogicalTypeId::LIST &&
+	    !IsNull(type)) {
+		// ExtractValue of a value that is not complex
+		auto base_name = base->GetAlias().empty() ? base->ToString() : base->GetAlias().GetIdentifierName();
+		throw BinderException("[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"%s\". Need a complex type "
+		                      "[STRUCT, ARRAY, MAP] but got \"%s\".",
+		                      base_name, StringUtil::Upper(SparkTypeName(base->GetReturnType())));
+	}
 	return b.Call("struct_extract", std::move(base), Arg(input, 1));
 }
 
@@ -19026,12 +19121,37 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 		}
 		LogicalType common = LogicalType::SQLNULL;
 		if (structurally_equal) {
-			// equal up to field names: compared by position, as the first operand's type
-			for (auto &arg : args) {
-				if (!IsNull(Normalize(arg->GetReturnType()))) {
-					common = arg->GetReturnType();
-					break;
+			// equal up to field names: compared by position, as the first operand's type, where a NULL (void) field
+			// takes the type another operand has there (named_struct('a', NULL, 'b', 2) IN (named_struct('a', 1, ...))
+			// compares the NULL as an INT, never casting the list's fields to void)
+			std::function<LogicalType(const LogicalType &, const LogicalType &)> fill;
+			fill = [&](const LogicalType &x, const LogicalType &y) -> LogicalType {
+				if (IsNull(Normalize(x))) {
+					return y;
 				}
+				if (IsNull(Normalize(y)) || x.id() != y.id()) {
+					return x;
+				}
+				switch (x.id()) {
+				case LogicalTypeId::STRUCT: {
+					child_list_t<LogicalType> children;
+					for (idx_t i = 0; i < StructType::GetChildCount(x); i++) {
+						children.emplace_back(StructType::GetChildName(x, i),
+						                      fill(StructType::GetChildType(x, i), StructType::GetChildType(y, i)));
+					}
+					return LogicalType::STRUCT(std::move(children));
+				}
+				case LogicalTypeId::LIST:
+					return LogicalType::LIST(fill(ListType::GetChildType(x), ListType::GetChildType(y)));
+				case LogicalTypeId::MAP:
+					return LogicalType::MAP(fill(MapType::KeyType(x), MapType::KeyType(y)),
+					                        fill(MapType::ValueType(x), MapType::ValueType(y)));
+				default:
+					return x;
+				}
+			};
+			for (auto &arg : args) {
+				common = fill(common, arg->GetReturnType());
 			}
 		} else {
 			try {
@@ -20463,7 +20583,7 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 //! Spark's atan2 adds 0.0 to both arguments (Atan2): -0.0 is 0.0, so atan2(0, -0.0) = 0.0 and atan2(-0.0, -1) = pi
 void Atan2Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
-	                                                [](double y, double x) { return std::atan2(y + 0.0, x + 0.0); });
+	                                                [](double y, double x) { return fdlibm::Atan2(y + 0.0, x + 0.0); });
 }
 
 ExprP BindAtan2(FunctionBindExpressionInput &input) {
@@ -20544,6 +20664,18 @@ double FdlibmCbrt(double x) {
 
 void CbrtKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, double>(args.data[0], result, args.size(), FdlibmCbrt);
+}
+
+//! Spark's atan is java.lang.Math.atan: fdlibm's s_atan.c (spark_fdlibm_atan.hpp)
+void AtanKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<double, double>(args.data[0], result, args.size(), fdlibm::Atan);
+}
+
+ExprP BindAtan(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "atan", 1, 1);
+	Builder b(input.context);
+	return b.Kernel(ScalarFunction(Identifier("spark_atan"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, AtanKernel),
+	                b.Cast(Arg(input, 0), LogicalType::DOUBLE));
 }
 
 ExprP BindCbrt(FunctionBindExpressionInput &input) {
@@ -24872,6 +25004,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"round_value", BindRoundValue<false>},
 	    {"bround_value", BindRoundValue<true>},
 	    {"atan2", BindAtan2},
+	    {"atan", BindAtan},
 	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
 	    {"floating_literal",
