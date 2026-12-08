@@ -6455,7 +6455,9 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		}
 		function = key.substr(0, first);
 		auto number = [&](const string &text) {
-			if (text.empty() || text.size() > 4 || text.find_first_not_of("0123456789") != string::npos) {
+			// up to 9 digits: a call can have 10,000 arguments or more (format_string(fmt, <9,999 values>) has arity
+			// 10000), and Spark sets no limit
+			if (text.empty() || text.size() > 9 || text.find_first_not_of("0123456789") != string::npos) {
 				throw BinderException("check_arg: the key must be 'function:position[:arity]'");
 			}
 			return std::stoll(text);

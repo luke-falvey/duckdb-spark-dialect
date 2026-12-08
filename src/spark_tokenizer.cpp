@@ -3165,6 +3165,12 @@ string SuffixedNumberText(const string &raw) {
 vector<SparkProperty> PartitionSpecList(const Tokens &ts, idx_t open) {
 	auto properties = PropertyList(ts, open);
 	for (auto &property : properties) {
+		if (property.key.empty()) {
+			// `PARTITION (= 'v')`: Spark's partitionSpec needs a column name (PARSE_SYNTAX_ERROR, live 3.5.10); an empty
+			// key would become a zero-length column reference in the rewritten statement (TRUNCATE ... PARTITION's
+			// DELETE: an INTERNAL "BindingAlias is not set", nightly fuzz)
+			throw ParserException(QueryLocation(ts[open].offset, 1), "[PARSE_SYNTAX_ERROR] Syntax error at or near '='.");
+		}
 		if (!property.has_value || property.string_value) {
 			continue;
 		}

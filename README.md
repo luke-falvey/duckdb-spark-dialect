@@ -348,8 +348,10 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 
 **Name resolution and error classes.**
 
-- `spark.sql.caseSensitive=true` with columns that differ only in case (`t(a, A)`) (upstream U2; the tested shapes
-  are planned).
+- Columns that differ only in case: a single relation's column list (`t(a, A)`) follows `spark.sql.caseSensitive`
+  (distinct columns with `true`, `AMBIGUOUS_REFERENCE` in `spark_strict` with `false`). Such columns from a join, a
+  table, a view or `*` are not (DuckDB names the second `A_1`), and `CREATE VIEW / TABLE` with them does not raise
+  Spark's `COLUMN_ALREADY_EXISTS` under `false` (upstream U2).
 - In a `LATERAL` subquery, a select item that refers to its own alias's name (`c1 + 1 AS c1`) is an error; Spark
   reads the outer column (planned).
 - An unknown function in a subquery of a query over a missing table: `spark_strict` reports
@@ -362,9 +364,11 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 
 **Syntax and settings.**
 
-- `${var}` outside a string literal, and `SET hivevar:x`'s variable namespace: Spark substitutes the text before
-  parsing (planned; upstream U1 would make it simpler).
-- `spark.sql.ansi.doubleQuotedIdentifiers` for a double-quoted qualifier (`"t"."a"`) (planned).
+- `${var}` is substituted outside string literals too (`SET hivevar:x` stores `x`), except where a placeholder cannot
+  stand: inside a name (`t_${x}`, `` `${x}` ``), in place of a keyword or a number (`ORDER BY c ${dir}`,
+  `DECIMAL(${p}, 2)`, `TABLESAMPLE (${n} PERCENT)`) and `IDENTIFIER((${x}))`. Spark substitutes the text before
+  parsing (upstream U1 would allow the same).
+- `spark.sql.ansi.doubleQuotedIdentifiers` applies to qualified names too (`"t"."a"`, `t."a"`, `"t".*`).
 - With that setting off, `spark_strict` still accepts a double-quoted name after `FROM` / `JOIN` / `INTO` /
   `TABLE`, because DuckDB's Python client generates such statements (upstream U18, a duckdb-python change).
 - `TABLE(t)` as a function argument is a syntax error; Spark raises a type error (planned).
@@ -399,9 +403,11 @@ dialects:
 - The Python relation API (`con.sql()`, `duckdb.sql()`) binds without DuckDB's rebind hook and without the post-bind
   step. In `spark_strict`, a type error there shows DuckDB's message without Spark's class, and generated column
   names are reported as parsed (upstream U7).
-- In `spark_strict`, relation-API calls that generate `AS "<name>"` fail with `PARSE_SYNTAX_ERROR`:
-  `rel.set_alias()`, `rel.join()` and `con.from_df()`. Use SQL text, or the lenient dialect (owner: D9). No test
-  covers this yet.
+- In `spark_strict`, the relation API's generated SQL goes through Spark's rules. Relations built from `con.sql()` and
+  `con.from_df()` chain (`set_alias`, joins): the dialect reads the double-quoted names of a statement that names a
+  relation DuckDB generates as names (D9, upstream U22). `rel.set_alias()` / `rel.join()` on `con.table()` /
+  `con.view()`, whose SQL names no generated relation, still fail with `PARSE_SYNTAX_ERROR`, as do `rel.describe()`,
+  `rel.to_table()` and `rel.to_csv()` / `to_parquet()`. Use the lenient dialect for those (`test/relation_api_check.py`).
 - A prepared statement keeps the parser settings of its `PREPARE`.
 
 Other gaps without a test case are listed in the [sign-off](docs/plans/spark-parity/signoff.md#known-gaps-without-a-test-case).

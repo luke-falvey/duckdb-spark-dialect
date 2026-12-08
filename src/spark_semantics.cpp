@@ -33,6 +33,9 @@
 #include "duckdb/parser/tableref/list.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_parameter_map.hpp"
 #include "duckdb/planner/planner_extension.hpp"
@@ -6018,6 +6021,332 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 	}
 }
 
+//! GROUP BY ALL in a query that also names `all` (nightly fuzz): the dialect's grammar does not reserve ALL, so DuckDB's
+//! Spark compatibility mode reads GROUP BY ALL as the lone column `all` and turns it into GROUP BY ALL in
+//! Binder::BindSelectNode when no binding of the node's FROM clause is named `all`. By then the group map already
+//! holds the column `all` (bind_select_node.cpp: group_map is filled before the Spark-mode block clears the groups),
+//! so any reference to `all` in the node (select list, HAVING, ORDER BY, also from a correlated subquery) binds to
+//! group 0 of an emptied list: BaseSelectBinder::BindGroup's INTERNAL "Attempted to access index 0 within vector of
+//! size 0" (DuckDB engine expert; the upstream fix is to run that block before the group loop). Spark resolves such a
+//! reference as a column and raises UNRESOLVED_COLUMN. This pass makes the decision DuckDB would make, before DuckDB
+//! builds the map: when the node's FROM clause has no column `all`, the node becomes GROUP BY ALL here and the
+//! reference fails to resolve like Spark's.
+enum class MaybeColumn : uint8_t { NO, YES, UNKNOWN };
+
+MaybeColumn CombineMaybe(MaybeColumn a, MaybeColumn b) {
+	if (a == MaybeColumn::YES || b == MaybeColumn::YES) {
+		return MaybeColumn::YES;
+	}
+	return a == MaybeColumn::UNKNOWN || b == MaybeColumn::UNKNOWN ? MaybeColumn::UNKNOWN : MaybeColumn::NO;
+}
+
+using CteScope = vector<const CommonTableExpressionMap *>;
+
+MaybeColumn RefHasColumn(ClientContext &context, const TableRef &ref, const string &name, const CteScope &ctes,
+                         idx_t depth);
+
+//! Whether the output of a query node has a column `name`
+MaybeColumn NodeHasColumn(ClientContext &context, const QueryNode &node, const string &name, CteScope ctes,
+                          idx_t depth) {
+	if (depth > 32) {
+		return MaybeColumn::UNKNOWN;
+	}
+	ctes.push_back(&node.cte_map);
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		auto &children = node.Cast<SetOperationNode>().children;
+		return children.empty() ? MaybeColumn::UNKNOWN : NodeHasColumn(context, *children[0], name, ctes, depth + 1);
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return MaybeColumn::UNKNOWN;
+	}
+	auto &select = node.Cast<SelectNode>();
+	auto result = MaybeColumn::NO;
+	for (auto &item : select.select_list) {
+		if (!item->GetAlias().empty()) {
+			if (StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), name)) {
+				return MaybeColumn::YES;
+			}
+		} else if (item->GetExpressionClass() == ExpressionClass::STAR) {
+			result = CombineMaybe(result, select.from_table ? RefHasColumn(context, *select.from_table, name, ctes, depth + 1)
+			                                                : MaybeColumn::NO);
+		} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			if (StringUtil::CIEquals(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), name)) {
+				return MaybeColumn::YES;
+			}
+		} else if (StringUtil::CIEquals(item->GetName().GetIdentifierName(), name)) {
+			return MaybeColumn::YES;
+		}
+	}
+	return result;
+}
+
+MaybeColumn RefHasColumn(ClientContext &context, const TableRef &ref, const string &name, const CteScope &ctes,
+                         idx_t depth) {
+	if (depth > 32) {
+		return MaybeColumn::UNKNOWN;
+	}
+	// a column alias list renames the first columns of the relation
+	idx_t renamed = ref.column_name_alias.size();
+	for (auto &alias : ref.column_name_alias) {
+		if (StringUtil::CIEquals(alias.GetIdentifierName(), name)) {
+			return MaybeColumn::YES;
+		}
+	}
+	switch (ref.type) {
+	case TableReferenceType::EMPTY_FROM:
+		return MaybeColumn::NO;
+	case TableReferenceType::EXPRESSION_LIST:
+		return MaybeColumn::NO; // col0, col1, ... unless renamed
+	case TableReferenceType::JOIN:
+		return CombineMaybe(RefHasColumn(context, *ref.Cast<JoinRef>().left, name, ctes, depth + 1),
+		                    RefHasColumn(context, *ref.Cast<JoinRef>().right, name, ctes, depth + 1));
+	case TableReferenceType::SUBQUERY: {
+		auto &subquery = ref.Cast<SubqueryRef>();
+		if (!subquery.subquery || !subquery.subquery->node) {
+			return MaybeColumn::UNKNOWN;
+		}
+		auto inner = NodeHasColumn(context, *subquery.subquery->node, name, ctes, depth + 1);
+		return renamed && inner == MaybeColumn::YES ? MaybeColumn::UNKNOWN : inner;
+	}
+	case TableReferenceType::BASE_TABLE: {
+		auto &base = ref.Cast<BaseTableRef>();
+		auto &qualified = base.GetQualifiedName();
+		if (qualified.Catalog().empty() && qualified.Schema().empty()) {
+			for (auto it = ctes.rbegin(); it != ctes.rend(); ++it) {
+				for (auto &entry : (*it)->map) {
+					if (StringUtil::CIEquals(entry.first.GetIdentifierName(), base.Table().GetIdentifierName())) {
+						auto &info = *entry.second;
+						for (auto &alias : info.aliases) {
+							if (StringUtil::CIEquals(alias.GetIdentifierName(), name)) {
+								return MaybeColumn::YES;
+							}
+						}
+						if (!info.query_node) {
+							return MaybeColumn::UNKNOWN;
+						}
+						// (a CTE's own name is in scope inside it: a recursive CTE is not followed)
+						auto inner = NodeHasColumn(context, *info.query_node, name, CteScope(), depth + 1);
+						return (renamed || !info.aliases.empty()) && inner == MaybeColumn::YES ? MaybeColumn::UNKNOWN
+						                                                                       : inner;
+					}
+				}
+			}
+		}
+		auto table = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, qualified),
+		                               OnEntryNotFound::RETURN_NULL);
+		if (table && table->type == CatalogType::TABLE_ENTRY) {
+			bool has = table->Cast<TableCatalogEntry>().GetColumns().ColumnExists(Identifier(name));
+			return has ? (renamed ? MaybeColumn::UNKNOWN : MaybeColumn::YES) : MaybeColumn::NO;
+		}
+		auto view = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::VIEW_ENTRY, qualified),
+		                              OnEntryNotFound::RETURN_NULL);
+		if (view && view->type == CatalogType::VIEW_ENTRY) {
+			auto &entry = view->Cast<ViewCatalogEntry>();
+			auto info = entry.GetColumnInfo();
+			if (!info) {
+				return MaybeColumn::UNKNOWN; // not bound yet
+			}
+			auto result = MaybeColumn::NO;
+			for (auto *list : {&entry.aliases, &info->names}) {
+				for (auto &column : *list) {
+					if (StringUtil::CIEquals(column.GetIdentifierName(), name)) {
+						result = renamed ? MaybeColumn::UNKNOWN : MaybeColumn::YES;
+					}
+				}
+			}
+			return result;
+		}
+		return MaybeColumn::UNKNOWN; // a replacement scan (a file), or a relation that does not exist
+	}
+	default:
+		return MaybeColumn::UNKNOWN; // table functions, PIVOT, ...
+	}
+}
+
+//! An unqualified reference to `all` anywhere in the expression, inside subqueries too (a correlated one binds through
+//! the node's group map)
+bool MentionsAll(ParsedExpression &expr) {
+	bool found = false;
+	std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &node) {
+		if (found) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &colref = node.Cast<ColumnRefExpression>();
+			found = !colref.IsQualified() && StringUtil::CIEquals(colref.GetColumnName().GetIdentifierName(), "all");
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = node.Cast<SubqueryExpression>();
+			if (subquery.GetChildMutable()) {
+				visit(*subquery.GetChildMutable());
+			}
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				ParsedExpressionIterator::EnumerateQueryNodeChildren(
+				    *subquery.SubqueryMutable()->node,
+				    [&](unique_ptr<ParsedExpression> &child) {
+					    if (child) {
+						    visit(*child);
+					    }
+				    },
+				    [](TableRef &) {});
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(node, [&](ParsedExpression &child) { visit(child); });
+	};
+	visit(expr);
+	return found;
+}
+
+void LoneAllGroupWithAllReference(ClientContext &context, SelectNode &select, const CteScope &ctes) {
+	auto &groups = select.groups.group_expressions;
+	if (groups.size() != 1 || groups[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+	    groups[0]->Cast<ColumnRefExpression>().IsQualified() ||
+	    !StringUtil::CIEquals(groups[0]->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), "all")) {
+		return;
+	}
+	bool names_all = false;
+	for (auto &item : select.select_list) {
+		names_all = names_all || MentionsAll(*item);
+	}
+	for (auto *clause : {select.having.get(), select.qualify.get()}) {
+		names_all = names_all || (clause && MentionsAll(*clause));
+	}
+	for (auto &modifier : select.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				names_all = names_all || MentionsAll(*order.expression);
+			}
+		}
+	}
+	if (!names_all) {
+		return;
+	}
+	auto has_all = select.from_table ? RefHasColumn(context, *select.from_table, "all", ctes, 0) : MaybeColumn::NO;
+	if (has_all == MaybeColumn::UNKNOWN && select.from_table) {
+		// the scan cannot tell (a table function, PIVOT, a renamed column): bind the FROM clause alone when it can be
+		if (auto binder = SideBind(context, *select.from_table, select.cte_map)) {
+			has_all = binder->bind_context.GetMatchingBindings(Identifier("all")).empty() ? MaybeColumn::NO
+			                                                                              : MaybeColumn::YES;
+		}
+	}
+	if (has_all != MaybeColumn::NO) {
+		return; // GROUP BY the column `all` (or undecidable here: left to DuckDB)
+	}
+	select.aggregate_handling = AggregateHandling::FORCE_AGGREGATES;
+	groups.clear();
+	select.groups.grouping_sets.clear();
+}
+
+//! LoneAllGroupWithAllReference for every SELECT node under `root` (subqueries, derived tables, set operations, CTEs),
+//! with the CTEs in scope at each node
+void LoneAllGroupsWithAllReference(ClientContext &context, QueryNode &root) {
+	std::function<void(QueryNode &, CteScope)> walk = [&](QueryNode &node, CteScope ctes) {
+		ctes.push_back(&node.cte_map);
+		for (auto &entry : node.cte_map.map) {
+			if (entry.second->query_node) {
+				walk(*entry.second->query_node, ctes);
+			}
+		}
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			LoneAllGroupWithAllReference(context, node.Cast<SelectNode>(), ctes);
+		} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				walk(*child, ctes);
+			}
+			return;
+		} else if (node.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+			auto &cte = node.Cast<RecursiveCTENode>();
+			walk(*cte.left, ctes);
+			walk(*cte.right, ctes);
+			return;
+		}
+		// this node's expressions and FROM clause: their subqueries are nodes of their own (the iterator does not stop at
+		// a nested level, so a node can be reached twice; the rewrite leaves no lone `all` group behind)
+		std::function<void(ParsedExpression &)> on_expr = [&](ParsedExpression &expr) {
+			ParsedExpressionIterator::VisitExpressionClassMutable(expr, ExpressionClass::SUBQUERY, [&](ParsedExpression &sub) {
+				auto &subquery = sub.Cast<SubqueryExpression>();
+				if (subquery.Subquery() && subquery.Subquery()->node) {
+					walk(*subquery.SubqueryMutable()->node, ctes);
+				}
+			});
+		};
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    node,
+		    [&](unique_ptr<ParsedExpression> &expr) {
+			    if (expr) {
+				    on_expr(*expr);
+			    }
+		    },
+		    [&](TableRef &ref) {
+			    if (ref.type == TableReferenceType::SUBQUERY) {
+				    auto &subquery = ref.Cast<SubqueryRef>();
+				    if (subquery.subquery && subquery.subquery->node) {
+					    walk(*subquery.subquery->node, ctes);
+				    }
+			    }
+		    });
+	};
+	walk(root, CteScope());
+}
+
+//! The query nodes of a statement LoneAllGroupsWithAllReference walks from
+void LoneAllGroupsInStatement(ClientContext &context, SQLStatement &statement, idx_t depth = 0) {
+	if (depth > 8) {
+		return;
+	}
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+		if (statement.Cast<SelectStatement>().node) {
+			LoneAllGroupsWithAllReference(context, *statement.Cast<SelectStatement>().node);
+		}
+		break;
+	case StatementType::INSERT_STATEMENT: {
+		auto &insert = statement.Cast<InsertStatement>();
+		if (insert.node) {
+			if (insert.node->select_statement && insert.node->select_statement->node) {
+				LoneAllGroupsWithAllReference(context, *insert.node->select_statement->node);
+			}
+			LoneAllGroupsWithAllReference(context, *insert.node);
+		}
+		break;
+	}
+	case StatementType::DELETE_STATEMENT:
+		if (statement.Cast<DeleteStatement>().node) {
+			LoneAllGroupsWithAllReference(context, *statement.Cast<DeleteStatement>().node);
+		}
+		break;
+	case StatementType::UPDATE_STATEMENT:
+		if (statement.Cast<UpdateStatement>().node) {
+			LoneAllGroupsWithAllReference(context, *statement.Cast<UpdateStatement>().node);
+		}
+		break;
+	case StatementType::EXPLAIN_STATEMENT:
+		if (statement.Cast<ExplainStatement>().stmt) {
+			LoneAllGroupsInStatement(context, *statement.Cast<ExplainStatement>().stmt, depth + 1);
+		}
+		break;
+	case StatementType::CREATE_STATEMENT: {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY) {
+			auto &create = info.Cast<CreateTableInfo>();
+			if (create.query && create.query->node) {
+				LoneAllGroupsWithAllReference(context, *create.query->node);
+			}
+		} else if (info.type == CatalogType::VIEW_ENTRY) {
+			auto &view = info.Cast<CreateViewInfo>();
+			if (view.query && view.query->node) {
+				LoneAllGroupsWithAllReference(context, *view.query->node);
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -6077,6 +6406,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		}
 		return;
 	}
+	LoneAllGroupsInStatement(input.context, statement);
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
 	}
