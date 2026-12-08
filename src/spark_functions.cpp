@@ -12262,12 +12262,13 @@ void NumericOperands(Builder &b, ExprP &left, ExprP &right, const char *op, bool
 	right = NumericOperand(b, std::move(right));
 }
 
-//! spark_strict: the operand types Spark's analyzer accepts for `/`, `%` and `div` (checked against the C3 matrix):
+//! The operand types Spark's analyzer accepts for `/`, `%` and `div` (checked against the C3 matrix):
 //! numbers and strings for `/` and `%` (an interval divided by one of them for `/`), integers and decimals for `div`
 //! (or two intervals); booleans, binaries, dates, timestamps, FLOAT / DOUBLE with `div` and the rest are rejected
 void StrictArithmeticOperands(ClientContext &context, const char *op, const LogicalType &left_p,
                               const LogicalType &right_p) {
-	if (!InStrictDialect(context)) {
+	// (both dialects: the lenient dialect rejects what Spark's analyzer rejects)
+	if (!InSparkDialect(context)) {
 		return;
 	}
 	auto lt = Normalize(left_p), rt = Normalize(right_p);
@@ -12608,6 +12609,21 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	}
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
+	if (InSparkDialect(input.context)) {
+		// +, - and * are numeric (or datetime / interval) operators: an array, map or struct operand is
+		// BINARY_OP_WRONG_TYPE (DuckDB's + concatenates two lists)
+		auto complex = [](const LogicalType &t) {
+			auto id = Normalize(t).id();
+			return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::MAP ||
+			       id == LogicalTypeId::STRUCT;
+		};
+		if (complex(left->GetReturnType()) && left->GetReturnType() == right->GetReturnType()) {
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"(%s %s %s)\" due to data "
+			                      "type mismatch: the binary operator requires the input type \"NUMERIC\", not \"%s\".",
+			                      left->ToString(), duck_op, right->ToString(),
+			                      StringUtil::Upper(SparkTypeName(left->GetReturnType())));
+		}
+	}
 	if (string(duck_op) == "+" || string(duck_op) == "-") {
 		bool subtract = string(duck_op) == "-";
 		auto l0 = left->GetReturnType(), r0 = right->GetReturnType();
@@ -12700,7 +12716,7 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	string op = duck_op;
 	if (op != "*") {
 		// date +/- days
-		if (InStrictDialect(input.context) &&
+		if (InSparkDialect(input.context) &&
 		    ((lt.id() == LogicalTypeId::DATE && rt.id() == LogicalTypeId::BIGINT) ||
 		     (op == "+" && lt.id() == LogicalTypeId::BIGINT && rt.id() == LogicalTypeId::DATE))) {
 			// date_add / date_sub take an INT number of days
@@ -14568,6 +14584,30 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto r = Arg(input, 1);
 	auto lt = Normalize(l->GetReturnType());
 	auto rt = Normalize(r->GetReturnType());
+	if (InSparkDialect(input.context)) {
+		// a MAP (also inside a struct or an array) is neither orderable nor comparable for equality, also next to NULL
+		for (auto *operand : {&l->GetReturnType(), &r->GetReturnType()}) {
+			if (TypeVisitor::Contains(*operand, LogicalTypeId::MAP)) {
+				throw BinderException("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"(%s %s %s)\" due to "
+				                      "data type mismatch: The `%s` does not support ordering on type \"%s\".",
+				                      l->ToString(), ExpressionTypeToOperator(type), r->ToString(),
+				                      ExpressionTypeToOperator(type), StringUtil::Upper(SparkTypeName(*operand)));
+			}
+		}
+		// a boolean is ordered against a number nowhere (BooleanEquality is for = / <=> only; findCommonType has none)
+		bool ordering = type == ExpressionType::COMPARE_LESSTHAN || type == ExpressionType::COMPARE_LESSTHANOREQUALTO ||
+		                type == ExpressionType::COMPARE_GREATERTHAN ||
+		                type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+		if (ordering && ((lt.id() == LogicalTypeId::BOOLEAN && IsNumeric(rt)) ||
+		                 (rt.id() == LogicalTypeId::BOOLEAN && IsNumeric(lt)))) {
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s %s %s)\" due to data "
+			                      "type mismatch: the left and right operands of the binary operator have incompatible "
+			                      "types (\"%s\" and \"%s\").",
+			                      l->ToString(), ExpressionTypeToOperator(type), r->ToString(),
+			                      StringUtil::Upper(SparkTypeName(l->GetReturnType())),
+			                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
+		}
+	}
 	int ls_field, le_field, rs_field, re_field;
 	if (SparkIntervalRange(l->GetReturnType(), ls_field, le_field) &&
 	    SparkIntervalRange(r->GetReturnType(), rs_field, re_field) && (ls_field < 2) != (rs_field < 2) &&

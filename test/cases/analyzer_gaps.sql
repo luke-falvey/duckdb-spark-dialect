@@ -233,3 +233,10 @@ SELECT p, nth_value(p, 1) IGNORE NULLS OVER (ORDER BY p), first_value(p, true) O
 
 -- WITHIN GROUP is percentile_cont / percentile_disc's only in Spark 3.5 (the lenient dialect keeps DuckDB's mode)
 SELECT mode() WITHIN GROUP (ORDER BY p) FROM ag_b;
+
+-- a generator over a column of the relation before it needs LATERAL (also unqualified)
+SELECT * FROM ag_a, explode(ag_a.arr);
+
+SELECT * FROM ag_a, explode(arr);
+
+SELECT x, col FROM ag_a, LATERAL explode(ag_a.arr) ORDER BY col;
