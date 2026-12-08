@@ -5469,9 +5469,7 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall, bool session_value =
 			has_constant_zone = !constant_zone.empty();
 		}
 	}
-	ScalarFunction function(
-	    Identifier(string(session_value ? "spark_session_wall_to_instant@@" : "spark_wall_to_instant@@") + constant_zone),
-	    {LogicalType::TIMESTAMP, LogicalType::VARCHAR}, LogicalType::TIMESTAMP_TZ,
+	auto convert =
 	    [expression, utc_expression, constant_zone, has_constant_zone](DataChunk &args, ExpressionState &state, Vector &out) {
 		    // UTC has no gaps or overlaps: skip the transition checks (a constant zone, the common case)
 		    bool utc = false;
@@ -5529,6 +5527,59 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall, bool session_value =
 			    return;
 		    }
 		    ExecuteEarlierOverlap(state.GetContext(), *expression, args, out);
+	    };
+	ScalarFunction function(
+	    Identifier(string(session_value ? "spark_session_wall_to_instant@@" : "spark_wall_to_instant@@") + constant_zone),
+	    {LogicalType::TIMESTAMP, LogicalType::VARCHAR}, LogicalType::TIMESTAMP_TZ,
+	    [convert](DataChunk &args, ExpressionState &state, Vector &out) {
+		    // a wall clock within two days of DuckDB's infinity is the session wall clock of Spark's saturated instant
+		    // (Long.MaxValue microseconds, CAST(integral AS TIMESTAMP) west of UTC): its instant is that saturated one,
+		    // which DuckDB can only hold as infinity, and ICU raises on it. Those rows convert the epoch instead and
+		    // are then set to infinity.
+		    static constexpr int64_t SATURATED_WALL = NumericLimits<int64_t>::Maximum() - 2 * Interval::MICROS_PER_DAY;
+		    auto count = args.size();
+		    UnifiedVectorFormat wall_data;
+		    args.data[0].ToUnifiedFormat(count, wall_data);
+		    auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
+		    vector<sel_t> saturated;
+		    for (idx_t i = 0; i < count; i++) {
+			    auto idx = wall_data.sel->get_index(i);
+			    auto value = walls[idx].value;
+			    if (wall_data.validity.RowIsValid(idx) && value > SATURATED_WALL && value != timestamp_t::infinity().value) {
+				    saturated.push_back(sel_t(i));
+			    }
+		    }
+		    if (saturated.empty()) {
+			    convert(args, state, out);
+			    return;
+		    }
+		    DataChunk safe;
+		    safe.InitializeEmpty(args.GetTypes());
+		    safe.data[0].Initialize(VectorDataInitialization::UNINITIALIZED, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+		    auto safe_walls = FlatVector::GetDataMutable<timestamp_t>(safe.data[0]);
+		    auto &safe_validity = FlatVector::ValidityMutable(safe.data[0]);
+		    for (idx_t i = 0; i < count; i++) {
+			    auto idx = wall_data.sel->get_index(i);
+			    if (!wall_data.validity.RowIsValid(idx)) {
+				    safe_validity.SetInvalid(i);
+				    continue;
+			    }
+			    safe_walls[i] = walls[idx];
+		    }
+		    for (auto i : saturated) {
+			    safe_walls[i] = timestamp_t(0);
+		    }
+		    safe.data[1].Reference(args.data[1]);
+		    safe.SetCardinality(count);
+		    convert(safe, state, out);
+		    out.Flatten(count);
+		    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
+		    auto &validity = FlatVector::ValidityMutable(out);
+		    for (auto i : saturated) {
+			    if (validity.RowIsValid(i)) {
+				    results[i] = timestamp_t::infinity();
+			    }
+		    }
 	    });
 	function.SetFallible();
 	return b.Kernel(function, b.Cast(std::move(wall), LogicalType::TIMESTAMP), b.Cast(std::move(zone), LogicalType::VARCHAR));

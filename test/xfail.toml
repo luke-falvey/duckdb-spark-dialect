@@ -39,6 +39,13 @@ config = ""
 cases = ["1027-1028", 1072]
 
 [[xfail]]
+id = "timestamp-extreme-instants"
+reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or INT64_MIN as a wall clock west of UTC): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity) and the dialect's TIMESTAMP is a session wall clock, which overflows past INT64_MIN. West of UTC the dialect gives the saturated instant's wall clock (cases 1-6), but the instant itself (unix_micros, unix_seconds, CAST AS BIGINT) is DuckDB's infinity: NULL"
+file = "types__timestamp_saturated_wall.sql"
+config = ""
+cases = ["7-8"]
+
+[[xfail]]
 id = "float-signed-zero-ties"
 reason = "-0.0 and 0.0 are equal in Spark's ordering (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions). Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first (owner decision D8: emulate the default plan's tie order?). Case 599 is deterministic: min / max keep the first of equal values for any partitioning (Least.eval, arithmetic.scala:1245), the dialect the last: fixable (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c14_equality_ordering.sql"
