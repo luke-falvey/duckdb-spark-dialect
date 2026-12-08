@@ -238,7 +238,29 @@ def _relation_chains():
         ("qualified ColumnExpression under ansi.doubleQuotedIdentifiers",
          lambda con: _dq(con).sql("SELECT 1 AS a").set_alias("x").select(duckdb.ColumnExpression("x", "a")).fetchall(),
          [(1,)]),
+        # spark_strict only: the generated SQL goes through the other strict rules (GENERATED_STRICT_GAP)
+        ("describe()", lambda con: [row[0] for row in _two(con).describe().fetchall()],
+         ["count", "mean", "stddev", "min", "max", "median"]),
+        ("to_table()", lambda con: (_two(con).to_table("chain_t"), con.sql("SELECT a FROM chain_t ORDER BY a").fetchall())[1],
+         [(1,), (2,)]),
+        ("to_csv()", lambda con: _written(con, "csv"), True),
+        ("to_parquet()", lambda con: _written(con, "parquet"), True),
     ]
+
+
+#: relation-API chains whose generated SQL spark_strict rejects with the rules for Spark SQL: the describe() stubs
+#: cast with `::`, to_table() is a CREATE TABLE AS without USING (Spark's Hive CTAS check), to_csv() / to_parquet()
+#: are COPY. Expected failures under spark_strict only (a pass is XPASS); the upstream fix is draft U22 (the
+#: relation API parses its SQL with the default grammar). Coordinator decision: no strict-rule exemption.
+GENERATED_STRICT_GAP = {"describe()", "to_table()", "to_csv()", "to_parquet()"}
+
+
+def _written(con, kind):
+    import os
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(), f"chain.{kind}")
+    getattr(_two(con), f"to_{kind}")(path)
+    return os.path.exists(path)
 
 
 def _two(con):
@@ -252,7 +274,7 @@ def _dq(con):
 
 
 def run_relation_chains(verbose, failures):
-    passes = 0
+    passes = xfails = 0
     for dialect in BOTH:
         for label, chain, expected in _relation_chains():
             con = connect(dialect)
@@ -263,7 +285,14 @@ def run_relation_chains(verbose, failures):
                     got = "error: " + str(e).splitlines()[0]
             finally:
                 con.close()
-            if got == expected:
+            gap = dialect == "spark_strict" and label in GENERATED_STRICT_GAP
+            if gap and got != expected:
+                xfails += 1
+                if verbose:
+                    print(f"XFAIL [{dialect}] relation {label}: {got}")
+            elif gap:
+                failures.append(f"XPASS [{dialect}] relation {label}: remove it from GENERATED_STRICT_GAP")
+            elif got == expected:
                 passes += 1
                 if verbose:
                     print(f"PASS  [{dialect}] relation {label}")
@@ -285,13 +314,14 @@ def run_relation_chains(verbose, failures):
                 failures.append(f'FAIL  [spark_strict] user SQL {sql}: {str(e).splitlines()[0]}')
         finally:
             con.close()
-    return passes
+    return passes, xfails
 
 
 def main():
     verbose = "-v" in sys.argv[1:]
     failures, xfails, passes = [], 0, 0
-    passes += run_relation_chains(verbose, failures)
+    chain_passes, xfails = run_relation_chains(verbose, failures)
+    passes += chain_passes
     for command, check, expected in COMMAND_CASES:
         for dialect in BOTH:
             for entry in ENTRY_POINTS:
@@ -346,7 +376,7 @@ def main():
                         print(f"PASS  {label}")
     for f in failures:
         print(f)
-    print(f"relation API: {passes} pass, {xfails} expected failures (U7), {len(failures)} failures")
+    print(f"relation API: {passes} pass, {xfails} expected failures (U7, U22), {len(failures)} failures")
     return 1 if failures else 0
 
 

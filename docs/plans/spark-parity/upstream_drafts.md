@@ -378,7 +378,10 @@ DuckDB's Python relation API builds SQL text for chained relations (`set_alias`,
 relation DuckDB generates (exactly `"__duckdb_s<n>"`, `"__duckdb_in<n>"` or `"__duckdb_source_..."`) and reads its
 double-quoted texts as identifiers (D9 option (a); `test/relation_api_check.py` covers set_alias + select, join of
 aliased relations and from_df). The trade-off: user SQL that names one of those relations loses the string reading.
-U18 is the general form (every client-generated statement); this draft is the relation API's case.
+U18 is the general form (every client-generated statement); this draft is the relation API's case. The generated
+SQL also goes through spark_strict's other Spark syntax rules, so `describe()` (`::` casts in its stubs),
+`to_table()` (CREATE TABLE AS without USING) and `to_csv()` / `to_parquet()` (COPY) still fail under spark_strict
+(expected failures in relation_api_check.py).
 
 > **Draft: parse relation-API SQL with the default dialect, or build parsed nodes directly.** The relation API
 > could parse the SQL it generates with DuckDB's default grammar (or skip text and construct the parsed

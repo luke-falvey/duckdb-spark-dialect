@@ -71,7 +71,12 @@ def main():
               "`AS \"x\"` / `\"df_<hash>\"`). User SQL that names one of these relations itself loses Spark's "
               "reading of its double-quoted texts as strings (Spark raises PARSE_SYNTAX_ERROR there; the dialect "
               "resolves them as names). The upstream alternative is draft U22 (the relation API parses its generated "
-              "SQL with DuckDB's default dialect)."]
+              "SQL with DuckDB's default dialect).",
+              "- spark_strict rejects the SQL DuckDB's Python relation API generates for `describe()` (its stubs cast "
+              "with `::`), `to_table()` (a `CREATE TABLE AS` without `USING`: Spark's Hive CTAS check) and "
+              "`to_csv()` / `to_parquet()` (`COPY`): generated statements go through the same Spark syntax rules as "
+              "user SQL; the lenient dialect runs them. Expected failures in `test/relation_api_check.py` "
+              "(GENERATED_STRICT_GAP); the upstream fix is draft U22."]
     out = ROOT / "docs" / "plans" / "spark-parity" / "known_differences.md"
     out.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
