@@ -35,3 +35,12 @@ SET vs.rel = VALUES (8) AS r(z);
 SELECT * FROM ${vs.rel};
 
 SELECT IDENTIFIER(${vs.col}) FROM VALUES (9) t(x);
+
+CREATE TABLE vs_ctas USING parquet AS SELECT * FROM ${vs.rel};
+
+SELECT * FROM vs_ctas;
+
+-- a SET value keeps ${...} as written when substitution is off, the value when it is on
+SET vs.copy = ${vs.col};
+
+SET vs.copy;

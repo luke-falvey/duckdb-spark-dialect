@@ -27,5 +27,10 @@ SELECT "t".* FROM VALUES (1, 2) t(a, b);
 
 SELECT "x"."a" + 1 FROM VALUES (1) x(a) WHERE "x"."a" > 0;
 
+-- a SET value is kept as written
+SET dq.value = x."y";
+
+SET dq.value;
+
 -- @set spark.sql.ansi.enabled=false
 SELECT "a" FROM VALUES (1) t(a);
