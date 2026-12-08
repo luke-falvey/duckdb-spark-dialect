@@ -47,3 +47,8 @@ SELECT format_number(1.9917348683727206e17D, 5) AS a, format_number(8.5576204659
 SELECT pmod(-1Y, -32768S) AS a, pmod(CAST(-1 AS SMALLINT), CAST(-32768 AS SMALLINT)) AS b, pmod(-1, -2147483648) AS c, pmod(-1L, -9223372036854775808L) AS d, pmod(-1Y, -128Y) AS e, pmod(-7, 3) AS g;
 
 SELECT pmod(ti, si) AS r FROM VALUES (CAST(-1 AS TINYINT), CAST(-32768 AS SMALLINT)), (CAST(-128 AS TINYINT), CAST(300 AS SMALLINT)), (CAST(5 AS TINYINT), CAST(-3 AS SMALLINT)) AS t(ti, si);
+
+-- seed 9023: timestamp_seconds of a NaN or infinite DOUBLE / FLOAT is NULL (SecondsToTimestamp)
+SELECT timestamp_seconds(CAST('NaN' AS DOUBLE)) AS a, timestamp_seconds(CAST('-Infinity' AS DOUBLE)) AS b, timestamp_seconds(CAST('NaN' AS FLOAT)) AS c, timestamp_seconds(1.5D) AS d;
+
+SELECT x, timestamp_seconds(coalesce(try_cast(x AS INT), CAST('NaN' AS DOUBLE))) AS r FROM VALUES ('ab'), ('12') AS t(x);
