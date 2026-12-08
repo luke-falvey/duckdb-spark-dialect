@@ -225,3 +225,14 @@ SELECT percentile(col, CAST(NULL AS ARRAY<INT>)) FROM VALUES (0), (10) AS tab(co
 SELECT percentile(col, CAST(NULL AS ARRAY<DOUBLE>)) FROM VALUES (0), (10) AS tab(col);
 
 SELECT percentile(col, CAST(NULL AS ARRAY<INT>)) FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col);
+
+-- ===== xpath: a zero-length document or path is NULL; a path of only whitespace is an invalid XPath =====
+SELECT xpath('', 'a/b') AS a, xpath('<a><b>1</b><b>2</b></a>', '') AS b, xpath_string('', 'a') AS c,
+  xpath_boolean('<a/>', '') AS d, xpath_int('', 'sum(a/b)') AS e, xpath_long('<a><b>1</b></a>', '') AS f,
+  xpath_double('', 'a') AS g, xpath_number('<a/>', '') AS h, xpath_short('', 'a') AS i, xpath_float('', 'a') AS j;
+
+SELECT xpath_float(x, 'sum(a/b)') FROM VALUES (''), ('<a><b>1</b><b>2</b></a>'), (NULL) AS t(x);
+
+SELECT xpath_int('<a><b>1</b></a>', ' ');
+
+SELECT xpath('<a><b>1</b></a>', ' ');

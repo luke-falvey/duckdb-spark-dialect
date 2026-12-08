@@ -1484,6 +1484,21 @@ bool XPathIsScalarExpression(const string &path) {
 	return false;
 }
 
+//! UDFXPathUtil.eval: a zero-length document or path is NULL before anything is parsed (whitespace is not empty)
+static bool XPathEmptyInput(const string_t &xml, const string_t &path) {
+	if (xml.GetSize() == 0 || path.GetSize() == 0) {
+		return true;
+	}
+	// a path of only whitespace compiles to no expression (Xalan's XPath parser)
+	auto text = path.GetString();
+	if (text.find_first_not_of(" \t\n\r") == string::npos) {
+		throw InvalidInputException("java.lang.RuntimeException: Invalid XPath '%s'javax.xml.transform."
+		                            "TransformerException: Empty expression!",
+		                            text);
+	}
+	return false;
+}
+
 void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
@@ -1494,7 +1509,8 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	for (idx_t i = 0; i < count; i++) {
 		auto xml = args.data[0].GetValue(i);
 		auto path = args.data[1].GetValue(i);
-		if (xml.IsNull() || path.IsNull()) {
+		if (xml.IsNull() || path.IsNull() ||
+		    XPathEmptyInput(string_t(StringValue::Get(xml)), string_t(StringValue::Get(path)))) {
 			valid[i] = false;
 			continue;
 		}
@@ -1537,39 +1553,46 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 void XPathStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, string_t>(args.data[0], args.data[1], result, args.size(),
-	                                                      [&](string_t xml, string_t path) {
-		                                                      auto document =
-		                                                          XmlParser(xml.GetString()).ParseDocument();
-		                                                      double literal;
-		                                                      if (XPathNumberLiteral(path.GetString(), literal)) {
-			                                                      return StringVector::AddString(
-			                                                          result, XPathNumberString(literal));
-		                                                      }
-		                                                      auto nodes = EvaluatePath(*document, path.GetString());
-		                                                      string value = nodes.empty() ? "" : nodes[0]->StringValue();
-		                                                      return StringVector::AddString(result, value);
-	                                                      });
+	BinaryExecutor::Execute<string_t, string_t, string_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t xml, string_t path) -> optional<string_t> {
+		    if (XPathEmptyInput(xml, path)) {
+			    return optional<string_t>();
+		    }
+		    auto document = XmlParser(xml.GetString()).ParseDocument();
+		    double literal;
+		    if (XPathNumberLiteral(path.GetString(), literal)) {
+			    return StringVector::AddString(result, XPathNumberString(literal));
+		    }
+		    auto nodes = EvaluatePath(*document, path.GetString());
+		    string value = nodes.empty() ? "" : nodes[0]->StringValue();
+		    return StringVector::AddString(result, value);
+	    });
 }
 
 void XPathBooleanKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, bool>(args.data[0], args.data[1], result, args.size(),
-	                                                  [&](string_t xml, string_t path) {
-		                                                  auto document = XmlParser(xml.GetString()).ParseDocument();
-		                                                  double literal;
-		                                                  if (XPathNumberLiteral(path.GetString(), literal)) {
-			                                                  return literal != 0 && !std::isnan(literal); // boolean()
-		                                                  }
-		                                                  return !EvaluatePath(*document, path.GetString()).empty();
-	                                                  });
+	BinaryExecutor::Execute<string_t, string_t, bool>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t xml, string_t path) -> optional<bool> {
+		    if (XPathEmptyInput(xml, path)) {
+			    return optional<bool>();
+		    }
+		    auto document = XmlParser(xml.GetString()).ParseDocument();
+		    double literal;
+		    if (XPathNumberLiteral(path.GetString(), literal)) {
+			    return literal != 0 && !std::isnan(literal); // boolean()
+		    }
+		    return !EvaluatePath(*document, path.GetString()).empty();
+	    });
 }
 
 void XPathNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, double>(args.data[0], args.data[1], result, args.size(),
-	                                                    [&](string_t xml, string_t path) {
-		                                                    auto document = XmlParser(xml.GetString()).ParseDocument();
-		                                                    return EvaluateNumber(*document, path.GetString());
-	                                                    });
+	BinaryExecutor::Execute<string_t, string_t, double>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t xml, string_t path) -> optional<double> {
+		    if (XPathEmptyInput(xml, path)) {
+			    return optional<double>();
+		    }
+		    auto document = XmlParser(xml.GetString()).ParseDocument();
+		    return EvaluateNumber(*document, path.GetString());
+	    });
 }
 
 //! locate(sub, s, p) (StringLocate): 1-based position of sub in s at or after character p; 0 when p is NULL or
