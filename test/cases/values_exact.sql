@@ -867,7 +867,6 @@ SELECT round(15, -1), bround(15, -1), bround(25, -1), round(-25, -1), bround(-25
 SELECT round(a, -1), bround(b, -1), round(c, -2) FROM VALUES (125Y, 32765S, 2147483599), (CAST(NULL AS TINYINT), CAST(NULL AS SMALLINT), NULL) AS t(a, b, c);
 
 -- ===== a decimal sum next to a DISTINCT aggregate: Spark pre-aggregates it grouped by the distinct columns =====
--- @xfail decimal-sum-distinct-partial Spark pre-aggregates sum / avg grouped by the DISTINCT columns and checks those partial sums on every row (a key whose partial sum overflows makes the result NULL / ARITHMETIC_OVERFLOW); the dialect sums an argument other than the distinct column with the exact ungrouped total
 SELECT sum(v), count(DISTINCT k) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (2, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, v));
 
 SELECT sum(v), count(DISTINCT v) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (2, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, v));

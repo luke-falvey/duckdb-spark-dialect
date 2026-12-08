@@ -1046,6 +1046,210 @@ void UngroupedDecimalImpl(BoundAggregateFunction &function, bool ansi) {
 	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
 }
 
+// ---- sum / avg of decimals beside one DISTINCT column set ---------------------------------------------------------
+
+//! Spark plans an ungrouped aggregate with one DISTINCT column set (and no FILTER on it) as hash aggregates grouped by
+//! the distinct columns (AggUtils.planAggregateWithOneDistinct): a non-distinct decimal sum / avg is first summed per
+//! distinct key in an UnsafeRow buffer DECIMAL(min(38, p + 10), s), checked on every update (once it does not fit it
+//! is NULL, and stays NULL); the final, ungrouped aggregate adds the partials exactly and checks only the total. So
+//! a partial that overflows is the grouped class (ARITHMETIC_OVERFLOW under ANSI) and a total that does not fit the
+//! ungrouped one (NUMERIC_VALUE_OUT_OF_RANGE). The state keeps the exact total and the partial per key (the key is
+//! DuckDB's sort key of the distinct columns: NULLs, -0.0 / 0.0 and NaNs as DuckDB's DISTINCT groups them); after a
+//! partial overflows the keys are dropped (the result is decided). Only DECIMAL(29-38) inputs get it: a narrower
+//! partial reaches its width only after more than 10^10 rows.
+struct DecimalKeyedState {
+	DecimalExactAvgState total;
+	bool key_overflow;
+	string_map_t<hugeint_t> *partials;
+};
+
+template <bool IS_SUM, bool RAISE>
+struct DecimalKeyedOperation {
+	static uint8_t SumWidth(const BoundAggregateFunction &function) {
+		return uint8_t(MinValue<int>(38, DecimalType::GetWidth(function.GetArguments()[0]) + 10));
+	}
+
+	static void Overflowed(DecimalKeyedState &state) {
+		state.key_overflow = true;
+		delete state.partials;
+		state.partials = nullptr;
+	}
+
+	//! adds `value` to the partial of `key` (copied to the arena when it is new); false when the partial overflows
+	static bool AddPartial(DecimalKeyedState &state, const string_t &key, const hugeint_t &value, uint8_t width,
+	                       ArenaAllocator &allocator) {
+		if (!state.partials) {
+			state.partials = new string_map_t<hugeint_t>();
+		}
+		auto &partials = *state.partials;
+		auto entry = partials.find(key);
+		if (entry == partials.end()) {
+			string_t stored = key;
+			if (!key.IsInlined()) {
+				auto memory = allocator.Allocate(key.GetSize());
+				memcpy(memory, key.GetData(), key.GetSize());
+				stored = string_t(char_ptr_cast(memory), UnsafeNumericCast<uint32_t>(key.GetSize()));
+			}
+			entry = partials.emplace(stored, hugeint_t(0)).first;
+		}
+		return Hugeint::TryAddInPlace(entry->second, value) && FitsWidth(entry->second, width);
+	}
+
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		memset(&state.total, 0, sizeof(state.total));
+		state.key_overflow = false;
+		state.partials = nullptr;
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
+		if (source.total.count == 0) {
+			return;
+		}
+		target.total.count += source.total.count;
+		MergeExactState<hugeint_t>(source.total, target.total);
+		if (target.key_overflow) {
+			return;
+		}
+		if (source.key_overflow) {
+			Overflowed(target);
+			return;
+		}
+		if (!source.partials) {
+			return;
+		}
+		auto width = SumWidth(input.function);
+		for (auto &entry : *source.partials) {
+			if (!AddPartial(target, entry.first, entry.second, width, input.allocator)) {
+				Overflowed(target);
+				return;
+			}
+		}
+	}
+
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		if (state.total.count == 0) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		if (state.key_overflow) {
+			if (RAISE) {
+				ThrowDecimalAvgSumOverflow();
+			}
+			finalize_data.ReturnNull();
+			return;
+		}
+		if constexpr (IS_SUM) {
+			DecimalExactSumState sum {state.total.value, state.total.small, true, state.total.overflow,
+			                          state.total.high};
+			DecimalSumOperation<hugeint_t, hugeint_t, RAISE ? 2 : 0, 0, true>::template Finalize<T>(sum, target,
+			                                                                                       finalize_data);
+		} else {
+			DecimalAvgOperation<hugeint_t, hugeint_t, RAISE ? 2 : 0, 0, true>::template Finalize<T>(
+			    state.total, target, finalize_data);
+		}
+	}
+
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.partials;
+		state.partials = nullptr;
+	}
+
+	//! inputs[0] is the decimal, the others the distinct columns
+	static void Update(Vector inputs[], AggregateInputData &input, idx_t input_count, Vector &state_vector,
+	                   idx_t count) {
+		UnifiedVectorFormat values;
+		inputs[0].ToUnifiedFormat(count, values);
+		auto value_data = UnifiedVectorFormat::GetData<hugeint_t>(values);
+		vector<LogicalType> key_types;
+		for (idx_t c = 1; c < input_count; c++) {
+			key_types.push_back(inputs[c].GetType());
+		}
+		DataChunk key_columns;
+		key_columns.InitializeEmpty(key_types);
+		for (idx_t c = 1; c < input_count; c++) {
+			key_columns.data[c - 1].Reference(inputs[c]);
+		}
+		key_columns.SetCardinalityUnsafe(count);
+		Vector keys(LogicalType::BLOB, count);
+		vector<OrderModifiers> modifiers(key_types.size(),
+		                                 OrderModifiers(OrderType::ASCENDING, OrderByNullType::NULLS_LAST));
+		CreateSortKeyHelpers::CreateSortKey(key_columns, modifiers, keys);
+		UnifiedVectorFormat key_format;
+		keys.ToUnifiedFormat(count, key_format);
+		auto key_data = UnifiedVectorFormat::GetData<string_t>(key_format);
+		auto width = SumWidth(input.function);
+		auto states = state_vector.Values<DecimalKeyedState *>();
+		for (idx_t i = 0; i < count; i++) {
+			auto index = values.sel->get_index(i);
+			if (!values.validity.RowIsValid(index)) {
+				continue;
+			}
+			auto &state = *states[i].GetValue();
+			auto &value = value_data[index];
+			state.total.count++;
+			AddExact(state.total, value);
+			if (!state.key_overflow &&
+			    !AddPartial(state, key_data[key_format.sel->get_index(i)], value, width, input.allocator)) {
+				Overflowed(state);
+			}
+		}
+	}
+};
+
+template <bool IS_SUM, bool RAISE>
+AggregateFunction MakeDecimalKeyed(const vector<LogicalType> &arguments, const LogicalType &result) {
+	using OP = DecimalKeyedOperation<IS_SUM, RAISE>;
+	AggregateFunction function(arguments, result, AggregateFunction::StateSize<DecimalKeyedState>,
+	                           AggregateFunction::StateInitialize<DecimalKeyedState, OP>, OP::Update,
+	                           AggregateFunction::StateCombine<DecimalKeyedState, OP>,
+	                           AggregateFunction::StateFinalize<DecimalKeyedState, hugeint_t, OP>, nullptr, nullptr,
+	                           AggregateFunction::StateDestroy<DecimalKeyedState, OP>);
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	if (RAISE) {
+		function.SetFallible();
+	}
+	return function;
+}
+
+//! The plan pass calls this for a non-distinct decimal sum / avg (or try_sum / try_avg) of an ungrouped aggregate
+//! with one DISTINCT column set without FILTER; true when it took the keyed variant (the caller then appends the
+//! distinct columns, `key_types`, to its arguments), false for narrower inputs and other aggregates.
+bool KeyedDecimalImpl(BoundAggregateFunction &function, const vector<LogicalType> &key_types, bool ansi) {
+	auto name = function.GetName().GetIdentifierName();
+	bool is_try = name == "spark_try_sum" || name == "spark_try_avg";
+	bool is_sum = name == "spark_sum" || name == "spark_try_sum";
+	if ((!is_sum && name != "spark_avg" && name != "spark_try_avg") || function.GetArguments().size() != 1 ||
+	    function.GetArguments()[0].id() != LogicalTypeId::DECIMAL ||
+	    function.GetReturnType().id() != LogicalTypeId::DECIMAL ||
+	    DecimalType::GetWidth(function.GetArguments()[0]) + 10 <= Decimal::MAX_WIDTH_DECIMAL || key_types.empty()) {
+		return false;
+	}
+	D_ASSERT(function.GetArguments()[0].InternalType() == PhysicalType::INT128 &&
+	         function.GetReturnType().InternalType() == PhysicalType::INT128);
+	auto arguments = function.GetArguments();
+	for (auto &type : key_types) {
+		arguments.push_back(type);
+	}
+	auto result_type = function.GetReturnType();
+	bool raise = ansi && !is_try;
+	auto implementation = is_sum ? (raise ? MakeDecimalKeyed<true, true>(arguments, result_type)
+	                                      : MakeDecimalKeyed<true, false>(arguments, result_type))
+	                             : (raise ? MakeDecimalKeyed<false, true>(arguments, result_type)
+	                                      : MakeDecimalKeyed<false, false>(arguments, result_type));
+	function.ReplaceImplementation(implementation);
+	function.SetName(Identifier(name));
+	function.GetArguments() = arguments;
+	function.SetReturnType(result_type);
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	// the state cannot be exported (re-bound by name with one argument)
+	function.GetCallbacks().get_state_type = nullptr;
+	return true;
+}
+
 AggregateFunction MakeDoubleSum();
 AggregateFunction MakeDoubleAvg();
 
@@ -3983,6 +4187,10 @@ static void RegisterInMain(ExtensionLoader &loader, const AggregateFunctionSet &
 
 void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function, bool ansi) {
 	UngroupedDecimalImpl(function, ansi);
+}
+
+bool SparkKeyedDecimalAggregate(BoundAggregateFunction &function, const vector<LogicalType> &key_types, bool ansi) {
+	return KeyedDecimalImpl(function, key_types, ansi);
 }
 
 void RegisterSparkAggregates(ExtensionLoader &loader) {
