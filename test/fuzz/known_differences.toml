@@ -23,3 +23,14 @@ reason = """Date arithmetic beyond DuckDB's date range (about year 5,881,580) ra
 differently: its int day count wraps around silently (and its optimizer may never evaluate the out-of-range side).
 Where both sides are evaluated and the value is out of range, both engines raise an error."""
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
+
+[[difference]]
+signature = "*|format_number|*"
+sql = "E0'"
+reason = """format_number with a malformed literal pattern that commits exponent notation before applyPattern throws
+('#,E0'): Spark swallows the first such IllegalArgumentException in a query (ConstantFolding throws while the formatted
+plan description is built; the second planning pass reuses the half-applied DecimalFormat) and prints the value in
+the leftover exponent state, '1234567.891E0'. The dialect emulates that swallow for every other malformed pattern
+(fresh DecimalFormat state), but raises Spark's 'Malformed pattern' error here. Owner-accepted residual (coordinator,
+2026-12-08)."""
+example = "SELECT format_number(1234567.891, '#,E0')"

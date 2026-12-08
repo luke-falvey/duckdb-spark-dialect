@@ -18102,7 +18102,10 @@ LogicalType SparkWiderCommonType(ClientContext &context, const vector<LogicalTyp
 }
 
 //! The operands cast to their common type (Spark's findWiderCommonType)
-void CastToCommonType(Builder &b, vector<ExprP> &args) {
+//! in_list: args are an IN's value and list. ApplyCharTypePadding pads the literals of `<CHAR column> IN (<foldable
+//! values>)` (and the column, to the longest literal) and nothing else: a CHAR common type casts with DuckDB's padding
+//! CHAR cast there, Spark's Cast (no padding) elsewhere
+void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
 	vector<LogicalType> types;
 	for (auto &arg : args) {
 		types.push_back(arg->GetReturnType());
@@ -18110,6 +18113,12 @@ void CastToCommonType(Builder &b, vector<ExprP> &args) {
 	LogicalType common = SparkWiderCommonType(b.context, types);
 	if (IsNull(common)) {
 		return;
+	}
+	bool pad_chars = in_list && CharLength(common) >= 0 && !args.empty() &&
+	                 args[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	                 CharLength(args[0]->GetReturnType()) >= 0;
+	for (idx_t i = 1; pad_chars && i < args.size(); i++) {
+		pad_chars = args[i]->IsFoldable();
 	}
 	for (auto &arg : args) {
 		if (arg->GetReturnType() != common) {
@@ -18122,10 +18131,9 @@ void CastToCommonType(Builder &b, vector<ExprP> &args) {
 				continue;
 			}
 			// Spark's Cast in the common type (non-ANSI: a double as a Java double, 1.0E10; an invalid string NULL).
-			// A CHAR common type keeps the padding cast (c7 IN ('N', 'x') pads the literals)
 			if (AnsiEnabled(b.context)) {
 				arg = SparkImplicitCast(b, std::move(arg), common);
-			} else if (CharLength(common) >= 0) {
+			} else if (pad_chars) {
 				arg = b.Cast(std::move(arg), common);
 			} else {
 				arg = SparkCast(b, std::move(arg), common);
@@ -18245,7 +18253,7 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 		}
 	}
 	if (!nested) {
-		CastToCommonType(b, args);
+		CastToCommonType(b, args, true);
 	} else {
 		// operands of the same field types compare as they are (field names do not matter); once a cast is needed,
 		// Spark's common struct type requires the same field names (case-insensitive)

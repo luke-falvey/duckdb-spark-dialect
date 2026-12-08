@@ -111,3 +111,10 @@ SELECT to_csv(named_struct('a', CAST(NULL AS STRING)), map('nullValue', 'N')), t
 
 -- ===== a double in a string common type (coalesce, nvl, IN): Spark's cast, a Java double =====
 SELECT coalesce(1e10D, 'x'), nvl(1e10D, 'x'), coalesce(1e10F, 'x'), 1e10D IN ('1.0E10'), coalesce(x, 'z') FROM VALUES (1e10D), (0.001D), (NULL) AS t(x);
+
+-- ===== the common type of an IN list keeps CHAR padding (a literal next to a CHAR column is padded) =====
+CREATE TABLE ffj_char (c7 CHAR(7), c8 CHAR(8), s STRING) USING parquet;
+
+INSERT INTO ffj_char VALUES ('N', 'N', 'N'), ('ab c', 'ab c', 'ab c   ');
+
+SELECT c7 IN ('N', 'x'), c7 IN ('ab c', 'y'), c7 IN (s, 'z'), c7 IN (c8, 'q'), 'N' IN (c7, 'x'), c7 NOT IN ('N'), coalesce(c7, 'x') IN ('N') FROM ffj_char ORDER BY s;

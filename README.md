@@ -353,6 +353,10 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
   the dialect evaluates the constant.
 - An `IN` / `EXISTS` subquery over grouping columns in an aggregate's select list. Spark fails to plan it
   (SPARK-47070, fixed in 4.0). `spark_strict` reproduces the failure; the lenient dialect returns the rows.
+- `format_number` with a malformed literal pattern. Spark swallows the first such error in a query while it builds the
+  plan description, and formats with what the failed pattern left behind. The dialect does the same, except for a
+  pattern that sets exponent notation before failing (`'#,E0'`): it raises `Malformed pattern` where Spark prints
+  `1234567.891E0` (accepted residual).
 
 **Types DuckDB cannot represent.** Closed by: upstream, except where noted.
 
