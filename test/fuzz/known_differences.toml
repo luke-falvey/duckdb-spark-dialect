@@ -51,3 +51,12 @@ NumericHistogram.add merges an equal value into its bin within a partition, but 
 when over nbins, so equal values read by different partitions stay separate bins (VALUES is split into
 min(rows, defaultParallelism) partitions). The dialect's bins are Spark's on local[1]."""
 example = "SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (1), (10) AS tab(col)"
+
+[[difference]]
+signature = "duck_error|xpath*|*SPARK_DIALECT_UNSUPPORTED_XPATH*"
+reason = """TEMPORARY, until the XPath 1.0 evaluator lands (assigned to phase 2c, 2026-12-08): the xpath functions evaluate
+location paths (names, *, @attribute, text(), node(), //, [n]) and sum() / count() of one path, and raise
+SPARK_DIALECT_UNSUPPORTED_XPATH (SQLSTATE 0A000) for any other XPath instead of a wrong value (README Limitations).
+Only that class is covered: a crash, an internal error or a wrong value from these functions still fails. Remove
+this entry with the evaluator."""
+example = "SELECT xpath_int('<a><b>1</b><b>2</b></a>', 'count(a/b) > 0')"
