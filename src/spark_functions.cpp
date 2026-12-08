@@ -3381,7 +3381,8 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 		out += two(leading);
 		break;
 	default:
-		out += seconds(rest);
+		// -2^63 microseconds: a magnitude past a positive int64
+		out += magnitude > uint64_t(NumericLimits<int64_t>::Maximum()) ? string("9223372036854.775808") : seconds(rest);
 		break;
 	}
 	if (start < 3 && 3 <= end) {
@@ -5128,7 +5129,8 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 				return TypeVisitor::VisitReplace(type, [](const LogicalType &t) { return Normalize(t); });
 			};
 			auto owned = element->Copy();
-			element = storage(owned->GetReturnType()) == storage(target_child)
+			// (a nested value is cast: a reinterpret would leave its children with the source types)
+			element = !target_child.IsNested() && storage(owned->GetReturnType()) == storage(target_child)
 			              ? BoundCastExpression::Create(std::move(owned), target_child,
 			                                            BoundCastInfo(DefaultCasts::ReinterpretCast))
 			              : b.Cast(std::move(owned), target_child);
@@ -14232,7 +14234,7 @@ Value NumberToIntervalRange(const Value &value, const LogicalType &type, const I
 	const u128 LIMIT = u128(1) << 64;
 	u128 quotient = whole > LIMIT / unit ? LIMIT : whole * unit;
 	u128 part = 0, remainder = 0; // fraction * unit = part * divisor + remainder
-	for (int bit = 63; bit >= 0; bit--) {
+	for (int bit = fraction == 0 ? -1 : 63; bit >= 0; bit--) {
 		part <<= 1;
 		remainder <<= 1; // remainder < divisor < 2^127
 		if (remainder >= divisor) {
@@ -14654,7 +14656,12 @@ void OrderKeyElement(Vector &in, const LogicalType &type, idx_t count, Vector &o
 void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out) {
 	auto type = Normalize(type_in);
 	if (!NeedsOrderKey(type)) {
-		out.Reference(in);
+		if (out.GetType() != in.GetType() && !in.GetType().IsNested()) {
+			// the key type is normalized (TIMESTAMP for TIMESTAMP_NTZ, INTERVAL for an interval range)
+			out.Reinterpret(in);
+		} else {
+			out.Reference(in);
+		}
 		return;
 	}
 	in.Flatten(count);
