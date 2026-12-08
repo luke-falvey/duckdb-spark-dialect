@@ -2941,10 +2941,29 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			}
 			return result;
 		}
-		if (name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" ||
-		    name == "row_number") {
-			// Spark accepts (and ignores) arguments here
+		if ((name == "row_number" || name == "cume_dist") && !window_args.empty()) {
+			// RowNumber / CumeDist take no argument (FunctionRegistry: WRONG_NUM_ARGS)
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires 0 parameters but the actual "
+			                      "number is %llu.",
+			                      name, (unsigned long long)window_args.size());
+		}
+		if (name == "rank" || name == "dense_rank" || name == "percent_rank") {
+			// Spark accepts (and ignores) arguments here (RankLike's children are the window's order)
 			window_args.clear();
+		}
+		if (name == "nth_value" && window_args.size() != 2) {
+			// NthValue(input, offset): IGNORE NULLS only as the postfix clause
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `nth_value` requires 2 parameters but the "
+			                      "actual number is %llu.",
+			                      (unsigned long long)window_args.size());
+		}
+		if (name == "ntile" && window_args.empty()) {
+			// NTile() is NTile(1)
+			window_args.emplace_back(ConstantExpression::Integer(1));
+		}
+		if ((name == "lag" || name == "lead") && window_args.empty()) {
+			// Lag() / Lead() is Lag(NULL) / Lead(NULL)
+			window_args.emplace_back(ConstantExpression::Null());
 		}
 		if (name == "rank" || name == "dense_rank" || name == "row_number" || name == "ntile") {
 			// Spark's ranking functions return INT (DuckDB: BIGINT)
@@ -2964,7 +2983,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			return result;
 		}
 		if ((name == "first_value" || name == "last_value" || name == "first" || name == "last" ||
-		     name == "nth_value" || name == "any_value") &&
+		     name == "any_value") &&
 		    window_args.size() >= 2) {
 			auto &flag = window_args.back().GetExpression();
 			auto text = StringUtil::Lower(flag.ToString());
@@ -4097,14 +4116,14 @@ bool IgnoreNullsWrittenAfterCall(const ParsedExpression &call) {
 }
 
 bool SparkWindowNameText(const WindowExpression &window, string &out) {
+	// nth_value(x, n) IGNORE NULLS: NthValue's toString suffix (`nth_value(x, 1) ignore nulls`); First / Last name
+	// their ignoreNulls flag nowhere, and Spark's Lag / Lead print without it (ignoreNulls is no child)
 	auto lower_name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
-	// lag / lead IGNORE NULLS: Spark's Lag / Lead print without it (ignoreNulls is no child)
-	bool offset_function = lower_name == "lag" || lower_name == "lead" || lower_name == "postfix_lag" ||
-	                       lower_name == "postfix_lead";
-	// first / last / first_value / last_value / any_value print only their child: ignoreNulls is no child of First /
-	// Last (their sql is prettyName(child)), whether given as an argument or as IGNORE NULLS
-	bool first_last = lower_name == "first_value" || lower_name == "last_value";
-	if (window.Filter() || window.Distinct() || (window.IgnoreNulls() && !offset_function && !first_last) ||
+	bool ignore_nulls = window.IgnoreNulls() && lower_name == "nth_value";
+	bool named_ignore_nulls = lower_name == "nth_value" || lower_name == "first_value" || lower_name == "last_value" ||
+	                          lower_name == "lag" || lower_name == "lead" || lower_name == "postfix_lag" ||
+	                          lower_name == "postfix_lead";
+	if (window.Filter() || window.Distinct() || (window.IgnoreNulls() && !named_ignore_nulls) ||
 	    !window.ArgOrders().empty() || window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
 		return false;
 	}
@@ -4282,7 +4301,7 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 		spec.push_back("ORDER BY " + text);
 	}
 	spec.push_back(frame);
-	auto call = function + "(" + StringUtil::Join(args, ", ") + ")";
+	auto call = function + "(" + StringUtil::Join(args, ", ") + ")" + (ignore_nulls ? " ignore nulls" : "");
 	if (function == "quantile_cont" && args.size() == 2) {
 		// percentile_cont(p) WITHIN GROUP (ORDER BY x) OVER (...), which the dialect runs as quantile_cont(x, p);
 		// ORDER BY x DESC is quantile_cont(x, 1 - p)
@@ -11750,6 +11769,14 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	expr = KeepIfnullIdentity(pr, std::move(expr));
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		// Spark 3.5's WITHIN GROUP is percentile_cont / percentile_disc's only (mode() WITHIN GROUP is 4.0)
+		auto &func = expr->Cast<FunctionExpression>();
+		if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "mode") && func.GetArguments().empty() &&
+		    func.OrderBy() && !func.OrderBy()->orders.empty()) {
+			throw ParserException(pr.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '('.");
+		}
+	}
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		// DuckDB evaluates both; Spark's analyzer rejects them (the lenient dialect keeps DuckDB's behaviour)
 		auto &window = expr->Cast<WindowExpression>();
