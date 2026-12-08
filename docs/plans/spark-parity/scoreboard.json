@@ -31,22 +31,23 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 6,
+      "entries": 5,
       "ids": 4,
-      "cases": 10,
+      "cases": 5,
       "by_id": {
         "conf-rejected": 1,
-        "corpus-settings": 6,
+        "corpus-settings": 1,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2
       }
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 20,
-      "ids": 4,
-      "cases": 78,
+      "entries": 21,
+      "ids": 5,
+      "cases": 82,
       "by_id": {
+        "grammar-lenient-dml": 4,
         "grammar-out-of-scope": 71,
         "strict-double-quoted-relation": 3,
         "strict-unbound-parameters": 2,
@@ -101,8 +102,8 @@
   },
   "xfail": {
     "entries": 184,
-    "ids": 41,
-    "cases": 740
+    "ids": 42,
+    "cases": 739
   },
   "run": {
     "spark": {
