@@ -2655,6 +2655,23 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			}
 		}
 	}
+	if ((name == "and" || name == "or" || name == "not") && !func.Distinct() && qname.Schema().empty()) {
+		// `and`(a, b), `or`(a, b), `not`(x): FunctionRegistry's And / Or / Not, the operators' expressions
+		auto arity = func.GetArguments().size();
+		idx_t expected = name == "not" ? 1 : 2;
+		if (arity != expected) {
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires %llu parameters but the actual "
+			                      "number is %llu.",
+			                      name, (unsigned long long)expected, (unsigned long long)arity);
+		}
+		auto args = TakeArguments(func);
+		if (name == "not") {
+			return Not(std::move(args[0]));
+		}
+		return make_uniq<ConjunctionExpression>(name == "and" ? ExpressionType::CONJUNCTION_AND
+		                                                      : ExpressionType::CONJUNCTION_OR,
+		                                        std::move(args[0]), std::move(args[1]));
+	}
 	if (name == "struct") {
 		auto args = TakeArguments(func);
 		vector<pair<string, ExprPtr>> fields;
