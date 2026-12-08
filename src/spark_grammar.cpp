@@ -4104,8 +4104,30 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 		}
 	}
 	vector<string> args;
+	bool counted_row = false;
+	if (name == "count" && window.GetArguments().size() == 1 &&
+	    window.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CASE) {
+		// count(a, b) OVER (...) is count(CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE row(a, b) END) OVER (...)
+		auto &otherwise = window.GetArguments()[0].GetExpression().Cast<CaseExpression>().Else();
+		if (otherwise.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    (StringUtil::CIEquals(otherwise.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "row") ||
+		     StringUtil::CIEquals(otherwise.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "struct_pack"))) {
+			args.clear();
+			counted_row = true;
+			for (auto &arg : otherwise.Cast<FunctionExpression>().GetArguments()) {
+				string part;
+				if (!SparkNameText(arg.GetExpression(), part)) {
+					return false;
+				}
+				args.push_back(part);
+			}
+		}
+	}
 	for (auto &arg : window.GetArguments()) {
 		string part;
+		if (counted_row) {
+			break;
+		}
 		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
 			return false;
 		}
