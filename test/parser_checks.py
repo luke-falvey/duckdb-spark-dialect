@@ -555,6 +555,17 @@ CHECKS = [
      "SELECT 2", [[2]]),
     # size(map_from_arrays()) is not folded (and no out-of-bounds read)
     ("size_map_from_arrays_no_args", None, "SELECT size(map_from_arrays())", ("error", "map_from_arrays")),
+    # spark_strict's table-argument rewrites are applied after the scan: a generator call whose TABLE argument comes
+    # after a nested FROM-item call replaces that call too (one error call, not two overlapping edits)
+    *((f"table_argument_enclosing_{name}", None, ("script", ["reset current_dialect",
+       "create table t as select 1 as c1", "create table u as select 1 as c1", "set current_dialect='spark_strict'"],
+       f"select * from {name}(1, (select * from range(table(t))), table(u))".replace("explode(1, ", "explode(")),
+       ("error", f'Cannot resolve "{name}" due to data type mismatch: the table argument'), ["spark_strict"])
+      for name in ("explode", "stack")),
+    # many table arguments in one FROM list (linear: the parse scaling check's table_args shape)
+    ("table_argument_many", None, ("script", ["reset current_dialect", "create table t as select 1 as c1",
+     "set current_dialect='spark_strict'"], "select * from " + ", ".join(["range(table(t))"] * 300)),
+     ("error", "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range`"), ["spark_strict"]),
 ]
 
 

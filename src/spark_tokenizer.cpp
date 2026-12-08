@@ -5154,7 +5154,7 @@ struct DeferredTokenEdit {
 	Tokens tokens;
 };
 
-//! Apply `edits` (ascending, not overlapping) to `ts` in one pass
+//! Apply `edits` (ascending and not overlapping: StrictTableArgument drops the edits a new one encloses) in one pass
 static void ApplyDeferredTokenEdits(Tokens &ts, vector<DeferredTokenEdit> &edits) {
 	if (edits.empty()) {
 		return;
@@ -5268,6 +5268,11 @@ static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing,
 	call.emplace_back(")", offset, TokenType::OPERATOR);
 	for (auto &token : call) {
 		token.length = 0; // (no text of the statement: error positions point at the call's start)
+	}
+	// (a call that encloses earlier ones, `explode((SELECT * FROM range(TABLE(t))), TABLE(u))`, replaces them too: the
+	// scan resumes after each call, so a later one either encloses earlier ones or follows them)
+	while (!edits.empty() && edits.back().start >= open - 1) {
+		edits.pop_back();
 	}
 	edits.push_back(DeferredTokenEdit {open - 1, close, std::move(call)});
 	end = close - 1;
