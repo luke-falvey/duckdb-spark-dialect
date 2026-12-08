@@ -1015,113 +1015,78 @@ config = ""
 cases = [38]
 
 [[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=+05-30"
-cases = [40]
-
-[[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=-08-00"
-cases = [40]
-
-[[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Asia-Kolkata"
-cases = [40]
-
-[[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Australia-Lord_Howe"
-cases = [40]
-
-[[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=UTC"
-cases = [40]
-
-[[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__cte.sql"
 config = ""
 cases = [11]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [12, 38, 40]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__natural-join.sql"
 config = ""
 cases = [23]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__subquery__in-subquery__in-with-cte.sql"
 config = ""
 cases = [7, 9]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "types__c18_from_shapes.sql"
 config = ""
 cases = ["44-46", "48-51"]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "user_feedback.sql"
 config = ""
 cases = [16]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c1_casts.sql"
 config = ""
 cases = [7745, 7785, 7825, 7865, 7905, 7945, 7985, 8025, 8065, 8105, 8145, 8185, "8263-8269"]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c1_casts.sql"
 config = "ansi.enabled=true"
 cases = [8025, 8065]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [7745, 7785, 7825, 7865, 7905, 7945, 7985, 8025, 8065, 8105, 8145, 8185, "8263-8269"]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c9_literals.sql"
 config = ""
 cases = [101]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c9_literals.sql"
 config = "ansi.enabled=true"
 cases = [101]
@@ -1236,7 +1201,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
-cases = [51, 103]
+cases = [51]
 
 [[xfail]]
 id = "names-open"
@@ -1345,31 +1310,10 @@ cases = [185]
 
 [[xfail]]
 id = "names-subquery-outer-references"
-reason = "a correlated subquery is named by its outer references (scalarsubquery(a), exists(a)); which bare column of a subquery is an outer reference is known only once it is resolved (Spark expert ruling: getOuterReferences of the analyzed plan); qualified references to the enclosing block are named"
-file = "spark_corpus__cte.sql"
-config = ""
-cases = ["29-30"]
-
-[[xfail]]
-id = "names-subquery-outer-references"
-reason = "a correlated subquery is named by its outer references (scalarsubquery(a), exists(a)); which bare column of a subquery is an outer reference is known only once it is resolved (Spark expert ruling: getOuterReferences of the analyzed plan); qualified references to the enclosing block are named"
+reason = "a correlated subquery inside a nested select list (the select list of a LATERAL or derived table, here a scalar subquery in a LATERAL subquery's projection) is named by the parser's qualified outer references only: the pre-bind pass that resolves bare outer references (SubqueryOuterReferenceNames) revisits the top-level select list, whose enclosing FROM it binds; a nested list's enclosing scopes chain through the LATERAL (phase 7, open)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [44]
-
-[[xfail]]
-id = "names-subquery-outer-references"
-reason = "a correlated subquery is named by its outer references (scalarsubquery(a), exists(a)); which bare column of a subquery is an outer reference is known only once it is resolved (Spark expert ruling: getOuterReferences of the analyzed plan); qualified references to the enclosing block are named"
-file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql"
-config = ""
-cases = ["13-17", "20-22", 25, 37, 41]
-
-[[xfail]]
-id = "names-subquery-outer-references"
-reason = "a correlated subquery is named by its outer references (scalarsubquery(a), exists(a)); which bare column of a subquery is an outer reference is known only once it is resolved (Spark expert ruling: getOuterReferences of the analyzed plan); qualified references to the enclosing block are named"
-file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql"
-config = ""
-cases = [4, "6-11", 13, "15-20", 22, "24-29", 31, "33-38", 40, "42-47", 49, "51-56"]
 
 [[xfail]]
 id = "duckdb-derived-duplicate-names"
@@ -1392,3 +1336,18 @@ file = "parser_rules_p3c.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [3]
+
+[[xfail]]
+id = "spark-defect-values-subquery"
+reason = "Spark 3.5.10 defect (not a target): ResolveSubquery (Analyzer.scala:2538-2556) does not visit UnresolvedInlineTable, so a subquery in VALUES is never analysed; ResolveInlineTables (ResolveInlineTables.scala:37) never fires and CheckAnalysis (lines 941, 823) raises INTERNAL_ERROR 'Found the unresolved operator'. The rule requires foldable rows (validateInputEvaluable, lines 74-88) and a subquery is not foldable; Spark 4.0/4.1 reject a scalar subquery with UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_VALUES. The dialect raises INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE (Spark expert ruling)."
+file = "analyzer_gaps.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["72-75"]
+
+[[xfail]]
+id = "spark-defect-join-condition-correlated-subquery"
+reason = "Spark 3.5.10 defect (not a target): PullupCorrelatedPredicates (optimizer/subquery.scala:445-461) and RewritePredicateSubquery (lines 122-240) ignore Join nodes, so a correlated EXISTS / IN in an ON clause keeps its OuterReference (also after PushPredicateThroughJoin, Optimizer.scala:1995-2030, moves it into a Filter): INTERNAL_ERROR 'Cannot generate code for expression: outer(...)', a ClassCastException for FULL JOIN, or an awaitResult failure, although CheckAnalysis.scala:1090-1093 accepts it. Spark 4.0 rewrites such predicates into ExistenceJoins (spark.sql.optimizer.decorrelatePredicateSubqueriesInJoinPredicate.enabled). The dialect runs the join with standard semantics (Spark expert ruling)."
+file = "analyzer_gaps.sql"
+config = ""
+cases = ["76-80"]
