@@ -149,11 +149,11 @@ const SparkMacro SPARK_MACROS[] = {
     {"string", "(x) AS " S "as_string(x)"},
 
     // ---- math ----
-    {"e", "() AS exp(1)"},
-    {"ln", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE ln(" S "as_double(x)) END"},
-    {"log", "(x) AS " S "ln(x), (b, x) AS CASE WHEN " S "as_double(b) <= 0 OR " S "as_double(x) <= 0 THEN NULL ELSE ln(" S "as_double(x)) / ln(" S "as_double(b)) END"},
-    {"log10", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE log10(" S "as_double(x)) END"},
-    {"log2", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE log2(" S "as_double(x)) END"},
+    {"e", "() AS CAST(2.718281828459045 AS DOUBLE)"},
+    {"ln", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) END"},
+    {"log", "(x) AS " S "ln(x), (b, x) AS CASE WHEN " S "as_double(b) <= 0 OR " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) / " S "java_ln(" S "as_double(b)) END"},
+    {"log10", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_log10(" S "as_double(x)) END"},
+    {"log2", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) / " S "java_ln(2.0) END"},
     {"log1p", "(x) AS CASE WHEN " S "as_double(x) <= -1 THEN NULL ELSE " S "log1p_impl(" S "as_double(x)) END"},
     {"sqrt", "(x) AS CASE WHEN " S "as_double(x) < 0 THEN CAST('NaN' AS DOUBLE) ELSE sqrt(" S "as_double(x)) END"},
     {"csc", "(x) AS 1 / sin(" S "as_double(x))"},

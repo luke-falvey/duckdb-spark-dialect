@@ -1636,6 +1636,19 @@ double Expm1(double d) {
 double Log1p(double d) {
 	return fdlibm::Log1p(d);
 }
+//! Spark's Exp / Log / Log10 / Log2 / Logarithm / Pow / Asinh / Acosh / Atanh call java.lang.StrictMath (fdlibm) directly
+double JavaExp(double d) {
+	return fdlibm::Exp(d);
+}
+double JavaLn(double d) {
+	return fdlibm::Log(d);
+}
+double JavaLog10(double d) {
+	return fdlibm::Log10(d);
+}
+double JavaAtanh(double d) {
+	return 0.5 * (fdlibm::Log1p(d) - fdlibm::Log1p(-d));
+}
 double JavaAsin(double d) {
 	return fdlibm::Asin(d);
 }
@@ -1656,19 +1669,19 @@ double JavaTanh(double d) {
 double SparkAsinh(double x) {
 	static const double large = std::sqrt(std::numeric_limits<double>::max()) - 1;
 	if (std::fabs(x) >= large) {
-		return (x > 0 ? 1.0 : -1.0) * (std::log(std::fabs(x)) + std::log(2.0));
+		return (x > 0 ? 1.0 : -1.0) * (fdlibm::Log(std::fabs(x)) + fdlibm::Log(2.0));
 	}
-	return std::log(x + std::sqrt(x * x + 1.0));
+	return fdlibm::Log(x + std::sqrt(x * x + 1.0));
 }
 double SparkAcosh(double x) {
 	static const double large = std::sqrt(std::numeric_limits<double>::max());
 	if (x >= large) {
-		return std::log(x) + std::log(2.0);
+		return fdlibm::Log(x) + fdlibm::Log(2.0);
 	}
 	if (x < 1) {
 		return std::numeric_limits<double>::quiet_NaN();
 	}
-	return std::log(x + std::sqrt(x * x - 1.0));
+	return fdlibm::Log(x + std::sqrt(x * x - 1.0));
 }
 double Rint(double d) {
 	return std::nearbyint(d);
@@ -1697,15 +1710,12 @@ void EmptyForNullElementsKernel(DataChunk &args, ExpressionState &, Vector &resu
 	}
 }
 
-//! pow / power: java.lang.Math.pow, which differs from C's pow where |base| is 1: a NaN or infinite exponent gives NaN
-//! (C gives 1)
+//! pow / power: Spark's Pow is java.lang.StrictMath.pow (fdlibm; also where |base| is 1, a NaN or infinite exponent
+//! gives NaN where C gives 1)
 void JavaPowKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
 	                                                [](double x, double y) {
-		                                                if (std::isnan(y) || (std::fabs(x) == 1 && std::isinf(y))) {
-			                                                return std::numeric_limits<double>::quiet_NaN();
-		                                                }
-		                                                return std::pow(x, y);
+		                                                return fdlibm::Pow(x, y);
 	                                                });
 }
 
@@ -3770,6 +3780,10 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("rint"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Rint>));
 	reg(ScalarFunction(Identifier("asinh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<SparkAsinh>));
 	reg(ScalarFunction(Identifier("asin"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaAsin>));
+	reg(ScalarFunction(Identifier("exp"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaExp>));
+	reg(ScalarFunction(Identifier("atanh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaAtanh>));
+	reg(ScalarFunction(Identifier("java_ln"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaLn>));
+	reg(ScalarFunction(Identifier("java_log10"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaLog10>));
 	reg(ScalarFunction(Identifier("acos"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaAcos>));
 	reg(ScalarFunction(Identifier("sinh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaSinh>));
 	reg(ScalarFunction(Identifier("cosh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaCosh>));
@@ -3860,7 +3874,7 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	}
 	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
 	for (auto name : {"initcap", "upper", "ucase", "lower", "lcase", "soundex", "luhn_check", "expm1", "rint",
-	                  "hypot", "asinh", "acosh", "url_encode", "pow", "power", "asin", "acos", "sinh", "cosh", "tanh"}) {
+	                  "hypot", "asinh", "acosh", "url_encode", "pow", "power", "asin", "acos", "sinh", "cosh", "tanh", "exp", "atanh"}) {
 		AddSparkOverride(name);
 	}
 }

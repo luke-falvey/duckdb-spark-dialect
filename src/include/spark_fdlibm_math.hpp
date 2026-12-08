@@ -24,11 +24,11 @@
 // is preserved.
 // ====================================================
 //
-// Transcribed from netlib fdlibm 5.3: e_hypot.c, e_asin.c, e_acos.c, e_sinh.c, e_cosh.c, s_tanh.c, s_expm1.c, s_log1p.c
-// and e_exp.c. java.lang.Math hypot / asin / acos / sinh / cosh / tanh / expm1 / log1p delegate to StrictMath (fdlibm,
-// no HotSpot intrinsic) in Java 17, so these reproduce Java's results bit for bit, where the C library can be an ulp
-// away. Exp is fdlibm's __ieee754_exp, used internally by Sinh and Cosh only: Java's Math.exp is a HotSpot intrinsic
-// and need not match it.
+// Transcribed from netlib fdlibm 5.3: e_hypot.c, e_asin.c, e_acos.c, e_sinh.c, e_cosh.c, s_tanh.c, s_expm1.c, s_log1p.c,
+// e_exp.c, e_log.c, e_log10.c and e_pow.c. java.lang.Math hypot / asin / acos / sinh / cosh / tanh / expm1 / log1p
+// delegate to StrictMath (fdlibm, no HotSpot intrinsic) in Java 17, so these reproduce Java's results bit for bit,
+// where the C library can be an ulp away. Exp / Log / Log10 / Pow reproduce java.lang.StrictMath exp / log / log10 /
+// pow; java.lang.Math's versions of those four are HotSpot intrinsics and need not match them.
 
 namespace duckdb {
 namespace fdlibm {
@@ -46,7 +46,7 @@ inline double AddExponent(double x, int k) {
 	return WithHigh(x, int32_t(uint32_t(High(x)) + (uint32_t(k) << 20)));
 }
 
-//! fdlibm __ieee754_exp (e_exp.c)
+//! fdlibm __ieee754_exp (e_exp.c); matches StrictMath.exp
 inline double Exp(double x) {
 	const double one = 1.0, huge = 1.0e300;
 	const double halF[2] = {0.5, -0.5};
@@ -107,6 +107,375 @@ inline double Exp(double x) {
 		return AddExponent(y, k);
 	}
 	return AddExponent(y, k + 1000) * twom1000;
+}
+
+//! fdlibm __ieee754_log (e_log.c)
+inline double Log(double x) {
+	const double ln2_hi = FromBits(0x3FE62E42FEE00000ULL), ln2_lo = FromBits(0x3DEA39EF35793C76ULL);
+	const double two54 = FromBits(0x4350000000000000ULL);
+	const double Lg1 = FromBits(0x3FE5555555555593ULL), Lg2 = FromBits(0x3FD999999997FA04ULL),
+	             Lg3 = FromBits(0x3FD2492494229359ULL), Lg4 = FromBits(0x3FCC71C51D8E78AFULL),
+	             Lg5 = FromBits(0x3FC7466496CB03DEULL), Lg6 = FromBits(0x3FC39A09D078C69FULL),
+	             Lg7 = FromBits(0x3FC2F112DF3E5244ULL);
+	const double third = FromBits(0x3FD5555555555555ULL); // 0.33333333333333333
+	volatile double zero = 0.0;
+	double hfsq, f, s, z, R, w, t1, t2, dk;
+	int32_t k, hx, i, j;
+	uint32_t lx;
+	hx = High(x);
+	lx = Low(x);
+	k = 0;
+	if (hx < 0x00100000) { // x < 2^-1022
+		if (((hx & 0x7fffffff) | int32_t(lx)) == 0) {
+			return -two54 / zero; // log(+-0) = -inf
+		}
+		if (hx < 0) {
+			return (x - x) / zero; // log(-#) = NaN
+		}
+		k -= 54;
+		x *= two54; // subnormal: scale up x
+		hx = High(x);
+	}
+	if (hx >= 0x7ff00000) {
+		return x + x;
+	}
+	k += (hx >> 20) - 1023;
+	hx &= 0x000fffff;
+	i = (hx + 0x95f64) & 0x100000;
+	x = WithHigh(x, hx | (i ^ 0x3ff00000)); // normalize x or x / 2
+	k += (i >> 20);
+	f = x - 1.0;
+	if ((0x000fffff & (2 + hx)) < 3) { // -2^-20 <= f < 2^-20
+		if (f == 0.0) {
+			if (k == 0) {
+				return 0.0;
+			}
+			dk = double(k);
+			return dk * ln2_hi + dk * ln2_lo;
+		}
+		R = f * f * (0.5 - third * f);
+		if (k == 0) {
+			return f - R;
+		}
+		dk = double(k);
+		return dk * ln2_hi - ((R - dk * ln2_lo) - f);
+	}
+	s = f / (2.0 + f);
+	dk = double(k);
+	z = s * s;
+	i = hx - 0x6147a;
+	w = z * z;
+	j = 0x6b851 - hx;
+	t1 = w * (Lg2 + w * (Lg4 + w * Lg6));
+	t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
+	i |= j;
+	R = t2 + t1;
+	if (i > 0) {
+		hfsq = 0.5 * f * f;
+		if (k == 0) {
+			return f - (hfsq - s * (hfsq + R));
+		}
+		return dk * ln2_hi - ((hfsq - (s * (hfsq + R) + dk * ln2_lo)) - f);
+	}
+	if (k == 0) {
+		return f - s * (f - R);
+	}
+	return dk * ln2_hi - ((s * (f - R) - dk * ln2_lo) - f);
+}
+
+//! fdlibm __ieee754_log10 (e_log10.c)
+inline double Log10(double x) {
+	const double two54 = FromBits(0x4350000000000000ULL);
+	const double ivln10 = FromBits(0x3FDBCB7B1526E50EULL);
+	const double log10_2hi = FromBits(0x3FD34413509F6000ULL), log10_2lo = FromBits(0x3D59FEF311F12B36ULL);
+	volatile double zero = 0.0;
+	double y, z;
+	int32_t i, k, hx;
+	uint32_t lx;
+	hx = High(x);
+	lx = Low(x);
+	k = 0;
+	if (hx < 0x00100000) { // x < 2^-1022
+		if (((hx & 0x7fffffff) | int32_t(lx)) == 0) {
+			return -two54 / zero; // log10(+-0) = -inf
+		}
+		if (hx < 0) {
+			return (x - x) / zero; // log10(-#) = NaN
+		}
+		k -= 54;
+		x *= two54; // subnormal: scale up x
+		hx = High(x);
+	}
+	if (hx >= 0x7ff00000) {
+		return x + x;
+	}
+	k += (hx >> 20) - 1023;
+	i = int32_t((uint32_t(k) & 0x80000000u) >> 31);
+	hx = (hx & 0x000fffff) | ((0x3ff - i) << 20);
+	y = double(k + i);
+	x = WithHigh(x, hx);
+	z = y * log10_2lo + ivln10 * Log(x);
+	return z + y * log10_2hi;
+}
+
+//! fdlibm __ieee754_pow (e_pow.c)
+inline double Pow(double x, double y) {
+	const double bp[2] = {1.0, 1.5};
+	const double dp_h[2] = {0.0, FromBits(0x3FE2B80340000000ULL)};
+	const double dp_l[2] = {0.0, FromBits(0x3E4CFDEB43CFD006ULL)};
+	const double zero = 0.0, one = 1.0, two = 2.0;
+	const double two53 = FromBits(0x4340000000000000ULL);
+	const double huge = 1.0e300, tiny = 1.0e-300;
+	// polynomial coefficients for (3/2) * (log(x) - 2s - 2/3 * s^3)
+	const double L1 = FromBits(0x3FE3333333333303ULL), L2 = FromBits(0x3FDB6DB6DB6FABFFULL),
+	             L3 = FromBits(0x3FD55555518F264DULL), L4 = FromBits(0x3FD17460A91D4101ULL),
+	             L5 = FromBits(0x3FCD864A93C9DB65ULL), L6 = FromBits(0x3FCA7E284A454EEFULL);
+	const double P1 = FromBits(0x3FC555555555553EULL), P2 = FromBits(0xBF66C16C16BEBD93ULL),
+	             P3 = FromBits(0x3F11566AAF25DE2CULL), P4 = FromBits(0xBEBBBD41C5D26BF1ULL),
+	             P5 = FromBits(0x3E66376972BEA4D0ULL);
+	const double lg2 = FromBits(0x3FE62E42FEFA39EFULL), lg2_h = FromBits(0x3FE62E4300000000ULL),
+	             lg2_l = FromBits(0xBE205C610CA86C39ULL);
+	const double ovt = FromBits(0x3C971547652B82FEULL); // -(1024 - log2(ovfl + .5ulp))
+	const double cp = FromBits(0x3FEEC709DC3A03FDULL), cp_h = FromBits(0x3FEEC709E0000000ULL),
+	             cp_l = FromBits(0xBE3E2FE0145B01F5ULL); // 2 / (3 ln2), head and tail
+	const double ivln2 = FromBits(0x3FF71547652B82FEULL), ivln2_h = FromBits(0x3FF7154760000000ULL),
+	             ivln2_l = FromBits(0x3E54AE0BF85DDF44ULL); // 1 / ln2, head and tail
+	const double third = FromBits(0x3FD5555555555555ULL);  // 0.3333333333333333333333
+	double z, ax, z_h, z_l, p_h, p_l;
+	double y1, t1, t2, r, s, t, u, v, w;
+	int32_t i, j, k, yisint, n;
+	int32_t hx, hy, ix, iy;
+	uint32_t lx, ly;
+
+	hx = High(x);
+	lx = Low(x);
+	hy = High(y);
+	ly = Low(y);
+	ix = hx & 0x7fffffff;
+	iy = hy & 0x7fffffff;
+
+	// y == 0: x^0 = 1
+	if ((uint32_t(iy) | ly) == 0) {
+		return one;
+	}
+	// +-NaN: return x + y
+	if (ix > 0x7ff00000 || (ix == 0x7ff00000 && lx != 0) || iy > 0x7ff00000 || (iy == 0x7ff00000 && ly != 0)) {
+		return x + y;
+	}
+	// when x < 0, yisint = 0: y is not an integer, 1: y is an odd integer, 2: y is an even integer
+	yisint = 0;
+	if (hx < 0) {
+		if (iy >= 0x43400000) {
+			yisint = 2; // |y| >= 2^53: even integer
+		} else if (iy >= 0x3ff00000) {
+			k = (iy >> 20) - 0x3ff; // exponent
+			if (k > 20) {
+				uint32_t jj = ly >> (52 - k);
+				if ((jj << (52 - k)) == ly) {
+					yisint = 2 - int32_t(jj & 1);
+				}
+			} else if (ly == 0) {
+				j = iy >> (20 - k);
+				if ((j << (20 - k)) == iy) {
+					yisint = 2 - (j & 1);
+				}
+			}
+		}
+	}
+	// special values of y
+	if (ly == 0) {
+		if (iy == 0x7ff00000) { // y is +-inf
+			if (((uint32_t(ix) - 0x3ff00000u) | lx) == 0) {
+				return y - y; // (+-1)^+-inf is NaN
+			} else if (ix >= 0x3ff00000) {
+				return hy >= 0 ? y : zero; // (|x| > 1)^+-inf = inf, 0
+			} else {
+				return hy < 0 ? -y : zero; // (|x| < 1)^-+inf = inf, 0
+			}
+		}
+		if (iy == 0x3ff00000) { // y is +-1
+			if (hy < 0) {
+				return one / x;
+			}
+			return x;
+		}
+		if (hy == 0x40000000) {
+			return x * x; // y is 2
+		}
+		if (hy == 0x3fe00000) { // y is 0.5
+			if (hx >= 0) {      // x >= +0
+				return std::sqrt(x);
+			}
+		}
+	}
+
+	ax = std::fabs(x);
+	// special values of x
+	if (lx == 0) {
+		if (ix == 0x7ff00000 || ix == 0 || ix == 0x3ff00000) {
+			z = ax; // x is +-0, +-inf, +-1
+			if (hy < 0) {
+				z = one / z; // z = 1 / |x|
+			}
+			if (hx < 0) {
+				if (((uint32_t(ix) - 0x3ff00000u) | uint32_t(yisint)) == 0) {
+					z = (z - z) / (z - z); // (-1)^non-int is NaN
+				} else if (yisint == 1) {
+					z = -z; // (x < 0)^odd = -(|x|^odd)
+				}
+			}
+			return z;
+		}
+	}
+
+	n = int32_t(uint32_t(hx) >> 31) ^ 1; // fdlibm's (hx >> 31) + 1: 0 for x < 0, 1 otherwise
+
+	// (x < 0)^(non-int) is NaN
+	if ((n | yisint) == 0) {
+		return (x - x) / (x - x);
+	}
+
+	s = one; // sign of the result: -1 for (-ve)^(odd int), else 1
+	if ((n | (yisint - 1)) == 0) {
+		s = -one;
+	}
+
+	if (iy > 0x41e00000) {     // |y| > 2^31
+		if (iy > 0x43f00000) { // |y| > 2^64: must over/underflow
+			if (ix <= 0x3fefffff) {
+				return hy < 0 ? huge * huge : tiny * tiny;
+			}
+			if (ix >= 0x3ff00000) {
+				return hy > 0 ? huge * huge : tiny * tiny;
+			}
+		}
+		// over/underflow if x is not close to one
+		if (ix < 0x3fefffff) {
+			return hy < 0 ? s * huge * huge : s * tiny * tiny;
+		}
+		if (ix > 0x3ff00000) {
+			return hy > 0 ? s * huge * huge : s * tiny * tiny;
+		}
+		// now |1 - x| <= 2^-20: log(x) by x - x^2 / 2 + x^3 / 3 - x^4 / 4
+		t = ax - one; // t has 20 trailing zeros
+		w = (t * t) * (0.5 - t * (third - t * 0.25));
+		u = ivln2_h * t; // ivln2_h has 21 significant bits
+		v = t * ivln2_l - w * ivln2;
+		t1 = u + v;
+		t1 = WithLow(t1, 0);
+		t2 = v - (t1 - u);
+	} else {
+		double ss, s2, s_h, s_l, t_h, t_l;
+		n = 0;
+		// subnormal x
+		if (ix < 0x00100000) {
+			ax *= two53;
+			n -= 53;
+			ix = High(ax);
+		}
+		n += ((ix) >> 20) - 0x3ff;
+		j = ix & 0x000fffff;
+		// determine the interval
+		ix = j | 0x3ff00000; // normalize ix
+		if (j <= 0x3988E) {
+			k = 0; // |x| < sqrt(3/2)
+		} else if (j < 0xBB67A) {
+			k = 1; // |x| < sqrt(3)
+		} else {
+			k = 0;
+			n += 1;
+			ix -= 0x00100000;
+		}
+		ax = WithHigh(ax, ix);
+
+		// ss = s_h + s_l = (x - 1) / (x + 1) or (x - 1.5) / (x + 1.5)
+		u = ax - bp[k];
+		v = one / (ax + bp[k]);
+		ss = u * v;
+		s_h = WithLow(ss, 0);
+		// t_h = ax + bp[k] high
+		t_h = FromBits(uint64_t(uint32_t(((ix >> 1) | 0x20000000) + 0x00080000 + (k << 18))) << 32);
+		t_l = ax - (t_h - bp[k]);
+		s_l = v * ((u - s_h * t_h) - s_h * t_l);
+		// log(ax)
+		s2 = ss * ss;
+		r = s2 * s2 * (L1 + s2 * (L2 + s2 * (L3 + s2 * (L4 + s2 * (L5 + s2 * L6)))));
+		r += s_l * (s_h + ss);
+		s2 = s_h * s_h;
+		t_h = 3.0 + s2 + r;
+		t_h = WithLow(t_h, 0);
+		t_l = r - ((t_h - 3.0) - s2);
+		// u + v = ss * (1 + ...)
+		u = s_h * t_h;
+		v = s_l * t_h + t_l * ss;
+		// 2 / (3 log2) * (ss + ...)
+		p_h = u + v;
+		p_h = WithLow(p_h, 0);
+		p_l = v - (p_h - u);
+		z_h = cp_h * p_h; // cp_h + cp_l = 2 / (3 log2)
+		z_l = cp_l * p_h + p_l * cp + dp_l[k];
+		// log2(ax) = (ss + ...) * 2 / (3 log2) = n + dp_h + z_h + z_l
+		t = double(n);
+		t1 = (((z_h + z_l) + dp_h[k]) + t);
+		t1 = WithLow(t1, 0);
+		t2 = z_l - (((t1 - t) - dp_h[k]) - z_h);
+	}
+
+	// split y into y1 + y2 and compute (y1 + y2) * (t1 + t2)
+	y1 = WithLow(y, 0);
+	p_l = (y - y1) * t1 + y * t2;
+	p_h = y1 * t1;
+	z = p_l + p_h;
+	j = High(z);
+	i = int32_t(Low(z));
+	if (j >= 0x40900000) {                              // z >= 1024
+		if (((uint32_t(j) - 0x40900000u) | uint32_t(i)) != 0) { // z > 1024
+			return s * huge * huge;                     // overflow
+		}
+		if (p_l + ovt > z - p_h) {
+			return s * huge * huge; // overflow
+		}
+	} else if ((j & 0x7fffffff) >= 0x4090cc00) {        // z <= -1075
+		if (((uint32_t(j) - 0xc090cc00u) | uint32_t(i)) != 0) { // z < -1075
+			return s * tiny * tiny;                     // underflow
+		}
+		if (p_l <= z - p_h) {
+			return s * tiny * tiny; // underflow
+		}
+	}
+	// 2^(p_h + p_l)
+	i = j & 0x7fffffff;
+	k = (i >> 20) - 0x3ff;
+	n = 0;
+	if (i > 0x3fe00000) { // |z| > 0.5: n = [z + 0.5]
+		n = j + (0x00100000 >> (k + 1));
+		k = ((n & 0x7fffffff) >> 20) - 0x3ff; // new k for n
+		t = FromBits(uint64_t(uint32_t(n & ~(0x000fffff >> k))) << 32);
+		n = ((n & 0x000fffff) | 0x00100000) >> (20 - k);
+		if (j < 0) {
+			n = -n;
+		}
+		p_h -= t;
+	}
+	t = p_l + p_h;
+	t = WithLow(t, 0);
+	u = t * lg2_h;
+	v = (p_l - (t - p_h)) * lg2 + t * lg2_l;
+	z = u + v;
+	w = v - (z - u);
+	t = z * z;
+	t1 = z - t * (P1 + t * (P2 + t * (P3 + t * (P4 + t * P5))));
+	r = (z * t1) / (t1 - two) - (w + z * w);
+	z = one - (r - z);
+	j = int32_t(uint32_t(High(z)) + (uint32_t(n) << 20));
+	if ((j >> 20) <= 0) {
+		// subnormal result: z * 2^n (fdlibm's scalbn), with n in [-1076, -1020]; the first step is exact, so the
+		// result is rounded once
+		z = AddExponent(z, n + 600) * FromBits(0x1A70000000000000ULL); // * 2^-600
+	} else {
+		z = AddExponent(z, n);
+	}
+	return s * z;
 }
 
 //! fdlibm expm1 (s_expm1.c)
