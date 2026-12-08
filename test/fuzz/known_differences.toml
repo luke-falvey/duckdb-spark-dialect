@@ -43,3 +43,11 @@ first) raises NULL_MAP_KEY like the dialect: max(map('ABC' || x, x)['x']) is NUL
 raises (live 3.5.10). The dialect always builds the map; emulating the rewrite would break the plans where Spark
 raises (phase 8 ruling)."""
 example = "SELECT max(map('ABC' || x, x)['x']) FROM VALUES (CAST(NULL AS STRING)), ('a') AS t(x)"
+
+[[difference]]
+signature = "mismatch|histogram_numeric|*"
+reason = """histogram_numeric depends on Spark's partition layout (plan decision D5, xfail id histogram-numeric-partitions):
+NumericHistogram.add merges an equal value into its bin within a partition, but merge() of partial histograms only trims
+when over nbins, so equal values read by different partitions stay separate bins (VALUES is split into
+min(rows, defaultParallelism) partitions). The dialect's bins are Spark's on local[1]."""
+example = "SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (1), (10) AS tab(col)"

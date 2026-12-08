@@ -94,3 +94,37 @@ SELECT s.* FROM (SELECT named_struct('a', 1, 'a', 2) AS s);
 SELECT s.b FROM (SELECT named_struct('a', 1, 'a', 2, 'b', 3) AS s);
 
 SELECT to_csv(named_struct('a', 1, 'a', 2));
+
+-- ===== named_struct field names: any foldable STRING built-in (Expression.foldable), not a RuntimeReplaceable one =====
+
+SELECT named_struct(lower('A'), 1);
+
+SELECT named_struct(concat('a', 'b'), 1);
+
+SELECT named_struct('a' || 'b', 1);
+
+SELECT named_struct(substr('abc', 1, 1), 1, trim(' x '), 2);
+
+SELECT named_struct(format_string('%s', 'q'), 1);
+
+SELECT named_struct(upper(cast(1 AS string)), 1);
+
+SELECT named_struct(coalesce(NULL, 'b'), 1);
+
+SELECT named_struct(named_struct('x', 'a').x, 1);
+
+SELECT named_struct(ifnull(NULL, 'x'), 1);
+
+SELECT named_struct(nvl('a', 'b'), 1);
+
+SELECT named_struct(nvl2(1, 'a', 'b'), 1);
+
+SELECT named_struct(nullif('a', 'b'), 1);
+
+SELECT named_struct(left('abc', 1), 1);
+
+SELECT named_struct(uuid(), 1);
+
+SELECT named_struct((SELECT 'a'), 1);
+
+SELECT named_struct(lower(NULL), 1);
