@@ -158,3 +158,9 @@ SELECT parse_url('http://x/p?a+=1', 'QUERY', 'a+'), parse_url('http://x/p?aa=1',
 SELECT parse_url(u, 'QUERY', k) FROM VALUES ('http://x/p?a=1&b=2', 'b'), ('http://x/p?ab=1', 'a[bc]'), ('http://x/p?a=1', NULL) AS t(u, k);
 
 SELECT parse_url(u, 'QUERY', k) FROM VALUES ('http://x/p?a=1', '(') AS t(u, k);
+
+-- a SET / RESET key with ':' (Spark's variable namespaces) is a Spark setting in the lenient dialect too: it was
+-- handed to DuckDB's SET and failed to parse
+SET hivevar:p8_key = 'v';
+
+RESET hivevar:p8_key;

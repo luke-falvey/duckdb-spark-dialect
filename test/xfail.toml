@@ -346,12 +346,12 @@ config = ""
 cases = [102, 132, 182, "184-185", "226-228"]
 
 [[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark substitution the dialect does not emulate: spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
+id = "grammar-lenient-dml"
+reason = "the lenient dialect runs UPDATE / MERGE INTO on a session-catalog table, which Spark 3.5 rejects (UNSUPPORTED_FEATURE.TABLE_OPERATION / _LEGACY_ERROR_TEMP_2096, cases 13-15, recorded live): the later reads see the updated rows (3 where Spark has 1). Lenient keeps DuckDB's DML by plan decision D1; spark_strict raises Spark's errors and passes"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 dialects = ["spark"]
-cases = [1, "16-19"]
+cases = ["16-19"]
 
 [[xfail]]
 id = "corpus-settings"
