@@ -7434,11 +7434,26 @@ bool RewriteGroupingWindow(Tokens &ts) {
 					invalid = IsWord(arg[k], "interval_typed") || IsWord(arg[k], "floating_literal") ||
 					          (typed && (IsWord(arg[k], "SMALLINT") || IsWord(arg[k], "TINYINT")));
 				}
+				// an INT or LONG literal is a number of microseconds (TimeWindow.parseExpression)
+				bool micros = false;
+				if (a > 0 && !invalid && !arg.empty()) {
+					bool bigint = false;
+					for (auto &token : arg) {
+						bigint = bigint || IsWord(token, "BIGINT");
+					}
+					micros = (arg.size() == 1 && arg[0].type == TokenType::NUMBER_LITERAL) ||
+					         (IsWord(arg[0], "system") && bigint);
+					for (idx_t k = 0; micros && k < arg.size(); k++) {
+						micros = !IsWord(arg[k], "floating_literal");
+					}
+				}
 				if (invalid) {
 					Append(fn, Lex("system . spark . window_duration_check (", offset));
+				} else if (micros) {
+					Append(fn, Lex("system . main . to_microseconds (", offset));
 				}
 				Append(fn, arg);
-				if (invalid) {
+				if (invalid || micros) {
 					fn.emplace_back(")", offset, TokenType::OPERATOR);
 				}
 			}

@@ -18827,6 +18827,17 @@ void MapConcatCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
+//! like_escape_check(''): the empty ESCAPE of LIKE / ILIKE (the grammar wraps it): AstBuilder's INVALID_ESC in
+//! spark_strict; the lenient dialect keeps DuckDB's empty escape (no escape character)
+ExprP BindLikeEscapeCheck(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "like", 1, 1);
+	if (InStrictDialect(input.context)) {
+		throw BinderException("[INVALID_ESC] Found an invalid escape string: ''. The escape string must contain only one "
+		                      "character.");
+	}
+	return Arg(input, 0);
+}
+
 //! window_duration_check(d): a duration of window(ts, ...) that is no string, INT or LONG literal (the tokenizer's
 //! RewriteGroupingWindow wraps it): TimeWindow.parseExpression's _LEGACY_ERROR_TEMP_1207 in spark_strict
 ExprP BindWindowDurationCheck(FunctionBindExpressionInput &input) {
@@ -24323,6 +24334,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"map_from_entries", BindMapFromEntries},
 	    {"flatten_input", BindFlattenInput},
 	    {"window_duration_check", BindWindowDurationCheck},
+	    {"like_escape_check", BindLikeEscapeCheck},
 	    {"inline_rows", BindInlineRows},
 	    {"__stack_list", BindStackList},
 	    {"stack_rows", BindStackRows},

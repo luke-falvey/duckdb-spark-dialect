@@ -1218,6 +1218,10 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 					                      "contain only one character.",
 					                      text);
 				}
+				if (text.empty()) {
+					// '' too in spark_strict (like_escape_check); the lenient dialect keeps DuckDB's empty escape
+					args.back() = SparkCall("like_escape_check", std::move(args.back()));
+				}
 			}
 		}
 	}

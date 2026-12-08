@@ -112,3 +112,16 @@ SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 1.5D);
 SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, '10 minutes', '5 minutes') ORDER BY 2;
 
 SELECT '%SystemDrive%/Users/John' ilike '/%SYSTEMDrive/%//Users%' ESCAPE '😀';
+
+-- ===== residuals: an INT / LONG window duration is microseconds; ESCAPE '' is INVALID_ESC (spark_strict; the lenient
+-- dialect keeps DuckDB's empty escape) =====
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 300000000) ORDER BY 2;
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 300000000L) ORDER BY 2;
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 600000000, 300000000) ORDER BY 2, 3;
+
+SELECT 'a' LIKE 'a' ESCAPE '';
+
+SELECT 'a%' ILIKE 'A%' ESCAPE '';
