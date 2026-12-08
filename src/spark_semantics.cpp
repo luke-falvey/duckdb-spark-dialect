@@ -2914,7 +2914,18 @@ private:
 		};
 		int64_t offset = 1, start = 0, end = 0;
 		auto &arguments = window.GetArguments();
-		bool known = arguments.size() < 2 || integer(arguments[1].GetExpression(), offset);
+		// (the offset is wrapped in its type check, check_arg(offset, 'lag_offset:1'))
+		auto unwrapped = [](const ParsedExpression &e) -> const ParsedExpression & {
+			if (e.GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &f = e.Cast<FunctionExpression>();
+				if (StringUtil::CIEquals(f.FunctionName().GetIdentifierName(), "check_arg") &&
+				    f.GetArguments().size() == 2) {
+					return f.GetArguments()[0].GetExpression();
+				}
+			}
+			return e;
+		};
+		bool known = arguments.size() < 2 || integer(unwrapped(arguments[1].GetExpression()), offset);
 		int64_t ahead = name == "lead" ? offset : -offset;
 		bool own_frame = known && ahead > 0 && window.WindowStart() == WindowBoundary::EXPR_FOLLOWING_ROWS &&
 		                 window.WindowEnd() == WindowBoundary::EXPR_FOLLOWING_ROWS && window.StartExpr() &&

@@ -7584,6 +7584,38 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		            ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
 		            : 0;
 	}
+	if (function == "lag_offset" || function == "lead_offset") {
+		// Lag / Lead build their frame from the offset as written; ResolveWindowFrame compares it with the window's
+		// frame after ImplicitTypeCasts made the offset an INT, so an offset that is not an INT fails
+		// ("Cannot specify window frame for lag function.", no error class); a string fails the constructor
+		auto window_function = function.substr(0, function.size() - 7);
+		auto &type = input.children[0]->GetReturnType();
+		auto normalized = Normalize(type);
+		if (InStrictDialect(input.context) && normalized.id() != LogicalTypeId::INTEGER) {
+			if (IsString(normalized)) {
+				throw BinderException("[FAILED_FUNCTION_CALL] Failed preparing of the function `%s` for call. Please, "
+				                      "double check function's arguments.",
+				                      window_function);
+			}
+			if (AnsiEnabled(input.context) && IsIntegral(normalized) && input.children[0]->IsFoldable()) {
+				// the INT cast of a constant is folded first: under ANSI an out-of-range value is CAST_OVERFLOW
+				auto value = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+				if (!value.IsNull()) {
+					auto number = value.GetValue<int64_t>();
+					if (number > NumericLimits<int32_t>::Maximum() || number < NumericLimits<int32_t>::Minimum()) {
+						throw InvalidInputException(
+						    "[CAST_OVERFLOW] The value %lldL of the type \"%s\" cannot be cast to \"INT\" due to an "
+						    "overflow. Use `try_cast` to tolerate overflow and return NULL instead. If necessary set "
+						    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+						    (long long)number, StringUtil::Upper(SparkTypeName(type)));
+					}
+				}
+			}
+			throw BinderException("[_LEGACY_ERROR_TEMP_1035] Cannot specify window frame for %s function.",
+			                      window_function);
+		}
+		return std::move(input.children[0]);
+	}
 	if (function == "is_unknown") {
 		// x IS [NOT] UNKNOWN of a literal operand (the grammar's NonBooleanLiteralOperand): IsUnknown's
 		// ExpectsInputTypes(BOOLEAN), no implicit cast; spark_strict only (not on the owner's D11 list)
