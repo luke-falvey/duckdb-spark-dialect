@@ -10362,6 +10362,65 @@ void CharVarcharAsStringPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharVarcharAsString(*expr); });
 }
 
+//! Spark's map(k1, v1, ...) (CreateMap): DuckDB's map over two list_value calls (or constant lists), the keys possibly
+//! wrapped in the key-check kernel. Never NULL, unlike a map built from arrays (map_from_arrays, nullable)
+bool IsSparkMapConstructor(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &map = expr.Cast<BoundFunctionExpression>();
+	if (map.Function().GetName().GetIdentifierName() != "map" || map.GetChildren().size() != 2) {
+		return false;
+	}
+	auto is_list = [](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			return !e.Cast<BoundConstantExpression>().GetValue().IsNull();
+		}
+		return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		       e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value";
+	};
+	auto *keys = map.GetChildren()[0].get();
+	if (!is_list(*keys) && keys->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    keys->Cast<BoundFunctionExpression>().GetChildren().size() == 1) {
+		keys = keys->Cast<BoundFunctionExpression>().GetChildren()[0].get(); // the key-check kernel
+	}
+	return is_list(*keys) && is_list(*map.GetChildren()[1]);
+}
+
+//! Count.updateExpressions counts a row without evaluating a child that is not nullable, and NullPropagation rewrites
+//! count(<not nullable>) to count(1) before anything runs: count(map(s, 1)) over a NULL s is 1, not NULL_MAP_KEY
+//! (live 3.5.10, any plan). DuckDB already counts array / struct constructors without evaluating them (count_star);
+//! a map constructor's argument of a (non-DISTINCT) aggregate count becomes an empty map constant
+void CountOfConstructorExpression(ClientContext &context, ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CountOfConstructorExpression(context, child); });
+	vector<ExprP> *children = nullptr;
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		if (aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct()) {
+			children = &aggregate.GetChildrenMutable();
+		}
+	}
+	// (not a window's count: ExtractWindowExpressions moves its argument into a Project below the Window, which
+	// evaluates it; count(map(s, 1)) OVER (...) raises in Spark)
+	if (!children || children->size() != 1 || !IsSparkMapConstructor(*(*children)[0])) {
+		return;
+	}
+	auto type = (*children)[0]->GetReturnType();
+	auto empty = Value::MAP(MapType::KeyType(type), MapType::ValueType(type), vector<Value>(), vector<Value>());
+	ExprP constant = make_uniq<BoundConstantExpression>(empty);
+	if (constant->GetReturnType() != type) {
+		constant = BoundCastExpression::AddCastToType(context, std::move(constant), type);
+	}
+	(*children)[0] = std::move(constant);
+}
+
+void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CountOfConstructorPlan(context, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr); });
+}
+
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CharComparisonPlan(context, *child);
@@ -13958,6 +14017,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StrictInSubqueryOverAggregate(*plan);
 	}
 	ScalarSubqueryErrorPlan(*plan);
+	CountOfConstructorPlan(input.context, *plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
