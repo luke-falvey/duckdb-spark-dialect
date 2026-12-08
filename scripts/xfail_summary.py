@@ -63,6 +63,10 @@ def main():
              "| id | cases | files | reason | example |", "|---|---|---|---|---|"]
     for ident, info in sorted(by_id.items(), key=lambda kv: -kv[1]["count"]):
         lines.append(f"| `{ident}` | {info['count']} | {len(info['files'])} | {info['reason']} | `{info['example'] or ''}` |")
+    # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
+    emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
+    if emulated.exists():
+        lines += ["", emulated.read_text().rstrip("\n")]
     out = ROOT / "docs" / "plans" / "spark-parity" / "known_differences.md"
     out.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
