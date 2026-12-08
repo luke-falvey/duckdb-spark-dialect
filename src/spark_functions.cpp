@@ -14540,12 +14540,30 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child);
 	});
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
-		// SimplifyConditionals: CASE (and IF) whose every branch value is semantically the ELSE value, with
-		// deterministic conditions, is that value; its conditions are never evaluated
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable()) {
+		// (a foldable CASE is ConstantFolding's: Spark evaluates it whole first, and raises what it raises)
+		// SimplifyConditionals: a branch whose condition folds to false or NULL is dropped, one that folds to true is
+		// the ELSE value (the branches after it are dropped); a CASE (or IF) whose every branch value is semantically
+		// the ELSE value, with deterministic conditions, is that value: its conditions are never evaluated
 		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		auto &checks = case_expr.CaseChecksMutable();
+		vector<BoundCaseCheck> kept;
+		for (auto &check : checks) {
+			auto &when = *check.when_expr;
+			Value value;
+			if (when.IsFoldable() && !when.IsVolatile() && !ContainsSubquery(when) &&
+			    !ContainsHigherOrderFunction(when) && ExpressionExecutor::TryEvaluateScalar(context, when, value)) {
+				if (value.IsNull() || !BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN))) {
+					continue;
+				}
+				case_expr.ElseMutable() = std::move(check.then_expr);
+				break;
+			}
+			kept.push_back(std::move(check));
+		}
+		checks = std::move(kept);
 		auto &else_expr = case_expr.ElseExpression();
-		bool same = else_expr && !else_expr->IsVolatile() && !ContainsSubquery(*else_expr);
+		bool same = checks.empty() || (else_expr && !else_expr->IsVolatile() && !ContainsSubquery(*else_expr));
 		for (auto &check : case_expr.CaseChecks()) {
 			same = same && !check.when_expr->IsVolatile() && !ContainsSubquery(*check.when_expr) &&
 			       check.then_expr->Equals(*else_expr);
