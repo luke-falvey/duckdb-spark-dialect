@@ -18280,20 +18280,6 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "map_from_entries", 1, 1);
 	Builder b(input.context);
 	auto entries = Arg(input, 0);
-	if (InStrictDialect(input.context)) {
-		// MapFromEntries.checkInputDataTypes: an array of two-field structs (not ARRAY<VOID>, array() / array(NULL),
-		// nor an untyped NULL: the function does not cast its input)
-		auto &type = entries->GetReturnType();
-		bool pairs = type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).id() == LogicalTypeId::STRUCT &&
-		             StructType::GetChildCount(ListType::GetChildType(type)) == 2;
-		if (!pairs) {
-			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"map_from_entries\" due to "
-			                      "data type mismatch: Parameter 1 requires the \"ARRAY\" of pair \"STRUCT\" type, "
-			                      "however the argument has the type \"%s\".",
-			                      StringUtil::Upper(SparkTypeName(type)));
-		}
-	}
-	auto raw = entries->Copy();
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
 	    entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	    ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
@@ -18309,17 +18295,7 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 		check_fn.SetFallible();
 		entries = b.Kernel(check_fn, std::move(entries));
 	}
-	auto map = b.Call("map_from_entries", std::move(entries));
-	if (raw->GetReturnType().id() == LogicalTypeId::LIST) {
-		// MapFromEntries.nullSafeEval: an entry that is NULL (not a NULL key) makes the map NULL, checked before the
-		// keys (DuckDB's map_from_entries raises for it)
-		auto copy = raw->Copy();
-		auto has_null = b.Compare(ExpressionType::COMPARE_NOTEQUAL, b.Call("len", std::move(raw)),
-		                          b.Call("list_aggregate", std::move(copy), b.Constant(Value("count"))));
-		auto type = map->GetReturnType();
-		return b.Case(std::move(has_null), b.NullOf(type), std::move(map));
-	}
-	return map;
+	return b.Call("map_from_entries", std::move(entries));
 }
 
 // elt_list(values...): the candidates of elt(); binary stays binary unless spark.sql.function.eltOutputAsString

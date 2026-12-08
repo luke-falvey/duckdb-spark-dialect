@@ -1,6 +1,6 @@
 -- Argument rules of the args sweep's area G (strict_lenient findings on seed 187007404: spark_strict accepted what
 -- Spark rejects). Rulings: Spark expert, checked against live pyspark 3.5.10. Strict only (not on the owner's D11
--- list); the map_from_entries NULL entry is a value difference, fixed in both dialects.
+-- list). map_from_entries is Phase 7's (test/cases/fuzz_sweep_findings.sql).
 
 -- @setup
 CREATE OR REPLACE TEMPORARY VIEW asg_tab AS SELECT * FROM VALUES (10), (5), (NULL) AS tab(col);
@@ -43,7 +43,7 @@ SELECT any_value(col, NULL) FROM asg_tab;
 
 SELECT first(col, true), last(col, false), any_value(col, true) FROM asg_tab;
 
--- ===== flatten / map_from_entries: no ARRAY<VOID> (the functions do not cast their input) =====
+-- ===== flatten: no ARRAY<VOID> (Flatten does not cast its input) =====
 
 SELECT flatten(array());
 
@@ -52,16 +52,6 @@ SELECT flatten(array(NULL));
 SELECT flatten(array(array()));
 
 SELECT flatten(array(array(1, 2), array(3)));
-
-SELECT map_from_entries(array());
-
-SELECT map_from_entries(array(struct(1, 'a'), struct(2, 'b')));
-
--- an entry that is NULL makes the map NULL (both dialects)
-
-SELECT map_from_entries(array(struct(1, 'a'), NULL));
-
-SELECT map_from_entries(x) FROM VALUES (array(struct(1, 'a'), NULL)), (array(struct(1, 'a'), struct(2, 'b'))), (NULL) AS t(x);
 
 -- ===== from_csv / from_json with a schema that is empty after trim =====
 
