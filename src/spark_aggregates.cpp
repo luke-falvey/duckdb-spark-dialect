@@ -1319,7 +1319,10 @@ AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type) {
 	           : AggregateFunction::UnaryAggregate<FirstMinMaxState<float>, float, float, FirstMinMaxOperation<false>>(type, type))
 	    : (max ? AggregateFunction::UnaryAggregate<FirstMinMaxState<double>, double, double, FirstMinMaxOperation<true>>(type, type)
 	           : AggregateFunction::UnaryAggregate<FirstMinMaxState<double>, double, double, FirstMinMaxOperation<false>>(type, type));
-	function.SetName(Identifier(max ? "spark_float_max" : "spark_float_min"));
+	// named max / min: DuckDB's optimizer answers an ungrouped max / min of a scan from its statistics (by name), and a
+	// plan copied by serialization finds DuckDB's own function (only the tie between 0.0 and -0.0 differs)
+	function.SetName(Identifier(max ? "max" : "min"));
+	function.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
 	return function;
 }
 
