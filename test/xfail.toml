@@ -1059,30 +1059,9 @@ cases = [4, 157]
 [[xfail]]
 id = "names-resolution-annotations"
 reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [8, 29, 107, "112-113"]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__postgreSQL__join.sql"
-config = ""
-cases = [181]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
 file = "spark_corpus__postgreSQL__join.sql"
 config = "ansi.enabled=true"
 cases = [181]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__udf__postgreSQL__udf-join.sql"
-config = ""
-cases = [185]
 
 [[xfail]]
 id = "names-resolution-annotations"

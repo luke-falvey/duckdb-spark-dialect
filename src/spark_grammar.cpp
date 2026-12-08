@@ -3781,6 +3781,17 @@ struct OuterColumnResolver {
 	//! the aliases of earlier items of the block's select list (lower case): a bare name among them that is no
 	//! column of the block is Spark's lateral column alias reference, printed lateralAliasReference(name)
 	unordered_set<string> lateral_aliases;
+	//! a LATERAL subquery's outer relations, in FROM order: the name a qualified reference uses (lower case), the
+	//! qualifier Spark prints for an outer attribute (outer(qualifier.column)) and the relation's columns
+	struct LateralRelation {
+		string name;
+		string printed;
+		ColumnSet columns;
+	};
+	vector<LateralRelation> lateral_outer;
+	//! the subquery's own FROM: its relations' names and columns (a reference to them is no outer reference)
+	unordered_set<string> lateral_own_names;
+	ColumnSet lateral_own_columns;
 	bool failed = false;
 };
 
@@ -4848,6 +4859,39 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		auto &column = expr.Cast<ColumnRefExpression>();
 		if (column.IsQualified() && column.GetColumnName().GetIdentifierName() == "*") {
 			return false;
+		}
+		{
+			// an outer reference of a LATERAL subquery: outer(qualifier.column) (pre-bind only, from the side-bound
+			// relations to its left)
+			auto resolver = ActiveOuterColumnResolver();
+			if (resolver && resolver->own.empty() && !resolver->lateral_outer.empty() && LambdaNameScope().empty()) {
+				auto &names = column.ColumnNames();
+				auto name = column.GetColumnName().GetIdentifierName();
+				if (names.size() == 2) {
+					auto qualifier = StringUtil::Lower(names[0].GetIdentifierName());
+					if (!resolver->lateral_own_names.count(qualifier)) {
+						for (auto &relation : resolver->lateral_outer) {
+							if (relation.name == qualifier) {
+								if (relation.printed.empty()) {
+									resolver->failed = true;
+								}
+								out = "outer(" + relation.printed + "." + name + ")";
+								return true;
+							}
+						}
+					}
+				} else if (names.size() == 1 && !HasColumn(resolver->lateral_own_columns, name)) {
+					for (auto &relation : resolver->lateral_outer) {
+						if (HasColumn(relation.columns, name)) {
+							if (relation.printed.empty()) {
+								resolver->failed = true;
+							}
+							out = "outer(" + relation.printed + "." + name + ")";
+							return true;
+						}
+					}
+				}
+			}
 		}
 		if (!column.IsQualified()) {
 			for (auto &param : LambdaNameScope()) {
@@ -12483,6 +12527,41 @@ bool SparkLateralAliasName(const ParsedExpression &expr, shared_ptr<unordered_se
 	unordered_set<string> qualifiers;
 	if (enclosing_from) {
 		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
+}
+
+//! The names a FROM clause's relations are referenced by (lower case)
+void SparkFromQualifiers(const TableRef &ref, unordered_set<string> &names) {
+	FromQualifiers(ref, names);
+}
+
+//! The generated name of a LATERAL subquery's select item with its outer references: `outer` lists the relations to
+//! the subquery's left as (name a qualified reference uses, printed qualifier, columns); `own_names` / `own_columns`
+//! describe the subquery's own FROM. False when a relation's qualifier is not known or there is no Spark spelling.
+bool SparkLateralOuterName(const ParsedExpression &expr, const vector<std::tuple<string, string, shared_ptr<unordered_set<string>>>> &outer,
+                           const unordered_set<string> &own_names, shared_ptr<unordered_set<string>> own_columns,
+                           const TableRef *own_from, string &out) {
+	OuterColumnResolver resolver;
+	for (auto &relation : outer) {
+		resolver.lateral_outer.push_back({std::get<0>(relation), std::get<1>(relation), std::get<2>(relation)});
+	}
+	resolver.lateral_own_names = own_names;
+	resolver.lateral_own_columns = std::move(own_columns);
+	unordered_set<string> qualifiers;
+	if (own_from) {
+		FromQualifiers(*own_from, qualifiers);
 	}
 	EnclosingQualifiersScope qualifier_scope(&qualifiers);
 	auto previous = ActiveOuterColumnResolver();
