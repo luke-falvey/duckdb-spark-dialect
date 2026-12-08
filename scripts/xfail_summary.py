@@ -63,6 +63,20 @@ def main():
              "| id | cases | files | reason | example |", "|---|---|---|---|---|"]
     for ident, info in sorted(by_id.items(), key=lambda kv: -kv[1]["count"]):
         lines.append(f"| `{ident}` | {info['count']} | {len(info['files'])} | {info['reason']} | `{info['example'] or ''}` |")
+    lines += ["", "## Documented differences without a failing case", "",
+              "Trade-offs the dialect makes on purpose; no differential case covers them.", "",
+              "- spark_strict reads the double-quoted texts of a statement that names a relation DuckDB's Python relation "
+              "API generates (`\"__duckdb_s<n>\"`, `\"__duckdb_in<n>\"`, `\"__duckdb_source_...\"`) as DuckDB "
+              "identifiers, so `rel.set_alias('x')`, a join of aliased relations and `con.from_df(df)` work (their "
+              "`AS \"x\"` / `\"df_<hash>\"`). User SQL that names one of these relations itself loses Spark's "
+              "reading of its double-quoted texts as strings (Spark raises PARSE_SYNTAX_ERROR there; the dialect "
+              "resolves them as names). The upstream alternative is draft U22 (the relation API parses its generated "
+              "SQL with DuckDB's default dialect).",
+              "- spark_strict rejects the SQL DuckDB's Python relation API generates for `describe()` (its stubs cast "
+              "with `::`), `to_table()` (a `CREATE TABLE AS` without `USING`: Spark's Hive CTAS check) and "
+              "`to_csv()` / `to_parquet()` (`COPY`): generated statements go through the same Spark syntax rules as "
+              "user SQL; the lenient dialect runs them. Expected failures in `test/relation_api_check.py` "
+              "(GENERATED_STRICT_GAP); the upstream fix is draft U22."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():

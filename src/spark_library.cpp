@@ -729,6 +729,21 @@ struct CachedRegex {
 	unique_ptr<std::regex> fallback;
 };
 
+//! libstdc++'s std::regex compiles and matches by recursion, one stack frame per pattern element, so a long pattern
+//! overflows the thread's stack (a 200 KB lookahead pattern in split() or parse_url's key was a SIGSEGV). RE2 takes
+//! every pattern it can; the std::regex fallback (lookaround, backreferences) is limited to patterns this short.
+constexpr idx_t MAX_FALLBACK_REGEX_LENGTH = 4096;
+
+unique_ptr<std::regex> MakeFallbackRegex(const string &pattern) {
+	if (pattern.size() > MAX_FALLBACK_REGEX_LENGTH) {
+		throw InvalidInputException("java.util.regex.PatternSyntaxException: a pattern with lookaround or a "
+		                            "backreference is limited to %llu characters by the dialect's regex engine (%llu "
+		                            "given)",
+		                            (unsigned long long)MAX_FALLBACK_REGEX_LENGTH, (unsigned long long)pattern.size());
+	}
+	return make_uniq<std::regex>(pattern);
+}
+
 CachedRegex &CompileRegex(const string &pattern) {
 	static thread_local CachedRegex cached;
 	if (cached.pattern != pattern || (!cached.re2 && !cached.fallback)) {
@@ -760,7 +775,7 @@ CachedRegex &CompileRegex(const string &pattern) {
 				                            message, failed, pattern);
 			}
 			cached.pattern = pattern;
-			cached.fallback = make_uniq<std::regex>(pattern);
+			cached.fallback = MakeFallbackRegex(pattern);
 		}
 		// Java rejects a '{' that does not start a quantifier ("Illegal repetition"); RE2 takes it literally
 		if (cached.re2) {
@@ -1695,6 +1710,43 @@ ParsedUrl ParseUrl(const string &url) {
 	return result;
 }
 
+//! parse_url(url, 'QUERY', key): Spark compiles "(&|^)" + key + "=([^&]*)" as a Java regex, the key unescaped
+//! (urlExpressions.scala getPattern), and returns group 2 of the first match (NULL when that group did not take
+//! part, as with a key 'a|q' that matches through its first alternative). A key without regex metacharacters is a
+//! plain search (no regex: a huge key must not exhaust std::regex's recursion or RE2's memory); otherwise the
+//! pattern goes through CompileRegex (RE2, std::regex only for lookaround and backreferences), which raises Java's
+//! unclassified PatternSyntaxException for an invalid key like Spark.
+bool UrlQueryValue(const string &query, const string &key, string &out) {
+	if (key.find_first_of("\\^$.|?*+()[]{}") == string::npos) {
+		for (size_t p = 0; p + key.size() < query.size(); p++) {
+			if ((p == 0 || query[p - 1] == '&') && query.compare(p, key.size(), key) == 0 &&
+			    query[p + key.size()] == '=') {
+				auto start = p + key.size() + 1;
+				auto end = query.find('&', start);
+				out = query.substr(start, end == string::npos ? string::npos : end - start);
+				return true;
+			}
+		}
+		return false;
+	}
+	auto pattern = "(&|^)" + key + "=([^&]*)";
+	auto &regex = CompileRegex(pattern);
+	if (regex.re2) {
+		duckdb_re2::StringPiece groups[3];
+		if (!regex.re2->Match(query, 0, query.size(), duckdb_re2::RE2::UNANCHORED, groups, 3) || !groups[2].data()) {
+			return false;
+		}
+		out = string(groups[2].data(), groups[2].size());
+		return true;
+	}
+	std::smatch match;
+	if (!std::regex_search(query, match, *regex.fallback) || !match[2].matched) {
+		return false;
+	}
+	out = match[2];
+	return true;
+}
+
 bool UrlPart(const string &url, const string &part, const string *key, string &out) {
 	auto parsed = ParseUrl(url);
 	if (!parsed.valid) {
@@ -1719,14 +1771,7 @@ bool UrlPart(const string &url, const string &part, const string *key, string &o
 			out = parsed.query;
 			return true;
 		}
-		std::regex re("(&|^)" + std::regex_replace(*key, std::regex(R"([.^$|()\[\]{}*+?\\])"), R"(\$&)") +
-		              "=([^&]*)");
-		std::smatch match;
-		if (std::regex_search(parsed.query, match, re)) {
-			out = match[2];
-			return true;
-		}
-		return false;
+		return UrlQueryValue(parsed.query, *key, out);
 	}
 	if (part == "REF") {
 		if (!parsed.has_ref) {
@@ -2752,7 +2797,7 @@ void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				    cached.re2 = std::move(re);
 			    } else {
 				    try {
-					    cached.fallback = make_uniq<std::regex>(cached.pattern);
+					    cached.fallback = MakeFallbackRegex(cached.pattern);
 					    cached.groups = int(cached.fallback->mark_count());
 				    } catch (std::exception &) {
 					    // compiles neither way: Spark's PatternSyntaxException, INVALID_PARAMETER_VALUE.PATTERN
@@ -3059,8 +3104,14 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   Sha2Kernel));
 	reg(ScalarFunction(Identifier("parse_url_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                   ParseUrlKernel));
-	reg(ScalarFunction(Identifier("parse_url_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                   LogicalType::VARCHAR, ParseUrlKeyKernel));
+	{
+		// the key is a Java regex: an invalid one raises PatternSyntaxException when the row is read
+		ScalarFunction parse_url_key(Identifier("parse_url_impl"),
+		                             {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+		                             LogicalType::VARCHAR, ParseUrlKeyKernel);
+		parse_url_key.SetFallible();
+		reg(parse_url_key);
+	}
 	reg(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER},
 	                   LogicalType::VARCHAR, FormatNumberKernel));
 	reg(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},

@@ -5,15 +5,16 @@
 [[difference]]
 signature = "*"
 sql = '-0\.0D'
-reason = """Spark's map(-0.0, 1, 0.0, 2) keeps one key (the zeros are the same key there); DuckDB rejects the duplicate.
+reason = """Spark's map(-0.0, 1, 0.0, 2) keeps two keys (java.util.HashMap uses Double.equals; live 3.5.10: map_keys is
+[-0.0, 0.0]); DuckDB's MAP compares keys with SQL equality, so the dialect raises DUPLICATED_MAP_KEY (upstream U10).
 array_distinct / array_union / array_except / array_intersect do tell -0.0 from 0.0 like Spark."""
 example = "SELECT map(-0.0D, 1, 0.0D, 2)"
 
 [[difference]]
 signature = "mismatch|*approx*|*"
-reason = """approx_percentile / percentile_approx / approx_count_distinct use different approximation algorithms
-(DuckDB's t-digest and HyperLogLog vs Spark's GK sketch and HLL++). The documented examples match; other inputs
-can differ within the approximation error."""
+reason = """approx_percentile / percentile_approx answer with the exact rank of the values; Spark's answer comes from its
+GK summary, which equals the exact rank only while 2 * (n - 1) < accuracy and depends on the partitioning beyond it
+(plan decision D5). approx_count_distinct is Spark's HyperLogLog++ over XxHash64 and matches."""
 example = "SELECT percentile_approx(id, 0.5, 10) FROM range(1000)"
 
 [[difference]]

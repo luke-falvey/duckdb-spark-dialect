@@ -58,6 +58,13 @@ enum SparkLexFlag : int {
 int SparkCurrentLexFlags();
 //! spark_strict: a double-quoted text the tokenizer found where Spark wants a name, in [start, end) of the source
 bool SparkPendingQuotedName(idx_t start, idx_t end, string &text);
+//! The ${...} references outside string literals in [start, end) of the last tokenized SQL, as (offset, length)
+//! (spark.sql.variable.substitute substitutes them in the statement's text and parses it again)
+vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end);
+//! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
+//! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
+idx_t SparkTokenizedStatements();
+bool SparkStatementSpan(idx_t start, idx_t &end);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
@@ -88,6 +95,19 @@ public:
 
 private:
 	int previous;
+};
+
+//! Keeps the tokenizer's pending quoted names and variables of the statement being parsed while another text is parsed
+//! (ReparseWithLexSettings), so that the later statements of a multi-statement text still find theirs
+class SparkPendingStateGuard {
+public:
+	SparkPendingStateGuard();
+	~SparkPendingStateGuard();
+
+private:
+	vector<pair<idx_t, string>> names;
+	vector<pair<idx_t, idx_t>> variables;
+	vector<pair<idx_t, idx_t>> spans;
 };
 
 class SparkDialect final : public DialectExtension {

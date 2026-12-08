@@ -393,8 +393,9 @@ These cannot be finished inside an extension on DuckDB v2.0.1. Each needs an ups
 | U14 | the TIMESTAMP infinity sentinels as ordinary values | `timestamp-extreme-instants` |
 | U15 | DECIMAL with a negative scale (and its arithmetic result types) | `spark.sql.legacy.allowNegativeScaleOfDecimal` |
 | U16 | a star / COLUMNS expansion of zero columns and a zero-column result | `duckdb-zero-column-result` (`quotedRegexColumnNames`) |
+| U22 | the Python relation API parses its generated SQL with the dialect, not the default grammar (U7 family; see also U18) | none (worked around by D9 option (a); trade-off in `known_differences.md`) |
 
-Issue drafts for U1, U2, U4 and U9 to U16 are in `docs/plans/spark-parity/upstream_drafts.md`; every group F id, with its ruling, is in `docs/plans/spark-parity/engine_limits.md`. Reviewed against the v2.0.1
+Issue drafts for U1, U2, U4, U9 to U16 and U22 are in `docs/plans/spark-parity/upstream_drafts.md`; every group F id, with its ruling, is in `docs/plans/spark-parity/engine_limits.md`. Reviewed against the v2.0.1
 source by the DuckDB expert. Three items of the first draft were removed because
 they are solvable in the extension: the interval range of stored columns (D6), by-position struct matching and
 the `INSERT` column list (both phase 6). The two boolean lexer settings of U1 could also be done today as
@@ -441,6 +442,21 @@ goldens runs here.
 - **D6. Interval storage.** May tables store Spark's interval ranges as alias types? It closes the largest
   type-identity gap without upstream help, but a database file with such a column then needs the extension
   loaded to read it. Today the project deliberately stores plain `INTERVAL` to avoid that.
+
+Added by the phase 8 audit ([spark-parity/signoff.md](spark-parity/signoff.md)):
+
+- **D7. Spark defects in `spark_strict`.** Spark 3.5.10 sometimes fails with an exception that has no error class,
+  or with `INTERNAL_ERROR`, deterministically and with a trigger the source enumerates. Examples: `get` /
+  `schema_of_*` of a wrong type, a short `aes_decrypt` input, a window function inside a generator,
+  `to_timestamp(<number>, <format>)`, `range(nvl(...))`, a subquery in `VALUES`. Should `spark_strict` reproduce
+  that outcome, as it already does for SPARK-47070, or raise the class Spark intends? 159 cases. The Spark expert recommends reproducing it, in
+  strict only.
+- **D8. Default-plan results.** Some results are deterministic under Spark's default configuration but come from
+  its physical plan or sorter: the order of `-0.0` / `0.0` ties, and parquet file sizes and `transient_lastDdlTime`,
+  which Spark's own test suite masks. Emulate them, or mask them in the harness?
+- **D9. `spark_strict` and the Python relation API.** duckdb-python writes the user's names double-quoted, so
+  `set_alias`, `join` and `from_df` fail in `spark_strict`. Document it, special-case the relation layer's
+  statement shapes, or file it against duckdb-python (U18)?
 
 ## 8. Review record
 

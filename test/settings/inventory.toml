@@ -306,7 +306,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/ansi_doubleQuotedIdentifiers.sql"
 witness = true
 differs = true
-note = "with ANSI mode \"x\" is an identifier; the tokenizer has no connection, so a statement with a double quote is parsed again with the switch on. Only where the default parse succeeds: where Spark's grammar takes an identifier only (a table name, a qualifier, a table alias) the statement still fails to parse"
+note = "with ANSI mode \"x\" is an identifier; the tokenizer has no connection, so a statement with a double quote is parsed again with the switch on. Where DuckDB's grammar takes no string (a qualifier \"t\".\"a\", a function name, an alias list) the tokenizer makes the text a pending quoted name, so the first parse succeeds, and the post-step raises PARSE_SYNTAX_ERROR when the switch is off"
 
 [keys."spark.sql.ansi.enabled"]
 class = "semantic"
@@ -484,7 +484,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/caseSensitive.sql"
 witness = true
 differs = true
-note = "partly emulated by the pre-bind pass (src/spark_semantics.cpp): a column or select-list alias referenced in another case than its definition is UNRESOLVED_COLUMN (the FROM clause is bound on its own to know its columns). Not emulated: columns or fields that differ only in case (DuckDB's binder resolves every identifier case-insensitively and rejects such duplicates), struct field names, table / view / CTE names"
+note = "partly emulated by the pre-bind pass (src/spark_semantics.cpp): a column or select-list alias referenced in another case than its definition is UNRESOLVED_COLUMN (the FROM clause is bound on its own to know its columns). Columns that differ only in case in the column list of a single FROM relation (t(a, A)): with true a reference in the case of the renamed column is rewritten to DuckDB's unique name (A_1) and keeps its own output name; with false spark_strict raises AMBIGUOUS_REFERENCE (AttributeSeq.resolve). Not emulated: such columns from a join, a table or view, or expanded by * (DuckDB names the second A_1), CREATE VIEW / TABLE with them (Spark: COLUMN_ALREADY_EXISTS with false), struct field names, table / view / CTE names"
 
 [keys."spark.sql.catalog.spark_catalog"]
 class = "storage"
@@ -4886,7 +4886,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/variable_substitute.sql"
 witness = true
 differs = true
-note = "${var} in a string literal or SET value is substituted when the statement is parsed; elsewhere (identifiers, numbers) the statement fails to parse: Spark substitutes the text before parsing, and the dialect's tokenizer has no connection to read the settings"
+note = "${var} in a string literal or SET value is substituted when the statement is parsed; outside a literal (a name, an expression, a relation) the tokenizer, which has no connection, puts a placeholder and marks the reference pending, and the statement's post-step substitutes its text and parses it again (ReparseWithLexSettings), or raises Spark's PARSE_SYNTAX_ERROR when substitution is off; SET hivevar:name sets name (SetCommand.VariableName). Not emulated (Spark substitutes the text first): a reference inside a name (t_${x}, `${x}`), in place of a keyword or number (ORDER BY c ${dir}, DECIMAL(${p}, 2), TABLESAMPLE (${n} PERCENT)) or in IDENTIFIER((${x})), where the placeholder does not parse or bind like the value"
 
 [keys."spark.sql.view.maxNestedViewDepth"]
 class = "semantic"

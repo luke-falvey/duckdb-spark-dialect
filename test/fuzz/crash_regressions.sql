@@ -326,3 +326,52 @@ SELECT percentile_approx(col, array(0.5D, NULL)) FROM VALUES (0), (1) AS tab(col
 -- (Spark: DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE, raised at analysis now) =====
 
 select aggregate ( array ( ' ' , 2 , 3 ) , ( 0 as sum , 0 as n ) , ( acc , x ) -> named_struct ( 'n' , acc . n + 1 , 'sum' , acc . sum + x ) ) as a;
+
+-- parse_url with a 1 MB plain key (std::regex recursion overflowed the stack: nightly fuzz SIGSEGV)
+SELECT parse_url('http://spark.apache.org/path?query=1', 'QUERY', repeat('a', 1000000));
+
+-- a lookahead pattern too long for std::regex's recursive compiler (the RE2 fallback): a SIGSEGV in split() and
+-- parse_url, now an error
+SELECT split('abc', '(?=b)' || repeat('a', 200000));
+
+SELECT parse_url('http://x/p?a=1', 'QUERY', '(?=a)' || repeat('a', 200000));
+
+-- nightly fuzz night 1 (run 47964260624): two INTERNAL errors
+SELECT ALL , b FROM VALUES ( 2 , 1 ) , ( 1 , 2 ) AS t ( a , b ) WHERE 'ab' LIKE ALL ( 'a%' , '%b' ) GROUP BY ALL ORDER BY ALL;
+
+CREATE TABLE fz_crash_pt (v INT, p STRING) USING parquet PARTITIONED BY (p);
+
+TRUNCATE TABLE fz_crash_pt PARTITION ( = SPARK_PARTITION_ID 'p5' );
+
+-- GROUP BY ALL with references to `all` in every position (DuckDB engine expert review of the night-1 fix): none may
+-- reach BaseSelectBinder::BindGroup with the stale group (INTERNAL). A PIVOT whose columns depend on its data is left
+-- to DuckDB (upstream U23).
+CREATE TABLE fz_all_t AS SELECT 1 a, 2 b;
+
+SELECT a, (SELECT `all`) FROM fz_all_t GROUP BY ALL;
+
+SELECT (SELECT sum(`all`)) FROM fz_all_t GROUP BY ALL;
+
+SELECT b FROM fz_all_t GROUP BY ALL HAVING EXISTS (SELECT `all`);
+
+SELECT `all` FROM fz_all_t GROUP BY ROLLUP (`all`);
+
+SELECT * FROM fz_all_t, LATERAL (SELECT y, `all` FROM (SELECT fz_all_t.a AS y) GROUP BY ALL);
+
+WITH c AS (SELECT 1 x) SELECT * FROM (SELECT `all` FROM c GROUP BY ALL);
+
+WITH c AS (SELECT 1 x) SELECT (SELECT `all` FROM c GROUP BY ALL);
+
+EXPLAIN SELECT `all`, b FROM fz_all_t GROUP BY ALL;
+
+CREATE VIEW fz_all_v AS SELECT `all`, b FROM fz_all_t GROUP BY ALL;
+
+SELECT * FROM fz_all_t WHERE a IN (SELECT `all` FROM fz_all_t GROUP BY ALL);
+
+DELETE FROM fz_all_t WHERE a IN (SELECT `all` FROM fz_all_t GROUP BY ALL);
+
+UPDATE fz_all_t SET a = (SELECT `all` FROM fz_all_t GROUP BY ALL);
+
+SELECT `all`, b FROM fz_all_t GROUP BY ALL UNION ALL SELECT 1, 2;
+
+SELECT * FROM (SELECT 1 a) x WHERE EXISTS (SELECT `all` FROM (SELECT x.a) GROUP BY ALL);
