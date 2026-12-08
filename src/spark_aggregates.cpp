@@ -1770,6 +1770,9 @@ void PercentileUpdate(Vector inputs[], AggregateInputData &, idx_t input_count, 
 //! Spark's Percentile.getPercentile over the sorted values
 inline double PercentileAt(const vector<double> &sorted, double percentage) {
 	double position = double(sorted.size() - 1) * percentage;
+	if (std::isnan(position)) {
+		position = 0; // a NaN percentage: Scala's NaN.floor.toLong is 0, the smallest value
+	}
 	auto lower = int64_t(std::floor(position));
 	auto higher = int64_t(std::ceil(position));
 	double lower_key = sorted[idx_t(lower)];
@@ -1785,7 +1788,8 @@ inline double PercentileAt(const vector<double> &sorted, double percentage) {
 
 //! Writes the result of one group into row `row` of `result` (a DOUBLE or interval, or a list of them)
 void WritePercentile(PercentileState &state, const PercentileBindData &bind, Vector &result, idx_t row) {
-	if (!state.values || state.values->empty()) {
+	// no rows, or an empty array of percentages (Percentile.generateOutput): NULL
+	if (!state.values || state.values->empty() || (bind.is_array && bind.percentages.empty())) {
 		FlatVector::SetNull(result, row, true);
 		return;
 	}
@@ -1808,6 +1812,9 @@ void WritePercentile(PercentileState &state, const PercentileBindData &bind, Vec
 	if (!bind.is_array) {
 		// one percentage: only the values at floor / ceil of the position are needed (O(n), not a sort)
 		double position = double(sorted.size() - 1) * bind.percentages[0];
+		if (std::isnan(position)) {
+			position = 0; // a NaN percentage: Scala's NaN.floor.toLong is 0, the smallest value
+		}
 		auto lower = idx_t(std::floor(position));
 		auto higher = idx_t(std::ceil(position));
 		std::nth_element(sorted.begin(), sorted.begin() + int64_t(lower), sorted.end(), SparkDoubleLess);
@@ -1914,8 +1921,18 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 			                      "type mismatch: the input `percentage` should be a foldable \"DOUBLE\" expression.");
 		}
 		auto value = ExpressionExecutor::EvaluateScalar(context, *percentage);
+		if (value.IsNull() && percentage_type.id() == LogicalTypeId::LIST && element.id() != LogicalTypeId::DOUBLE) {
+			// a NULL array of another element type: its ARRAY<T> (containsNull) does not cast to the ARRAY<DOUBLE>
+			// without NULLs Spark wants (a NULL ARRAY<DOUBLE> is UNEXPECTED_NULL below)
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile\" due to data "
+			                      "type mismatch: Parameter 2 requires the \"ARRAY<DOUBLE>\" type, however \"NULL\" has "
+			                      "the type \"%s\".",
+			                      StringUtil::Upper(SparkTypeNameOf(percentage_type)));
+		}
 		vector<Value> items;
-		if (value.type().id() == LogicalTypeId::LIST) {
+		if (value.IsNull()) {
+			items.push_back(value);
+		} else if (value.type().id() == LogicalTypeId::LIST) {
 			is_array = true;
 			items = ListValue::GetChildren(value);
 		} else if (value.type().id() == LogicalTypeId::ARRAY) {
@@ -1945,7 +1962,7 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 				                      "type mismatch: the percentage must not be null.");
 			}
 			auto p = item.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
-			if (!(p >= 0.0 && p <= 1.0)) {
+			if (p < 0.0 || p > 1.0) { // (NaN passes, as in Spark)
 				throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"percentile\" due to data "
 				                      "type mismatch: the percentage(s) must be between [0.0, 1.0], but got %s.",
 				                      item.ToString());

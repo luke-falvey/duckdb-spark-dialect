@@ -13987,6 +13987,18 @@ ExprP CalendarNumOperation(Builder &b, bool divide, bool exact, ExprP interval, 
 	              SparkCalendarIntervalType());
 }
 
+//! An untyped NULL next to a TINYINT or SMALLINT is of that type (Spark's NullType widens to the other operand:
+//! 1S + NULL is SMALLINT); DuckDB would widen the pair to INTEGER
+void SmallIntegralNullOperand(FunctionBindExpressionInput &input) {
+	for (idx_t i = 0; i < 2; i++) {
+		auto &other = input.children[1 - i]->GetReturnType();
+		if (IsNull(Normalize(input.children[i]->GetReturnType())) &&
+		    (other.id() == LogicalTypeId::TINYINT || other.id() == LogicalTypeId::SMALLINT)) {
+			input.children[i] = make_uniq<BoundConstantExpression>(Value(other));
+		}
+	}
+}
+
 template <class OP, class CHECKED_OP, bool CHECKED>
 ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	CheckArgs(input, duck_op, 2, 2);
@@ -13998,6 +14010,7 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		// NULL + NULL: both untyped operands are DOUBLE in Spark
 		return b.NullOf(LogicalType::DOUBLE);
 	}
+	SmallIntegralNullOperand(input);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
 	if (InSparkDialect(input.context)) {
@@ -15150,6 +15163,7 @@ ExprP BindRemainder(FunctionBindExpressionInput &input) {
 	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
 	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
+	SmallIntegralNullOperand(input);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
 	if (IsNull(left->GetReturnType()) && IsNull(right->GetReturnType())) {
@@ -18441,10 +18455,62 @@ void MapConcatCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 // map_from_entries(entries) and the other builders of a map from a list of {key, value} structs
+//! map_from_entries' input with a NULL entry is NULL (MapFromEntries.nullSafeEval: the whole map is NULL)
+void NullForNullEntryKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	auto &input = args.data[0];
+	if (count == 0) {
+		result.Reference(input);
+		return;
+	}
+	UnifiedVectorFormat lists;
+	input.ToUnifiedFormat(count, lists);
+	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(lists);
+	auto &child = ListVector::GetChild(input);
+	UnifiedVectorFormat elements;
+	child.ToUnifiedFormat(ListVector::GetListSize(input), elements);
+	vector<idx_t> null_rows;
+	for (idx_t i = 0; i < count; i++) {
+		auto idx = lists.sel->get_index(i);
+		if (!lists.validity.RowIsValid(idx)) {
+			continue;
+		}
+		auto &entry = entries[idx];
+		for (idx_t k = 0; k < entry.length; k++) {
+			if (!elements.validity.RowIsValid(elements.sel->get_index(entry.offset + k))) {
+				null_rows.push_back(i);
+				break;
+			}
+		}
+	}
+	if (null_rows.empty()) {
+		result.Reference(input);
+		return;
+	}
+	// a copy the result owns (the input's buffers stay untouched)
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	VectorOperations::Copy(input, result, count, 0, 0);
+	for (auto row : null_rows) {
+		FlatVector::SetNull(result, row, true);
+	}
+}
+
 ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "map_from_entries", 1, 1);
 	Builder b(input.context);
 	auto entries = Arg(input, 0);
+	auto entries_type = entries->GetReturnType();
+	if (entries_type.id() == LogicalTypeId::LIST && ListType::GetChildType(entries_type).id() == LogicalTypeId::SQLNULL) {
+		// array() / array(NULL): ARRAY<VOID> is no array of pairs
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"map_from_entries\" due to "
+		                      "data type mismatch: Parameter 1 requires the \"ARRAY\" of pair \"STRUCT\" type, however "
+		                      "the argument has the type \"ARRAY<VOID>\".");
+	}
+	if (entries_type.id() == LogicalTypeId::LIST && ListType::GetChildType(entries_type).id() == LogicalTypeId::STRUCT) {
+		ScalarFunction null_fn(Identifier("map_null_for_null_entry"), {entries_type}, entries_type,
+		                       NullForNullEntryKernel);
+		entries = b.Kernel(null_fn, std::move(entries));
+	}
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
 	    entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	    ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {

@@ -1,0 +1,41 @@
+-- Findings of the function argument sweep (test/fuzz/args_sweep.py, seed 187007404) fixed to match Spark 3.5.10:
+-- acosh / asinh ranges, slice past INT range, map_from_entries with a NULL entry, NULL next to a TINYINT / SMALLINT,
+-- percentile with an empty, NULL or NaN percentage. Golden results come from Spark 3.5 (test/make_golden.py).
+
+SELECT slice(array(1, 2, 3, 4), 2, 2147483647);
+
+SELECT slice(a, s, l) FROM VALUES (array(1, 2, 3, 4), 2, 2147483647) AS t(a, s, l);
+
+SELECT slice(a, s, 2) FROM VALUES (array(1, 2, 3, 4), 2147483647), (array(1, 2, 3, 4), 2) AS t(a, s);
+
+SELECT slice(a, -2, l) FROM VALUES (array(1, 2, 3, 4), 2147483647) AS t(a, l);
+
+SELECT slice(array(1, 2, 3, 4), -2, 2147483647);
+
+SELECT acosh(-2147483648), acosh(0.5), acosh(1e200), asinh(-1e200), asinh(1e300), acosh(cast('NaN' as double));
+
+SELECT map_from_entries(x) FROM VALUES (array(NULL)), (array(struct(1, 'a'))), (NULL) AS t(x);
+
+SELECT map_from_entries(array(struct(1, 'a'), NULL));
+
+SELECT aggregate(array(), 32767S, (acc, x) -> acc + x);
+
+SELECT regr_slope(y, x) FROM VALUES (1D, -9223372036854775808L), (2D, 0L), (3D, 5L) AS t(y, x);
+
+SELECT regr_slope(y, x) FROM VALUES (-9223372036854775808L, 1), (0L, 2), (5L, 3) AS t(y, x);
+
+SELECT typeof(1Y + NULL), typeof(1S - NULL), typeof(1S * NULL), typeof(NULL + 1S), typeof(1S % NULL), typeof(NULL % 1Y), typeof(pmod(1S, NULL)), typeof(1S div NULL), typeof(1S / NULL);
+
+SELECT 1Y + NULL, NULL * 2S, mod(3S, NULL);
+
+SELECT aggregate(array(NULL), 1Y, (acc, x) -> acc * x);
+
+SELECT percentile(col, array()) FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col);
+
+SELECT percentile(col, array(-0.0D, 0.0D, CAST('NaN' AS DOUBLE))) FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col);
+
+SELECT percentile(col, CAST('NaN' AS DOUBLE)), percentile(col, array(CAST('NaN' AS DOUBLE), 0.5D)) FROM VALUES (3D), (1D), (2D) AS tab(col);
+
+SELECT percentile(col, CAST(NULL AS ARRAY<INT>)) FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col);
+
+SELECT percentile(col, CAST(NULL AS ARRAY<DOUBLE>)) FROM VALUES (1), (2) AS tab(col);

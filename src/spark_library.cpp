@@ -1331,13 +1331,22 @@ double Log1p(double d) {
 	return std::log1p(d);
 }
 //! Spark's formulas (not std::asinh / std::acosh): the results differ for large magnitudes
+//! (mathExpressions.scala Asinh / Acosh: a magnitude whose square overflows is log(2) + log(|x|); acosh below 1 is NaN)
 double SparkAsinh(double x) {
-	if (x == -std::numeric_limits<double>::infinity()) {
-		return x;
+	static const double large = std::sqrt(std::numeric_limits<double>::max()) - 1;
+	if (std::fabs(x) >= large) {
+		return (x > 0 ? 1.0 : -1.0) * (std::log(std::fabs(x)) + std::log(2.0));
 	}
 	return std::log(x + std::sqrt(x * x + 1.0));
 }
 double SparkAcosh(double x) {
+	static const double large = std::sqrt(std::numeric_limits<double>::max());
+	if (x >= large) {
+		return std::log(x) + std::log(2.0);
+	}
+	if (x < 1) {
+		return std::numeric_limits<double>::quiet_NaN();
+	}
 	return std::log(x + std::sqrt(x * x - 1.0));
 }
 double Rint(double d) {
