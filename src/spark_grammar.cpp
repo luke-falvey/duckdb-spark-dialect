@@ -5702,10 +5702,17 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			if ((name == "typed_literal" || name == "floating_literal") && args.size() == 1 &&
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
 				auto &cast = args[0].GetExpression().Cast<FunctionExpression>();
-				if (StringUtil::CIEquals(cast.FunctionName().GetIdentifierName(), "cast_value") &&
-				    !cast.GetArguments().empty() &&
-				    cast.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
-					auto &child = cast.GetArguments()[0].GetExpression();
+				// (spark.sql.legacy.exponentLiteralAsDecimal: 1E2D is the decimal literal's text cast to a double,
+				// cast_value(cast_value('100', DECIMAL), DOUBLE): the innermost constant is the value)
+				const ParsedExpression *source = cast.GetArguments().empty() ? nullptr : &cast.GetArguments()[0].GetExpression();
+				if (name == "floating_literal" && source) {
+					if (auto inner = NamedCall(*source, "cast_value", 2)) {
+						source = &inner->GetArguments()[0].GetExpression();
+					}
+				}
+				if (StringUtil::CIEquals(cast.FunctionName().GetIdentifierName(), "cast_value") && source &&
+				    source->GetExpressionClass() == ExpressionClass::CONSTANT) {
+					auto &child = *source;
 					if (name == "typed_literal") {
 						return SparkNameText(child, out);
 					}
