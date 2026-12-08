@@ -463,22 +463,6 @@ dialects = ["spark_strict"]
 cases = [17]
 
 [[xfail]]
-id = "error-class-spark-unwrapped-jdk"
-reason = "Spark 3.5.10 lets a JDK exception through without an error class (aes_decrypt: IllegalArgumentException 'Invalid buffer arguments' from GCMParameterSpec, before Spark's AES_CRYPTO_ERROR wrapping; Spark expert ruling)"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["972-974", "976-977", "983-985", 987]
-
-[[xfail]]
-id = "error-class-spark-unwrapped-jdk"
-reason = "Spark 3.5.10 lets a JDK exception through without an error class (aes_decrypt: IllegalArgumentException 'Invalid buffer arguments' from GCMParameterSpec, before Spark's AES_CRYPTO_ERROR wrapping; Spark expert ruling)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["972-974", "976-977", "983-985", 987]
-
-[[xfail]]
 id = "grammar-out-of-scope"
 reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
 file = "spark_corpus__udaf__udaf.sql"

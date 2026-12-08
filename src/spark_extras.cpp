@@ -361,6 +361,10 @@ bool AesDecrypt(const string &input, const string &key, const string &mode_p, co
 		return Pkcs7Unpad(out);
 	}
 	if (mode == "CBC") {
+		if (input.size() == 16) {
+			out.clear(); // the IV alone: Spark decrypts no blocks (an empty binary)
+			return true;
+		}
 		if (input.size() < 32 || input.size() % 16 != 0) {
 			return false;
 		}
@@ -412,8 +416,38 @@ void AesEncryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+//! spark_strict (decision D7): Spark 3.5.10's aes_decrypt lets two JDK exceptions through unclassified: a GCM input
+//! under 12 bytes (new GCMParameterSpec(128, input, 0, 12): "Invalid buffer arguments") and a CBC input under 16 bytes
+//! (new IvParameterSpec(input, 0, 16)); the catch at ExpressionImplUtils.java:238 takes only GeneralSecurityException
+//! (Spark expert, live 3.5.10). Asked only when decryption has failed.
+void ThrowStrictAesBufferError(ExpressionState &state, const string &input, const string &mode_p,
+                               const string &padding) {
+	auto &dialect = ClientConfig::GetConfig(state.GetContext()).current_dialect;
+	if (!dialect.has_value() || *dialect != "spark_strict") {
+		return;
+	}
+	string mode;
+	try {
+		mode = ResolveMode(mode_p, padding);
+	} catch (std::exception &) {
+		return;
+	}
+	if (mode == "GCM" && input.size() < 12) {
+		throw InvalidInputException("java.lang.IllegalArgumentException: Invalid buffer arguments");
+	}
+	if (mode == "GCM" && input.size() < 28) {
+		// shorter than the IV and the tag: the JDK's GCM cipher (Java 17, the goldens' JVM) throws a
+		// ProviderException, which the catch does not classify either
+		throw InvalidInputException("java.security.ProviderException: the GCM input is shorter than its tag");
+	}
+	if (mode == "CBC" && input.size() < 16) {
+		throw InvalidInputException(
+		    "java.lang.IllegalArgumentException: IV buffer too short for given offset/length combination");
+	}
+}
+
 template <bool TRY>
-void AesDecryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
+void AesDecryptKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<string_t>(result);
 	for (idx_t i = 0; i < args.size(); i++) {
@@ -437,6 +471,7 @@ void AesDecryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				FlatVector::ValidityMutable(result).SetInvalid(i);
 				continue;
 			}
+			ThrowStrictAesBufferError(state, ArgString(args, 0, i), ArgString(args, 2, i), ArgString(args, 3, i));
 			throw InvalidInputException("[INVALID_PARAMETER_VALUE.AES_CRYPTO_ERROR] The value of parameter(s) `expr`, "
 			                            "`key` in `aes_decrypt` is invalid: detail message: decryption failed");
 		}

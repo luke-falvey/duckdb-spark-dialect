@@ -6903,8 +6903,10 @@ void StrictGeneratorOverWindow(SQLStatement &statement) {
 		if (node.GetExpressionClass() == ExpressionClass::FUNCTION) {
 			auto &func = node.Cast<FunctionExpression>();
 			if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "generator_over_window") &&
-			    func.GetArguments().size() == 1 && aggregate_like_windows(func.GetArguments()[0].GetExpression())) {
-				func.GetArgumentsMutable().emplace_back(ConstantExpression::Boolean(true));
+			    func.GetArguments().size() == 1) {
+				// true: the unresolved Project (INTERNAL_ERROR); false: lag / lead (UNSUPPORTED_EXPR_FOR_OPERATOR)
+				func.GetArgumentsMutable().emplace_back(
+				    ConstantExpression::Boolean(aggregate_like_windows(func.GetArguments()[0].GetExpression())));
 				return;
 			}
 		}

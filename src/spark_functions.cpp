@@ -15652,6 +15652,13 @@ ExprP MakeOrderKey(Builder &b, ExprP value) {
 //! analyzer rejects it (ExtractGenerator / ExtractWindowExpressions); the lenient dialect evaluates it.
 ExprP BindGeneratorOverWindow(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "generator_over_window", 1, 2);
+	if (input.children.size() == 2 && InStrictDialect(input.context) &&
+	    !ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).GetValue<bool>()) {
+		// lag / lead (no aggregate): CheckAnalysis reports the window expression the Project keeps
+		// (CheckAnalysis.scala:810-816)
+		throw BinderException("[UNSUPPORTED_EXPR_FOR_OPERATOR] A query operator contains one or more unsupported "
+		                      "expressions: a window function (lag / lead) in a generator's argument.");
+	}
 	if (input.children.size() == 2 && InStrictDialect(input.context)) {
 		// Spark 3.5.10 (decision D7): in the statement's root select without aggregates or grouping, ExtractGenerator
 		// leaves the Project to GlobalAggregates, which ignores aggregates inside a window, so CheckAnalysis's last
