@@ -33,7 +33,7 @@ min(rows, defaultParallelism) partitions). The dialect's bins are Spark's on loc
 example = "SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (1), (10) AS tab(col)"
 
 [[difference]]
-signature = "*"
+signature = "mismatch|*"
 sql = '(?is)\b(avg|sum|mean)\s*\(.*\b(rollup|cube|grouping\s+sets)\b'
 reason = """A DOUBLE avg / sum under GROUPING SETS / ROLLUP / CUBE: DuckDB aggregates the finest groups and combines their
 exported states for the coarser sets, Spark's Expand aggregates each set from the rows; once a partial DOUBLE sum passes
