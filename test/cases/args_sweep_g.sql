@@ -1,0 +1,64 @@
+-- Argument rules of the args sweep's area G (strict_lenient findings on seed 187007404: spark_strict accepted what
+-- Spark rejects). Rulings: Spark expert, checked against live pyspark 3.5.10. Strict only (not on the owner's D11
+-- list). map_from_entries is Phase 7's (test/cases/fuzz_sweep_findings.sql).
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW asg_tab AS SELECT * FROM VALUES (10), (5), (NULL) AS tab(col);
+
+-- ===== ceil / ceiling / floor(x, scale): the scale is an INT as written, foldable and not NULL
+-- (CeilFloorExpressionBuilderBase, before RoundCeil's implicit cast; _LEGACY_ERROR_TEMP_1100) =====
+
+SELECT ceil(0.0, -128Y);
+
+SELECT ceiling(3.1411, 127Y);
+
+SELECT ceiling(3.1411, -9223372036854775808L);
+
+SELECT floor(3.1411, 9223372036854775807L);
+
+SELECT floor(3.1411, 3S);
+
+SELECT ceil(3.1411, '2');
+
+SELECT ceil(3.1411, NULL);
+
+SELECT ceil(3.1411, 1 + 1);
+
+SELECT floor(3.1411, CAST(2 AS INT));
+
+SELECT ceil(3.1411, -1);
+
+-- ===== first / last / any_value(col, ignoreNulls): the literal TRUE or FALSE (FirstLast.validateIgnoreNullExpr;
+-- _LEGACY_ERROR_TEMP_1210, the message names the class) =====
+
+SELECT last(col, NULL) FROM asg_tab;
+
+SELECT last_value(col, NULL) FROM asg_tab;
+
+SELECT first(col, 1) FROM asg_tab;
+
+SELECT first_value(col, 1 = 1) FROM asg_tab;
+
+SELECT any_value(col, NULL) FROM asg_tab;
+
+SELECT first(col, true), last(col, false), any_value(col, true) FROM asg_tab;
+
+-- ===== flatten: no ARRAY<VOID> (Flatten does not cast its input) =====
+
+SELECT flatten(array());
+
+SELECT flatten(array(NULL));
+
+SELECT flatten(array(array()));
+
+SELECT flatten(array(array(1, 2), array(3)));
+
+-- ===== from_csv / from_json with a schema that is empty after trim =====
+
+SELECT from_csv('1, 0.8', '');
+
+SELECT from_csv('  a  ', '\t\n');
+
+SELECT from_json('{}', ' ');
+
+SELECT from_csv('1', 'a INT');

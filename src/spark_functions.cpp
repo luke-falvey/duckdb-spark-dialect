@@ -7145,6 +7145,18 @@ ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, i
 	if (IsKnownNtz(*input.children[0])) {
 		type = NtzType();
 	}
+	if (arity == 2 && position == 1 && (function == "ceil" || function == "ceiling" || function == "floor") &&
+	    InStrictDialect(input.context)) {
+		// CeilFloorExpressionBuilderBase.build, before RoundCeil / RoundFloor's implicit cast of the scale: it must be
+		// an INT as written (not a TINYINT, SMALLINT, BIGINT, string or NULL); its foldability and value are checked
+		// when ceil_scale_value binds
+		auto id = type.id() == LogicalTypeId::INTEGER_LITERAL ? IntegerLiteral::GetType(type).id() : type.id();
+		if (id != LogicalTypeId::INTEGER) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1100] The 'scale' parameter of function '%s' needs to be a int "
+			                      "literal.",
+			                      function);
+		}
+	}
 	LogicalType target;
 	ArgCoercion coercion;
 	const char *error = *row.error ? row.error : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE";
@@ -7357,6 +7369,18 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		arity = input.children.size() > 3
 		            ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
 		            : 0;
+	}
+	if (function == "is_unknown") {
+		// x IS [NOT] UNKNOWN of a literal operand (the grammar's NonBooleanLiteralOperand): IsUnknown's
+		// ExpectsInputTypes(BOOLEAN), no implicit cast; spark_strict only (not on the owner's D11 list)
+		auto &type = input.children[0]->GetReturnType();
+		if (InStrictDialect(input.context) && type.id() != LogicalTypeId::BOOLEAN && !IsNull(Normalize(type))) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"IS UNKNOWN\" due to data "
+			                      "type mismatch: Parameter 1 requires the \"BOOLEAN\" type, however the operand has the "
+			                      "type \"%s\".",
+			                      StringUtil::Upper(SparkTypeName(type)));
+		}
+		return std::move(input.children[0]);
 	}
 	if (!InStrictDialect(input.context)) {
 		// the lenient dialect applies Spark's implicit casts and rejects nothing Spark accepts; of what Spark rejects it
@@ -18658,6 +18682,23 @@ void MapConcatCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
+//! flatten_input(a): flatten's argument (spark_macros.cpp), checked as Flatten.checkInputDataTypes does in
+//! spark_strict: an array of arrays (not ARRAY<VOID>, array() / array(NULL), nor an untyped NULL: Flatten does not cast
+//! its input)
+ExprP BindFlattenInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "flatten", 1, 1);
+	auto value = Arg(input, 0);
+	auto &type = value->GetReturnType();
+	if (InStrictDialect(input.context) &&
+	    !(type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).id() == LogicalTypeId::LIST)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"flatten\" due to data type "
+		                      "mismatch: Parameter 1 requires the \"ARRAY\" of \"ARRAY\" type, however the argument has "
+		                      "the type \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(type)));
+	}
+	return value;
+}
+
 // map_from_entries(entries) and the other builders of a map from a list of {key, value} structs
 //! map_from_entries' input with a NULL entry is NULL (MapFromEntries.nullSafeEval: the whole map is NULL)
 void NullForNullEntryKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -24067,6 +24108,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"elt_index", BindEltIndex},
 	    {"map_from_entries_value", BindMapFromEntries},
 	    {"map_from_entries", BindMapFromEntries},
+	    {"flatten_input", BindFlattenInput},
 	    {"inline_rows", BindInlineRows},
 	    {"__stack_list", BindStackList},
 	    {"stack_rows", BindStackRows},
