@@ -6213,6 +6213,21 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 }
 
 //! Spark widens integral seconds to long before TimeUnit.SECONDS.toMicros saturates.
+//! CAST(date AS TIMESTAMP / TIMESTAMP_NTZ): the day's midnight, raising like Spark's daysToMicros (Math.multiplyExact
+//! in instantToMicros: "long overflow", an unclassified ArithmeticException, with or without ANSI) when the
+//! microseconds pass a LONG; DuckDB's cast is NULL there. TRY_CAST keeps the NULL.
+void DateToTimestampCheckedKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<date_t, timestamp_t>(args.data[0], result, args.size(), [](date_t date) {
+		int64_t micros;
+		if (!date.IsFinite() ||
+		    __builtin_mul_overflow(int64_t(date.days), Interval::MICROS_PER_DAY, &micros) ||
+		    !timestamp_t(micros).IsFinite()) {
+			throw InvalidInputException("long overflow");
+		}
+		return timestamp_t(micros);
+	});
+}
+
 void IntegralSecondsToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto convert = [](int64_t seconds) -> optional<timestamp_t> {
 		if (seconds < NumericLimits<int64_t>::Minimum() / Interval::MICROS_PER_SEC) {
@@ -6603,6 +6618,13 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			}
 			return b.Case(is_kind(0), NormalizeWall(b, wall(e->Copy())),
 			              b.Case(is_kind(1), std::move(offset_case), std::move(named_case)));
+		}
+		if (source.id() == LogicalTypeId::DATE) {
+			// the day's midnight as a wall clock (TIMESTAMP is the session's wall clock, TIMESTAMP_NTZ its own)
+			ScalarFunction function(Identifier("spark_date_to_timestamp"), {LogicalType::DATE}, target,
+			                        DateToTimestampCheckedKernel);
+			function.SetFallible();
+			return b.Kernel(function, std::move(e));
 		}
 		if (IsIntegral(source) && SessionZoneIsUtc(b)) {
 			// seconds since the epoch as the wall clock of a UTC session; the TIMESTAMPTZ path below depends on the
@@ -17838,6 +17860,46 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto fractional = [](const LogicalType &t) {
 		return IsFloating(t) || IsDecimal(t) || IsIntegral(t);
 	};
+	// TypeCoercion.BooleanEquality first: a numeric literal equal to 1 or 0 (compared by value, as Scala's == of boxed
+	// numbers: 0.0, -0.0, 1.00, 1.0D too) makes `b = 1` b and `b = 0` NOT b; <=> also asks for a non-NULL b. So
+	// 0.0 = b is NOT b, although true does not fit the literal's DECIMAL(1,1)
+	if (equality && (lt.id() == LogicalTypeId::BOOLEAN) != (rt.id() == LogicalTypeId::BOOLEAN) &&
+	    fractional(lt.id() == LogicalTypeId::BOOLEAN ? rt : lt)) {
+		auto &number = lt.id() == LogicalTypeId::BOOLEAN ? r : l;
+		int one_or_zero = -1;
+		if (number->IsFoldable() && !number->IsVolatile() && !number->CanThrow()) {
+			auto value = ExpressionExecutor::EvaluateScalar(input.context, *number);
+			if (!value.IsNull()) {
+				auto as_double = value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+				if (as_double == 0.0 || as_double == 1.0) {
+					// exact: a decimal or integer equal to the double (1.0000000000000000001 is neither)
+					auto back = Value::DOUBLE(as_double).DefaultTryCastAs(value.type());
+					one_or_zero = IsFloating(value.type()) || back == value ? int(as_double) : -1;
+				}
+			}
+		}
+		if (one_or_zero >= 0) {
+			auto boolean = std::move(lt.id() == LogicalTypeId::BOOLEAN ? l : r);
+			auto not_null = b.IsNotNull(boolean->Copy());
+			ExprP truth = std::move(boolean);
+			if (one_or_zero == 0) {
+				auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				negated->GetChildrenMutable().push_back(std::move(truth));
+				truth = std::move(negated);
+			}
+			bool null_safe = type == ExpressionType::COMPARE_NOT_DISTINCT_FROM || type == ExpressionType::COMPARE_DISTINCT_FROM;
+			if (null_safe) {
+				truth = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(not_null),
+				                                              std::move(truth));
+			}
+			if (type == ExpressionType::COMPARE_NOTEQUAL || type == ExpressionType::COMPARE_DISTINCT_FROM) {
+				auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				negated->GetChildrenMutable().push_back(std::move(truth));
+				truth = std::move(negated);
+			}
+			return truth;
+		}
+	}
 	// (Cast(true AS DECIMAL(1,1)) overflows: NULL, as Spark's non-ANSI cast; ANSI mode rejected the pair above)
 	if (equality && lt.id() == LogicalTypeId::BOOLEAN && fractional(rt)) {
 		l = b.Cast(std::move(l), rt, IsDecimal(rt));
@@ -24598,6 +24660,10 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 	}
 	if (source.id() == LogicalTypeId::INTERVAL && (IsIntegral(target) || IsDecimal(target))) {
 		return IntervalToNumber(b, std::move(e), target, false);
+	}
+	if (source.id() == LogicalTypeId::DATE && target.id() == LogicalTypeId::TIMESTAMP) {
+		// a day whose microseconds pass a LONG: NULL (the CAST raises "long overflow")
+		return b.Cast(std::move(e), target, true);
 	}
 	if (IsIntegral(target) && IsNumeric(source) && source != target) {
 		if (!IsIntegral(source)) {
