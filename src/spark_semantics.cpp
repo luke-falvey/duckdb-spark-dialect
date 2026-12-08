@@ -7268,13 +7268,85 @@ void StrictValuesSubquery(QueryNode &node, idx_t depth = 0) {
 //===----------------------------------------------------------------------===//
 namespace {
 
+//! The CTEs in scope of a query block: their names, and their definitions (outermost first) for binding a derived
+//! relation on its own
+struct ArrayFieldCtes {
+	case_insensitive_set_t names;
+	vector<CommonTableExpressionMap *> maps;
+};
+
 struct ArrayFieldScope {
 	//! the columns of each relation name (a table's name and its alias)
 	case_insensitive_map_t<case_insensitive_map_t<LogicalType>> relations;
 	//! the columns an unqualified name can reach: those of one relation only (a name two have is ambiguous)
 	case_insensitive_map_t<LogicalType> columns;
 	case_insensitive_set_t ambiguous;
+	//! relations whose columns come from a query (a subquery, VALUES, a CTE): bound on demand (LoadDerived), only
+	//! when a reference is not resolved by the tables
+	vector<pair<string, TableRef *>> derived;
+	vector<CommonTableExpressionMap *> cte_maps; // outermost first
+	ClientContext *context = nullptr;
+	bool derived_loaded = false;
+	bool derived_failed = false;
+
+	void AddRelation(const string &name, case_insensitive_map_t<LogicalType> relation_columns) {
+		for (auto &column : relation_columns) {
+			if (columns.count(column.first) || ambiguous.count(column.first)) {
+				columns.erase(column.first);
+				ambiguous.insert(column.first);
+			} else {
+				columns[column.first] = column.second;
+			}
+		}
+		if (!name.empty()) {
+			relations[name] = std::move(relation_columns);
+		}
+	}
+
+	//! The derived relations' columns, from binding SELECT * FROM <relation> on its own (with the CTEs in scope); a
+	//! relation that does not bind alone (a correlated or LATERAL subquery) leaves the whole scope unresolved
+	bool LoadDerived();
 };
+
+bool ArrayFieldScope::LoadDerived() {
+	if (derived_loaded) {
+		return !derived_failed;
+	}
+	derived_loaded = true;
+	for (auto &entry : derived) {
+		auto probe = make_uniq<SelectStatement>();
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(make_uniq<StarExpression>());
+		node->from_table = entry.second->Copy();
+		for (auto map : cte_maps) {
+			for (auto &cte : map->map) {
+				node->cte_map.map[cte.first] = cte.second->Copy();
+			}
+		}
+		probe->node = std::move(node);
+		try {
+			auto bound = ProbeBind(*context, *probe);
+			case_insensitive_map_t<LogicalType> relation_columns;
+			for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
+				if (relation_columns.count(bound.names[i].GetIdentifierName())) {
+					derived_failed = true; // a duplicate name: left to DuckDB
+					return false;
+				}
+				relation_columns[bound.names[i].GetIdentifierName()] = bound.types[i];
+			}
+			if (!entry.first.empty() && relations.count(entry.first)) {
+				derived_failed = true;
+				return false;
+			}
+			AddRelation(entry.first, std::move(relation_columns));
+		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
+			derived_failed = true;
+			return false;
+		}
+	}
+	return true;
+}
 
 //! the child of a STRUCT type named `name` (case-insensitively), or nullptr
 const pair<Identifier, LogicalType> *StructChildNamed(const LogicalType &type, const string &name) {
@@ -7329,6 +7401,15 @@ unique_ptr<ParsedExpression> ArrayFieldReference(const ColumnRefExpression &ref,
 		auto column = found->second.find(parts[at].GetIdentifierName());
 		return column == found->second.end() ? nullptr : &column->second;
 	};
+	auto known = [&](idx_t i) {
+		auto &name = parts[i].GetIdentifierName();
+		return scope.relations.count(name) || scope.columns.count(name) || scope.ambiguous.count(name);
+	};
+	if (!scope.derived.empty() && !known(0) &&
+	    !(parts.size() >= 3 && scope.relations.count(parts[1].GetIdentifierName())) &&
+	    !const_cast<ArrayFieldScope &>(scope).LoadDerived()) {
+		return nullptr;
+	}
 	idx_t column = 0;
 	const LogicalType *found = nullptr;
 	if ((found = column_of(0, 1))) {
@@ -7364,10 +7445,10 @@ unique_ptr<ParsedExpression> ArrayFieldReference(const ColumnRefExpression &ref,
 	return nullptr; // no array on the way: DuckDB's own resolution
 }
 
-void ArrayStructFields(ClientContext &context, QueryNode &node, case_insensitive_set_t ctes, idx_t depth);
+void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes ctes, idx_t depth);
 
 void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpression> &expr,
-                                   const ArrayFieldScope *scope, const case_insensitive_set_t &ctes, idx_t depth,
+                                   const ArrayFieldScope *scope, const ArrayFieldCtes &ctes, idx_t depth,
                                    bool select_item) {
 	if (!expr || depth > 256) {
 		return;
@@ -7408,42 +7489,46 @@ void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpr
 }
 
 //! The relations and columns of a FROM clause of tables and views only (no CTE name among them)
-bool ArrayFieldFromScope(ClientContext &context, TableRef &ref, const case_insensitive_set_t &ctes,
+bool ArrayFieldFromScope(ClientContext &context, TableRef &ref, const ArrayFieldCtes &ctes,
                          ArrayFieldScope &scope) {
 	if (ref.type == TableReferenceType::JOIN) {
 		auto &join = ref.Cast<JoinRef>();
+		if (join.ref_type == JoinRefType::DEPENDENT) {
+			return false;
+		}
 		return join.left && join.right && ArrayFieldFromScope(context, *join.left, ctes, scope) &&
 		       ArrayFieldFromScope(context, *join.right, ctes, scope);
+	}
+	if (ref.type == TableReferenceType::SUBQUERY || ref.type == TableReferenceType::EXPRESSION_LIST ||
+	    (ref.type == TableReferenceType::BASE_TABLE &&
+	     ctes.names.count(ref.Cast<BaseTableRef>().Table().GetIdentifierName()))) {
+		// a relation whose columns come from a query: bound when a reference needs it
+		auto name = ref.alias.GetIdentifierName();
+		if (name.empty() && ref.type == TableReferenceType::BASE_TABLE) {
+			name = ref.Cast<BaseTableRef>().Table().GetIdentifierName();
+		}
+		scope.derived.emplace_back(name, &ref);
+		return true;
 	}
 	if (ref.type != TableReferenceType::BASE_TABLE) {
 		return false;
 	}
 	auto &table = ref.Cast<BaseTableRef>();
-	if (ctes.count(table.Table().GetIdentifierName())) {
-		return false;
-	}
 	case_insensitive_map_t<LogicalType> columns;
 	if (!FromColumnTypes(context, ref, columns)) {
 		return false;
-	}
-	for (auto &column : columns) {
-		if (scope.columns.count(column.first) || scope.ambiguous.count(column.first)) {
-			scope.columns.erase(column.first); // a name two relations have: unqualified, it is left to DuckDB
-			scope.ambiguous.insert(column.first);
-		} else {
-			scope.columns[column.first] = column.second;
-		}
 	}
 	// a relation is named by its alias if it has one, else by its table name
 	auto name = ref.alias.GetIdentifierName().empty() ? table.Table().GetIdentifierName() : ref.alias.GetIdentifierName();
 	if (scope.relations.count(name)) {
 		return false; // two relations of one name: left to DuckDB
 	}
-	scope.relations[name] = std::move(columns);
+	// (a name two relations have is ambiguous unqualified: left to DuckDB)
+	scope.AddRelation(name, std::move(columns));
 	return true;
 }
 
-void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const case_insensitive_set_t &ctes, idx_t depth) {
+void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const ArrayFieldCtes &ctes, idx_t depth) {
 	if (ref.type == TableReferenceType::SUBQUERY) {
 		auto &subquery = ref.Cast<SubqueryRef>();
 		if (subquery.subquery && subquery.subquery->node) {
@@ -7460,12 +7545,15 @@ void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const case_in
 	}
 }
 
-void ArrayStructFields(ClientContext &context, QueryNode &node, case_insensitive_set_t ctes, idx_t depth) {
+void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes ctes, idx_t depth) {
 	if (depth > 64) {
 		return;
 	}
 	for (auto &cte : node.cte_map.map) {
-		ctes.insert(cte.first.GetIdentifierName());
+		ctes.names.insert(cte.first.GetIdentifierName());
+	}
+	if (!node.cte_map.map.empty()) {
+		ctes.maps.push_back(&node.cte_map);
 	}
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second && cte.second->query_node) {
@@ -7488,6 +7576,8 @@ void ArrayStructFields(ClientContext &context, QueryNode &node, case_insensitive
 		ArrayStructFieldsInRef(context, *select.from_table, ctes, depth);
 	}
 	ArrayFieldScope scope;
+	scope.context = &context;
+	scope.cte_maps = ctes.maps;
 	bool known = select.from_table && ArrayFieldFromScope(context, *select.from_table, ctes, scope);
 	auto *active = known ? &scope : nullptr;
 	for (auto &item : select.select_list) {

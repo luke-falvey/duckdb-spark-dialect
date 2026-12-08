@@ -109,3 +109,6 @@ SELECT aes_decrypt(unbase64(' '), '1234567890abcdef', 'ECB', 'PKCS');
 SELECT aes_decrypt(unbase64('4Hv0UKCx6nfUeAoPZo1z+w=='), '1234567890abcdef', 'ECB', CAST(NULL AS STRING));
 
 SELECT aes_decrypt(unbase64('4Hv0UKCx6nfUeAoPZo1z+w=='), '1234567890abcdef', CAST(NULL AS STRING), 'PKCS');
+
+-- seeds 2718 / 161803: aes_decrypt with a NULL aad (AesDecrypt is null-safe over every argument)
+SELECT aes_decrypt(unbase64('AAAAAAAAAAAAAAAAQiYi+sTLm7KD9UcZ2nlRdYDe/PX4'), 'abcdefghijklmnop12345678ABCDEFGH', 'GCM', 'DEFAULT', NULL) AS r;

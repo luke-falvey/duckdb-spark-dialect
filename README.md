@@ -403,8 +403,9 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
   `UNBOUND_SQL_PARAMETER`. `:p` is not parsed (planned).
 - A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs; Spark raises
   `UNRESOLVED_COLUMN`. No test covers it yet.
-- `arr.f` of an array of structs (the array of each element's field) works for the columns of tables and views. Of
-  a subquery, CTE or `VALUES` column it is still DuckDB's binder error (planned).
+- `arr.f` of an array of structs (the array of each element's field) works for the columns of tables, views,
+  subqueries, CTEs and `VALUES`. Of a correlated or `LATERAL` subquery's column it is still DuckDB's binder error
+  (planned).
 - `spark_strict` error classes still differ from Spark's in 0.4% of the tested errors (in progress).
 
 **Syntax and settings.**
