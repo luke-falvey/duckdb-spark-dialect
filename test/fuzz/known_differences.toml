@@ -125,7 +125,8 @@ example = "SELECT timestamp_micros(9223372036854775807L)"
 signature = "duck_error|*NULL_MAP_KEY*"
 sql = '(?i)(size|cardinality|array_size)\s*\(\s*map\s*\('
 reason = """Plan-dependent in Spark 3.5.10: size(map(k, v, ...)) of columns and literals is folded to the number of pairs
-by ConstantFolding (expressions.scala:73, CreateMap is NoThrow) without building the map, so a NULL or duplicate key
+by ConstantFolding's Size(CreateMap) case (expressions.scala:73; CreateMap is NoThrow) without building the map (the
+same mechanism as SimplifyExtractValueOps for map(...)['x'], another rule), so a NULL or duplicate key
 never raises, unless ConvertToLocalRelation ('LocalRelation early' batch) has already evaluated the projection: over a
 VALUES inline table or a view of one, reached only through Project / Filter, every row's map is built and NULL_MAP_KEY is
 raised. A subquery predicate, join, UNION, aggregate or a Sort in a subquery blocks that and the fold wins. Deterministic
