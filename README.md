@@ -238,9 +238,9 @@ by a pass over the parsed statement right before DuckDB binds it (`src/spark_sem
 `partitionOverwriteMode` option wins), `crossJoin.enabled` (Spark's cartesian product check after its join
 reordering, raised when the query runs; a column the pass cannot place before binding leaves the query unchecked),
 and `caseSensitive` partly: a reference in another case than its column, alias,
-relation or struct field is unresolved; columns that differ only in case in one relation's column list
-(`t(a, A)`) are distinct columns, or `AMBIGUOUS_REFERENCE` with `false` in `spark_strict`, but not in a join, `*`
-(DuckDB names the second `A_1`), a view or a table); further
+relation or struct field is unresolved; columns that differ only in case (`t(a, A)`, a subquery or CTE's
+`SELECT 1 AS x, 2 AS X`, or two relations of a join) are distinct columns with `true` and `AMBIGUOUS_REFERENCE` with
+`false`, but not a table's or a view's); further
 `timestampType` (`TIMESTAMP_NTZ`: the `TIMESTAMP` type keyword, a `TIMESTAMP '...'` literal without a zone, schema
 strings, `to_timestamp` / `try_to_timestamp` / `make_timestamp`, read when the statement is parsed, so a view keeps
 it), `legacy.keepPartitionSpecAsStringLiteral` and `legacy.parseNullPartitionSpecAsStringLiteral` (parser switches of
@@ -377,10 +377,10 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 
 **Name resolution and error classes.**
 
-- Columns that differ only in case: a single relation's column list (`t(a, A)`) follows `spark.sql.caseSensitive`
-  (distinct columns with `true`, `AMBIGUOUS_REFERENCE` in `spark_strict` with `false`). Such columns from a join, a
-  table, a view or `*` are not (DuckDB names the second `A_1`), and `CREATE VIEW / TABLE` with them does not raise
-  Spark's `COLUMN_ALREADY_EXISTS` under `false` (upstream U2).
+- Columns that differ only in case follow `spark.sql.caseSensitive` (distinct columns with `true`,
+  `AMBIGUOUS_REFERENCE` with `false`) in a relation's column list (`t(a, A)`), a subquery's or CTE's select list and
+  across the relations of a join, but not in a table or a view (a stored view's columns are known only by binding),
+  and `CREATE VIEW / TABLE` with them does not raise Spark's `COLUMN_ALREADY_EXISTS` under `false` (upstream U2).
 - An unknown function in a subquery of a query over a missing table: `spark_strict` reports
   `UNRESOLVED_ROUTINE`, Spark `TABLE_OR_VIEW_NOT_FOUND` (planned).
 - `SELECT ?` / `SELECT :p` run without parameters: DuckDB's own missing-parameter error, not
