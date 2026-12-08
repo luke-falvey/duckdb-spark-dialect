@@ -90,3 +90,22 @@ SELECT to_csv(named_struct('a', 'a"b'), map('escape', '"'));
 SELECT to_csv(named_struct('a', 'a,b'), map('quote', ''''));
 
 SELECT to_csv(named_struct('a', '#x', 'b', 'tab	x'));
+
+
+-- pow over a FLOAT cast of a local relation (rounded through FLOAT as Spark does there), covar_pop / regr_sxy near 2^31,
+-- map_from_arrays / transform_values over a NULL values array, aes_decrypt with a NULL mode or padding and an empty ECB input
+SELECT i, pow(CAST(i AS FLOAT), 5) FROM VALUES (2147483647), (16777217) AS t(i);
+
+SELECT pow(CAST(2147483647 AS FLOAT), 5), CAST(CAST(2147483647 AS FLOAT) AS DOUBLE);
+
+SELECT covar_pop(x, y), regr_sxy(y, x) FROM VALUES (2147483648D, 1D), (1D, 2D), (3D, 2D) AS t(x, y);
+
+SELECT transform_values(map_from_arrays(array(NULL), CAST(NULL AS ARRAY<INT>)), (k, v) -> v) AS r;
+
+SELECT map_from_arrays(array(1), CAST(NULL AS ARRAY<INT>));
+
+SELECT aes_decrypt(unbase64(' '), '1234567890abcdef', 'ECB', 'PKCS');
+
+SELECT aes_decrypt(unbase64('4Hv0UKCx6nfUeAoPZo1z+w=='), '1234567890abcdef', 'ECB', CAST(NULL AS STRING));
+
+SELECT aes_decrypt(unbase64('4Hv0UKCx6nfUeAoPZo1z+w=='), '1234567890abcdef', CAST(NULL AS STRING), 'PKCS');

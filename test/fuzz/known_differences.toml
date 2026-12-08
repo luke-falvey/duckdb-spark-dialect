@@ -40,3 +40,13 @@ exported states for the coarser sets, Spark's Expand aggregates each set from th
 2^53 the rounding differs (engine plan difference, upstream draft U24). Only values near BIGINT's extremes or very large
 doubles reach it."""
 example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L), ('x', -9223372036854775808L), (NULL, 1L), ('y', -1L), ('x', 123456789012L) AS t(g, bi) GROUP BY ROLLUP(g)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)CAST\(\s*[\w.]+\s+AS\s+FLOAT\s*\)'
+reason = """A column cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5)): Spark's SimplifyCasts folds
+Cast(Cast(int, FLOAT), DOUBLE) into Cast(int, DOUBLE), because Cast.canUpCast(INT, FLOAT) holds by numeric precedence,
+so 2147483647 stays exact. But only when the projection reaches that rule: over a local relation (ConvertToLocalRelation)
+or a constant (ConstantFolding) the FLOAT rounding stays (2147483648). Plan-dependent in Spark (live 3.5.10: over range() or a
+CROSS JOIN of views 2147483647 stays exact, the same projection over VALUES gives 2147483648); the dialect rounds like the local plan."""
+example = "SELECT pow(CAST(i AS FLOAT), 5) FROM (SELECT CAST(id AS INT) + 2147483646 AS i FROM range(1, 2))"
