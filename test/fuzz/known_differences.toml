@@ -206,3 +206,21 @@ rule meant for binary concats; for an array concat it turns CAST(concat(array(0,
 ConvertToLocalRelation evaluates the projection before the rule runs and Spark gives the array concat; over a join or
 a file the rule runs. The dialect gives the array concat (differential seed 9003; Spark source)."""
 example = "SELECT CAST(concat(array(0, 0), a.ai) AS STRING) || a.ch FROM VALUES (array(1, 2), 'x') AS a(ai, ch) CROSS JOIN (SELECT 1) AS b"
+
+[[difference]]
+signature = "strict_lenient|?DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE? Cannot resolve*"
+sql = '(?is)(\b(coalesce|nvl2?|ifnull|if|elt|concat|upper|lower|case)\b|\|\|).*[-+]\s*INTERVAL\b|\bINTERVAL\b.*\+.*(\b(coalesce|nvl2?|ifnull|if|elt|concat|upper|lower|case)\b|\|\|)'
+reason = """A STRING operand of + / - with a day-time interval that Spark 3.5 resolves inside its type-coercion pass:
+ResolveBinaryArithmetic (which makes TimeAdd of a STRING and a day-time interval, the string read as a timestamp)
+only sees an Add whose children are resolved, and an operand such as coalesce(tn, ''), nvl(tn, ''),
+CASE ... tn ELSE '' END, if(true, '2020-01-01', 1), concat(i, '') or CAST(coalesce(tn, '') AS STRING) first
+resolves in the same CombinedTypeCoercionRule pass in which PromoteStrings casts a STRING operand of Add to DOUBLE;
+the next iteration makes TimeAdd(DOUBLE, ...) and analysis fails (UNEXPECTED_INPUT_TYPE, the operand shown as
+DOUBLE). A literal, a typed column, coalesce(s, ''), a coercion that inserts a time-zone cast (nvl(dt, '...'),
+concat(dt, '')), or a named function around the operand (upper(coalesce(tn, ''))) resolves at another point and
+is accepted (Spark expert, live 3.5.10; the predicate over analyzer iterations is in known_differences.md). ANSI
+mode has no such rejection. Both dialects read the string as a timestamp and add the interval: deterministic, but
+the rule depends on the analyzer's iteration timing, so spark_strict does not emulate it (coordinator ruling,
+rule D7 option c). A STRING with a year-month interval, and interval - STRING, are rejected in every shape, in
+both dialects too."""
+example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'2020-01-01 00:00:00') AS t(tn)"
