@@ -486,6 +486,11 @@ Still accepted (lenient by design), next to these shapes:
 - `concat` of two arrays with different element types;
 - every cast, union widening and inline-table type Spark rejects, and DuckDB's functions and syntax.
 
+Cost: the checks look at types the binder has already computed, once per statement, and add no work per row.
+- **Interleaved latency A/B.** The build before D11 against the build after, 4 rounds of 2,000 executions of 7 statement shapes (WHERE, JOIN ON, CASE / coalesce / greatest, function arguments, LIMIT, aggregate FILTER). The geometric mean of after/before is 0.955 in the lenient dialect and 1.004 in spark_strict, i.e. run-to-run noise.
+- **TPC-H at scale factor 0.1, lenient dialect** (`bench/ab.py`, 15 runs): the geometric mean of after/before is 1.017 over the 22 queries. Q04 and Q17 measured slower on that pass. Their plans are identical, their PREPARE times are equal, and with 41 runs they measured 0.977 and 1.046 ("no change").
+- **`CREATE TABLE ... AS SELECT * FROM read_csv(...)`.** No second bind of the query: a lone `*` over one table or table function is not probed for duplicate names.
+
 Side effects of the D11 checks:
 - QUALIFY (DuckDB syntax) with a condition that is not a boolean is FILTER_NOT_BOOLEAN in both dialects, like WHERE.
 - Under ANSI, a string operand of AND / OR now gets Spark's ANSI cast to BOOLEAN in the lenient dialect too, so
