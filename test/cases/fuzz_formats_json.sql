@@ -145,3 +145,8 @@ SELECT format_number(0.1D, 30), format_number(1234567.891D, 25), format_number(C
 SELECT format_number(2.675D, 2), format_number(0.125D, 2), format_number(1.005D, 2), format_number(-0.0D, 3), format_number(1e300D, 2);
 
 SELECT length(format_number(1.5D, 341)), length(format_number(CAST(2.5 AS FLOAT), 400)), format_number(x, 18) FROM VALUES (0.3D), (1e20D), (-2.5e-5D) AS t(x);
+
+-- (cases from Phase 7, recorded on Spark 3.5.10: integral padding beyond the digits, ties on the exact value, sign)
+SELECT format_number(CAST(3.4028235E38 AS FLOAT), 0), format_number(1e30D, 0), format_number(0.15D, 1), format_number(0.45D, 1), format_number(-0.001D, 1), format_number(1e-300D, 3);
+
+SELECT format_number(CASE si WHEN 1S THEN i ELSE f END, 0) FROM VALUES (1S, 7, CAST(3.4028235E38 AS FLOAT)), (2S, 7, CAST(3.4028235E38 AS FLOAT)) AS t(si, i, f);
