@@ -1746,7 +1746,16 @@ static vector<string> PartitionColumnsOf(SparkRelation &relation, const string &
 //! `p=v/q=w` of a registered partition (its key: JSON pairs) in the table's partition column order
 static void PartitionStringFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
-		auto spec = SparkMetaPairs(args.data[0].GetValue(row).ToString());
+		auto key = args.data[0].GetValue(row).ToString();
+		auto start = key.find_first_not_of(" \t\n\r");
+		if (start == string::npos || key[start] != '[') {
+			// not a partition's key: another kind of side-table row (a table property's key), which the query's filter
+			// drops, but DuckDB's statistics propagation can fold this call on it first (when it is the side table's
+			// only key)
+			result.SetValue(row, Value(LogicalType::VARCHAR));
+			continue;
+		}
+		auto spec = SparkMetaPairs(key);
 		auto columns = SparkMetaList(args.data[1].GetValue(row).ToString());
 		vector<string> parts;
 		for (auto &column : columns) {

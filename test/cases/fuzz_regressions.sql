@@ -194,6 +194,28 @@ INSERT INTO fz_pt PARTITION ( = 'p5') VALUES (1);
 -- @setup
 DROP TABLE fz_pt;
 
+-- SHOW PARTITIONS after another table's SET TBLPROPERTIES (mutate seed 1): the side table's only key was the property,
+-- and the optimizer folded the partition-string function on it before the filter on the table (INTERNAL "spark
+-- metadata: malformed value kk2")
+-- @setup
+CREATE TABLE fz_pt2 (v INT, p STRING) USING parquet PARTITIONED BY (p);
+
+-- @setup
+CREATE TABLE fz_alt (a INT) USING parquet;
+
+-- @setup
+ALTER TABLE fz_alt SET TBLPROPERTIES ('k' 'k2' = 'v2');
+
+SHOW PARTITIONS fz_pt2;
+
+SHOW PARTITIONS fz_pt2 PARTITION (p = 'a');
+
+-- @setup
+DROP TABLE fz_pt2;
+
+-- @setup
+DROP TABLE fz_alt;
+
 -- ===== aggregate whose merge function's type is not the start value's type (mutate seed 1): Spark's analysis error =====
 SELECT aggregate(array(' ', 2, 3), (0 AS sum, 0 AS n), (acc, x) -> named_struct('n', acc.n + 1, 'sum', acc.sum + x)) AS a;
 
