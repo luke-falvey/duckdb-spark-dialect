@@ -27,6 +27,7 @@
 #include "re2/re2.h"
 
 #include "utf8proc.hpp"
+#include "spark_fdlibm_math.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 
 namespace duckdb {
@@ -1627,11 +1628,28 @@ void DoubleUnaryKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, double>(args.data[0], result, args.size(), [](double d) { return FN(d); });
 }
 
+//! java.lang.Math.expm1 / log1p / asin / acos / sinh / cosh / tanh / hypot delegate to StrictMath (fdlibm; no HotSpot
+//! intrinsic): ports in spark_fdlibm_math.hpp, bit for bit (the C library is an ulp away for a few percent of inputs)
 double Expm1(double d) {
-	return std::expm1(d);
+	return fdlibm::Expm1(d);
 }
 double Log1p(double d) {
-	return std::log1p(d);
+	return fdlibm::Log1p(d);
+}
+double JavaAsin(double d) {
+	return fdlibm::Asin(d);
+}
+double JavaAcos(double d) {
+	return fdlibm::Acos(d);
+}
+double JavaSinh(double d) {
+	return fdlibm::Sinh(d);
+}
+double JavaCosh(double d) {
+	return fdlibm::Cosh(d);
+}
+double JavaTanh(double d) {
+	return fdlibm::Tanh(d);
 }
 //! Spark's formulas (not std::asinh / std::acosh): the results differ for large magnitudes
 //! (mathExpressions.scala Asinh / Acosh: a magnitude whose square overflows is log(2) + log(|x|); acosh below 1 is NaN)
@@ -1693,7 +1711,7 @@ void JavaPowKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 void HypotKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
-	                                                [](double a, double b) { return std::hypot(a, b); });
+	                                                [](double a, double b) { return fdlibm::Hypot(a, b); });
 }
 
 //! nanvl(a, b) is coalesce(nanvl_left(a), {'v': b}).v: NULL for a NaN `a`, else {'v': a} (also for a NULL a), so
@@ -3751,6 +3769,11 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("log1p_impl"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Log1p>));
 	reg(ScalarFunction(Identifier("rint"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Rint>));
 	reg(ScalarFunction(Identifier("asinh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<SparkAsinh>));
+	reg(ScalarFunction(Identifier("asin"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaAsin>));
+	reg(ScalarFunction(Identifier("acos"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaAcos>));
+	reg(ScalarFunction(Identifier("sinh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaSinh>));
+	reg(ScalarFunction(Identifier("cosh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaCosh>));
+	reg(ScalarFunction(Identifier("tanh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<JavaTanh>));
 	reg(ScalarFunction(Identifier("acosh"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<SparkAcosh>));
 	reg(ScalarFunction(Identifier("substring_index_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT},
 	                   LogicalType::VARCHAR, SubstringIndexKernel));
@@ -3837,7 +3860,7 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	}
 	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
 	for (auto name : {"initcap", "upper", "ucase", "lower", "lcase", "soundex", "luhn_check", "expm1", "rint",
-	                  "hypot", "asinh", "acosh", "url_encode", "pow", "power"}) {
+	                  "hypot", "asinh", "acosh", "url_encode", "pow", "power", "asin", "acos", "sinh", "cosh", "tanh"}) {
 		AddSparkOverride(name);
 	}
 }
