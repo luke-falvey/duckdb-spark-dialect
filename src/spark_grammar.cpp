@@ -7308,8 +7308,14 @@ bool KeepWrittenColumnNames(SelectNode &node, bool grouping_sets) {
 	// told only on a collision (the name builder runs for those items alone)
 	auto user_alias = [&](const string &lower) {
 		for (auto &item : node.select_list) {
-			if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF ||
-			    !StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), lower)) {
+			if (!StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), lower)) {
+				continue;
+			}
+			if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				// a AS X is the user's; a column's own name as its alias is not
+				if (item->GetAlias() != item->Cast<ColumnRefExpression>().GetColumnName()) {
+					return true;
+				}
 				continue;
 			}
 			string generated;
