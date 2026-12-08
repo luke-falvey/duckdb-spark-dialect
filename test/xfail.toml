@@ -40,7 +40,7 @@ cases = ["1027-1028", 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "-0.0 and 0.0 are equal in Spark's ordering (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions). Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first (owner decision D8: emulate the default plan's tie order?). Case 599 is deterministic: min / max keep the first of equal values for any partitioning (Least.eval, arithmetic.scala:1245), the dialect the last: fixable (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+reason = "accepted residual (owner decision D8: no emulation; Spark's harness does not mask it): -0.0 and 0.0 are equal in Spark's ordering, so their order is a tie. Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, and input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first. Spark's own test harness gives no precedent for masking it: QueryTest.compare (QueryTest.scala:380-387, v3.5.10) tells -0.0 from 0.0 by their bits, and sorted results are compared row by row in order (QueryTest.scala:263, SQLQueryTestHelper.scala:108-116). Spark's own tests make the keys unique instead (SPARK-45599, group-by.sql:270-282). The dialect keeps input order for ties (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c14_equality_ordering.sql"
 config = ""
 cases = [595, 600]
@@ -62,7 +62,7 @@ cases = ["1027-1028", 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "-0.0 and 0.0 are equal in Spark's ordering (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions). Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first (owner decision D8: emulate the default plan's tie order?). Case 599 is deterministic: min / max keep the first of equal values for any partitioning (Least.eval, arithmetic.scala:1245), the dialect the last: fixable (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+reason = "accepted residual (owner decision D8: no emulation; Spark's harness does not mask it): -0.0 and 0.0 are equal in Spark's ordering, so their order is a tie. Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, and input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first. Spark's own test harness gives no precedent for masking it: QueryTest.compare (QueryTest.scala:380-387, v3.5.10) tells -0.0 from 0.0 by their bits, and sorted results are compared row by row in order (QueryTest.scala:263, SQLQueryTestHelper.scala:108-116). Spark's own tests make the keys unique instead (SPARK-45599, group-by.sql:270-282). The dialect keeps input order for ties (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
 cases = [595, 600]
@@ -111,14 +111,14 @@ cases = [7302, 13919, 18608, 18666]
 
 [[xfail]]
 id = "parquet-file-statistics"
-reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table prints values no other writer or run reproduces (Spark expert, live 3.5.10): for parquet partitions the total length of parquet-mr's files (Partition Statistics after ANALYZE TABLE, numFiles / totalSize), which depends on the writer and the task count (684 bytes on local[1], 1330 on local[2]); describe.sql case 54 (a JSON CTAS) has a stable totalSize=15 but the wall-clock transient_lastDdlTime. Spark's own suite masks both (SQLQueryTestHelper.scala:51-53); row counts are stable. File-based tables are out of scope (plan section 2, D1); masking them is owner decision D8 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+reason = "accepted residual (owner decision D8: no emulation; file-based tables are out of scope, plan section 2 / D1): DESCRIBE EXTENDED / FORMATTED ... PARTITION of a file-based table prints values no other writer or run reproduces (Spark expert, live 3.5.10). For parquet partitions after ANALYZE TABLE, `Partition Statistics` holds the byte length of parquet-mr's files (684 bytes on local[1], 1330 on local[2]) and a row count. describe.sql case 54 (a JSON CTAS) prints `Partition Parameters {numFiles=1, totalSize=15, transient_lastDdlTime=...}`. Spark 3.5.10's SQLQueryTestHelper.replaceNotIncludedMsg masks only the byte count (`Partition Statistics\\t\\d+`, :56) and transient_lastDdlTime (:51-53), and the harness masks the same two (CATALOG_MASKED_PATTERNS); numFiles and totalSize are not masked by Spark. The dialect prints neither the Partition Statistics nor the Partition Parameters row, so these cases differ even with the masks"
 file = "spark_corpus__describe-part-after-analyze.sql"
 config = ""
 cases = [7, "9-10", "12-14"]
 
 [[xfail]]
 id = "parquet-file-statistics"
-reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table prints values no other writer or run reproduces (Spark expert, live 3.5.10): for parquet partitions the total length of parquet-mr's files (Partition Statistics after ANALYZE TABLE, numFiles / totalSize), which depends on the writer and the task count (684 bytes on local[1], 1330 on local[2]); describe.sql case 54 (a JSON CTAS) has a stable totalSize=15 but the wall-clock transient_lastDdlTime. Spark's own suite masks both (SQLQueryTestHelper.scala:51-53); row counts are stable. File-based tables are out of scope (plan section 2, D1); masking them is owner decision D8 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+reason = "accepted residual (owner decision D8: no emulation; file-based tables are out of scope, plan section 2 / D1): DESCRIBE EXTENDED / FORMATTED ... PARTITION of a file-based table prints values no other writer or run reproduces (Spark expert, live 3.5.10). For parquet partitions after ANALYZE TABLE, `Partition Statistics` holds the byte length of parquet-mr's files (684 bytes on local[1], 1330 on local[2]) and a row count. describe.sql case 54 (a JSON CTAS) prints `Partition Parameters {numFiles=1, totalSize=15, transient_lastDdlTime=...}`. Spark 3.5.10's SQLQueryTestHelper.replaceNotIncludedMsg masks only the byte count (`Partition Statistics\\t\\d+`, :56) and transient_lastDdlTime (:51-53), and the harness masks the same two (CATALOG_MASKED_PATTERNS); numFiles and totalSize are not masked by Spark. The dialect prints neither the Partition Statistics nor the Partition Parameters row, so these cases differ even with the masks"
 file = "spark_corpus__describe.sql"
 config = ""
 cases = [54]

@@ -6267,14 +6267,19 @@ ExprP BindLimitValue(FunctionBindExpressionInput &input) {
 		                      "invalid. The limit expression must evaluate to a constant value.",
 		                      e->ToString());
 	}
-	if (InStrictDialect(input.context)) {
-		// CheckAnalysis: the limit expression must be an INT (not a BIGINT, a decimal, a string or a NULL)
+	{
+		// CheckAnalysis: the limit expression must be an INT (not a BIGINT, a decimal, a string or a NULL). The lenient
+		// dialect (owner decision D11) rejects the types whose count misleads: NULL (no limit), a boolean, a fraction
+		// (rounded) or a string; an integral type other than INT keeps DuckDB's count
 		auto &type = e->GetReturnType();
 		bool is_int = type.id() == LogicalTypeId::INTEGER && !type.HasAlias();
 		if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
 			is_int = IntegerLiteral::GetType(type).id() == LogicalTypeId::INTEGER;
 		}
-		if (!is_int) {
+		auto kind = Normalize(type);
+		bool misleading = IsNull(kind) || kind.id() == LogicalTypeId::BOOLEAN || kind.id() == LogicalTypeId::FLOAT ||
+		                  kind.id() == LogicalTypeId::DOUBLE || kind.id() == LogicalTypeId::DECIMAL || IsString(kind);
+		if (!is_int && (InStrictDialect(input.context) || misleading)) {
 			throw BinderException("[INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE] The limit like expression \"%s\" is "
 			                      "invalid. The limit expression must be integer type, but got \"%s\".",
 			                      e->ToString(), StringUtil::Upper(SparkTypeName(e->GetReturnType())));
@@ -7038,6 +7043,79 @@ void CheckConstantArgumentValue(ClientContext &context, const string &function, 
 
 //! The argument checked against the type its Spark expression declares (spark_arg_specs.inc): cast as Spark's
 //! analyzer casts it, or (spark_strict) rejected with UNEXPECTED_INPUT_TYPE
+//! The kinds of value a Spark type specification accepts, as flags (D11ArgumentShape)
+enum SpecKinds : uint8_t { SPEC_NUMBER = 1, SPEC_TEXT = 2, SPEC_DATETIME = 4, SPEC_NESTED = 8, SPEC_OTHER = 16 };
+uint8_t SpecKindsOf(const TypeSpec &spec) {
+	switch (spec.tag) {
+	case TypeSpec::NUMERIC:
+	case TypeSpec::INTEGRAL:
+	case TypeSpec::FRACTIONAL:
+	case TypeSpec::DECIMAL_ANY:
+		return SPEC_NUMBER;
+	case TypeSpec::ANY_TIMESTAMP:
+		return SPEC_DATETIME;
+	case TypeSpec::ARRAY_ANY:
+	case TypeSpec::MAP_ANY:
+	case TypeSpec::STRUCT_ANY:
+	case TypeSpec::ARRAY_OF:
+		return SPEC_NESTED;
+	case TypeSpec::COLLECTION: {
+		uint8_t kinds = 0;
+		for (auto &child : spec.children) {
+			kinds |= SpecKindsOf(child);
+		}
+		return kinds;
+	}
+	case TypeSpec::CONCRETE:
+		if (KindIsNumeric(spec.kind)) {
+			return SPEC_NUMBER;
+		}
+		if (spec.kind == SparkKind::STRING || spec.kind == SparkKind::BINARY) {
+			return SPEC_TEXT;
+		}
+		if (KindIsDatetime(spec.kind)) {
+			return SPEC_DATETIME;
+		}
+		return SPEC_OTHER;
+	default:
+		return SPEC_OTHER;
+	}
+}
+
+//! Owner decision D11: the lenient dialect rejects, like Spark, an argument whose lenient result misleads (the
+//! shapes of docs/plans/spark-parity/lenient_gaps.md): a BOOLEAN where a number is required (round(2.5, true)); an
+//! ARRAY / MAP / STRUCT / INTERVAL where text, binary or a number is required (its DuckDB text form: ascii(array(1)));
+//! anything but a date, timestamp or string where only a date / timestamp is accepted (date_add(true, 1)). Every
+//! other argument Spark rejects keeps the lenient dialect's implicit cast.
+bool D11ArgumentShape(const TypeSpec &spec, const LogicalType &type) {
+	auto kind = KindOfType(type);
+	auto kinds = SpecKindsOf(spec);
+	if (kind == SparkKind::BOOLEAN && (kinds & SPEC_NUMBER)) {
+		return true;
+	}
+	bool nested = kind == SparkKind::ARRAY || kind == SparkKind::MAP || kind == SparkKind::STRUCT;
+	bool interval = kind == SparkKind::INTERVAL_DT || kind == SparkKind::INTERVAL_YM || kind == SparkKind::CALENDAR;
+	if ((nested || interval) && (kinds & (SPEC_NUMBER | SPEC_TEXT)) && !(kinds & SPEC_NESTED)) {
+		return true;
+	}
+	if (kinds == SPEC_DATETIME && !KindIsDatetime(kind) && kind != SparkKind::STRING && kind != SparkKind::VOID &&
+	    kind != SparkKind::INTERVAL && kind != SparkKind::OTHER) {
+		return true;
+	}
+	return false;
+}
+
+//! D11ArgumentShape where the required type is the concrete type `target` (lag / lead's default)
+bool D11ValueShape(const LogicalType &target, const LogicalType &type) {
+	TypeSpec spec;
+	spec.tag = TypeSpec::CONCRETE;
+	spec.kind = KindOfType(target);
+	if (spec.kind == SparkKind::ARRAY || spec.kind == SparkKind::MAP || spec.kind == SparkKind::STRUCT) {
+		spec.tag = TypeSpec::ARRAY_ANY; // a nested target: SPEC_NESTED, no D11 shape
+	}
+	return D11ArgumentShape(spec, type);
+}
+
 ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, idx_t arity, idx_t position) {
 	auto spec = FindArgSpec(function, arity, position);
 	if (!spec) {
@@ -7077,7 +7155,11 @@ ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, i
 		coercion = ArgCoercion::REJECT;
 	}
 	if (coercion == ArgCoercion::REJECT) {
-		if (InStrictDialect(input.context) && !(ArgKindOf(type) & (ansi ? row.allowed_ansi : row.allowed))) {
+		bool condition = (function == "every" || function == "some" || function == "any" || function == "bool_and" ||
+		                  function == "bool_or") &&
+		                 spec->type.tag == TypeSpec::CONCRETE && spec->type.kind == SparkKind::BOOLEAN;
+		if ((InStrictDialect(input.context) || D11ArgumentShape(spec->type, type) || condition) &&
+		    !(ArgKindOf(type) & (ansi ? row.allowed_ansi : row.allowed))) {
 			throw BinderException("[%s] Cannot resolve \"%s\" due to data type mismatch: Parameter %llu requires the %s "
 			                      "type, however the argument has the type \"%s\".",
 			                      error, function,
@@ -7198,6 +7280,25 @@ void CheckConstantArgumentValue(ClientContext &context, const string &function, 
 	}
 }
 
+//! D11ArgumentShape for a slot known only by the kinds Spark rejects (spark_arg_types.inc): the slot accepts every
+//! other kind
+bool D11RejectedKindShape(uint32_t rejected, uint32_t kind) {
+	using namespace ArgKind;
+	const uint32_t numbers = TINYINT | SMALLINT | INTEGER | BIGINT | FLOAT | DOUBLE | DECIMAL;
+	bool accepts_number = (numbers & ~rejected) != 0;
+	bool accepts_text = ((STRING | BINARY) & ~rejected) != 0;
+	if (kind == BOOLEAN && accepts_number) {
+		return true;
+	}
+	if ((kind & (LIST | MAP | STRUCT | INTERVAL)) && (accepts_number || accepts_text) &&
+	    !((LIST | MAP | STRUCT) & ~rejected)) {
+		return true;
+	}
+	bool date_only = !accepts_number && !(BINARY & ~rejected) && !(BOOLEAN & ~rejected) &&
+	                 ((DATE | TIMESTAMP) & ~rejected);
+	return date_only && kind != STRING && kind != NULL_ && kind != DATE && kind != TIMESTAMP;
+}
+
 ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "check_arg", 2, 4);
 	for (idx_t i = 1; i < input.children.size(); i++) {
@@ -7240,7 +7341,26 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		            : 0;
 	}
 	if (!InStrictDialect(input.context)) {
-		// the lenient dialect applies Spark's implicit casts and rejects nothing Spark accepts
+		// the lenient dialect applies Spark's implicit casts and rejects nothing Spark accepts; of what Spark rejects it
+		// rejects only the misleading shapes of owner decision D11 (D11ArgumentShape, D11RejectedKindShape)
+		auto kind = ArgKindOf(input.children[0]->GetReturnType());
+		if (function == "assert_true" && position == 0 && kind != ArgKind::BOOLEAN && kind != ArgKind::NULL_) {
+			// the condition of assert_true (owner decision D11: a condition that is not a boolean)
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 1 of assert_true requires the "
+			                      "\"BOOLEAN\" type, however the argument has the type \"%s\".",
+			                      StringUtil::Upper(SparkTypeName(input.children[0]->GetReturnType())));
+		}
+		// (no D11 shape has a string, NULL, date or timestamp argument: the common kinds skip the rule lookup)
+		const uint32_t never = ArgKind::STRING | ArgKind::NULL_ | ArgKind::DATE | ArgKind::TIMESTAMP;
+		auto rule = (kind == 0 || (kind & never)) ? ArgTypeRules().end()
+		                                          : ArgTypeRules().find(function + "/" + to_string(position));
+		if (rule != ArgTypeRules().end() && (rule->second & kind) && D11RejectedKindShape(rule->second, kind) &&
+		    !(arity && FindArgSpec(function, arity, idx_t(position)))) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: Parameter %lld does not accept the \"%s\" type.",
+			                      function, (long long)position + 1,
+			                      StringUtil::Upper(SparkTypeName(input.children[0]->GetReturnType())));
+		}
 		if (arity) {
 			if (auto result = ApplyArgSpec(input, function, arity, idx_t(position))) {
 				CheckConstantArgumentValue(input.context, function, idx_t(position), *result);
@@ -11505,7 +11625,8 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 	};
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		bool having = !op.children.empty() && op.children[0]->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
-		if (strict && op.expressions.size() > 1) {
+		if (op.expressions.size() > 1) {
+			// (both dialects: owner decision D11 for the lenient one)
 			// DuckDB's filter holds the operands of the condition's top-level AND apart: an operand that is no boolean
 			// fails the AND's own type check (BINARY_OP_DIFF_TYPES), not the condition's
 			// (also a string under ANSI, which the AND converts with the ANSI cast)
@@ -11586,16 +11707,28 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 				} else {
 					expr = SparkCast(b, std::move(*input), LogicalType::BOOLEAN);
 				}
-			} else if (strict) {
+			} else {
+				// both dialects (owner decision D11 for the lenient one)
 				throw BinderException("[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] Cannot resolve the filter condition due "
 				                      "to data type mismatch: Filter expression of type \"%s\" is not a boolean.",
 				                      type_name(*input));
 			}
 		}
 	}
-	if (strict) {
+	{
+		// a non-boolean FILTER in both dialects (owner decision D11 for the lenient one); a non-deterministic one in
+		// spark_strict
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
 			std::function<void(Expression &)> visit = [&](Expression &e) {
+				if (e.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+					// a window aggregate's FILTER (spark_strict raises Spark's window error first, by_window_error)
+					auto &window_filter = e.Cast<BoundWindowExpression>().FilterMutable();
+					if (window_filter && !HasMistypedLogicalOperand(window_filter, ansi) &&
+					    NonBooleanCondition(window_filter)) {
+						throw BinderException("[_LEGACY_ERROR_TEMP_1025] FILTER expression is not of type boolean. It "
+						                      "cannot be used in an aggregate function.");
+					}
+				}
 				if (e.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 					auto &filter = e.Cast<BoundAggregateExpression>().GetFilterMutable();
 					if (filter && HasMistypedLogicalOperand(filter, ansi)) {
@@ -11607,7 +11740,7 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 						throw BinderException("[_LEGACY_ERROR_TEMP_1025] FILTER expression is not of type boolean. It "
 						                      "cannot be used in an aggregate function.");
 					}
-					if (filter && IsSparkNondeterministic(*filter)) {
+					if (strict && filter && IsSparkNondeterministic(*filter)) {
 						throw BinderException("[_LEGACY_ERROR_TEMP_1024] FILTER expression is non-deterministic, it "
 						                      "cannot be used in aggregate functions.");
 					}
@@ -11949,6 +12082,29 @@ void StrictInSubqueryJoin(LogicalOperator &op) {
 	});
 }
 
+//! x IN (subquery) in the lenient dialect (owner decision D11): a boolean on one side and a number on the other has no
+//! common type in Spark (IN_SUBQUERY_DATA_TYPE_MISMATCH); DuckDB would compare the boolean as 0 / 1
+void D11InSubqueryBooleans(LogicalOperator &op) {
+	ForEachInSubqueryComparison(op, [&](ExprP &l, ExprP &r) {
+		auto source = [](ExprP &e) {
+			auto input = BinderCastInput(e);
+			return Normalize(input ? (*input)->GetReturnType() : e->GetReturnType());
+		};
+		auto left = source(l);
+		auto right = source(r);
+		bool mixed = (left.id() == LogicalTypeId::BOOLEAN && IsNumeric(right)) ||
+		             (right.id() == LogicalTypeId::BOOLEAN && IsNumeric(left));
+		if (!mixed) {
+			return;
+		}
+		throw BinderException("[DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH] Cannot resolve the IN subquery due "
+		                      "to data type mismatch: The data type of one or more elements in the left hand side of "
+		                      "an IN subquery is not compatible with the data type of the output of the subquery. "
+		                      "Mismatched columns: [(%s, %s)].",
+		                      StringUtil::Lower(UpperSparkTypeName(left)), StringUtil::Lower(UpperSparkTypeName(right)));
+	});
+}
+
 //! x IN (subquery) under ANSI (both dialects): InConversion with AnsiTypeCoercion casts a string next to a number, a
 //! boolean or a datetime with ANSI semantics, as a comparison does (DuckDB's binder cast raises no Spark error class)
 void AnsiInSubqueryStrings(Builder &b, LogicalOperator &op) {
@@ -12075,6 +12231,12 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 		AnsiInSubqueryStrings(b, op);
 	}
 	BooleanConditions(b, op, strict, ansi);
+	if (!strict) {
+		D11InSubqueryBooleans(op);
+		// owner decision D11: AND / OR / NOT of an operand that is not a boolean (spark_strict checks it with the other
+		// coercion rules, StrictCoercionChecks)
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { StrictBooleanOperators(b, **expr, ansi); });
+	}
 	if (strict) {
 		InSubqueryIntervalFamilies(op);
 		StrictCoercionChecks(b, op, ansi);
@@ -16245,9 +16407,10 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 			                      GREATEST ? "greatest" : "least");
 		}
 	}
-	if (InStrictDialect(input.context)) {
-		// Spark widens the arguments without string promotion (findWiderTypeWithoutStringPromotion): a string with a
-		// number, a boolean with a number, ... are DATA_DIFF_TYPES at analysis
+	{
+		// both dialects (owner decision D11 for the lenient one): Spark widens the arguments without string promotion
+		// (findWiderTypeWithoutStringPromotion): a string with a number, a boolean with a number, ... are
+		// DATA_DIFF_TYPES at analysis
 		LogicalType common = LogicalType::SQLNULL;
 		for (auto &arg : args) {
 			LogicalType wider;
@@ -17548,7 +17711,8 @@ ExprP BindPositive(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "positive", 1, 1);
 	Builder b(input.context);
 	auto type = ArgType(input, 0);
-	if (InStrictDialect(input.context) && !(IsNumeric(type) || IsString(type) || IsNull(type) ||
+	bool d11 = type.id() == LogicalTypeId::BOOLEAN || type.IsNested(); // D11: a boolean or nested value as a number
+	if ((InStrictDialect(input.context) || d11) && !(IsNumeric(type) || IsString(type) || IsNull(type) ||
 	                                        type.id() == LogicalTypeId::INTEGER_LITERAL ||
 	                                        type.id() == LogicalTypeId::INTERVAL)) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"(+ x)\": parameter 1 requires "
@@ -17640,8 +17804,15 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 		// Spark's concat of untyped NULLs is a STRING
 		return b.Constant(Value(LogicalType::VARCHAR));
 	}
-	if (InStrictDialect(input.context)) {
-		// Spark's concat takes strings, binaries or arrays (all of them arrays, or none)
+	{
+		// both dialects (owner decision D11 for the lenient one): Spark's concat takes strings, binaries or arrays (all
+		// of them arrays, or none)
+		bool arrays = true; // (a fixed-size ARRAY is a Spark array too)
+		for (idx_t j = 0; j < input.children.size(); j++) {
+			auto other = ArgType(input, j).id();
+			arrays = arrays && (other == LogicalTypeId::LIST || other == LogicalTypeId::ARRAY ||
+			                    other == LogicalTypeId::SQLNULL);
+		}
 		for (idx_t i = 0; i < input.children.size(); i++) {
 			auto type = ArgType(input, i);
 			if (type.id() == LogicalTypeId::MAP || type.id() == LogicalTypeId::STRUCT) {
@@ -17650,7 +17821,7 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 				                      "the type \"%s\".",
 				                      (unsigned long long)(i + 1), StringUtil::Upper(SparkTypeName(type)));
 			}
-			if (type.id() == LogicalTypeId::LIST && !all_lists) {
+			if ((type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) && !arrays) {
 				throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"concat\": input to "
 				                      "function concat should all be the same type.");
 			}
@@ -18172,11 +18343,20 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 	return OrderedIn(std::move(result));
 }
 
+void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types, const char *function);
+
 ExprP BindCoalesceValue(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	vector<ExprP> args;
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		args.push_back(Arg(input, i));
+	}
+	{
+		vector<LogicalType> types;
+		for (auto &arg : args) {
+			types.push_back(arg->GetReturnType());
+		}
+		D11SameTypeInputs(input.context, types, "coalesce");
 	}
 	CastToCommonType(b, args);
 	return b.Coalesce(std::move(args));
@@ -18471,7 +18651,7 @@ ExprP BindEltList(FunctionBindExpressionInput &input) {
 	const bool strict = InStrictDialect(input.context);
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		auto type = ArgType(input, i);
-		if (strict && type.IsNested()) {
+		if ((strict || D11ValueShape(LogicalType::VARCHAR, type)) && type.IsNested()) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] elt requires STRING or BINARY choices, not %s",
 			                      SparkTypeName(type));
 		}
@@ -18522,7 +18702,7 @@ ExprP BindElt(FunctionBindExpressionInput &input) {
 	bool all_binary = true;
 	for (idx_t i = 1; i < input.children.size(); i++) {
 		auto type = ArgType(input, i);
-		if (strict && type.IsNested()) {
+		if ((strict || D11ValueShape(LogicalType::VARCHAR, type)) && type.IsNested()) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] elt requires STRING or BINARY choices, not %s",
 			                      SparkTypeName(type));
 		}
@@ -20758,7 +20938,8 @@ ExprP BindFilterPredicate(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "filter_predicate", 1, 1);
 	auto predicate = Arg(input, 0);
 	auto type = Normalize(predicate->GetReturnType());
-	if (type.id() != LogicalTypeId::BOOLEAN && !IsNull(type) && InStrictDialect(input.context)) {
+	if (type.id() != LogicalTypeId::BOOLEAN && !IsNull(type)) {
+		// both dialects (owner decision D11 for the lenient one)
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"filter\" due to data type "
 		                      "mismatch: The second parameter requires the \"BOOLEAN\" type, however the lambda "
 		                      "function has the type \"%s\".",
@@ -20773,6 +20954,60 @@ ExprP BindArrayPair(FunctionBindExpressionInput &input) {
 	return Arg(input, 0);
 }
 
+//! Owner decision D11: the lenient dialect rejects, like Spark (findWiderTypeForTwo, as SparkWiderType does in
+//! spark_strict), the values of CASE / IF / coalesce that have no common type: DuckDB would compare or return them as
+//! strings (CASE WHEN c THEN 1 ELSE 'a' END)
+void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types, const char *function) {
+	if (InStrictDialect(context)) {
+		return; // SparkWiderType raises it
+	}
+	bool ansi = AnsiEnabled(context);
+	// in SparkWiderCommonType's order: outside ANSI, findWiderCommonType widens the string types first
+	vector<LogicalType> ordered;
+	if (ansi) {
+		ordered = types;
+	} else {
+		for (auto &type : types) {
+			if (HasStringType(type)) {
+				ordered.push_back(type);
+			}
+		}
+		for (auto &type : types) {
+			if (!HasStringType(type)) {
+				ordered.push_back(type);
+			}
+		}
+	}
+	LogicalType common = LogicalType::SQLNULL;
+	for (auto &type : ordered) {
+		if (IsNull(Normalize(type))) {
+			continue;
+		}
+		if (IsNull(common)) {
+			common = type;
+			continue;
+		}
+		LogicalType wider;
+		bool none;
+		if (ansi) {
+			none = spark::SparkAnsiCoercion().WiderTypeForTwo(common, type, wider) == CoercionResult::NONE;
+		} else {
+			auto r = SetOpWiderType(common, type, false, wider);
+			if (r == SetOpWiden::UNKNOWN) {
+				return;
+			}
+			none = r == SetOpWiden::NONE;
+		}
+		if (none) {
+			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"%s\" due to data type mismatch: "
+			                      "Input to `%s` should all be the same type, but it's [\"%s\", \"%s\"].",
+			                      function, function, StringUtil::Upper(SparkTypeName(common)),
+			                      StringUtil::Upper(SparkTypeName(type)));
+		}
+		common = wider;
+	}
+}
+
 //! case_when(cond1, value1, cond2, value2, ..., else)
 template <bool IS_IF>
 ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
@@ -20784,7 +21019,8 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		args.push_back(Arg(input, i));
 	}
-	if (InStrictDialect(input.context)) {
+	{
+		// both dialects (owner decision D11 for the lenient one)
 		for (idx_t i = 0; i + 1 < args.size(); i += 2) {
 			auto &type = args[i]->GetReturnType();
 			// Spark coerces a NullType predicate to BOOLEAN in IF, but not in CASE WHEN.
@@ -20800,6 +21036,7 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 		types.push_back(args[i]->GetReturnType());
 	}
 	types.push_back(args.back()->GetReturnType());
+	D11SameTypeInputs(input.context, types, IS_IF ? "if" : "CASE");
 	LogicalType type = SparkWiderCommonType(input.context, types);
 	auto result = make_uniq<BoundCaseExpression>(type);
 	for (idx_t i = 0; i + 1 < args.size(); i += 2) {
@@ -23408,7 +23645,8 @@ static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input)
 		compatible = OffsetDefaultTypesCompatible(args[2]->GetReturnType(), args[0]->GetReturnType(),
 		                                          AnsiEnabled(context));
 	}
-	if (args.size() == 3 && (compatible || InStrictDialect(context))) {
+	if (args.size() == 3 &&
+	    (compatible || InStrictDialect(context) || D11ValueShape(args[0]->GetReturnType(), args[2]->GetReturnType()))) {
 		auto target = args[0]->GetReturnType(), source = args[2]->GetReturnType();
 		bool ansi = AnsiEnabled(context);
 		if (!compatible) {
@@ -23853,6 +24091,19 @@ unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input,
 
 bool HasArgTypeRule(const string &lower_name, idx_t position) {
 	return HasArgTypeRuleImpl(lower_name, position);
+}
+
+bool HasD11ArgTypeRule(const string &lower_name, idx_t position) {
+	auto entry = ArgTypeRules().find(lower_name + "/" + to_string(position));
+	if (entry == ArgTypeRules().end()) {
+		return false;
+	}
+	for (uint32_t kind = 1; kind && kind <= ArgKind::STRUCT; kind <<= 1) {
+		if ((entry->second & kind) && D11RejectedKindShape(entry->second, kind)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool ArgTypeRuleAcceptsConstructor(const string &lower_name, idx_t position, const string &constructor) {

@@ -488,3 +488,51 @@ Changes to what a dialect accepts, made under owner decision D11: the lenient di
   - Decision D11 (confirmed).
   - No corpus case depends on the old behaviour. The backquoted form (``SET key = `a;b` ``) stores `a;b` in both
     dialects.
+
+## Statements the lenient dialect rejects (D11)
+
+Owner decision D11: the lenient `spark` dialect rejects, with Spark 3.5.10's error class, the statement shapes whose
+lenient result would mislead a Spark user. Everything else Spark rejects stays accepted, as "Leniency by design" in the
+README says. The evidence and the boundary are in
+[plans/spark-parity/lenient_gaps.md](plans/spark-parity/lenient_gaps.md). Each check reuses the one `spark_strict`
+has for the same shape, and runs once when the statement is bound.
+
+| shape | Spark class | example | lenient result before |
+|---|---|---|---|
+| an ORDER BY name two FROM tables give the select list; duplicate aliases | UNRESOLVED_COLUMN.WITH_SUGGESTION | `SELECT t.a, u.a FROM t, t AS u ORDER BY a` | sorted by one of the two |
+| `a` / `A` in one relation's column list (caseSensitive=false) | AMBIGUOUS_REFERENCE | `SELECT A FROM VALUES (1, 2) AS t(a, A)` | the first column |
+| duplicate (case-insensitive) output columns of CREATE TABLE ... AS / CREATE VIEW ... AS | COLUMN_ALREADY_EXISTS | `CREATE TABLE d USING parquet AS SELECT a, b AS A FROM t` | the second renamed `A_1` |
+| LATERAL with NATURAL / USING | INCOMPATIBLE_JOIN_TYPES / UNSUPPORTED_FEATURE.LATERAL_JOIN_USING | `t NATURAL JOIN LATERAL (SELECT ...)` | rows |
+| non-constant `ntile` / `nth_value` argument | DATATYPE_MISMATCH.NON_FOLDABLE_INPUT | `ntile(b) OVER (ORDER BY b)` | a bucket per row |
+| LIMIT / OFFSET of NULL, BOOLEAN, FLOAT / DOUBLE / DECIMAL, STRING | INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE | `LIMIT 1.5D`, `LIMIT NULL` | 2 rows; every row |
+| BOOLEAN where the parameter is numeric | DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE | `round(2.5, true)`, `lpad('hi', true, '?')`, `+true` | `true` read as 1 |
+| BOOLEAN against a number in IN (subquery) | DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH | `1 IN (SELECT true)` | `true` |
+| ARRAY / MAP / STRUCT / INTERVAL where text, binary or a number is required | DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE | `ascii(array(1, 2))`, `startswith(map(...), 'a')`, `char(INTERVAL '65' MONTH)` | the value's text form |
+| `concat` of an array with text (or a map / struct) | DATATYPE_MISMATCH.DATA_DIFF_TYPES / UNEXPECTED_INPUT_TYPE | `concat(array(1, 2), 'x')` | `[1, 2]x` |
+| anything but a date, timestamp or string where only a date / timestamp is accepted | DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE | `date_add(true, 1)`, `datediff(1, '2009-07-30')`, `lag(d, 1, 0)` over a DATE | NULL, or the number read as a date |
+| values without a common type in `greatest` / `least` / `if` / CASE / `coalesce` | DATATYPE_MISMATCH.DATA_DIFF_TYPES | `greatest('abc', 1)`, `coalesce(true, 1Y)` | compared or returned as strings |
+| a condition that is not a boolean: WHERE, JOIN ON | DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN / JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE | `WHERE 1`, `ON 1.5D` | the number cast to BOOLEAN |
+| an aggregate's FILTER (also over a window) | _LEGACY_ERROR_TEMP_1025 | `count(*) FILTER (WHERE 7)` | |
+| CASE WHEN / IF / NOT, a `filter` lambda, `every` / `some` / `bool_and` / `bool_or`, `assert_true` | DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE | `CASE WHEN 1.5D THEN ...`, `NOT 1`, `filter(a, x -> 1)` | |
+| AND / OR with an operand that is not a boolean | DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES | `WHERE a > 0 AND 1` | |
+
+Still accepted (lenient by design), next to these shapes:
+- LIMIT of an integral type other than INT (`LIMIT 1L`);
+- mixed types in IN lists, `array()`, `width_bucket` and `overlay`;
+- numeric / string argument mixes (`date_add('2011-11-11', 1.5)`);
+- a non-boolean flag argument (`sort_array(a, 1)`, `hll_union_agg(s, 1)`);
+- a struct or interval default of `lag` / `lead` whose fields or range differ from the input's;
+- `concat` of two arrays with different element types;
+- every cast, union widening and inline-table type Spark rejects, and DuckDB's functions and syntax.
+
+Cost: the checks look at types the binder has already computed, once per statement, and add no work per row.
+- **Interleaved latency A/B.** The build before D11 against the build after, 4 rounds of 2,000 executions of 7 statement shapes (WHERE, JOIN ON, CASE / coalesce / greatest, function arguments, LIMIT, aggregate FILTER). The geometric mean of after/before is 0.955 in the lenient dialect and 1.004 in spark_strict, i.e. run-to-run noise.
+- **TPC-H at scale factor 0.1, lenient dialect** (`bench/ab.py`, 15 runs): the geometric mean of after/before is 1.017 over the 22 queries. Q04 and Q17 measured slower on that pass. Their plans are identical, their PREPARE times are equal, and with 41 runs they measured 0.977 and 1.046 ("no change").
+- **`CREATE TABLE ... AS SELECT * FROM read_csv(...)`.** No second bind of the query: a lone `*` over one table or table function is not probed for duplicate names.
+
+Side effects of the D11 checks:
+- QUALIFY (DuckDB syntax) with a condition that is not a boolean is FILTER_NOT_BOOLEAN in both dialects, like WHERE.
+- Under ANSI, a string operand of AND / OR now gets Spark's ANSI cast to BOOLEAN in the lenient dialect too, so
+  `'x' AND true` raises CAST_INVALID_INPUT when it runs, as in Spark.
+- A JOIN ON condition in a view created in the lenient dialect is stored inside `spark.join_condition(...)`, as
+  `spark_strict` stores it, so querying that view needs the extension loaded (already true of argument checks).
