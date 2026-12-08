@@ -133,3 +133,13 @@ raised. A subquery predicate, join, UNION, aggregate or a Sort in a subquery blo
 for a given plan (codegen, AQE and partitions do not matter). The dialect always builds the map, as Spark does over a
 VALUES table (Spark expert, live 3.5.10)."""
 example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) WHERE k IN (SELECT 1 UNION ALL SELECT 2)"
+
+[[difference]]
+signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
+sql = '(?i)DISTINCT'
+reason = """A DISTINCT aggregate over a map: Spark 3.5.10 fails to plan it (IllegalStateException, NormalizeFloatingNumbers)
+unless OptimizeOneRowPlan first drops the DISTINCT because the input has at most one row. Spark knows that after
+ConvertToLocalRelation has evaluated the filters over a VALUES table (VALUES of two rows WHERE x = 1 is one row); the
+dialect decides from the plan's shape (a one-row VALUES, no FROM, an ungrouped aggregate, projections and filters of
+those), so a VALUES of several rows filtered down to one still raises (Spark expert, live 3.5.10)."""
+example = "SELECT count(DISTINCT map(s, 1)) FROM VALUES (CAST(NULL AS STRING), 1), (NULL, 2) AS v(s, x) WHERE x = 1"

@@ -10108,6 +10108,35 @@ bool AtMostOneRow(const LogicalOperator &op) {
 	}
 }
 
+//! Spark's OptimizeOneRowPlan drops the DISTINCT of an aggregate over at most one row, but RewriteDistinctAggregates
+//! runs first and keeps it (expanding the input) when there are two distinct argument sets or a distinct aggregate has
+//! a FILTER: then a DISTINCT over a map fails to plan even over one row (Spark expert, live 3.5.10)
+bool OneRowDropsDistinct(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op.children.size() != 1 ||
+	    !AtMostOneRow(*op.children[0])) {
+		return false;
+	}
+	unordered_set<string> distinct_sets;
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		if (!aggregate.IsDistinct()) {
+			continue;
+		}
+		if (aggregate.GetFilter()) {
+			return false;
+		}
+		string key;
+		for (auto &child : aggregate.GetChildren()) {
+			key += child->ToString() + "\x1f";
+		}
+		distinct_sets.insert(key);
+	}
+	return distinct_sets.size() <= 1;
+}
+
 void CalendarDistinctPlan(LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CalendarDistinctPlan(*child);
@@ -10395,27 +10424,66 @@ bool IsSparkMapConstructor(const Expression &expr) {
 	return is_list(*keys) && is_list(*map.GetChildren()[1]);
 }
 
+//! A constructor Spark knows is never NULL: map(...) (above), named_struct / struct (struct_pack), array (list_value)
+bool IsSparkConstructor(const Expression &expr) {
+	if (IsSparkMapConstructor(expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+	return name == "struct_pack" || name == "list_value";
+}
+
+//! A non-NULL value of a LIST / MAP / STRUCT type (empty, or with NULL fields); NULL for any other type
+Value NonNullValueOf(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return Value::LIST(ListType::GetChildType(type), vector<Value>());
+	case LogicalTypeId::MAP:
+		return Value::MAP(MapType::KeyType(type), MapType::ValueType(type), vector<Value>(), vector<Value>());
+	case LogicalTypeId::STRUCT: {
+		vector<Value> fields;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			fields.push_back(Value(child.second));
+		}
+		return Value::STRUCT(type, std::move(fields));
+	}
+	default:
+		return Value(type);
+	}
+}
+
 //! Count.updateExpressions counts a row without evaluating a child that is not nullable, and NullPropagation rewrites
 //! count(<not nullable>) to count(1) before anything runs: count(map(s, 1)) over a NULL s is 1, not NULL_MAP_KEY
 //! (live 3.5.10, any plan). DuckDB already counts array / struct constructors without evaluating them (count_star);
 //! a map constructor's argument of a (non-DISTINCT) aggregate count becomes an empty map constant
-void CountOfConstructorExpression(ClientContext &context, ExprP &expr) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CountOfConstructorExpression(context, child); });
+//! one_row: the aggregate's input has at most one row, where OptimizeOneRowPlan drops DISTINCT before the count is
+//! planned (count(DISTINCT map(s, 1)) over a one-row VALUES with a NULL s is 1; over more rows Spark fails to plan a
+//! DISTINCT map, see PlanningErrors)
+void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row); });
 	vector<ExprP> *children = nullptr;
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
-		if (aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct()) {
+		if (aggregate.Function().GetName().GetIdentifierName() == "count" && (one_row || !aggregate.IsDistinct())) {
 			children = &aggregate.GetChildrenMutable();
 		}
 	}
 	// (not a window's count: ExtractWindowExpressions moves its argument into a Project below the Window, which
 	// evaluates it; count(map(s, 1)) OVER (...) raises in Spark)
-	if (!children || children->size() != 1 || !IsSparkMapConstructor(*(*children)[0])) {
+	if (!children || children->size() != 1 ||
+	    !(one_row ? IsSparkConstructor(*(*children)[0]) : IsSparkMapConstructor(*(*children)[0]))) {
 		return;
 	}
 	auto type = (*children)[0]->GetReturnType();
-	auto empty = Value::MAP(MapType::KeyType(type), MapType::ValueType(type), vector<Value>(), vector<Value>());
-	ExprP constant = make_uniq<BoundConstantExpression>(empty);
+	auto value = NonNullValueOf(type);
+	if (value.IsNull()) {
+		return;
+	}
+	ExprP constant = make_uniq<BoundConstantExpression>(value);
 	if (constant->GetReturnType() != type) {
 		constant = BoundCastExpression::AddCastToType(context, std::move(constant), type);
 	}
@@ -10426,7 +10494,9 @@ void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CountOfConstructorPlan(context, *child);
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr); });
+	bool one_row = OneRowDropsDistinct(op);
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row); });
 }
 
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
@@ -13567,7 +13637,7 @@ void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 			}
 			auto &aggregate = expr->Cast<BoundAggregateExpression>();
 			// over at most one row Spark's optimizer (OptimizeOneRowPlan) removes the aggregate before planning it
-			if (!aggregate.IsDistinct() || (op.children.size() == 1 && AtMostOneRow(*op.children[0]))) {
+			if (!aggregate.IsDistinct() || OneRowDropsDistinct(op)) {
 				continue;
 			}
 			if (aggregate.Function().GetName() == "list" || aggregate.Function().GetName() == "collect_set") {
