@@ -2484,17 +2484,20 @@ private:
 		}
 	}
 
-	//! A derived table whose select item reads a column of its own alias's name that no FROM relation has
-	//! ((SELECT c1 + 1 AS c1) in a LATERAL subquery): Spark resolves the name as an outer reference before a lateral
-	//! column alias; DuckDB tries the alias first and raises "cannot be referenced before it is defined". The item gets
-	//! a placeholder alias and the derived table's column list gives the column its name back (a FROM column of that
-	//! name is read either way).
+	//! A derived table without FROM whose select item reads a column of its own alias's name ((SELECT c1 + 1 AS c1) in
+	//! a LATERAL subquery): the name can only be an outer reference, which Spark resolves before a lateral column
+	//! alias; DuckDB tries the alias first and raises "cannot be referenced before it is defined". The item gets a
+	//! placeholder alias and the derived table's column list gives the column its name back.
 	static void SelfAliasReferences(SubqueryRef &subquery) {
 		auto &node = subquery.subquery->node;
 		if (node->type != QueryNodeType::SELECT_NODE) {
 			return;
 		}
 		auto &select = node->Cast<SelectNode>();
+		if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+			// with a FROM clause, ORDER BY / QUALIFY / HAVING read the select alias first: keep it
+			return;
+		}
 		std::function<bool(const ParsedExpression &, const string &)> reads = [&](const ParsedExpression &e,
 		                                                                          const string &name) {
 			if (e.GetExpressionClass() == ExpressionClass::SUBQUERY || e.GetExpressionClass() == ExpressionClass::LAMBDA) {
@@ -5880,7 +5883,36 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		// (a probe of unreferenced CTEs is made of nodes this hook has already rewritten)
 		return;
 	}
-	SparkStatementTextState::Get(input.context).text = statement.query;
+	{
+		// the statement's text and the text of the views it reads (UndoDuplicateNameSuffixes: names they spell are
+		// written names, not DuckDB's deduplicated ones)
+		auto &text = SparkStatementTextState::Get(input.context).text;
+		text = statement.query;
+		if (statement.type == StatementType::SELECT_STATEMENT && statement.Cast<SelectStatement>().node) {
+			vector<unordered_set<string>> ctes;
+			idx_t views = 0;
+			std::function<void(QueryNode &, idx_t)> collect;
+			RefCallback callback = [&](unique_ptr<TableRef> &ref, const vector<unordered_set<string>> &scopes) {
+				if (!ref || ref->type != TableReferenceType::BASE_TABLE || views >= 64) {
+					return;
+				}
+				auto view = ReferencedView(input.context, ref->Cast<BaseTableRef>(), scopes);
+				if (!view) {
+					return;
+				}
+				views++;
+				text += "\n" + view->sql;
+				for (auto &alias : view->aliases) {
+					text += " " + alias.GetIdentifierName();
+				}
+				if (view->query && view->query->node) {
+					vector<unordered_set<string>> inner;
+					WalkQueryRefs(*view->query->node, inner, callback, 1);
+				}
+			};
+			WalkQueryRefs(*statement.Cast<SelectStatement>().node, ctes, callback, 0);
+		}
+	}
 	bool ansi_string_combine = false;
 	if (statement.type == StatementType::CREATE_STATEMENT &&
 	    statement.Cast<CreateStatement>().info->type == CatalogType::TABLE_ENTRY) {

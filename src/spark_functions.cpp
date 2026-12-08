@@ -8026,12 +8026,17 @@ unique_ptr<BoundAggregateExpression> NestedMaxMin(Builder &b, const string &name
 	if ((name != "max" && name != "min") || (!NeedsOrderKey(type) && !floating)) {
 		return nullptr;
 	}
+	if (floating) {
+		// Spark's max / min keep the first of equal values (0.0 and -0.0 are equal in its ordering); DuckDB's keep
+		// the last
+		vector<ExprP> children;
+		children.push_back(argument.Copy());
+		FunctionBinder binder(b.context);
+		return binder.BindAggregateFunction(SparkFloatMaxMin(name == "max", type), std::move(children),
+		                                    filter ? std::move(*filter) : nullptr, aggregate_type);
+	}
 	auto value = argument.Copy();
-	// a float: Spark's max / min keep the first of equal values (0.0 and -0.0 are equal in its ordering; DuckDB's
-	// keep the last): arg_max / arg_min, which replace the value only on a greater / smaller key, by v + 0.0
-	// (-0.0 + 0.0 is 0.0)
-	auto key = floating ? b.Call("+", value->Copy(), b.Constant(Value::DOUBLE(0.0).DefaultCastAs(type)))
-	                    : MakeOrderKey(b, value->Copy());
+	auto key = MakeOrderKey(b, value->Copy());
 	vector<LogicalType> types {value->GetReturnType(), key->GetReturnType()};
 	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
 	    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
@@ -11375,8 +11380,9 @@ string ResolveZonedTimestampNames(ClientContext &context, const string &name) {
 }
 
 //! The base-table column a result column reads (through projections only), or empty
-string TracedTableColumnName(LogicalOperator &plan, const ColumnBinding &binding, idx_t depth = 0) {
+string TracedTableColumnName(LogicalOperator &plan, const ColumnBinding &binding, bool &unknown, idx_t depth = 0) {
 	if (depth > 64) {
+		unknown = true;
 		return string();
 	}
 	LogicalOperator *found = nullptr;
@@ -11384,11 +11390,12 @@ string TracedTableColumnName(LogicalOperator &plan, const ColumnBinding &binding
 		if (found) {
 			return;
 		}
-		if ((op.type == LogicalOperatorType::LOGICAL_PROJECTION &&
-		     op.Cast<LogicalProjection>().table_index == binding.table_index) ||
-		    (op.type == LogicalOperatorType::LOGICAL_GET && op.Cast<LogicalGet>().table_index == binding.table_index)) {
-			found = &op;
-			return;
+		auto indexes = op.GetTableIndex();
+		for (auto &index : indexes) {
+			if (index == binding.table_index) {
+				found = &op;
+				return;
+			}
 		}
 		for (auto &child : op.children) {
 			find(*child);
@@ -11396,7 +11403,24 @@ string TracedTableColumnName(LogicalOperator &plan, const ColumnBinding &binding
 	};
 	find(plan);
 	if (!found) {
+		unknown = true; // a correlated subquery's plan, not attached yet
 		return string();
+	}
+	switch (found->type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_GET:
+		break;
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+	case LogicalOperatorType::LOGICAL_PIVOT:
+	case LogicalOperatorType::LOGICAL_UNNEST:
+		unknown = true; // a group or a set operation of columns that may be a table's
+		return string();
+	default:
+		return string(); // VALUES, a CTE reference, a table function: names the statement text spells
 	}
 	idx_t column = binding.column_index;
 	if (found->type == LogicalOperatorType::LOGICAL_PROJECTION) {
@@ -11408,7 +11432,7 @@ string TracedTableColumnName(LogicalOperator &plan, const ColumnBinding &binding
 		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 			return string();
 		}
-		return TracedTableColumnName(plan, expr.Cast<BoundColumnRefExpression>().Binding(), depth + 1);
+		return TracedTableColumnName(plan, expr.Cast<BoundColumnRefExpression>().Binding(), unknown, depth + 1);
 	}
 	auto &get = found->Cast<LogicalGet>();
 	auto &ids = get.GetColumnIds();
@@ -11423,7 +11447,40 @@ string TracedTableColumnName(LogicalOperator &plan, const ColumnBinding &binding
 //! is DuckDB's when an earlier result column is `stem`, the query text never spells `stem_<n>`, and the column is not a
 //! table's column of that name: it gets the name back (only the result's names; the binding keeps its unique names).
 void UndoDuplicateNameSuffixes(ClientContext &context, BoundStatement &statement, LogicalProjection *projection) {
-	auto lower_query = StringUtil::Lower(SparkStatementTextState::Get(context).text);
+	if (statement.plan->type == LogicalOperatorType::LOGICAL_EXECUTE ||
+	    statement.plan->type == LogicalOperatorType::LOGICAL_PREPARE || !projection) {
+		// the prepared statement's names were settled when it was bound; without a result projection (a set
+		// operation) the columns cannot be traced, so the names stay
+		return;
+	}
+	// the text without string literals and comments (a name spelled there is not a written column name)
+	string lower_query;
+	{
+		auto text = StringUtil::Lower(SparkStatementTextState::Get(context).text);
+		for (idx_t i = 0; i < text.size(); i++) {
+			if (text[i] == '\'') {
+				for (i++; i < text.size(); i++) {
+					if (text[i] == '\'' && i + 1 < text.size() && text[i + 1] == '\'') {
+						i++;
+					} else if (text[i] == '\'') {
+						break;
+					}
+				}
+				lower_query += ' ';
+			} else if (text[i] == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+				while (i < text.size() && text[i] != '\n') {
+					i++;
+				}
+				lower_query += ' ';
+			} else if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+				auto end = text.find("*/", i + 2);
+				i = end == string::npos ? text.size() : end + 1;
+				lower_query += ' ';
+			} else {
+				lower_query += text[i];
+			}
+		}
+	}
 	if (lower_query.empty()) {
 		return; // the statement's text is unknown: every name could be written
 	}
@@ -11462,10 +11519,13 @@ void UndoDuplicateNameSuffixes(ClientContext &context, BoundStatement &statement
 		}
 		if (projection && i < projection->expressions.size()) {
 			auto &expr = WithoutCasts(*projection->expressions[i]);
-			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-			    StringUtil::CIEquals(
-			        TracedTableColumnName(*statement.plan, expr.Cast<BoundColumnRefExpression>().Binding()), name)) {
-				continue;
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				bool unknown = false;
+				auto traced =
+				    TracedTableColumnName(*statement.plan, expr.Cast<BoundColumnRefExpression>().Binding(), unknown);
+				if (unknown || StringUtil::CIEquals(traced, name)) {
+					continue; // a column whose origin is not a projection or a table (an aggregate, a set operation)
+				}
 			}
 		}
 		statement.names[i] = Identifier(stem);
@@ -11479,9 +11539,14 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	if (!statement.plan || statement.names.empty()) {
 		return;
 	}
-	// Spark's empty name: the placeholder the tokenizer and the name builder use (DuckDB keeps a result name as given)
+	// Spark's empty name: the placeholder the tokenizer and the name builder use (DuckDB keeps a result name as given),
+	// also as DuckDB deduplicated it in a derived table (__spark_empty_name_1)
 	for (auto &name : statement.names) {
-		if (name.GetIdentifierName() == SPARK_EMPTY_NAME) {
+		auto &text = name.GetIdentifierName();
+		auto prefix = string(SPARK_EMPTY_NAME) + "_";
+		if (text == SPARK_EMPTY_NAME ||
+		    (StringUtil::StartsWith(text, prefix) && text.size() > prefix.size() &&
+		     text.find_first_not_of("0123456789", prefix.size()) == string::npos)) {
 			name = Identifier(string());
 		}
 	}
@@ -15242,7 +15307,8 @@ ExprP RangeBoundWrapCheck(Builder &b, ExprP offset, ExprP key, int64_t sign, boo
 			return 64;
 		}
 	};
-	int bits = MaxValue(width(offset_type), width(key_type));
+	// Spark casts the offset to the ORDER BY key's type (WindowFrameCoercion.createBoundaryCast): Add wraps at its width
+	int bits = width(key_type);
 	auto wraps = [bits, sign](int64_t o, int64_t k) {
 		__int128 max = (__int128(1) << (bits - 1)) - 1, min = -max - 1;
 		__int128 bound = __int128(k) + __int128(sign) * o;

@@ -69,6 +69,9 @@ static constexpr const char *SPARK_LATERAL_STAR = "__spark_lateral_star";
 //! is renamed to "" after binding (SparkResultNames).
 static constexpr const char *SPARK_EMPTY_NAME = "__spark_empty_name";
 
+//! max / min of a FLOAT / DOUBLE keeping the first of equal values like Spark (spark_aggregates.cpp)
+AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type);
+
 //! The text of the statement being bound (set by the pre-bind hook, read by the post-bind hook): the names the query
 //! spells, which tell DuckDB's generated names (a_1 for a duplicate a) from written ones
 class SparkStatementTextState final : public ClientContextState {

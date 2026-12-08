@@ -1259,6 +1259,72 @@ AggregateFunctionSet DoubleParamsAggregate(const char *name, idx_t n) {
 
 
 // ---- var_samp / stddev_samp / skewness / kurtosis / covar_samp / corr ----------------------------------------------
+//===--------------------------------------------------------------------===//
+// max / min of FLOAT / DOUBLE: Spark's Max / Min keep the first of equal values (Greatest / Least replace the buffer
+// only on a strictly greater / smaller value; 0.0 and -0.0 are equal in its ordering, NaN is the greatest). DuckDB's
+// keep the last. Same NaN ordering as DuckDB's comparison operators.
+//===--------------------------------------------------------------------===//
+template <class T>
+struct FirstMinMaxState {
+	T value;
+	bool isset;
+};
+
+template <bool MAX>
+struct FirstMinMaxOperation {
+	template <class T>
+	static inline bool Better(const T &candidate, const T &current) {
+		return MAX ? GreaterThan::Operation(candidate, current) : LessThan::Operation(candidate, current);
+	}
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.isset = false;
+	}
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		if (!state.isset || Better(input, state.value)) {
+			state.value = input;
+			state.isset = true;
+		}
+	}
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &unary_input, idx_t) {
+		Operation<INPUT_TYPE, STATE, OP>(state, input, unary_input);
+	}
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (source.isset && (!target.isset || Better(source.value, target.value))) {
+			target = source;
+		}
+	}
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		if (!state.isset) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		target = state.value;
+	}
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+} // namespace
+
+//! The dialect's max / min of a FLOAT / DOUBLE (spark_functions.cpp, NestedMaxMin)
+AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type) {
+	AggregateFunction function = type.id() == LogicalTypeId::FLOAT
+	    ? (max ? AggregateFunction::UnaryAggregate<FirstMinMaxState<float>, float, float, FirstMinMaxOperation<true>>(type, type)
+	           : AggregateFunction::UnaryAggregate<FirstMinMaxState<float>, float, float, FirstMinMaxOperation<false>>(type, type))
+	    : (max ? AggregateFunction::UnaryAggregate<FirstMinMaxState<double>, double, double, FirstMinMaxOperation<true>>(type, type)
+	           : AggregateFunction::UnaryAggregate<FirstMinMaxState<double>, double, double, FirstMinMaxOperation<false>>(type, type));
+	function.SetName(Identifier(max ? "spark_float_max" : "spark_float_min"));
+	return function;
+}
+
+namespace {
+
 // Spark's CentralMomentAgg, Covariance and PearsonCorrelation as aggregates of the dialect (OVER, DISTINCT and FILTER
 // work). The states and the update, merge and evaluate formulas are Spark's (doubles throughout), so the results match
 // Spark's rounding. A result Spark divides by zero for (one row for the sample statistics, a zero second moment for
