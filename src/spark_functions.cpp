@@ -4880,7 +4880,8 @@ ExprP ExistingWall(Builder &b, ExprP wall, ExprP text = nullptr, bool ansi = fal
 		                        ExpressionExecutor executor(state.GetContext(), *expression);
 		                        DataChunk wall_only;
 		                        wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
-		                        wall_only.data[0].Reference(args.data[0]);
+		                        // a TIMESTAMP_NTZ (an alias of TIMESTAMP) read as its wall clock
+		                        wall_only.data[0].Reinterpret(args.data[0]);
 		                        wall_only.SetCardinality(args.size());
 		                        executor.ExecuteExpression(wall_only, out);
 		                        if (!raise) {
@@ -4977,7 +4978,8 @@ void ShiftGapWalls(ClientContext &context, const string &zone, const Expression 
 	}
 	DataChunk wall_only;
 	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
-	wall_only.data[0].Reference(source);
+	// a TIMESTAMP_NTZ (an alias of TIMESTAMP) read as its wall clock
+	wall_only.data[0].Reinterpret(source);
 	wall_only.SetCardinality(count);
 	EvaluateFallbackRows(wall_only, fallback, result, [&](DataChunk &rows, Vector &part) {
 		ExpressionExecutor executor(context, normalize);
@@ -5118,6 +5120,19 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 		shared_ptr<Expression> element =
 		    ConvertNested(b, make_uniq<BoundReferenceExpression>(source_child, 0), target_child, leaf,
 		                  sid == LogicalTypeId::LIST ? path + ".`element`" : path);
+		if (element->GetReturnType() != target_child) {
+			// the kernel executes the element into a vector of the target's element type, and the executor checks the
+			// two agree exactly: a leaf that returns the storage type of an alias (TIMESTAMP for TIMESTAMP_NTZ) is
+			// reinterpreted, anything else cast
+			auto storage = [](const LogicalType &type) {
+				return TypeVisitor::VisitReplace(type, [](const LogicalType &t) { return Normalize(t); });
+			};
+			auto owned = element->Copy();
+			element = storage(owned->GetReturnType()) == storage(target_child)
+			              ? BoundCastExpression::Create(std::move(owned), target_child,
+			                                            BoundCastInfo(DefaultCasts::ReinterpretCast))
+			              : b.Cast(std::move(owned), target_child);
+		}
 		// the element conversion is part of the name (with the keys of its kernels, which print alike):
 		// kernels with the same name and arguments are deduplicated
 		auto name = "spark_nested_convert@@" + ExpressionFingerprint(*element);
@@ -14201,16 +14216,40 @@ Value NumberToIntervalRange(const Value &value, const LogicalType &type, const I
 		auto hugeint = value.GetValue<hugeint_t>();
 		unscaled = __int128((static_cast<unsigned __int128>(uint64_t(hugeint.upper)) << 64) | hugeint.lower);
 	}
-	__int128 divisor = 1;
+	// round(|unscaled| * unit / 10^scale, HALF_UP) without overflow: |unscaled| and 10^scale reach 10^38, so the
+	// product is taken apart as (whole * unit) + (fraction * unit / divisor), the second by shift-and-subtract with
+	// every partial value below 2^128
+	using u128 = unsigned __int128;
+	const u128 unit = u128(IntervalRangeUnit(range));
+	u128 divisor = 1;
 	for (int i = 0; i < scale; i++) {
 		divisor *= 10;
 	}
-	__int128 product = unscaled * IntervalRangeUnit(range);
-	__int128 quotient = product / divisor, remainder = product % divisor;
-	if ((remainder < 0 ? -remainder : remainder) * 2 >= divisor) {
-		quotient += product < 0 ? -1 : 1; // HALF_UP
+	const bool negative = unscaled < 0;
+	const u128 magnitude = negative ? u128(0) - u128(unscaled) : u128(unscaled);
+	const u128 whole = magnitude / divisor, fraction = magnitude % divisor;
+	// anything at or past 2^64 overflows the widest interval field, and keeps the sums below in range
+	const u128 LIMIT = u128(1) << 64;
+	u128 quotient = whole > LIMIT / unit ? LIMIT : whole * unit;
+	u128 part = 0, remainder = 0; // fraction * unit = part * divisor + remainder
+	for (int bit = 63; bit >= 0; bit--) {
+		part <<= 1;
+		remainder <<= 1; // remainder < divisor < 2^127
+		if (remainder >= divisor) {
+			remainder -= divisor;
+			part++;
+		}
+		if ((uint64_t(unit) >> bit) & 1) {
+			remainder += fraction; // both below 2^127
+			if (remainder >= divisor) {
+				remainder -= divisor;
+				part++;
+			}
+		}
 	}
-	return IntervalFromRangeValue(quotient, range, value.ToString(), SparkTypeName(type));
+	quotient = quotient >= LIMIT ? LIMIT : quotient + part + (remainder * 2 >= divisor ? 1 : 0); // HALF_UP
+	__int128 amount = quotient >= LIMIT ? __int128(LIMIT) : __int128(quotient);
+	return IntervalFromRangeValue(negative ? -amount : amount, range, value.ToString(), SparkTypeName(type));
 }
 
 //! IntervalUtils.castStringToYMInterval / castStringToDTInterval also read the ANSI literal of exactly the target
