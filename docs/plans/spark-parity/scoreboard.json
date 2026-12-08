@@ -85,11 +85,10 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 91,
-      "ids": 8,
-      "cases": 285,
+      "entries": 64,
+      "ids": 7,
+      "cases": 225,
       "by_id": {
-        "error-class-open": 60,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
         "error-class-spark-unwrapped-jdk": 18,
@@ -101,26 +100,26 @@
     }
   },
   "xfail": {
-    "entries": 184,
-    "ids": 43,
-    "cases": 745
+    "entries": 157,
+    "ids": 42,
+    "cases": 685
   },
   "run": {
     "spark": {
-      "PASS": 78374,
-      "LENIENT": 8407,
-      "PHASE": 2517,
+      "PASS": 78419,
+      "LENIENT": 8411,
+      "PHASE": 2518,
       "FAIL": 0,
       "XFAIL": 294,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89065,
+      "PASS": 89115,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 527,
-      "XPASS": 0
+      "XFAIL": 477,
+      "XPASS": 50
     }
   },
   "functions": {
@@ -129,19 +128,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46370,
-    "match": 46262,
+    "compared": 46380,
+    "match": 46272,
     "differ": 108
   },
   "error_class": {
-    "compared": 40945,
-    "agree": 40794,
-    "disagree": 151
+    "compared": 40985,
+    "agree": 40884,
+    "disagree": 101
   },
   "sqlstate": {
-    "compared": 40945,
-    "agree": 40808,
-    "disagree": 137
+    "compared": 40985,
+    "agree": 40888,
+    "disagree": 97
   },
   "corpus": {
     "statements": 11089,
