@@ -44,3 +44,23 @@ SELECT * FROM vs_ctas;
 SET vs.copy = ${vs.col};
 
 SET vs.copy;
+
+-- a SET / RESET key written with ${...}: substituted before the statement is parsed (an invalid key when off)
+SET vs.keyname = vs.target;
+
+SET ${vs.keyname} = 5;
+
+SET vs.target;
+
+RESET ${vs.keyname};
+
+SET vs.target;
+
+-- a ';' inside a quoted SET value: Spark parses one SET, whose value may hold a ';' only in backquotes
+SET vs.semi = 'a;b';
+
+SET `vs.semi` = 'a;b';
+
+SET vs.semi = `a;b`;
+
+SET vs.semi;
