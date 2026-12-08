@@ -478,7 +478,9 @@ unique_ptr<SQLStatement> ConfStatements(vector<unique_ptr<SQLStatement>> stateme
 	return std::move(multi);
 }
 
-unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value_p, ClientContext *context) {
+unique_ptr<SQLStatement> BuildSetConf(const string &key_p, bool has_value, const string &value_p, ClientContext *context) {
+	// SET ${k} = v: Spark substitutes the statement's text before parsing it, the key included
+	auto key = context ? SparkSubstitutedConfKey(*context, key_p) : key_p;
 	if (!has_value && (key.empty() || key == "-v")) {
 		// SET: the settings changed in this session; SET -v: the same with an empty meaning column
 		vector<ExprPtr> columns;
@@ -553,7 +555,8 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 	return ConfStatements(std::move(statements));
 }
 
-unique_ptr<SQLStatement> BuildResetConf(const string &key, ClientContext *context) {
+unique_ptr<SQLStatement> BuildResetConf(const string &key_p, ClientContext *context) {
+	auto key = context ? SparkSubstitutedConfKey(*context, key_p, true) : key_p;
 	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
 	try {
 		SparkConfCheckStatic(key, context);
@@ -9445,8 +9448,8 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	// (only for the statement that starts its tokenized span: a nested CTAS / PREPARE body is parsed with the outer
 	// statement; the span, not the parse result's extent, which rewritten tokens can shrink or stretch)
 	idx_t span_end = 0;
-	bool own_span = location.IsValid() && SparkStatementSpan(location.offset, span_end);
-	auto variables = own_span ? SparkPendingVariables(location.offset, span_end) : vector<pair<idx_t, idx_t>>();
+	bool own_span = location.IsValid() && SparkStatementSpan(source.get(), location.offset, span_end);
+	auto variables = own_span ? SparkPendingVariables(source.get(), location.offset, span_end) : vector<pair<idx_t, idx_t>>();
 	bool substitute = !variables.empty() && SparkConfBool(context, "spark.sql.variable.substitute");
 	if ((flags == 0 && !substitute) || !source || !location.IsValid() || location.offset > source->size()) {
 		return nullptr;
@@ -9649,12 +9652,13 @@ unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, uniqu
 		// spark.sql.ansi.doubleQuotedIdentifiers made it a name)
 		auto location = pr.GetLocation();
 		string text;
-		if (location.IsValid() && SparkPendingQuotedName(location.offset, location.offset + location.length, text)) {
+		if (location.IsValid() &&
+		    SparkPendingQuotedName(t.token_iterator.Source().get(), location.offset, location.offset + location.length, text)) {
 			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", text);
 		}
 		idx_t span_end = 0;
-		if (location.IsValid() && SparkStatementSpan(location.offset, span_end) &&
-		    !SparkPendingVariables(location.offset, span_end).empty()) {
+		if (location.IsValid() && SparkStatementSpan(t.token_iterator.Source().get(), location.offset, span_end) &&
+		    !SparkPendingVariables(t.token_iterator.Source().get(), location.offset, span_end).empty()) {
 			// ${...} outside a literal that was not substituted (spark.sql.variable.substitute off, or a reference
 			// that does not resolve): Spark's parser sees the `$`
 			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '$'.");
@@ -11945,7 +11949,7 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 	if (location.IsValid() && !(SparkCurrentLexFlags() & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) && t.options.context &&
 	    !(SparkAnsiEnabled(*t.options.context) &&
 	      SparkConfBool(*t.options.context, "spark.sql.ansi.doubleQuotedIdentifiers")) &&
-	    SparkPendingQuotedName(location.offset, location.offset + 1, quoted)) {
+	    SparkPendingQuotedName(t.token_iterator.Source().get(), location.offset, location.offset + 1, quoted)) {
 		// "f"(...): a string where Spark's grammar wants a function name (spark.sql.ansi.doubleQuotedIdentifiers off)
 		throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", quoted);
 	}
