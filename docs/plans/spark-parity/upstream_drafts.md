@@ -91,6 +91,11 @@ Spark accepts the empty identifier: ``SELECT IDENTIFIER('``') FROM VALUES (1) AS
 > zero-length identifier where an alias or column name is expected, and keep an explicit empty name instead of
 > treating it as "no alias" (an optional flag on the alias, so `SELECT 1` keeps its generated name).
 
+
+The same reading of an empty alias decides generated column names (phase 7, the former `names-empty-alias`, 42 cases):
+Spark names `SELECT ''` (and any expression whose text is empty) by the empty string; DuckDB takes an empty alias for
+no alias (`ParsedExpression::GetAlias().empty()`), so the column keeps DuckDB's own name. The draft's explicit empty
+name would cover both.
 ## U10 `map-float-signed-zero-keys`: a MAP with both 0.0 and -0.0 as keys
 
 Spark builds a map's atomic keys with `java.util.HashMap` (`Double.equals`), so `map(0.0D, 'a', -0.0D, 'b')` has
@@ -125,6 +130,11 @@ Spark keeps duplicate output names through a subquery alias (`SELECT * FROM (SEL
 
 > **Draft: keep duplicate column names of a subquery, ambiguous only when referenced.** A binding could keep the
 > written names and report an ambiguity on a reference instead of renaming (optionally, for dialect compatibility).
+
+The same renaming decides generated column names (phase 7, the former `names-duplicate-columns`, 15 cases): a derived
+table or CTE whose select list yields two columns of one name (`SELECT * FROM (SELECT 1 AS x, 2 AS x) t`) is
+`x, x` in Spark and `x, x_1` here (`BindContext::AddSubquery`; `QueryResult::DeduplicateColumns` renames a top-level
+result the same way).
 
 ## U4 `struct-empty-field-name`: a struct field with the empty name
 

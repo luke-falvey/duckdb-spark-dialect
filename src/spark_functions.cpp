@@ -11249,6 +11249,36 @@ string ResolveZonedTimestampNames(ClientContext &context, const string &name) {
 			try {
 				auto instant = Value(text).TryCastAs(context, LogicalType::TIMESTAMP_TZ);
 				if (instant && !instant->IsNull()) {
+					// a wall time that occurs twice (a DST overlap): Spark (java.time) takes the earlier offset, ICU
+					// the later. The earlier instance is the wall time an hour before, converted, plus that hour.
+					timestamp_t parsed;
+					bool has_offset = false;
+					string_t zone("", 0);
+					if (Timestamp::TryConvertTimestampTZ(text.c_str(), text.size(), parsed, false, has_offset, zone) ==
+					        TimestampCastResult::SUCCESS &&
+					    !has_offset) {
+						auto zone_text = zone.GetString();
+						// the instant ICU gives the wall time `delta` earlier, plus delta
+						auto shifted_instant = [&](int64_t delta, int64_t &out) {
+							auto shifted = Timestamp::ToString(timestamp_t(parsed.value - delta)) +
+							               (zone_text.empty() ? "" : " " + zone_text);
+							auto before = Value(shifted).TryCastAs(context, LogicalType::TIMESTAMP_TZ);
+							if (!before || before->IsNull()) {
+								return false;
+							}
+							out = before->GetValue<timestamp_tz_t>().value + delta;
+							return true;
+						};
+						auto later = instant->GetValue<timestamp_tz_t>().value;
+						int64_t candidate, check;
+						// a transition within the hour before the wall time shifts by delta = later - candidate; the
+						// wall time is in the overlap (it also occurs before the transition) when the wall time delta
+						// earlier does not lead back to ICU's instant (after the overlap it does)
+						if (shifted_instant(Interval::MICROS_PER_HOUR, candidate) && candidate < later &&
+						    shifted_instant(later - candidate, check) && check != later) {
+							instant = Value::TIMESTAMPTZ(timestamp_tz_t(later - (later - candidate)));
+						}
+					}
 					wall = instant->TryCastAs(context, LogicalType::TIMESTAMP);
 				}
 			} catch (std::exception &) {
