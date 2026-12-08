@@ -409,6 +409,21 @@ data, is still left to DuckDB.
 > **Draft: run the Spark-mode GROUP BY ALL detection before the group loop** (the FROM clause is already bound at that
 > point), or clear `group_map`, `group_alias_map` and `unbound_groups` together with the groups.
 
+## U24 GROUPING SETS / ROLLUP / CUBE aggregate the finest groups, then combine their states (differential fuzz)
+
+DuckDB plans a query with grouping sets as one hash aggregate over the union of the groups. It exports the
+aggregate states (`EXPORT_STATE`) and computes each coarser set by combining the finer groups' states. Spark's
+`Expand` instead duplicates every input row once per grouping set, so each set is aggregated straight from the rows.
+
+For an exact aggregate the two agree. A DOUBLE sum does not: `avg(bi)` over BIGINT extremes sums the values as DOUBLE
+in row order in Spark, where `9223372036854775807 + -9223372036854775808` cancels first. DuckDB's grand total adds the
+per-group partial sums in hash order, so once a partial passes 2^53 it rounds differently, even with `threads=1`.
+Seed 187007404 gives 11223344456.818182 in Spark and 11223344501.0 in the dialect. The dialect keeps Spark's
+sequential rounding for a plain GROUP BY and lists this as a fuzz known difference.
+
+> **Draft: an option to aggregate each grouping set from the input rows (Spark's Expand plan)** for aggregates whose
+> combine is not exact, or a per-aggregate flag ("combine is not associative") that makes the planner do so.
+
 ## U25 `binary-string-invalid-utf8`: a string value that is not valid UTF-8
 
 Spark's `UTF8String` is a byte array: `CAST(X'FF' AS STRING)` keeps the byte, `hex` of it is `FF`, two strings of
@@ -423,6 +438,22 @@ The dialect reads the original bytes where a function of the bytes takes the cas
 > **Draft: an opt-in VARCHAR flavour (or a type alias) that is a byte string with UTF-8 semantics where the bytes are
 > valid**, skipping verification for values produced by an extension's cast, so that comparisons and hashing work on
 > the bytes.
+
+## U26 List memory is not under `memory_limit` (sequence / generate_series / range)
+
+A list's child vector grows through `StandardVectorBuffer::ReserveInternal` (`src/common/vector/flat_vector.cpp`), which
+allocates from `Allocator::DefaultAllocator()` rather than through the buffer manager; `generate_series` / `range`
+(`extension/core_functions/scalar/list/range.cpp`) fill it via `list_writer.WriteList(length)`. With
+`SET memory_limit='300MB'`, `len(range(0, 1e7))` peaks at 0.9 GB and a series of 1e8 timestamps at 7.0 GB
+(engine review, phase 6). The only cap is `DConstants::MAX_VECTOR_SIZE` (128 GB) and the "Lists larger than 2^32
+elements" check, so a large series is killed by the operating system instead of failing with an out-of-memory
+error. Spark's array size limit is 2147483632 elements, far above what fits in memory at about 90 bytes each.
+`TimestampRangeInfo::ListLength` also counts a timestamp series with one `Interval::Add` per element before it
+allocates.
+
+> **Draft: account list child allocations against `memory_limit`** (allocate through the buffer manager, or check a
+> reservation against it when a list is reserved), so an oversized list raises DuckDB's out-of-memory error; and
+> compute a timestamp series' length arithmetically when the step has no months.
 
 ## Fixed in the dialect, no upstream change needed
 

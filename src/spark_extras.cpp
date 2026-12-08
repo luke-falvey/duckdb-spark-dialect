@@ -352,6 +352,9 @@ bool AesDecrypt(const string &input, const string &key, const string &mode_p, co
 	auto mode = ResolveMode(mode_p, padding);
 	if (mode == "ECB") {
 		out = input;
+		if (out.empty()) {
+			return true; // no blocks: Cipher.doFinal decrypts nothing (an empty binary)
+		}
 		if (out.size() % 16 != 0) {
 			return false;
 		}
@@ -402,11 +405,21 @@ bool ArgNull(DataChunk &args, idx_t column, idx_t row) {
 	return args.data[column].GetValue(row).IsNull();
 }
 
+//! AesEncrypt / AesDecrypt are null-safe over the input, key, mode and padding (a NULL mode or padding is NULL)
+bool AesArgsNull(DataChunk &args, idx_t row) {
+	for (idx_t column = 0; column < MinValue<idx_t>(args.ColumnCount(), 4); column++) {
+		if (ArgNull(args, column, row)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void AesEncryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<string_t>(result);
 	for (idx_t i = 0; i < args.size(); i++) {
-		if (ArgNull(args, 0, i) || ArgNull(args, 1, i)) {
+		if (AesArgsNull(args, i)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
 		}
@@ -454,7 +467,7 @@ void AesDecryptKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<string_t>(result);
 	for (idx_t i = 0; i < args.size(); i++) {
-		if (ArgNull(args, 0, i) || ArgNull(args, 1, i)) {
+		if (AesArgsNull(args, i)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
 		}

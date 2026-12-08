@@ -706,6 +706,10 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 			if (t.count == 2) {
 				AppendPadded(out, ((year % 100) + 100) % 100, 2);
 			} else {
+				// 4 or more letters: SignStyle.EXCEEDS_PAD, a '+' when a positive year has more digits than letters
+				if (t.count >= 4 && year > 0 && to_string(year).size() > idx_t(t.count)) {
+					out += '+';
+				}
 				AppendPadded(out, year, t.count);
 			}
 			break;
@@ -2174,6 +2178,13 @@ void MakeDateCheckedKernel(DataChunk &args, ExpressionState &state, Vector &resu
 	    });
 }
 
+//! The microseconds of MakeTimestamp's DECIMAL(16, 6) seconds as Spark reads them: secAndMicros.toUnscaledLong.toInt,
+//! the low 32 bits of the unscaled value (only values of up to 8 digits are meant, larger ones wrap: -2147483648
+//! seconds read as 0)
+static int64_t SparkSecondMicros(int64_t unscaled) {
+	return int64_t(int32_t(uint32_t(uint64_t(unscaled))));
+}
+
 //! make_timestamp_checked(y, mo, d, h, mi, sec): the timestamp for fields LocalDateTime.of accepts (Spark's MakeTimestamp: second 60
 //! with a zero fraction is the next minute, with a fraction INVALID_FRACTION_OF_SECOND); otherwise NULL, or the error
 //! under ANSI
@@ -2198,13 +2209,11 @@ void MakeTimestampCheckedKernel(DataChunk &args, ExpressionState &state, Vector 
 		for (idx_t c = 0; c < 5; c++) {
 			v[c] = UnifiedVectorFormat::GetData<int64_t>(formats[c])[formats[c].sel->get_index(i)];
 		}
-		double sec = UnifiedVectorFormat::GetData<double>(formats[5])[formats[5].sel->get_index(i)];
+		// the seconds are a DECIMAL(16, 6): the stored int64 is the unscaled microseconds
+		int64_t sec_micros = SparkSecondMicros(UnifiedVectorFormat::GetData<int64_t>(formats[5])[formats[5].sel->get_index(i)]);
 		string message;
 		bool fraction_error = false;
-		if (!std::isfinite(sec) || std::fabs(sec) > 1e12) {
-			message = "Invalid value for SecondOfMinute (valid values 0 - 59): " + to_string(int64_t(sec));
-		} else {
-			int64_t sec_micros = int64_t(std::llround(sec * 1e6));
+		{
 			int64_t seconds = sec_micros / 1000000 - (sec_micros % 1000000 < 0 ? 1 : 0);
 			int64_t fraction = sec_micros - seconds * 1000000;
 			if (seconds == 60 && fraction != 0) {
@@ -2222,7 +2231,6 @@ void MakeTimestampCheckedKernel(DataChunk &args, ExpressionState &state, Vector 
 		}
 		if (!fraction_error && message.empty()) {
 			date_t date;
-			int64_t sec_micros = int64_t(std::llround(sec * 1e6));
 			if (v[0] >= -290000 && v[0] <= 290000 && Date::TryFromDate(int32_t(v[0]), int32_t(v[1]), int32_t(v[2]), date)) {
 				out[i] = timestamp_t(int64_t(date.days) * Interval::MICROS_PER_DAY + v[3] * Interval::MICROS_PER_HOUR +
 				                     v[4] * Interval::MICROS_PER_MINUTE + sec_micros);
@@ -2295,11 +2303,13 @@ void MonthsBetweenKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		    if (day1 == day2 || (last1 && last2)) {
 			    return double(months);
 		    }
-		    double seconds1 = double(day1 - 1) * 86400 + double(tm1.value) / 1e6;
-		    double seconds2 = double(day2 - 1) * 86400 + double(tm2.value) / 1e6;
-		    double diff = double(months) + (seconds1 - seconds2) / (31.0 * 86400);
+		    // Spark counts the time of day in whole seconds (MICROSECONDS.toSeconds truncates) and the difference as a
+		    // long, then rounds with Math.round (floor(x + 0.5))
+		    int64_t seconds_diff = int64_t(day1 - day2) * 86400 + tm1.value / Interval::MICROS_PER_SEC -
+		                           tm2.value / Interval::MICROS_PER_SEC;
+		    double diff = double(months) + double(seconds_diff) / double(31 * 86400);
 		    if (round_off) {
-			    return std::round(diff * 1e8) / 1e8;
+			    return std::floor(diff * 1e8 + 0.5) / 1e8;
 		    }
 		    return diff;
 	    });
@@ -2372,7 +2382,7 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 	                                       LogicalType::DATE, MakeDateCheckedKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("make_timestamp_checked"),
 	                                       {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
-	                                        LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DOUBLE},
+	                                        LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DECIMAL(16, 6)},
 	                                       LogicalType::TIMESTAMP, MakeTimestampCheckedKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("next_day_text"), {LogicalType::DATE, LogicalType::VARCHAR},
 	                                       LogicalType::DATE, NextDayTextKernel));

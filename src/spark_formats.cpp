@@ -452,6 +452,25 @@ string OptionValue(FunctionBindExpressionInput &input, idx_t index, const string
 	return "";
 }
 
+//! The option's value, or false when the options do not name it (an empty value is a value)
+bool OptionGiven(FunctionBindExpressionInput &input, idx_t index, const string &key, string &value) {
+	if (index >= input.children.size() || !input.children[index]->IsFoldable()) {
+		return false;
+	}
+	auto options = ExpressionExecutor::EvaluateScalar(input.context, *input.children[index]);
+	if (options.IsNull() || options.type().id() != LogicalTypeId::MAP) {
+		return false;
+	}
+	for (auto &entry : ListValue::GetChildren(options)) {
+		auto &kv = StructValue::GetChildren(entry);
+		if (StringUtil::CIEquals(kv[0].ToString(), key) && !kv[1].IsNull()) {
+			value = kv[1].ToString();
+			return true;
+		}
+	}
+	return false;
+}
+
 ExprP Call(ClientContext &context, const string &name, vector<ExprP> args) {
 	FunctionBinder binder(context);
 	return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier(name), std::move(args));
@@ -2606,7 +2625,89 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	return make_uniq<BoundCaseExpression>(std::move(valid), std::move(row), make_uniq<BoundConstantExpression>(Value(type)));
 }
 
-//! to_csv(struct[, options]): fields joined with ',' (NULL as empty)
+//! csv_write_line(fields, sep, quote, escape, nullValue, emptyValue, flags): one record as Spark's UnivocityGenerator
+//! writes it (CSVOptions.asWriterSettings): a NULL field is nullValue; a value is trimmed (ignoreLeading /
+//! TrailingWhiteSpace, on by default when writing) and an empty one is emptyValue (default ""); a value is quoted when
+//! quoteAll is set or it holds the separator, the quote or a line break, or starts with univocity's comment character
+//! '#', a quote inside escaped with the escape character. An empty line is NULL (writeRowToString). flags: quoteAll,
+//! ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace as '1' / '0'.
+void CsvWriteLineKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	auto setting = [&](idx_t i) {
+		auto v = args.data[i].GetValue(0);
+		return v.IsNull() ? string() : v.ToString();
+	};
+	auto sep = setting(1), quote_text = setting(2), escape_text = setting(3), null_value = setting(4),
+	     empty_value = setting(5), flags = setting(6);
+	char quote = quote_text.empty() ? '\0' : quote_text[0];
+	char escape = escape_text.empty() ? '\0' : escape_text[0];
+	bool quote_all = flags.size() > 0 && flags[0] == '1';
+	bool trim_leading = flags.size() > 1 && flags[1] == '1';
+	bool trim_trailing = flags.size() > 2 && flags[2] == '1';
+	UnifiedVectorFormat lists;
+	args.data[0].ToUnifiedFormat(count, lists);
+	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(lists);
+	auto &child = ListVector::GetChild(args.data[0]);
+	UnifiedVectorFormat values;
+	child.ToUnifiedFormat(ListVector::GetListSize(args.data[0]), values);
+	auto texts = UnifiedVectorFormat::GetData<string_t>(values);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<string_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto idx = lists.sel->get_index(i);
+		if (!lists.validity.RowIsValid(idx)) {
+			FlatVector::SetNull(result, i, true);
+			continue;
+		}
+		string line;
+		auto &entry = entries[idx];
+		for (idx_t k = 0; k < entry.length; k++) {
+			if (k) {
+				line += sep;
+			}
+			auto vidx = values.sel->get_index(entry.offset + k);
+			if (!values.validity.RowIsValid(vidx)) {
+				line += null_value;
+				continue;
+			}
+			auto value = texts[vidx].GetString();
+			idx_t begin = 0, end = value.size();
+			while (trim_leading && begin < end && (unsigned char)value[begin] <= ' ') {
+				begin++;
+			}
+			while (trim_trailing && end > begin && (unsigned char)value[end - 1] <= ' ') {
+				end--;
+			}
+			value = value.substr(begin, end - begin);
+			if (value.empty()) {
+				line += empty_value;
+				continue;
+			}
+			bool quoted = quote_all || (!sep.empty() && value.find(sep) != string::npos) ||
+			              value.find(quote) != string::npos || value.find('\n') != string::npos ||
+			              value.find('\r') != string::npos || value[0] == '#';
+			if (!quoted) {
+				line += value;
+				continue;
+			}
+			line += quote;
+			for (char c : value) {
+				if (c == quote) {
+					line += escape;
+				}
+				line += c;
+			}
+			line += quote;
+		}
+		if (line.empty()) {
+			FlatVector::SetNull(result, i, true);
+			continue;
+		}
+		out[i] = StringVector::AddString(result, line);
+	}
+}
+
+//! to_csv(struct[, options]): the fields written as one CSV record (csv_write_line)
 ExprP BindToCsv(FunctionBindExpressionInput &input) {
 	if (input.children.empty() || input.children.size() > 2) {
 		throw BinderException("to_csv expects one or two arguments");
@@ -2651,28 +2752,55 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 			vector<ExprP> format_args;
 			format_args.push_back(make_uniq<BoundConstantExpression>(Value("%s")));
 			format_args.push_back(std::move(field));
-			vector<ExprP> quote_args;
-			quote_args.push_back(binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_string_impl"),
-			                                               std::move(format_args)));
-			str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("csv_quote_field"),
-			                                std::move(quote_args));
+			// (quoted by csv_write_line like any field)
+			str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_string_impl"),
+			                                std::move(format_args));
 		} else {
 			vector<ExprP> str_args;
 			str_args.push_back(std::move(field));
 			str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("as_string"), std::move(str_args));
 		}
-		vector<ExprP> coalesce_args;
-		auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::VARCHAR);
-		coalesce->GetChildrenMutable().push_back(std::move(str));
-		coalesce->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value("")));
-		parts.push_back(std::move(coalesce));
+		parts.push_back(BoundCastExpression::AddCastToType(input.context, std::move(str), LogicalType::VARCHAR));
 	}
+	// the writer settings (CSVOptions: sep / delimiter, quote ('' is U+0000), escape, nullValue, emptyValue, quoteAll,
+	// ignoreLeadingWhiteSpace / ignoreTrailingWhiteSpace, which default to true when writing)
+	string sep = ",", quote = "\"", escape = "\\", null_value, empty_value = "\"\"", text;
+	if (OptionGiven(input, 1, "sep", text) || OptionGiven(input, 1, "delimiter", text)) {
+		sep = text == "\\t" ? "\t" : text;
+	}
+	if (OptionGiven(input, 1, "quote", text)) {
+		quote = text;
+	}
+	if (OptionGiven(input, 1, "escape", text)) {
+		escape = text;
+	}
+	OptionGiven(input, 1, "nullValue", null_value);
+	OptionGiven(input, 1, "emptyValue", empty_value);
+	auto flag = [&](const string &key, bool fallback) {
+		string v;
+		return OptionGiven(input, 1, key, v) ? StringUtil::CIEquals(v, "true") : fallback;
+	};
+	string flags;
+	flags += flag("quoteAll", false) ? '1' : '0';
+	flags += flag("ignoreLeadingWhiteSpace", true) ? '1' : '0';
+	flags += flag("ignoreTrailingWhiteSpace", true) ? '1' : '0';
+	auto list = parts.empty() ? make_uniq<BoundConstantExpression>(Value::LIST(LogicalType::VARCHAR, {}))
+	                          : Call(input.context, "list_value", std::move(parts));
+	ScalarFunction write_fn(Identifier("csv_write_line"),
+	                        {LogicalType::LIST(LogicalType::VARCHAR), LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                        LogicalType::VARCHAR, CsvWriteLineKernel);
 	vector<ExprP> args;
-	args.push_back(make_uniq<BoundConstantExpression>(Value(",")));
-	for (auto &p : parts) {
-		args.push_back(std::move(p));
+	args.push_back(std::move(list));
+	for (auto &setting : {sep, quote, escape, null_value, empty_value, flags}) {
+		args.push_back(make_uniq<BoundConstantExpression>(Value(setting)));
 	}
-	return Call(input.context, "concat_ws", std::move(args));
+	ExprP line = BindSparkKernel(input.context, write_fn, std::move(args));
+	// a NULL struct is NULL
+	auto valid = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+	valid->GetChildrenMutable().push_back(std::move(value));
+	return make_uniq<BoundCaseExpression>(std::move(valid), std::move(line),
+	                                      make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)));
 }
 
 //===----------------------------------------------------------------------===//
