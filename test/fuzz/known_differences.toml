@@ -148,7 +148,19 @@ signature = "duck_error|*grouping/join/window partition keys cannot be map type*
 sql = '(?i)DISTINCT'
 reason = """A DISTINCT aggregate over a map: Spark 3.5.10 fails to plan it (IllegalStateException, NormalizeFloatingNumbers)
 unless OptimizeOneRowPlan first drops the DISTINCT because the input has at most one row. Spark knows that after
-ConvertToLocalRelation has evaluated the filters over a VALUES table (VALUES of two rows WHERE x = 1 is one row); the
-dialect decides from the plan's shape (a one-row VALUES, no FROM, an ungrouped aggregate, projections and filters of
-those), so a VALUES of several rows filtered down to one still raises (Spark expert, live 3.5.10)."""
+ConvertToLocalRelation has evaluated the filters over a VALUES table (VALUES of two rows WHERE x = 1 is one row; one
+filtered to no rows is an empty relation, which PropagateEmptyRelation removes before planning, even with GROUP BY);
+the dialect decides from the plan's shape (a one-row VALUES, no FROM, an ungrouped aggregate, projections and filters
+of those), so a VALUES of several rows filtered down to one or none still raises (Spark expert, live 3.5.10)."""
 example = "SELECT count(DISTINCT map(s, 1)) FROM VALUES (CAST(NULL AS STRING), 1), (NULL, 2) AS v(s, x) WHERE x = 1"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?i)count\s*\(\s*(CASE|map|named_struct|struct|array|map_\w+)\b'
+reason = """count(x) never evaluates an x that Spark 3.5.10 proves not nullable (NullPropagation rewrites it to count(1),
+Count.updateExpressions skips it), and Spark's nullability reaches through CASE / IF / coalesce branches, map_filter and
+friends, and columns of a VALUES table that holds no NULL (LocalRelation's attributes are nullable only if a value is).
+A map with a NULL key inside such an x is never built. The dialect applies the rule to a map / struct / array
+constructor argument (count_non_nullable.sql) but does not infer Spark's nullability of other expressions, so it
+evaluates them and raises NULL_MAP_KEY (differential seed 9102; Spark expert)."""
+example = "SELECT count(CASE WHEN b THEN map(s, 1) ELSE m END) FROM VALUES (true, CAST(NULL AS STRING), map('a', 1)) AS v(b, s, m)"
