@@ -4878,7 +4878,7 @@ void PendingVariables(Tokens &ts) {
 	}
 }
 
-//! "t"."a", t."a", "t".*: a double-quoted text next to a '.' is part of a qualified name to Spark's grammar only under
+//! "t"."a", t."a", "t".*: a double-quoted text in a qualified name is part of it to Spark's grammar only under
 //! spark.sql.ansi.doubleQuotedIdentifiers (with ANSI mode), otherwise a string where a name must be: a syntax error.
 //! The tokenizer cannot read the setting, and DuckDB's grammar takes no string there, so the statement would not parse
 //! and never reach ReparseWithLexSettings: the part becomes a quoted identifier, marked pending, and the statement's
@@ -4891,8 +4891,18 @@ void QuotedNameChains(Tokens &ts) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		auto &token = ts[i];
 		if (token.type != TokenType::STRING_LITERAL || token.length < 2 || token.offset + token.length > sql.size() ||
-		    sql[token.offset] != '"' ||
-		    !((i + 1 < ts.size() && OpAt(ts, i + 1, ".")) || (i > 0 && OpAt(ts, i - 1, ".")))) {
+		    sql[token.offset] != '"') {
+			continue;
+		}
+		// after a '.' (t."a", "t"."a"), or before '.' and a double-quoted part or '*' ("t"."a", "t".*): a parse error
+		// to Spark when it is a string. "t".a stays a string: Spark dereferences it (an analysis error).
+		auto quoted_at = [&](idx_t k) {
+			return k < ts.size() && ts[k].type == TokenType::STRING_LITERAL && ts[k].offset < sql.size() &&
+			       sql[ts[k].offset] == '"';
+		};
+		bool after_dot = i > 0 && OpAt(ts, i - 1, ".");
+		bool before_part = OpAt(ts, i + 1, ".") && (quoted_at(i + 2) || OpAt(ts, i + 2, "*"));
+		if (!after_dot && !before_part) {
 			continue;
 		}
 		// (not the names DuckDB and its clients generate: "__duckdb_source_...", the Python relation API's
