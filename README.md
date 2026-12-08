@@ -222,11 +222,11 @@ with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not 
 
 **Current result.** `python test/run_duckdb.py [--dialect spark_strict]` over `test/cases/` ends with 0 failures in
 both dialects (CI runs both, in shards, and the files again under `spark.sql.ansi.enabled=true`; the nightly workflow
-adds the time zone and decimal precision configurations). The 3,601 statements of the base files (documented
+adds the time zone and decimal precision configurations). The 4,448 statements of the 88 base files (documented
 examples, operators, literals, query syntax, DDL/DML, TPC-H, fuzz and limitation reproducers, ANSI runtime, exact-value
 regressions, parser alternative order, column names, generated names, corpus and sweep findings, and the regression files
-of the common-type, function-type, arithmetic, interval / NTZ and ANSI work): in `spark_strict` 3,563 pass and 38 are
-expected failures; under `spark` 166 are `LENIENT` (queries that Spark rejects at analysis time and the lenient dialect
+of the common-type, function-type, arithmetic, interval / NTZ and ANSI work): in `spark_strict` 4,368 pass and 80 are
+expected failures (default configuration, measured in phase 8); under `spark` 235 are `LENIENT` (queries that Spark rejects at analysis time and the lenient dialect
 accepts).
 The cases that still differ are listed as expected failures, grouped by id with a reproducing example, in
 [docs/plans/spark-parity/known_differences.md](docs/plans/spark-parity/known_differences.md). They are counted by
