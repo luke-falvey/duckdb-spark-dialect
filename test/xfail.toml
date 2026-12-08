@@ -499,7 +499,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "spark_corpus__join-lateral.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["18-19", 30]
+cases = [30]
 
 [[xfail]]
 id = "error-class-open"
