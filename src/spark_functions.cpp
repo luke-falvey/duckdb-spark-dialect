@@ -4106,7 +4106,8 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 		out += two(leading);
 		break;
 	default:
-		out += seconds(rest);
+		// -2^63 microseconds: a magnitude past a positive int64
+		out += magnitude > uint64_t(NumericLimits<int64_t>::Maximum()) ? string("9223372036854.775808") : seconds(rest);
 		break;
 	}
 	if (start < 3 && 3 <= end) {
@@ -5605,7 +5606,8 @@ ExprP ExistingWall(Builder &b, ExprP wall, ExprP text = nullptr, bool ansi = fal
 		                        ExpressionExecutor executor(state.GetContext(), *expression);
 		                        DataChunk wall_only;
 		                        wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
-		                        wall_only.data[0].Reference(args.data[0]);
+		                        // a TIMESTAMP_NTZ (an alias of TIMESTAMP) read as its wall clock
+		                        wall_only.data[0].Reinterpret(args.data[0]);
 		                        wall_only.SetCardinality(args.size());
 		                        executor.ExecuteExpression(wall_only, out);
 		                        if (!raise) {
@@ -5702,7 +5704,8 @@ void ShiftGapWalls(ClientContext &context, const string &zone, const Expression 
 	}
 	DataChunk wall_only;
 	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
-	wall_only.data[0].Reference(source);
+	// a TIMESTAMP_NTZ (an alias of TIMESTAMP) read as its wall clock
+	wall_only.data[0].Reinterpret(source);
 	wall_only.SetCardinality(count);
 	EvaluateFallbackRows(wall_only, fallback, result, [&](DataChunk &rows, Vector &part) {
 		ExpressionExecutor executor(context, normalize);
@@ -5817,6 +5820,26 @@ using LeafConvert = std::function<ExprP(Builder &, ExprP, const LogicalType &, c
 //! `e` converted to `target` with `leaf` for every non-nested value: structs field by field (by position), lists and
 //! maps element by element (DuckDB's own nested cast would convert the leaves with DuckDB's rules). `path` is the
 //! column path of `e`, extended with the target field names, `element`, `key` and `value`.
+//! A leaf of a nested CAST into Spark's interval range type (array<interval day>, struct<a:interval hour>): the rules
+//! of the top-level CAST (interval_range_cast), not DuckDB's: a number counts units of the range's last field, a string
+//! is read in the range's format, an interval of another range is truncated. Null when the leaf is not such a cast.
+ExprP NestedIntervalRangeCast(Builder &b, ExprP &leaf, const LogicalType &type, bool is_try) {
+	int start, end, source_start, source_end;
+	if (!SparkIntervalRange(type, start, end)) {
+		return nullptr;
+	}
+	auto source = Normalize(leaf->GetReturnType());
+	bool number = IsIntegral(source) || IsDecimal(source);
+	if (!number && !IsString(source) && !SparkIntervalRange(leaf->GetReturnType(), source_start, source_end)) {
+		return nullptr;
+	}
+	vector<ExprP> args;
+	args.push_back(std::move(leaf));
+	args.push_back(b.Constant(Value(SparkIntervalRangeName(start, end))));
+	args.push_back(b.Constant(Value::BOOLEAN(is_try)));
+	return b.Spark("interval_range_cast", std::move(args));
+}
+
 ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafConvert &leaf, const string &path = "") {
 	auto source = Normalize(e->GetReturnType());
 	if (source == target && IsNtzType(e->GetReturnType()) == IsNtzType(target)) {
@@ -5843,6 +5866,20 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 		shared_ptr<Expression> element =
 		    ConvertNested(b, make_uniq<BoundReferenceExpression>(source_child, 0), target_child, leaf,
 		                  sid == LogicalTypeId::LIST ? path + ".`element`" : path);
+		if (element->GetReturnType() != target_child) {
+			// the kernel executes the element into a vector of the target's element type, and the executor checks the
+			// two agree exactly: a leaf that returns the storage type of an alias (TIMESTAMP for TIMESTAMP_NTZ) is
+			// reinterpreted, anything else cast
+			auto storage = [](const LogicalType &type) {
+				return TypeVisitor::VisitReplace(type, [](const LogicalType &t) { return Normalize(t); });
+			};
+			auto owned = element->Copy();
+			// (a nested value is cast: a reinterpret would leave its children with the source types)
+			element = !target_child.IsNested() && storage(owned->GetReturnType()) == storage(target_child)
+			              ? BoundCastExpression::Create(std::move(owned), target_child,
+			                                            BoundCastInfo(DefaultCasts::ReinterpretCast))
+			              : b.Cast(std::move(owned), target_child);
+		}
 		// the element conversion is part of the name (with the keys of its kernels, which print alike):
 		// kernels with the same name and arguments are deduplicated
 		auto name = "spark_nested_convert@@" + ExpressionFingerprint(*element);
@@ -6206,6 +6243,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
 		// Spark casts structs by position and every leaf with its own CAST rules
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, false)) {
+				return range;
+			}
 			return SparkCast(b, std::move(leaf), type, IsNtzType(type));
 		});
 	}
@@ -7489,6 +7529,9 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 	     (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	     (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP))) {
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, false)) {
+				return range;
+			}
 			return AnsiCastValue(b, std::move(leaf), type, IsNtzType(type));
 		});
 	}
@@ -14138,7 +14181,7 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 			    }
 		    }
 		    hugeint_t value;
-		    if (!Hugeint::TryMultiply(a, b, value)) {
+		    if (drop > 38 || !Hugeint::TryMultiply(a, b, value)) {
 			    hugeint_t rounded;
 			    if (!WideProductRound(a, b, drop, limit, rounded)) {
 				    return optional<OUT>();
@@ -14165,7 +14208,9 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 
 ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target) {
 	int drop = s1 + s2 - DecimalType::GetScale(target);
-	auto divisor = Hugeint::POWERS_OF_TEN[drop];
+	// past 10^38 (DECIMAL(38,38) * DECIMAL(38,38) drops 39 digits) the divisor is no hugeint: every product goes
+	// through the 256-bit rounding of WideProductRound
+	auto divisor = drop <= 38 ? Hugeint::POWERS_OF_TEN[drop] : NumericLimits<hugeint_t>::Maximum();
 	auto limit = Hugeint::POWERS_OF_TEN[DecimalType::GetWidth(target)];
 	scalar_function_t fn;
 	switch (target.InternalType()) {
@@ -15072,16 +15117,40 @@ Value NumberToIntervalRange(const Value &value, const LogicalType &type, const I
 		auto hugeint = value.GetValue<hugeint_t>();
 		unscaled = __int128((static_cast<unsigned __int128>(uint64_t(hugeint.upper)) << 64) | hugeint.lower);
 	}
-	__int128 divisor = 1;
+	// round(|unscaled| * unit / 10^scale, HALF_UP) without overflow: |unscaled| and 10^scale reach 10^38, so the
+	// product is taken apart as (whole * unit) + (fraction * unit / divisor), the second by shift-and-subtract with
+	// every partial value below 2^128
+	using u128 = unsigned __int128;
+	const u128 unit = u128(IntervalRangeUnit(range));
+	u128 divisor = 1;
 	for (int i = 0; i < scale; i++) {
 		divisor *= 10;
 	}
-	__int128 product = unscaled * IntervalRangeUnit(range);
-	__int128 quotient = product / divisor, remainder = product % divisor;
-	if ((remainder < 0 ? -remainder : remainder) * 2 >= divisor) {
-		quotient += product < 0 ? -1 : 1; // HALF_UP
+	const bool negative = unscaled < 0;
+	const u128 magnitude = negative ? u128(0) - u128(unscaled) : u128(unscaled);
+	const u128 whole = magnitude / divisor, fraction = magnitude % divisor;
+	// anything at or past 2^64 overflows the widest interval field, and keeps the sums below in range
+	const u128 LIMIT = u128(1) << 64;
+	u128 quotient = whole > LIMIT / unit ? LIMIT : whole * unit;
+	u128 part = 0, remainder = 0; // fraction * unit = part * divisor + remainder
+	for (int bit = fraction == 0 ? -1 : 63; bit >= 0; bit--) {
+		part <<= 1;
+		remainder <<= 1; // remainder < divisor < 2^127
+		if (remainder >= divisor) {
+			remainder -= divisor;
+			part++;
+		}
+		if ((uint64_t(unit) >> bit) & 1) {
+			remainder += fraction; // both below 2^127
+			if (remainder >= divisor) {
+				remainder -= divisor;
+				part++;
+			}
+		}
 	}
-	return IntervalFromRangeValue(quotient, range, value.ToString(), SparkTypeName(type));
+	quotient = quotient >= LIMIT ? LIMIT : quotient + part + (remainder * 2 >= divisor ? 1 : 0); // HALF_UP
+	__int128 amount = quotient >= LIMIT ? __int128(LIMIT) : __int128(quotient);
+	return IntervalFromRangeValue(negative ? -amount : amount, range, value.ToString(), SparkTypeName(type));
 }
 
 //! IntervalUtils.castStringToYMInterval / castStringToDTInterval also read the ANSI literal of exactly the target
@@ -15486,7 +15555,12 @@ void OrderKeyElement(Vector &in, const LogicalType &type, idx_t count, Vector &o
 void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out) {
 	auto type = Normalize(type_in);
 	if (!NeedsOrderKey(type)) {
-		out.Reference(in);
+		if (out.GetType() != in.GetType() && !in.GetType().IsNested()) {
+			// the key type is normalized (TIMESTAMP for TIMESTAMP_NTZ, INTERVAL for an interval range)
+			out.Reinterpret(in);
+		} else {
+			out.Reference(in);
+		}
 		return;
 	}
 	in.Flatten(count);
@@ -21843,6 +21917,9 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 	    (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, true)) {
+				return range;
+			}
 			return SparkTryCast(b, std::move(leaf), type);
 		});
 	}
