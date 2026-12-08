@@ -66,7 +66,12 @@ dialect's grammar once.
   or `UNRESOLVED_COLUMN`), `range` / `json_tuple` argument counts. An aggregate's `FILTER` is checked (1024 / 1025)
   before the aggregate's own inputs, `INSERT` into a relation no catalog has is `TABLE_OR_VIEW_NOT_FOUND` before
   anything in its query, and `WINDOW` / `OVER` names and `NATURAL` / `USING` with `JOIN LATERAL` are checked when the
-  statement is parsed, as Spark's parser does. `X'1'` (an odd number of digits) is `0x01` in both dialects.
+  statement is parsed, as Spark's parser does. `X'1'` (an odd number of digits) is `0x01` in both dialects. A function name that is no Spark
+  function is rejected while the statement is parsed (Spark's LookupFunctions), except inside an expression subquery,
+  where it is reported when the subquery binds (after the enclosing relations: a missing table is reported first).
+  `TABLE(t)` as an argument of `range` or a generator in FROM raises Spark's type error once `t` resolves. `:name`
+  is a named parameter, and a statement run without its parameter values is `UNBOUND_SQL_PARAMETER` (`execute()` and
+  the CLI; the Python relation API checks `?` values itself).
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
 - **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
