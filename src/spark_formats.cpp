@@ -2684,11 +2684,20 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 			vector<ExprP> str_args;
 			str_args.push_back(std::move(field));
 			str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("as_string"), std::move(str_args));
+			if (field_type.id() == LogicalTypeId::VARCHAR) {
+				// UnivocityGenerator: a string is trimmed (ignoreLeading/TrailingWhiteSpaceInWrite), an empty one is
+				// written as "" (emptyValueInWrite) and one with a separator, quote or line break is quoted
+				vector<ExprP> quote_args;
+				quote_args.push_back(std::move(str));
+				str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("csv_quote_field"),
+				                                std::move(quote_args));
+			}
 		}
 		vector<ExprP> coalesce_args;
 		auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::VARCHAR);
 		coalesce->GetChildrenMutable().push_back(std::move(str));
-		coalesce->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value("")));
+		// a NULL field is the nullValue option (empty by default)
+		coalesce->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value(OptionValue(input, 1, "nullValue"))));
 		parts.push_back(std::move(coalesce));
 	}
 	vector<ExprP> args;
@@ -2696,7 +2705,12 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 	for (auto &p : parts) {
 		args.push_back(std::move(p));
 	}
-	return Call(input.context, "concat_ws", std::move(args));
+	// univocity's writer returns null for a record that is written as nothing (one NULL field): to_csv is NULL
+	auto line = Call(input.context, "concat_ws", std::move(args));
+	auto empty = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, line->Copy(),
+	                                               make_uniq<BoundConstantExpression>(Value("")));
+	return make_uniq<BoundCaseExpression>(std::move(empty), make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)),
+	                                      std::move(line));
 }
 
 //===----------------------------------------------------------------------===//
@@ -3220,6 +3234,10 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 		                                           args.data[0], result, args.size(), [&](string_t s) {
 			                                           auto text = s.GetString();
 			                                           StringUtil::Trim(text);
+			                                           if (text.empty()) {
+				                                           // CSVOptions.emptyValueInWrite: an empty string is ""
+				                                           return StringVector::AddString(result, "\"\"");
+			                                           }
 			                                           if (text.find_first_of(",\"\n\r") == string::npos) {
 				                                           return StringVector::AddString(result, text);
 			                                           }

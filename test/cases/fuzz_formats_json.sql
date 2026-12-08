@@ -59,3 +59,18 @@ SELECT json_object_keys('{"a
 b":1}'), from_json('{"a":"x
 y"}', 'a STRING'), from_json('{"a":"x
 y"}', 'a STRING', map('allowUnquotedControlChars', 'true'));
+
+-- ===== to_char of zero: no integer digits; a position is '0' only in a run that begins with '0' =====
+SELECT to_char(0, '999'), to_char(0, '990'), to_char(0, '9.9'), to_char(0, 'S999'), to_char(0.0, '999.99'), to_char(0, '9'), to_char(0, '0');
+
+SELECT to_char(0, '$999'), to_char(0, '999MI'), to_char(0, '999PR'), to_char(0, '9G999'), to_char(x, '999') FROM VALUES (0), (454), (NULL) AS t(x);
+
+-- ===== to_csv: strings trimmed and quoted as univocity writes them, nullValue, a record written as nothing is NULL =====
+SELECT to_csv(named_struct('time', to_timestamp('2015-08-26', x)), map('timestampFormat', 'dd/MM/yyyy')) FROM VALUES ('-1.5'), ('yyyy-MM-dd'), (NULL) AS t(x);
+
+SELECT to_csv(named_struct('a', CAST(NULL AS STRING))), to_csv(named_struct('a', CAST(NULL AS STRING), 'b', CAST(NULL AS INT))), to_csv(named_struct('a', '')), to_csv(named_struct('a', ' '));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS STRING)), map('nullValue', 'N')), to_csv(named_struct('a', ' x,y ', 'b', 'q"r'));
+
+-- ===== a double in a string common type (coalesce, nvl, IN): Spark's cast, a Java double =====
+SELECT coalesce(1e10D, 'x'), nvl(1e10D, 'x'), coalesce(1e10F, 'x'), 1e10D IN ('1.0E10'), coalesce(x, 'z') FROM VALUES (1e10D), (0.001D), (NULL) AS t(x);
