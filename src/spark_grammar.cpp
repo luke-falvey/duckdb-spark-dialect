@@ -5946,7 +5946,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				named += (i ? ", " : "") + field + ", " + part;
 				// a row constructor's aliased value keeps its Alias in the sql: (1 AS x) is named_struct(x, 1 AS x)
 				tuple_named += (i ? ", " : "") + field + ", " + part +
-				               (column || field == DefaultFieldName(value, i) ? "" : " AS " + field);
+				               (value.GetExpressionClass() == ExpressionClass::COLUMN_REF || field == DefaultFieldName(value, i) ||
+				                        StringUtil::StartsWith(part, "namedlambdavariable()") // a NamedLambdaVariable: its name
+				                    ? ""
+				                    : " AS " + field);
 			}
 			// a row constructor (a, 2) written as such (its token is the parenthesis) is CreateStruct without the
 			// `struct` alias: named_struct(a, a, col2, 2) like the top-level row
