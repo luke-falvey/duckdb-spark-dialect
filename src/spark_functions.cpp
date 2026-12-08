@@ -18248,9 +18248,13 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
 		// Spark truncates the microseconds of a fraction ((d * 1e6).toLong); DuckDB's to_timestamp rounds them, so pass
 		// the truncated whole microseconds (to_timestamp's rounding gives them back exactly)
-		auto micros = b.Call("trunc", b.Op("*", b.Cast(std::move(value), LogicalType::DOUBLE),
-		                                   b.Constant(Value::DOUBLE(1000000.0))));
-		return b.Call("to_timestamp", b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0))));
+		// a NaN or infinite value is NULL (SecondsToTimestamp: d.isNaN || d.isInfinite)
+		auto as_double = b.Cast(std::move(value), LogicalType::DOUBLE);
+		auto finite = b.Call("isfinite", as_double->Copy());
+		auto micros = b.Call("trunc", b.Op("*", std::move(as_double), b.Constant(Value::DOUBLE(1000000.0))));
+		auto instant = b.Call("to_timestamp", b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0))));
+		auto type = instant->GetReturnType();
+		return b.Case(std::move(finite), std::move(instant), b.NullOf(type));
 	}
 	return b.Call("to_timestamp", b.Cast(std::move(value), LogicalType::DOUBLE));
 }
