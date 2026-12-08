@@ -1261,3 +1261,10 @@ reason = "plan-dependent Spark 3.5.10 defect (not a target; Spark expert, live 3
 file = "analyzer_gaps.sql"
 config = ""
 cases = ["76-80"]
+
+[[xfail]]
+id = "struct-empty-field-name"
+reason = "a struct field named `` (struct(1 AS ``)): Spark's type is struct<:int> (live 3.5.10 golden); DuckDB's STRUCT reads empty field names as an unnamed ROW, so the dialect's field keeps its placeholder name __spark_empty_name in the result type (typeof, DESCRIBE and the generated name show the empty name); engine limit, upstream draft U4"
+file = "empty_names.sql"
+config = ""
+cases = [8]

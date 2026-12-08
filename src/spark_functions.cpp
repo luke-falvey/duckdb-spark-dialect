@@ -391,7 +391,7 @@ string SparkTypeName(const LogicalType &type_p) {
 			if (i > 0) {
 				result += ",";
 			}
-			result += children[i].first.GetIdentifierName() + ":" + SparkTypeName(children[i].second);
+			result += SparkVisibleName(children[i].first.GetIdentifierName()) + ":" + SparkTypeName(children[i].second);
 		}
 		return result + ">";
 	}
@@ -21731,7 +21731,7 @@ static unique_ptr<TableRef> DescribeRelation(ClientContext &context, TableFuncti
 	rows->expected_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	auto append = [&](const Identifier &column, const LogicalType &type, const Value &comment) {
 		vector<unique_ptr<ParsedExpression>> row;
-		row.push_back(ConstantExpression::String(column.GetIdentifierName()));
+		row.push_back(ConstantExpression::String(SparkVisibleName(column.GetIdentifierName())));
 		row.push_back(ConstantExpression::String(SparkTypeName(type)));
 		row.push_back(comment.IsNull() ? ConstantExpression::Null() : ConstantExpression::String(comment.ToString()));
 		rows->values.push_back(std::move(row));

@@ -13,16 +13,16 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 | C | ANSI mode | 0 | 0 | 0 |
 | D | Settings | 4 | 5 | 5 |
 | E | Commands and catalog | 5 | 21 | 82 |
-| F | Engine limits | 20 | 36 | 111 |
+| F | Engine limits | 20 | 37 | 112 |
 | G | Names and error classes | 8 | 91 | 285 |
-| | **total** | **41** | **171** | **682** |
+| | **total** | **41** | **172** | **683** |
 
 - **A** (Analyzer leniency): `from-json-invalid-datetime-pattern` 2
 - **B** (Type identity): `interval-typing` 176, `interval-values` 16, `types-interval` 5
 - **C** (ANSI mode): 
 - **D** (Settings): `settings-caseSensitive` 2, `conf-rejected` 1, `corpus-settings` 1, `settings-ansi_doubleQuotedIdentifiers` 1
 - **E** (Commands and catalog): `grammar-out-of-scope` 71, `grammar-lenient-dml` 4, `strict-double-quoted-relation` 3, `strict-unbound-parameters` 2, `table-argument` 2
-- **F** (Engine limits): `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `duckdb-struct-duplicate-field-names` 6, `decimal-sum-distinct-partitions` 5, `spark-defect-join-condition-correlated-subquery` 5, `spark-defect-range-runtime-replaceable` 5, `float-signed-zero-ties` 4, `spark-defect-values-subquery` 4, `strict-routine-before-relation` 4, `struct-empty-field-name` 4, `central-moment-partitions` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
+- **F** (Engine limits): `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `duckdb-struct-duplicate-field-names` 6, `decimal-sum-distinct-partitions` 5, `spark-defect-join-condition-correlated-subquery` 5, `spark-defect-range-runtime-replaceable` 5, `struct-empty-field-name` 5, `float-signed-zero-ties` 4, `spark-defect-values-subquery` 4, `strict-routine-before-relation` 4, `central-moment-partitions` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
 - **G** (Names and error classes): `error-class-spark-classcast-defect` 118, `error-class-open` 60, `names-analyzer-type-coercion` 38, `names-open` 35, `error-class-spark-unwrapped-jdk` 18, `names-resolution-annotations` 11, `error-class-spark-internal-error` 4, `names-subquery-outer-references` 1
 
 ## Differential run

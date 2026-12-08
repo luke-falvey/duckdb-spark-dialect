@@ -69,6 +69,11 @@ static constexpr const char *SPARK_LATERAL_STAR = "__spark_lateral_star";
 //! is renamed to "" after binding (SparkResultNames).
 static constexpr const char *SPARK_EMPTY_NAME = "__spark_empty_name";
 
+//! A name as Spark shows it: the empty-name placeholder is ""
+inline string SparkVisibleName(const string &name) {
+	return name == SPARK_EMPTY_NAME ? string() : name;
+}
+
 //! max / min of a FLOAT / DOUBLE keeping the first of equal values like Spark (spark_aggregates.cpp)
 AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type);
 
