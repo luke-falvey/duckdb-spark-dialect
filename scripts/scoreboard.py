@@ -54,7 +54,6 @@ GROUPS = [
         "corpus-function-args", "corpus-function-results", "macro-aggregate", "corpus-analysis-errors",
         "corpus-names-star", "corpus-group-by-all-names", "corpus-join-column-order", "corpus-view-alias",
         "corpus-pivot-names",
-        "from-json-invalid-datetime-pattern",  # reader datetime patterns fail per record in Spark (phase 3 residual)
     ]),
     ("B", "Type identity", ["interval-*", "ntz-*", "types-interval", "types-ntz", "tz-dst-gap-cast"]),
     ("C", "ANSI mode", [

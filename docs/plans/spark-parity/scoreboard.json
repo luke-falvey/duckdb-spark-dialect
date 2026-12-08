@@ -4,12 +4,10 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 2,
-      "ids": 1,
-      "cases": 2,
-      "by_id": {
-        "from-json-invalid-datetime-pattern": 2
-      }
+      "entries": 0,
+      "ids": 0,
+      "cases": 0,
+      "by_id": {}
     },
     "B": {
       "name": "Type identity",
@@ -31,11 +29,14 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 1,
-      "ids": 1,
-      "cases": 1,
+      "entries": 5,
+      "ids": 4,
+      "cases": 5,
       "by_id": {
-        "conf-rejected": 1
+        "conf-rejected": 1,
+        "corpus-settings": 1,
+        "settings-ansi_doubleQuotedIdentifiers": 1,
+        "settings-caseSensitive": 2
       }
     },
     "E": {
@@ -100,25 +101,25 @@
     }
   },
   "xfail": {
-    "entries": 182,
-    "ids": 41,
-    "cases": 743
+    "entries": 184,
+    "ids": 43,
+    "cases": 745
   },
   "run": {
     "spark": {
-      "PASS": 78399,
-      "LENIENT": 8411,
+      "PASS": 78374,
+      "LENIENT": 8407,
       "PHASE": 2517,
       "FAIL": 0,
-      "XFAIL": 291,
+      "XFAIL": 294,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89093,
+      "PASS": 89065,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 525,
+      "XFAIL": 527,
       "XPASS": 0
     }
   },
@@ -128,19 +129,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46376,
-    "match": 46268,
+    "compared": 46370,
+    "match": 46262,
     "differ": 108
   },
   "error_class": {
-    "compared": 40956,
-    "agree": 40803,
-    "disagree": 153
+    "compared": 40945,
+    "agree": 40794,
+    "disagree": 151
   },
   "sqlstate": {
-    "compared": 40956,
-    "agree": 40817,
-    "disagree": 139
+    "compared": 40945,
+    "agree": 40808,
+    "disagree": 137
   },
   "corpus": {
     "statements": 11089,

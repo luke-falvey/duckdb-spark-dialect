@@ -53,12 +53,6 @@ Group G keeps three Spark-defect ids outside this table, all under decision D7:
 - `error-class-spark-unwrapped-jdk` (18);
 - `error-class-spark-internal-error` (4). Its `array_sort` case is plan-dependent, not deterministic.
 
-Phase 3 residuals outside group F: `from-json-invalid-datetime-pattern` (2, group A, open dialect work): Spark's JSON /
-CSV readers fail a record whose datetime pattern the formatter rejects (`Q`) or cannot match (`VV`): null under
-PERMISSIVE, MALFORMED_RECORD_IN_PARSING under FAILFAST (Spark expert, live 3.5.10). The dialect raises the pattern
-error when the first row is parsed, and its reader converts datetime fields after the malformed-record check, so
-FAILFAST cannot see them yet.
-
 Fixed during the phase 8 review: `membership-null-map-evaluation`. Spark expert ruling (3.5.10, live): MapContainsKey
 is `ArrayContains(MapKeys(m), k)`, a BinaryExpression that skips the lookup for a NULL map, interpreted and in
 codegen. Spark's OptimizeRand also folds `rand() >= 0` to true, so `if(rand() >= 0, m, NULL)` is just `m`. The dialect's

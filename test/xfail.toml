@@ -723,22 +723,6 @@ dialects = ["spark_strict"]
 cases = ["211-212", "220-221"]
 
 [[xfail]]
-id = "from-json-invalid-datetime-pattern"
-reason = "from_json / from_csv with a dateFormat / timestampFormat the reader rejects (Q) or cannot match (VV): Spark fails per record (null in PERMISSIVE, MALFORMED_RECORD_IN_PARSING in FAILFAST; Spark expert, live 3.5.10); the dialect validates the pattern when the call is bound and raises Illegal pattern character"
-file = "settings__legacy_timeParserPolicy.sql"
-config = "legacy.timeParserPolicy=CORRECTED"
-dialects = ["spark_strict"]
-cases = [168]
-
-[[xfail]]
-id = "from-json-invalid-datetime-pattern"
-reason = "from_json / from_csv with a dateFormat / timestampFormat the reader rejects (Q) or cannot match (VV): Spark fails per record (null in PERMISSIVE, MALFORMED_RECORD_IN_PARSING in FAILFAST; Spark expert, live 3.5.10); the dialect validates the pattern when the call is bound and raises Illegal pattern character"
-file = "settings__legacy_timeParserPolicy.sql"
-config = "legacy.timeParserPolicy=EXCEPTION"
-dialects = ["spark_strict"]
-cases = [168]
-
-[[xfail]]
 id = "error-class-spark-classcast-defect"
 reason = "Spark 3.5.10 defect (fixed in branch-4.1): an internal ClassCastException at analysis with no error class, with ANSI on or off. get(x, i) of a non-array x with an integral or NULL i: Get is replaced by GetArrayItem, whose inputTypes take AnyDataType (complexTypeExtractors.scala:247) and whose dataType casts the child to ArrayType (:255). schema_of_csv / schema_of_json of a foldable non-null non-string: checkInputDataTypes evaluates the child as UTF8String (csvExpressions.scala:183/186, jsonExpressions.scala:794/797). The dialect raises the DATATYPE_MISMATCH Spark intends; whether spark_strict should reproduce the unclassified error is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c6_function_args.sql"
