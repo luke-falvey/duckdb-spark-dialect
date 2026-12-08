@@ -1003,13 +1003,6 @@ cases = [6]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__legacy_allowParameterlessCount.sql"
-config = "legacy.allowParameterlessCount=true"
-cases = [4]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_exponentLiteralAsDecimal_enabled.sql"
 config = "legacy.exponentLiteralAsDecimal.enabled=true"
 cases = [11, 18]
@@ -1017,23 +1010,9 @@ cases = [11, 18]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__ansi__interval.sql"
-config = ""
-cases = [1]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 cases = [25]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__interval.sql"
-config = ""
-cases = [1]
 
 [[xfail]]
 id = "names-open"
@@ -1054,7 +1033,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "values_exact.sql"
 config = ""
-cases = [4, 157]
+cases = [157]
 
 [[xfail]]
 id = "duckdb-derived-duplicate-names"

@@ -4090,7 +4090,14 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 		}
 		args.push_back(part);
 	}
-	if ((name == "count_star" || name == "count") && args.empty()) {
+	bool parameterless = name == "count" && window.GetArguments().size() == 1 &&
+	                     window.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+	                     window.GetArguments()[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+	                     !window.GetArguments()[0].GetExpression().HasQueryLocation();
+	if (parameterless) {
+		// count() (spark.sql.legacy.allowParameterlessCount): the NULL the parser adds is no argument of Spark's
+		args.clear();
+	} else if ((name == "count_star" || name == "count") && args.empty()) {
 		args.push_back("1");
 	}
 	if (args.size() == 2 && (function == "percentile" || function == "percentile_approx" || function == "approx_percentile")) {
@@ -4291,6 +4298,27 @@ string JavaDecimalText(const string &text) {
 	}
 	auto mantissa = unscaled.substr(0, 1) + (unscaled.size() > 1 ? "." + unscaled.substr(1) : "");
 	return sign + mantissa + "E" + (adjusted > 0 ? "+" : "") + to_string(adjusted);
+}
+
+//! A BigDecimal literal written with an exponent (0E5BD, 1e-2BD): the tokenizer expands its digits, so its type is
+//! not the natural one of the text; Spark names it by its value
+bool WrittenExponentDecimalLiteral(const ParsedExpression &expr) {
+	auto tokens = NamingTokens();
+	if (!tokens || !tokens->Source() || !expr.HasQueryLocation()) {
+		return false;
+	}
+	auto &source = *tokens->Source();
+	idx_t start = expr.GetQueryLocation().offset, end = start;
+	bool exponent = false;
+	while (end < source.size() && (StringUtil::CharacterIsDigit(source[end]) || source[end] == '.' ||
+	                               ((source[end] == 'e' || source[end] == 'E') && end > start) ||
+	                               ((source[end] == '-' || source[end] == '+') && end > start &&
+	                                (source[end - 1] == 'e' || source[end - 1] == 'E')))) {
+		exponent = exponent || source[end] == 'e' || source[end] == 'E';
+		end++;
+	}
+	return exponent && end > start && end + 2 <= source.size() && StringUtil::CIEquals(source.substr(end, 2), "BD") &&
+	       (end + 2 == source.size() || !StringUtil::CharacterIsAlphaNumeric(source[end + 2]));
 }
 
 bool IsNaturalDecimalLiteral(const ParsedExpression &literal, const ParsedExpression &target) {
@@ -5512,7 +5540,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
 			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL" &&
-			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) &&
+			    (IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) ||
+			     WrittenExponentDecimalLiteral(expr)) &&
 			    !WrittenSourceStartsWith(expr, "CAST")) {
 				// (CAST('23.45' AS DECIMAL(4,2)) builds the same tree: the user's cast keeps its CAST)
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
@@ -5842,8 +5871,19 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return true;
 				}
 			}
-			if (name == "multiply" && StringUtil::StartsWith(right, "INTERVAL '") &&
-			    !StringUtil::StartsWith(left, "INTERVAL '")) {
+			// a difference of datetime literals is a day-time interval: (TIMESTAMP '...' - DATE '...')
+			auto datetime_difference = [](const string &text) {
+				auto datetime = [](const string &part, idx_t at) {
+					return part.compare(at, 6, "DATE '") == 0 || part.compare(at, 11, "TIMESTAMP '") == 0 ||
+					       part.compare(at, 15, "TIMESTAMP_NTZ '") == 0;
+				};
+				return text.size() > 2 && text.front() == '(' && text.back() == ')' && datetime(text, 1) &&
+				       (text.find("' - DATE '") != string::npos || text.find("' - TIMESTAMP '") != string::npos ||
+				        text.find("' - TIMESTAMP_NTZ '") != string::npos) &&
+				       text.find(" + ") == string::npos && text.find("(", 1) == string::npos;
+			};
+			if (name == "multiply" && (StringUtil::StartsWith(right, "INTERVAL '") || datetime_difference(right)) &&
+			    !StringUtil::StartsWith(left, "INTERVAL '") && !datetime_difference(left)) {
 				// number * interval: Spark's MultiplyYMInterval / MultiplyDTInterval take the interval first
 				std::swap(left, right);
 			}
