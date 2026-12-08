@@ -37,3 +37,6 @@ SELECT 1 AS a, a + 1, 3 AS b, b * 2 FROM VALUES (5) AS t(a);
 -- a BigDecimal literal written with an exponent is named by its value; a number times a datetime difference (an
 -- interval) puts the interval first
 SELECT 0E5BD, 0E-5BD, 1e-2BD, 1.5E2BD, 12E-1BD, 3 * (TIMESTAMP '2019-10-15 10:11:12' - DATE '2019-10-15');
+
+-- assert_true's default message holds the condition's toString: a cast of a literal is cast(v as type)
+SELECT assert_true(boolean(1)), assert_true(CAST(1 AS BOOLEAN)), assert_true(1 < 2);

@@ -3208,8 +3208,29 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	    {"aggregate", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}},
 	    {"reduce", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}}};
 	if (name == "assert_true" && parts.size() == 1) {
-		// the default message: '<condition>' is not true!
-		parts.push_back("'" + parts[0] + "' is not true!");
+		// the default message: '<condition>' is not true!, with the condition's toString: a cast of a literal is
+		// cast(v as type) in lower case (a column's toString carries its expression id: not told here)
+		auto message = parts[0];
+		auto condition = &func.GetArguments()[0].GetExpression();
+		if (auto check = NamedCall(*condition, "check_arg", 2)) {
+			condition = &check->GetArguments()[0].GetExpression();
+		}
+		if (auto cast = NamedCall(*condition, "cast_value", 2)) {
+			auto &source = cast->GetArguments()[0].GetExpression();
+			auto &target = cast->GetArguments()[1].GetExpression();
+			string literal;
+			if (source.GetExpressionClass() == ExpressionClass::CONSTANT && target.GetExpressionClass() == ExpressionClass::CAST &&
+			    SparkNameText(source, literal)) {
+				static const unordered_map<string, string> TYPES = {
+				    {"BOOLEAN", "boolean"}, {"INTEGER", "int"},   {"BIGINT", "bigint"}, {"SMALLINT", "smallint"},
+				    {"TINYINT", "tinyint"}, {"DOUBLE", "double"}, {"FLOAT", "float"},   {"VARCHAR", "string"}};
+				auto type = TYPES.find(StringUtil::Upper(target.Cast<CastExpression>().TargetType().ToString()));
+				if (type != TYPES.end()) {
+					message = "cast(" + literal + " as " + type->second + ")";
+				}
+			}
+		}
+		parts.push_back("'" + message + "' is not true!");
 	}
 	if ((name == "lpad" || name == "rpad") && parts.size() == 2 && IsBinaryValueExpr(args[0].GetExpression()) &&
 	    !(NamingContext() && SparkConfBool(*NamingContext(), "spark.sql.legacy.lpadRpadAlwaysReturnString"))) {
