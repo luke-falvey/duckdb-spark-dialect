@@ -11,14 +11,10 @@
     },
     "B": {
       "name": "Type identity",
-      "entries": 16,
-      "ids": 3,
-      "cases": 197,
-      "by_id": {
-        "interval-typing": 176,
-        "interval-values": 16,
-        "types-interval": 5
-      }
+      "entries": 0,
+      "ids": 0,
+      "cases": 0,
+      "by_id": {}
     },
     "C": {
       "name": "ANSI mode",
@@ -93,26 +89,26 @@
     }
   },
   "xfail": {
-    "entries": 99,
-    "ids": 35,
-    "cases": 583
+    "entries": 83,
+    "ids": 32,
+    "cases": 386
   },
   "run": {
     "spark": {
-      "PASS": 79377,
-      "LENIENT": 8173,
-      "PHASE": 2201,
+      "PASS": 79496,
+      "LENIENT": 8090,
+      "PHASE": 2209,
       "FAIL": 0,
-      "XFAIL": 216,
-      "XPASS": 0
+      "XFAIL": 181,
+      "XPASS": 33
     },
     "spark_strict": {
-      "PASS": 89567,
+      "PASS": 89611,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 400,
-      "XPASS": 0
+      "XFAIL": 289,
+      "XPASS": 109
     }
   },
   "functions": {
@@ -121,18 +117,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 46578,
-    "match": 46559,
+    "compared": 46629,
+    "match": 46610,
     "differ": 19
   },
   "error_class": {
-    "compared": 41089,
-    "agree": 40986,
+    "compared": 41181,
+    "agree": 41078,
     "disagree": 103
   },
   "sqlstate": {
-    "compared": 41089,
-    "agree": 40993,
+    "compared": 41181,
+    "agree": 41085,
     "disagree": 96
   },
   "corpus": {

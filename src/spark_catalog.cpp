@@ -1935,6 +1935,18 @@ static string NormalizedTypeText(const string &text) {
 	if (StringUtil::StartsWith(compact, "decimal(") && compact.find(',') == string::npos) {
 		compact = compact.substr(0, compact.size() - 1) + ",0)";
 	}
+	if (StringUtil::StartsWith(compact, "interval") && compact.size() > 8) {
+		// an interval range keeps Spark's spacing (`interval day to second`), as the column's type prints
+		static const char *FIELDS[] = {"year", "month", "day", "hour", "minute", "second"};
+		auto rest = compact.substr(8);
+		for (auto start : FIELDS) {
+			for (auto end : FIELDS) {
+				if (rest == string(start) || rest == string(start) + "to" + end) {
+					return rest == string(start) ? "interval " + rest : string("interval ") + start + " to " + end;
+				}
+			}
+		}
+	}
 	return compact;
 }
 

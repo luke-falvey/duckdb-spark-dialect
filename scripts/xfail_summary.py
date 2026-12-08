@@ -75,7 +75,9 @@ def main():
               "- spark_strict rejects the SQL DuckDB's Python relation API generates for `describe()` (its stubs cast "
               "with `::`), `to_table()` (a `CREATE TABLE AS` without `USING`: Spark's Hive CTAS check) and "
               "`to_csv()` / `to_parquet()` (`COPY`): generated statements go through the same Spark syntax rules as "
-              "user SQL; the lenient dialect runs them. Expected failures in `test/relation_api_check.py` "
+              "user SQL; the lenient dialect runs them. The same for an alias or join of a `con.table()` / "
+              "`con.view()` relation, rendered as plain SQL (`SELECT * FROM \"t\" AS \"zz\"`) that user SQL "
+              "can equally be. Expected failures in `test/relation_api_check.py` "
               "(GENERATED_STRICT_GAP); the upstream fix is draft U22."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
