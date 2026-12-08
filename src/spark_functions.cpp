@@ -11286,12 +11286,60 @@ bool IsSparkNondeterministic(const Expression &e) {
 //! FILTER (_LEGACY_ERROR_TEMP_1025): spark_strict raises those (JOIN ... ON is checked by spark.join_condition's bind),
 //! the lenient dialect keeps DuckDB's cast. A HAVING condition is cast to BOOLEAN with Spark's cast (a string that is
 //! not a boolean, a date: NULL; under ANSI the string is an error) in both dialects.
+void StrictBooleanOperators(Builder &b, Expression &e, bool ansi);
+Expression *NonBooleanOperand(ExprP &child);
+
+//! Whether an AND / OR / NOT in `e` has an operand that is no boolean (a string under ANSI converts): the operator's own
+//! type check fails (StrictBooleanOperators), before anything that needs the condition resolved
+bool HasMistypedLogicalOperand(ExprP &e, bool ansi) {
+	auto type = e->GetExpressionType();
+	bool logical = ((type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) &&
+	                e->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) ||
+	               (type == ExpressionType::OPERATOR_NOT && e->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR);
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(*e, [&](ExprP &operand) {
+		if (found) {
+			return;
+		}
+		auto value = logical ? NonBooleanOperand(operand) : nullptr;
+		found = (value && !(ansi && IsString(Normalize(value->GetReturnType())))) || HasMistypedLogicalOperand(operand, ansi);
+	});
+	return found;
+}
+
 void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
 	auto type_name = [](ExprP &input) {
 		return StringUtil::Upper(SparkTypeName(input->GetReturnType()));
 	};
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		bool having = !op.children.empty() && op.children[0]->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+		if (strict && op.expressions.size() > 1) {
+			// DuckDB's filter holds the operands of the condition's top-level AND apart: an operand that is no boolean
+			// fails the AND's own type check (BINARY_OP_DIFF_TYPES), not the condition's
+			// (also a string under ANSI, which the AND converts with the ANSI cast)
+			bool mistyped = false;
+			for (auto &expr : op.expressions) {
+				mistyped = mistyped || NonBooleanCondition(expr);
+			}
+			if (mistyped) {
+				// (the operands themselves, put back afterwards: a copy loses the casts' positions that tell the binder's
+				// casts apart)
+				auto count = op.expressions.size();
+				ExprP conjunction = std::move(op.expressions[0]);
+				for (idx_t i = 1; i < count; i++) {
+					conjunction = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+					                                                     std::move(conjunction), std::move(op.expressions[i]));
+				}
+				StrictBooleanOperators(b, *conjunction, ansi);
+				// (no error: an ANSI string operand was cast) the left-deep ANDs back into the filter's operands
+				for (idx_t i = count; i-- > 1;) {
+					auto &children = conjunction->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+					op.expressions[i] = std::move(children[1]);
+					conjunction = std::move(children[0]);
+				}
+				op.expressions[0] = std::move(conjunction);
+			}
+		}
 		for (auto &expr : op.expressions) {
 			auto input = NonBooleanCondition(expr);
 			if (!input) {
@@ -11350,6 +11398,11 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 			std::function<void(Expression &)> visit = [&](Expression &e) {
 				if (e.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 					auto &filter = e.Cast<BoundAggregateExpression>().GetFilterMutable();
+					if (filter && HasMistypedLogicalOperand(filter, ansi)) {
+						// (StrictBooleanOperators reports the operator)
+						ExpressionIterator::EnumerateChildren(e, visit);
+						return;
+					}
 					if (filter && NonBooleanCondition(filter)) {
 						throw BinderException("[_LEGACY_ERROR_TEMP_1025] FILTER expression is not of type boolean. It "
 						                      "cannot be used in an aggregate function.");
@@ -11421,8 +11474,18 @@ void StrictBooleanOperators(Builder &b, Expression &e, bool ansi) {
 			                      operand->ToString(), operand->ToString(), UpperSparkTypeName(operand->GetReturnType()));
 		}
 		auto &other = child.get() == (*children)[0].get() ? (*children)[1] : (*children)[0];
-		auto left = child.get() == (*children)[0].get() ? operand->GetReturnType() : other->GetReturnType();
-		auto right = child.get() == (*children)[0].get() ? other->GetReturnType() : operand->GetReturnType();
+		// (the other operand as written: under the binder's cast to BOOLEAN when it is no boolean either)
+		auto other_operand = NonBooleanOperand(other);
+		auto other_type = other_operand ? other_operand->GetReturnType() : other->GetReturnType();
+		auto left = child.get() == (*children)[0].get() ? operand->GetReturnType() : other_type;
+		auto right = child.get() == (*children)[0].get() ? other_type : operand->GetReturnType();
+		if (UpperSparkTypeName(left) == UpperSparkTypeName(right)) {
+			// both of one type that is no boolean: the operator's input type is wrong, not mismatched
+			throw BinderException(e.GetQueryLocation(),
+			                      "[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"(%s)\" due to data type "
+			                      "mismatch: the binary operator requires the input type \"BOOLEAN\", not \"%s\".",
+			                      e.ToString(), UpperSparkTypeName(left));
+		}
 		throw BinderException(e.GetQueryLocation(),
 		                      "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s)\" due to data type "
 		                      "mismatch: the left and right operands of the binary operator have incompatible types "
@@ -22214,22 +22277,7 @@ static ExprP BindAggregateFilter(FunctionBindExpressionInput &input) {
 	// (only once the condition resolves: an AND / OR / NOT of an operand that is no boolean fails its own type check
 	// first, StrictBooleanOperators)
 	bool ansi = SparkAnsiEnabled(input.context);
-	std::function<bool(ExprP &)> mistyped = [&](ExprP &e) {
-		auto type = e->GetExpressionType();
-		bool logical = ((type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) &&
-		                e->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) ||
-		               (type == ExpressionType::OPERATOR_NOT && e->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR);
-		bool found = false;
-		ExpressionIterator::EnumerateChildren(*e, [&](ExprP &operand) {
-			if (found) {
-				return;
-			}
-			auto value = logical ? NonBooleanOperand(operand) : nullptr;
-			found = (value && !(ansi && IsString(Normalize(value->GetReturnType())))) || mistyped(operand);
-		});
-		return found;
-	};
-	if (mistyped(child)) {
+	if (HasMistypedLogicalOperand(child, ansi)) {
 		return std::move(child);
 	}
 	if (IsSparkNondeterministic(*child)) {
