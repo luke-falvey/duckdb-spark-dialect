@@ -15538,6 +15538,29 @@ LogicalType AsDecimal(const LogicalType &type) {
 	}
 }
 
+//! Spark's DivModLike (Divide, IntegralDivide, Remainder; Pmod copies it) evaluates the divisor first: a NULL divisor,
+//! or 0 when the operator does not fail on it (ANSI off, try_divide), is NULL without evaluating the dividend. DuckDB
+//! evaluates both operands of a function, so a dividend that can raise an error (regexp_extract with a bad group, a
+//! failing cast) is evaluated only where the divisor lets Spark reach it: CASE WHEN <divisor> IS NULL [OR = 0] THEN
+//! NULL ELSE <quotient> END. A dividend that cannot raise keeps the plain quotient (no cost for ordinary division).
+//! `divisor` is the operand as written; a string is read as the operator's implicit cast reads it.
+ExprP DivisorFirst(Builder &b, ExprP quotient, ExprP divisor, bool zero_is_null) {
+	auto type = quotient->GetReturnType();
+	if (IsString(Normalize(divisor->GetReturnType())) && !AnsiEnabled(b.context)) {
+		// the divisor as the operator reads it: the implicit cast of a string to a number, NULL when malformed
+		// (soundex(s) as a divisor is NULL)
+		divisor = b.Cast(std::move(divisor), LogicalType::DOUBLE, true);
+	}
+	ExprP skip = b.IsNull(divisor->Copy());
+	if (zero_is_null && IsNumeric(Normalize(divisor->GetReturnType()))) {
+		auto zero = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+		                                              b.Cast(std::move(divisor), LogicalType::DOUBLE),
+		                                              b.Constant(Value::DOUBLE(0)));
+		skip = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(skip), std::move(zero));
+	}
+	return b.Case(std::move(skip), b.NullOf(type), std::move(quotient));
+}
+
 template <bool TRY>
 ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "/", 2, 2);
@@ -15597,14 +15620,42 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	                b.Cast(std::move(left), LogicalType::DOUBLE), b.Cast(std::move(right), LogicalType::DOUBLE));
 }
 
-ExprP BindDivide(FunctionBindExpressionInput &input) {
-	return BindDivideImpl<false>(input);
-}
-ExprP BindTryDivide(FunctionBindExpressionInput &input) {
-	return BindDivideImpl<true>(input);
+//! `bind` with Spark's divisor-first evaluation (DivisorFirst) over the call's operands as written
+template <class BIND>
+ExprP WithDivisorFirst(FunctionBindExpressionInput &input, bool zero_is_null, BIND bind) {
+	// a dividend that can raise: an expression that can throw, or a string the ANSI implicit cast reads
+	// (an interval dividend is DivideInterval / DivideDTInterval / DivideYMInterval, not DivModLike: a zero divisor
+	// is INTERVAL_DIVIDED_BY_ZERO whatever ANSI says, and the dividend is evaluated first)
+	bool can_raise = input.children.size() == 2 &&
+	                 Normalize(input.children[0]->GetReturnType()).id() != LogicalTypeId::INTERVAL &&
+	                 (input.children[0]->CanThrow() ||
+	                  (AnsiEnabled(input.context) && IsString(Normalize(input.children[0]->GetReturnType()))));
+	if (!can_raise) {
+		return bind(input);
+	}
+	auto divisor = input.children[1]->Copy();
+	auto quotient = bind(input);
+	Builder b(input.context);
+	return DivisorFirst(b, std::move(quotient), std::move(divisor), zero_is_null);
 }
 
+ExprP BindDivide(FunctionBindExpressionInput &input) {
+	return WithDivisorFirst(input, !AnsiEnabled(input.context), BindDivideImpl<false>);
+}
+ExprP BindTryDivide(FunctionBindExpressionInput &input) {
+	return WithDivisorFirst(input, true, BindDivideImpl<true>);
+}
+
+ExprP BindDivImpl(FunctionBindExpressionInput &input);
+ExprP BindRemainderImpl(FunctionBindExpressionInput &input);
 ExprP BindDiv(FunctionBindExpressionInput &input) {
+	return WithDivisorFirst(input, !AnsiEnabled(input.context), BindDivImpl);
+}
+ExprP BindRemainder(FunctionBindExpressionInput &input) {
+	return WithDivisorFirst(input, !AnsiEnabled(input.context), BindRemainderImpl);
+}
+
+ExprP BindDivImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "div", 2, 2);
 	Builder b(input.context);
 	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
@@ -15658,7 +15709,7 @@ ExprP BindDiv(FunctionBindExpressionInput &input) {
 	                b.Cast(std::move(left), LogicalType::DOUBLE), b.Cast(std::move(right), LogicalType::DOUBLE));
 }
 
-ExprP BindRemainder(FunctionBindExpressionInput &input) {
+ExprP BindRemainderImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "%", 2, 2);
 	Builder b(input.context);
 	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
