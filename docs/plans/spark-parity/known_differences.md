@@ -51,3 +51,11 @@ Trade-offs the dialect makes on purpose; no differential case covers them.
 
 - spark_strict reads the double-quoted texts of a statement that names a relation DuckDB's Python relation API generates (`"__duckdb_s<n>"`, `"__duckdb_in<n>"`, `"__duckdb_source_..."`) as DuckDB identifiers, so `rel.set_alias('x')`, a join of aliased relations and `con.from_df(df)` work (their `AS "x"` / `"df_<hash>"`). User SQL that names one of these relations itself loses Spark's reading of its double-quoted texts as strings (Spark raises PARSE_SYNTAX_ERROR there; the dialect resolves them as names). The upstream alternative is draft U22 (the relation API parses its generated SQL with DuckDB's default dialect).
 - spark_strict rejects the SQL DuckDB's Python relation API generates for `describe()` (its stubs cast with `::`), `to_table()` (a `CREATE TABLE AS` without `USING`: Spark's Hive CTAS check) and `to_csv()` / `to_parquet()` (`COPY`): generated statements go through the same Spark syntax rules as user SQL; the lenient dialect runs them. Expected failures in `test/relation_api_check.py` (GENERATED_STRICT_GAP); the upstream fix is draft U22.
+
+## Emulated Spark defects
+
+Spark 3.5.10 behaviour that is a defect but deterministic, which both dialects reproduce on purpose (coordinator decision; the cases pass, so no xfail id). Kept by hand in `emulated_defects.md`; `scripts/xfail_summary.py` appends it here.
+
+| behaviour | ruling | cases |
+|---|---|---|
+| `range(start, end[, step[, numSlices]])` with 2^63 elements or more (ceil((end - start) / step) as a BigInt) is empty | Spark expert (3.5.10 source): RangeExec's whole-stage codegen passes `numElements.toLong` (sql/core/.../basicPhysicalOperators.scala:498), which wraps negative, so every partition gets no row, whatever the partitioning; the interpreted path (`spark.sql.codegen.wholeStage=false`) is correct. Just under 2^63 elements the range runs. Only this partition-independent condition is emulated: below it, codegen also drops 1000-row batches whose `batch * step` overflows (an empty or partial result depending on numSlices); the dialect gives the correct rows there. The emulation is in the `spark_range_N` macros (src/spark_extras.cpp). | `test/cases/range_bounds.sql` |
