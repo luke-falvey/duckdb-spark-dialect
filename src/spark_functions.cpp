@@ -19245,9 +19245,18 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 	}
 	if (keys->GetReturnType().id() == LogicalTypeId::LIST &&
 	    ListType::GetChildType(keys->GetReturnType()).id() == LogicalTypeId::SQLNULL) {
-		// MAP(): an empty map
+		// MAP(): an empty map, NULL for a NULL values array (MapFromArrays is null-safe), map<void, the values' type>
 		vector<ExprP> none;
-		return b.Call("map", std::move(none));
+		auto empty = b.Call("map", std::move(none));
+		if (values->GetReturnType().id() != LogicalTypeId::LIST) {
+			return empty;
+		}
+		auto map_type = LogicalType::MAP(LogicalType::SQLNULL, ListType::GetChildType(values->GetReturnType()));
+		empty = BoundCastExpression::AddCastToType(input.context, std::move(empty), map_type);
+		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+		is_null->GetChildrenMutable().push_back(std::move(values));
+		return make_uniq<BoundCaseExpression>(std::move(is_null), make_uniq<BoundConstantExpression>(Value(map_type)),
+		                                      std::move(empty));
 	}
 	if (check_lengths && keys->GetReturnType().id() == LogicalTypeId::LIST &&
 	    values->GetReturnType().id() == LogicalTypeId::LIST) {
