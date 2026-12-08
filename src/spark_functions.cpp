@@ -1985,7 +1985,24 @@ string CorrelationClass(ClientContext &context, const ErrorData &error, QueryNod
 		return string();
 	}
 	if (StringUtil::Contains(message, "must appear in the GROUP BY clause") && !name.empty()) {
-		if (!UnaggregatedReferenceBlock(node, name) && has_subquery_aggregate()) {
+		if (UnaggregatedReferenceBlock(node, name)) {
+			return string();
+		}
+		// read only by a subquery of HAVING of an aggregate query: an outer reference to the Aggregate's input
+		auto having = ForEachSelectNode(node, [&](SelectNode &select) {
+			if (!select.having || select.groups.group_expressions.empty()) {
+				return false;
+			}
+			bool in_subquery = false;
+			ParsedExpressionIterator::VisitExpressionClass(
+			    *select.having, ExpressionClass::SUBQUERY,
+			    [&](const ParsedExpression &e) { in_subquery = in_subquery || ReadsName(const_cast<ParsedExpression &>(e), name); });
+			return in_subquery;
+		});
+		if (having) {
+			return "[MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT] ";
+		}
+		if (has_subquery_aggregate()) {
 			return "[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_REFERENCE] ";
 		}
 		return string();

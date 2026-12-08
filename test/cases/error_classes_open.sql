@@ -49,6 +49,14 @@ SELECT a, count(*) OVER w FROM eco_t WINDOW w AS (ORDER BY a), v AS (ORDER BY b)
 
 SELECT a, count(*) OVER w, sum(b) OVER v FROM eco_t WINDOW w AS (ORDER BY a), v AS (PARTITION BY b) ORDER BY a, b;
 
+SELECT a, count(*) OVER W FROM eco_t WINDOW w AS (ORDER BY a);
+
+SELECT a, first(b) IGNORE NULLS OVER w AS f FROM eco_t WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+
+SELECT row_number() OVER w FROM eco_t WINDOW IDENTIFIER('w') AS (ORDER BY a);
+
+SELECT over FROM (SELECT 1 AS over);
+
 -- ===== nested aggregates, lateral aliases, stars =====
 
 SELECT sum(max(a)) FROM eco_t;
@@ -68,6 +76,8 @@ SELECT * FROM eco_t NATURAL LEFT JOIN LATERAL (SELECT a + b AS a);
 SELECT * FROM eco_t LEFT JOIN LATERAL (SELECT a + b AS a) s USING (a);
 
 SELECT * FROM eco_t JOIN LATERAL (SELECT eco_u.d AS x) s ON true;
+
+SELECT * FROM eco_t JOIN LATERAL (SELECT eco_t.a AS x) JOIN (SELECT 1 AS a) USING (a) ORDER BY b;
 
 -- ===== subqueries =====
 
@@ -103,7 +113,7 @@ SELECT elt(1);
 
 SELECT collect_set(m) FILTER (WHERE 'x') FROM VALUES (map(1, 2)) AS v(m);
 
-SELECT count(*) FILTER (WHERE rand() > 0.5 AND 1) FROM eco_t;
+SELECT count(*) FILTER (WHERE rand() > 0.5) FROM eco_t;
 
 SELECT sum(a) FILTER (WHERE b > 2) FROM eco_t;
 
