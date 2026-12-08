@@ -20,3 +20,26 @@ SELECT g, count(map(s, 1)) OVER (ORDER BY g) FROM VALUES (1, NULL), (2, 'a') AS 
 SELECT count(map_from_arrays(a, array(1))) FROM VALUES (array(CAST(NULL AS STRING))), (CAST(NULL AS ARRAY<STRING>)) AS v(a);
 
 SELECT count(map_from_arrays(a, array(1))) FROM VALUES (array('x')), (CAST(NULL AS ARRAY<STRING>)) AS v(a);
+
+-- ===== count(DISTINCT <constructor>): Spark never counts distinct maps. Over at most one row OptimizeOneRowPlan drops
+-- the DISTINCT (the row count, nothing built); otherwise, or with two distinct sets / a FILTER (RewriteDistinctAggregates
+-- runs first), planning fails with an unclassified IllegalStateException =====
+SELECT count(DISTINCT map(s, 1)) FROM VALUES (CAST(NULL AS STRING)) AS v(s);
+
+SELECT count(DISTINCT map(s, 1)), sum(x) FROM VALUES (CAST(NULL AS STRING), 1) AS v(s, x);
+
+SELECT count(DISTINCT named_struct('a', map(s, 1))) FROM VALUES (CAST(NULL AS STRING)) AS v(s);
+
+SELECT count(DISTINCT map(s, 1)) FROM VALUES ('a') AS v(s);
+
+SELECT count(DISTINCT map(s, 1)) FROM VALUES (CAST(NULL AS STRING), 1) AS v(s, x) WHERE false;
+
+SELECT count(DISTINCT map(s, 1)) FROM VALUES ('a'), ('b'), ('a') AS v(s);
+
+SELECT count(DISTINCT named_struct('a', map(s, 1))) FROM VALUES ('a'), ('b') AS v(s);
+
+SELECT count(DISTINCT map(s, 1)), count(DISTINCT x) FROM VALUES (CAST(NULL AS STRING), 1) AS v(s, x);
+
+SELECT count(DISTINCT map(s, 1)) FILTER (WHERE x > 0) FROM VALUES (CAST(NULL AS STRING), 1) AS v(s, x);
+
+SELECT sum(DISTINCT size(map(s, 1))), count(DISTINCT array(s)) FROM VALUES ('a'), ('b') AS v(s);
