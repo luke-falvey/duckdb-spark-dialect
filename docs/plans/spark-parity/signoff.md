@@ -207,28 +207,73 @@ of them is an xfail entry, so a regression in them would not fail CI.
 Catch-all ids: `names-open` and `error-class-open` are catch-alls, both in flight. No other id is a catch-all after
 this audit. `corpus-settings` was one, and its 1 remaining case is now one mechanism.
 
+## Freeze checklist
+
+What the final commit needs, so that the freeze takes minutes. Run on the frozen integration head, in order:
+
+1. **Merge state.** Every landing of the train is merged; `git log` of the head names the D6 (interval values and
+   types), D7 and D11 landings, or this file says which were not landed and why.
+2. **Gates** (`source /home/user/venv/bin/activate`):
+   - `scripts/dev/run_all_configs.sh`: 0 FAIL / 0 XPASS / 0 stale in all eight configurations;
+   - `python -m pytest -q test/test_harness.py test/test_scoreboard.py test/test_agents.py`;
+   - `python test/parser_checks.py --dialect <d>` for each dialect: 0 FAIL;
+   - `python test/fuzz/replay.py` (`crash_regressions.sql`, no failure), and the assertion sweep
+     with a FORCE_ASSERT shell in `spark` and `spark_strict` if the train landed C++ changes to casts or kernels.
+3. **Regenerate** (never by hand):
+   - `python scripts/xfail_summary.py` → `known_differences.md` (and the COVERAGE.md table);
+   - `python scripts/scoreboard.py` → `scoreboard.json` / `scoreboard.md`, then `--check` passes;
+   - COVERAGE.md from the CI coverage job of the frozen head (artifact `COVERAGE.md`).
+4. **This file.** The Summary table and the residual table recounted from `test/xfail.toml` (ids and cases per
+   class), the date and the head SHA in the opening paragraph, every DECISION row marked with its outcome, and the
+   "Known gaps without a test case" list rechecked against the landings.
+5. **README "Limitations".** One item per residual id or known gap and nothing else (plan section 2, done-means 5):
+   each "planned" item that landed is removed; each remaining item names upstream / owner / none. The D6, D7 and D11
+   paragraphs change from "planned" to their landed state.
+6. **upstream_drafts.md / engine_limits.md.** Every group F id in the residual table has its U-number and ruling;
+   U-numbers whose ids closed are marked closed; no draft cites a line of a file the train changed without being
+   rechecked.
+7. **Plan.** Phase 8 of `full-parity-then-performance.md` records the gate result (the seven run ids and seeds).
+8. **The gate.** The coordinator dispatches the seven seeded `nightly.yml` runs on the frozen head; their ids, seeds
+   and conclusions go under "Nightly fuzz status" below. Any finding reopens the freeze: fix, re-run step 2, and
+   dispatch again.
+9. The tag and the merge to `main` are the owner's.
+
 ## Nightly fuzz status
 
 `.github/workflows/nightly.yml` runs on a `schedule` (03:17 UTC) and on `workflow_dispatch`. GitHub runs scheduled
 workflows only on the default branch (`main`), so the integration branch gets a nightly run only when it is
 dispatched by hand. Runs read through the REST API on 2026-12-08:
 
-- **Integration branch `claude/nifty-ride-i8o4v3`: no nightly run at all**, so 0 consecutive clean runs.
+- **Integration branch `claude/nifty-ride-i8o4v3`**: dispatched by hand since 2026-12-08 (nights 1 and 2 below; none clean yet).
 - **`main`**: the last 5 scheduled runs (2026-12-03 to 2026-12-07, all on `7864277`) failed, each in "Mutation
   fuzzing (release build)". Run 47831647149 found a SIGSEGV in `parse_url` with a 1 MB key. The `std::regex` compiler
   overflowed the stack; this is **fixed on this branch** with regression cases. The same run had 105 timeout
   findings, which the workflow reports but does not fail on. The last green scheduled run was 2026-11-30.
 - The last green dispatched run was 2026-12-02, on a phase branch (`claude/charming-pasteur-ayn2e0`).
 
-**To reach seven clean nights**, after this branch lands:
+**The sign-off gate (owner decision, 2026-12-08, relayed by the coordinator).** The rule of seven consecutive clean
+nights is replaced by **seven parallel `nightly.yml` runs on the final commit, each with a different seed, all
+clean**. The coordinator dispatches them when the code freeze is reached. A run is clean when both builds, the Fuzz
+job and the typing-settings job succeed. In the Fuzz job that means:
 
-1. Dispatch `nightly.yml` on the integration branch once a night (`workflow_dispatch` with a random seed), or merge
-   to `main` so that the schedule tests the integrated code.
-2. Count only the nights where the Fuzz job and both builds succeed, and stop the count at any crash, sanitizer
-   report or internal error.
+- mutation fuzzing (release and AddressSanitizer / UBSan builds): no crash, sanitizer report or internal error
+  (timeouts are reported and ruled on, never gating);
+- the parse / plan budget (`parse_budget.py`, depth 25, 1 s): no form over budget;
+- the function-argument sweep, the differential fuzzer, the differential fuzzer under random settings and the
+  dialect isolation check: no finding of a failing kind (`test/fuzz/compare.py` `FAILING`: mismatch, duck_error,
+  strict_reject, strict_lenient, strict_mismatch, crash, timeout, internal, slow_parse) that
+  `test/fuzz/known_differences.toml` does not cover. `lenient`, `lenient_runtime`, `type_mismatch` and
+  `phase_mismatch` are reported only (the lenient dialect's leniency, D11, and the case matrices' xfail ids).
+  Isolation fails on any difference.
 
-Seven are needed, and none exists yet. The earliest possible date is 2026-12-15, if the first dispatch is on
-2026-12-08 and every night is clean.
+These four comparison steps used to be `continue-on-error` and did not gate; since `e3b2429` they run to the end
+(also after an earlier failure) and a final step of the job fails unless all four are clean. A known difference
+needs a reason, a Spark-checked example that `replay.py --known` keeps reproducing, and a signature as narrow as the
+difference (a value difference is `mismatch|...`, never `*`, so that crashes and internal errors keep gating).
+Runs before the freeze (below) are tracked as findings, not counted toward the gate.
+
+Landing is a merge train: each session pushes a gated head, and the coordinator merges it into the integration
+branch. CI on the integration merge is the gate.
 
 ### Night 1 (run 47964260624 on `7e0b9f1`, 2026-12-08)
 
@@ -289,4 +334,23 @@ dialect: Spark rejects both (CAST_WITHOUT_SUGGESTION), as `spark_strict` does, s
 A third sweep with the earlier fixes was void (the extension copy it used did not load; the sweep script now checks
 that the dialect is active). The final sweep, on the tree with every fix and `930ead2` merged, is clean in both
 dialects.
+
+### Night 2 (runs 48014137444 on `cdfaa64` and 48022185960 on the integration branch at `cf9b36b`)
+
+Both failed. The findings, re-run locally with the same seeds where the artifact could not be read here:
+
+| run / step | finding | ruling / fix |
+|---|---|---|
+| 48014137444, parse / plan budget (gating) | `window(...)` nested in its own argument and `width_bucket`'s upper bound planned 2^depth (over 5 s at depth 25): each macro used a parameter twice. Not new: the step had not run since mutation fuzzing failed first in every earlier night | `window` binds its arguments once through `invoke(lambda ...)`, `width_bucket` is built at bind time (`a775d50`); `parse_budget.py` now also runs in CI (`e3b2429`) |
+| 48022185960, mutation fuzzing | "worker died: exit None" on a 1 MB `CREATE TABLE ... (c I<invalid UTF-8>NTERVAL) '<1M a>'` | not reproducible: the statement, rebuilt exactly from the seed and replayed with its worker's 406 preceding statements, never reaches DuckDB (the Python client rejects the invalid UTF-8). The worker was killed from outside; the harness now waits 60 s for a dead worker so that a crash names its signal (`a775d50`), and mutated `range()` calls are capped at 10^6 rows (`e3b2429`), the likely source of the memory pressure |
+| 48014137444, sweep: 4 internal errors | `percentile(col, CAST(NULL AS ARRAY<INT>))` read a NULL list | fixed by phase 7 (`f723690`): UNEXPECTED_NULL / UNEXPECTED_INPUT_TYPE as in Spark |
+| sweep: 107 failing findings in 54 signatures (and 3 more seeds: 95 / 88 / 87) | real differences from Spark that no case file covered | fanned out by area. Fixed here: the xpath family on a zero-length document or path (`c16b4b5`); an integer literal beyond INT next to a TINYINT / SMALLINT typed as INT (`ef36467`). The sweep's own crash on large `sequence` results was the worker's address-space limit (a fresh worker passes): such results are confirmed in a fresh worker (`00cd790`) |
+| differential: 51 failing findings in 21 signatures | 24 were `HAVING sort_array(...)`: the macros' lambdas read `e.v`, which the HAVING binder took for a column | fixed for every macro lambda (`55ccb84`); an aggregate's argument is evaluated only for the rows its FILTER passes (`81b86f3`); a DISTINCT aggregate over a map and `map(k, v)['x']` with a NULL key are plan-dependent in Spark and became known differences; the rest fanned out |
+| conf-fuzz | aborted: `spark.sql.legacy.createEmptyCollectionUsingStringType=true` made Spark type the fixture's `array()` as `ARRAY<STRING>` | the fixture's empty collections are typed (`a775d50`) |
+| isolation | `SELECT * FROM pg_attribute` differs | catalog OIDs shift with the extension's entries; the `pg_*` catalog views are skipped like `duckdb_*` (`a775d50`) |
+
+On the D11 build the sweep's report-only lenient findings barely change (265 to 256): 172 of them are
+`NON_FOLDABLE_INPUT`, a column where Spark requires a constant (formats, `mask`'s characters, xpath paths), which the
+D11 boundary leaves lenient except for `ntile` / `nth_value`. An xpath path that Spark's Xalan rejects as invalid
+(`a b`, `a\b`, `1e3`, a top-level comma) still returns a value in the dialect (report-only, `lenient_runtime`).
 

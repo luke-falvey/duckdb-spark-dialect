@@ -286,7 +286,9 @@ Exit: every remaining entry is on the residual list with an upstream issue.
 
 ### Phase 8: sign-off (S)
 
-Both experts review the whole residual list. Seven clean nightly fuzz runs. README "Limitations" rewritten
+Both experts review the whole residual list. Seven clean nightly fuzz runs: by the owner's decision of 2026-12-08,
+seven parallel `nightly.yml` runs with seven different seeds on the final commit, all clean, replace seven
+consecutive nights (the freeze checklist is in [spark-parity/signoff.md](spark-parity/signoff.md)). README "Limitations" rewritten
 from the residual list. Tag the commit: Part 2 measures against it.
 
 ## 5. Part 2: performance

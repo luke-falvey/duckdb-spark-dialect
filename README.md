@@ -323,7 +323,7 @@ The list comes from the residual expected failures, audited case by case in phas
 Each item names what would close it:
 
 - **upstream**: a DuckDB change, drafted in [upstream_drafts.md](docs/plans/spark-parity/upstream_drafts.md);
-- **owner**: a decision of the plan's section 7 (D1 to D9);
+- **owner**: a decision of the plan's section 7 (D1 to D11, decided 2026-12-08);
 - **planned**: work the extension can do and has not done yet;
 - **none**: nothing can, because Spark itself gives no single answer.
 
@@ -331,7 +331,8 @@ How each feature behaves in detail is in [docs/behaviour-notes.md](docs/behaviou
 
 **Results Spark itself does not fix.** Spark's answer here depends on its partitioning, its physical plan or the run,
 so no other engine can match it in general. The dialect gives one of Spark's possible answers, usually the one for
-a single partition read in order. Closed by: none. D5 and D8 ask the owner how to test them.
+a single partition read in order. Closed by: none. The owner accepted these as residuals (D5: within the documented
+error is enough; D8).
 
 - `rand(seed)`, `randn`, `shuffle`, `TABLESAMPLE ... REPEATABLE`, `monotonically_increasing_id`,
   `spark_partition_id`, the element order of `collect_set`.
@@ -345,23 +346,22 @@ a single partition read in order. Closed by: none. D5 and D8 ask the owner how t
 - File sizes and `transient_lastDdlTime` in `DESCRIBE ... PARTITION` of file-based tables.
 - `%s` of a binary in `format_string` / `printf` / `to_csv`, which Spark prints as the JVM's `[B@<hash>`.
 
-**Spark 3.5.10 bugs the dialect does not reproduce.** Where Spark fails internally, the dialects give the result or
-error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these errors?).
+**Spark 3.5.10 bugs.** Where Spark 3.5.10 fails deterministically with an unclassified exception or `INTERNAL_ERROR`,
+`spark_strict` reproduces the failure (owner decision D7) and the lenient dialect gives the result or error Spark
+intends:
 
-- `get`, `schema_of_csv` and `schema_of_json` of an argument of the wrong type. Spark raises a `ClassCastException`
-  with no error class; the dialect raises `DATATYPE_MISMATCH`.
-- `aes_decrypt` of input too short for its mode: Spark raises a bare `IllegalArgumentException`.
-- A window function inside `explode` / `posexplode`'s argument: Spark raises `INTERNAL_ERROR`.
-- `to_timestamp(<number>, <format>)`: Spark 3.5 raises `INTERNAL_ERROR`; the dialect parses the number as text, as
-  Spark's `master` does.
-- `range()` with `nvl`, `ifnull`, `nvl2`, `nullif` or a scalar subquery as a bound: Spark raises `INTERNAL_ERROR`;
-  the dialect evaluates the constant.
-- An `IN` / `EXISTS` subquery over grouping columns in an aggregate's select list. Spark fails to plan it
-  (SPARK-47070, fixed in 4.0). `spark_strict` reproduces the failure; the lenient dialect returns the rows.
-- `format_number` with a malformed literal pattern. Spark swallows the first such error in a query while it builds the
-  plan description, and formats with what the failed pattern left behind. The dialect does the same, except for a
+- `get`, `schema_of_csv` and `schema_of_json` of an argument of the wrong type (`ClassCastException`);
+- `aes_decrypt` of input too short for its mode (`IllegalArgumentException`);
+- a window function inside `explode` / `posexplode`'s argument, `to_timestamp(<number>, <format>)`, and `range()`
+  with `nvl`, `ifnull`, `nvl2`, `nullif` or a scalar subquery as a bound (`INTERNAL_ERROR`);
+- an `IN` / `EXISTS` subquery over grouping columns in an aggregate's select list (SPARK-47070, fixed in 4.0).
+- `format_number` with a malformed literal pattern: Spark swallows the first such error in a query while it builds the
+  plan description and formats with what the failed pattern left behind; the dialect does the same, except for a
   pattern that sets exponent notation before failing (`'#,E0'`): it raises `Malformed pattern` where Spark prints
   `1234567.891E0` (accepted residual).
+
+Not reproduced, because Spark's failure depends on its plan (closed by: none): a correlated `EXISTS` / `IN` in a
+join's `ON` clause, which the dialect runs with standard semantics.
 
 **Types DuckDB cannot represent.** Closed by: upstream, except where noted.
 
@@ -418,8 +418,8 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 - With that setting off, `spark_strict` still accepts a double-quoted name after `FROM` / `JOIN` / `INTO` /
   `TABLE`, because DuckDB's Python client generates such statements (upstream U18, a duckdb-python change).
 - `TABLE(t)` as a function argument is a syntax error; Spark raises a type error (planned).
-- Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2 (owner: D4, a second
-  regex engine).
+- Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2. The owner decided
+  against a second regex engine (D4), so these are accepted.
 - Every semantic setting the dialect does not emulate is rejected by `SET` with `SPARK_DIALECT_UNSUPPORTED_CONF`
   (SQLSTATE `0A000`). After the phase 4 work, only `legacy.allowNegativeScaleOfDecimal` is left (see types above).
 

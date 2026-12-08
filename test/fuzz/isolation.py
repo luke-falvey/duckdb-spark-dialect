@@ -24,9 +24,11 @@ import corpus  # noqa: E402
 import triage  # noqa: E402
 from engines import DuckRunner, scratch_dir, use_utc  # noqa: E402
 
+# duckdb_* and the pg_catalog views over them (pg_attribute, pg_class, pg_type, ...) show catalog OIDs, which shift
+# with every entry an extension registers: the rows are the same objects under other numbers
 NONDETERMINISTIC = re.compile(
     r"\b(random|rand|setseed|uuid|gen_random_uuid|now|current_\w+|get_current\w*|today|epoch_ms\(\s*\)|"
-    r"txid_current|version|pragma_version|duckdb_\w+|pragma|which_secret|getenv|sqlsmith|enable_profiling|"
+    r"txid_current|version|pragma_version|duckdb_\w+|pg_(?!typeof\b)\w+|pragma|which_secret|getenv|sqlsmith|enable_profiling|"
     r"memory_limit|threads|temp_directory|checkpoint|database_size|pragma_database_size|duckdb_memory)\b",
     re.I)
 UNSUPPORTED = re.compile(r"\b(EXPLAIN|INSTALL|LOAD|ATTACH|DETACH|COPY|EXPORT|IMPORT|read_\w+|glob|parquet_\w+|"

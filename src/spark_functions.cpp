@@ -13653,6 +13653,51 @@ bool AtMostOneRow(LogicalOperator &op) {
 	}
 }
 
+//! An aggregate's FILTER (WHERE c) decides which rows reach it before Spark evaluates its argument (the aggregate's
+//! input is computed only for the rows that pass), so `min(split_part(g, ',', 0)) FILTER (WHERE b)` raises nothing when
+//! no row passes. DuckDB computes the arguments for every row below the aggregate: a computed argument becomes
+//! CASE WHEN c THEN arg END, which evaluates arg only where c holds (the FILTER still drops the other rows). Runs before
+//! the plan's errors are folded. A constant argument is left as it is (Spark folds it first, failing or not), and so
+//! is an aggregate with a volatile filter (it would be evaluated twice).
+void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		FilteredAggregateInputsPlan(context, *child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		auto &filter = aggregate.GetFilterMutable();
+		if (!filter || filter->IsVolatile()) {
+			continue;
+		}
+		bool count = aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct();
+		for (auto &arg : aggregate.GetChildrenMutable()) {
+			if (count && IsSparkMapConstructor(*arg)) {
+				// count(map(...)) never evaluates the map (CountOfConstructorPlan, Spark's NullPropagation)
+				continue;
+			}
+			auto cls = arg->GetExpressionClass();
+			if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
+			    cls == ExpressionClass::BOUND_CONSTANT) {
+				continue;
+			}
+			if (arg->IsFoldable()) {
+				// Spark's ConstantFolding evaluates a constant argument before any row is filtered (element_at(array(1),
+				// 0) fails under any FILTER), and string_agg's separator must stay constant
+				continue;
+			}
+			auto type = arg->GetReturnType();
+			arg = make_uniq<BoundCaseExpression>(filter->Copy(), std::move(arg),
+			                                     make_uniq<BoundConstantExpression>(Value(type)));
+		}
+	}
+}
+
 void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		PlanningErrors(context, *child);
@@ -14096,6 +14141,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CalendarDistinctPlan(*plan);
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
+	FilteredAggregateInputsPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
 		AddAllColumns(*plan, needed);
@@ -22960,6 +23006,20 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 			}
 		}
 		ExprP lookup_copy = key_copy ? key->Copy() : nullptr;
+		if (!key_copy && guard && !ContainsSubquery(*key)) {
+			// a lookup that cannot be copied (volatile: date_format(ts, fmt) can raise) is still evaluated once per row:
+			// DuckDB's list_contains is NULL for a NULL lookup except over an empty list, where it is false; Spark's
+			// ArrayContains is NULL there too, so an empty map takes the branch that only tests the lookup for NULL
+			auto keys_copy = keys->Copy();
+			auto key_for_empty = key->Copy();
+			auto contains = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
+			auto empty = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("len", std::move(keys_copy)),
+			                       b.Constant(Value::BIGINT(0)));
+			auto on_empty = b.Case(b.IsNull(std::move(key_for_empty)), b.NullOf(LogicalType::BOOLEAN),
+			                       b.Constant(Value::BOOLEAN(false)));
+			ExprP found = b.Case(std::move(empty), std::move(on_empty), std::move(contains));
+			return b.Case(b.IsNull(std::move(map_copy)), b.NullOf(LogicalType::BOOLEAN), std::move(found));
+		}
 		ExprP found = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
 		if (key_copy) {
 			// a NULL lookup is NULL also for an empty map (DuckDB's list_contains: false); the lookup is read again only
@@ -23488,14 +23548,15 @@ ExprP BindMergeTypeCheck(FunctionBindExpressionInput &input) {
 	return Arg(input, 0);
 }
 
-//! strict_interval_mix(v, lo, hi): v unchanged; spark_strict: width_bucket's value and bounds are numbers or ANSI
-//! intervals of one family, an interval next to a number is DATA_DIFF_TYPES
-ExprP BindStrictIntervalMix(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "strict_interval_mix", 3, 3);
+//! width_bucket_impl(v, lo, hi, n): Spark's WidthBucket, each argument used once (a nested argument is bound once, not
+//! 2^depth times). spark_strict: the value and bounds are numbers or ANSI intervals of one family, an interval next to
+//! a number is DATA_DIFF_TYPES
+ExprP BindWidthBucket(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "width_bucket_impl", 4, 4);
 	if (InStrictDialect(input.context)) {
 		idx_t intervals = 0, year_month = 0, nulls = 0;
-		for (auto &child : input.children) {
-			auto &type = child->GetReturnType();
+		for (idx_t i = 0; i < 3; i++) {
+			auto &type = input.children[i]->GetReturnType();
 			int start, end;
 			if (type.id() == LogicalTypeId::INTERVAL) {
 				intervals++;
@@ -23504,12 +23565,18 @@ ExprP BindStrictIntervalMix(FunctionBindExpressionInput &input) {
 				nulls++;
 			}
 		}
-		if (intervals > 0 && (intervals + nulls < input.children.size() || (year_month > 0 && year_month < intervals))) {
+		if (intervals > 0 && (intervals + nulls < 3 || (year_month > 0 && year_month < intervals))) {
 			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"width_bucket\" due to data type "
 			                      "mismatch: Input to the function should all be the same type.");
 		}
 	}
-	return Arg(input, 0);
+	Builder b(input.context);
+	vector<ExprP> args;
+	for (idx_t i = 0; i < 3; i++) {
+		args.push_back(b.Cast(b.Spark("as_number", Arg(input, i)), LogicalType::DOUBLE));
+	}
+	args.push_back(b.Spark("as_long", Arg(input, 3)));
+	return b.Spark("width_bucket_value", std::move(args));
 }
 
 //! elem_interval_check(v, a): v unchanged; spark_strict: ARRAY_FUNCTION_DIFF_TYPES for an array of strings with an ANSI
@@ -24961,7 +25028,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"array_widen", BindArrayWiden},
 	    {"map_zip_keys", BindMapZipKeys},
 	    {"nanvl_impl", BindNanvl},
-	    {"strict_interval_mix", BindStrictIntervalMix},
+	    {"width_bucket_impl", BindWidthBucket},
 	    {"merge_type_check", BindMergeTypeCheck},
 	    {"range_bound", BindRangeBound},
 	    {"stack_count_error", BindStackCountError},

@@ -33,6 +33,41 @@ WORKER_PRELUDE = ["SET autoinstall_known_extensions = false", "SET autoload_know
 
 # ---- mutators ------------------------------------------------------------------------------------
 
+# A mutated literal can turn range(a, b) into billions of rows (range(-2147483648, 60000), range(1e308D)): a timeout by
+# construction that spends the budget and the runner's memory. The row count is capped; the start, with its overflow
+# edge, is kept and the end moves.
+RANGE_CALL = re.compile(r"\brange\s*\(\s*([^(),]+?)\s*(?:,\s*([^(),]+?)\s*)?(?:,\s*([^(),]+?)\s*)?\)", re.I)
+RANGE_ROWS = 10 ** 6
+
+
+def _number(text):
+    text = text.strip().rstrip("LlDdYySsBb")
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+
+def cap_range(sql):
+    def repl(m):
+        a, b, step = m.group(1), m.group(2), m.group(3)
+        if b is None:
+            n = _number(a)
+            return f"range({RANGE_ROWS})" if n is not None and abs(n) > RANGE_ROWS else m.group(0)
+        start, end, inc = _number(a), _number(b), _number(step) if step else 1
+        if None in (start, end, inc) or inc == 0 or (end - start) / inc <= RANGE_ROWS:
+            return m.group(0)
+        if isinstance(start, float) or isinstance(inc, float):
+            return m.group(0) if abs(start) <= RANGE_ROWS else f"range({RANGE_ROWS})"
+        capped = start + RANGE_ROWS * inc
+        capped = max(-(1 << 63), min((1 << 63) - 1, capped))
+        return f"range({a}, {capped}" + (f", {step})" if step else ")")
+    return RANGE_CALL.sub(repl, sql)
+
+
 class Mutator:
     def __init__(self, rng, seeds):
         self.rng = rng
@@ -185,7 +220,7 @@ class Mutator:
             for _ in range(self.rng.randint(1, 2)):
                 sql = self.c_mutate(sql)
                 names.append("char")
-            return sql, names, 0
+            return cap_range(sql), names, 0
         toks = lex(seed)
         names = []
         total = sum(w for _, w in self.TOKEN_MUTATORS)
@@ -197,7 +232,7 @@ class Mutator:
                     break
             toks = getattr(self, name)(toks)
             names.append(name)
-        return unlex(toks), names, 0
+        return cap_range(unlex(toks)), names, 0
 
 
 # ---- running -------------------------------------------------------------------------------------
