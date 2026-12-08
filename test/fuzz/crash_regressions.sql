@@ -321,3 +321,6 @@ SELECT system.spark.check_arg(1, 'round', NULL, 2);
 SELECT approx_percentile ( col , array ( 0.5 , 0.4 , NULL ) , 100 ) FROM VALUES ( 0 ) , ( 1 ) , ( 2 ) , ( 10 ) AS tab ( col );
 
 SELECT percentile_approx(col, array(0.5D, NULL)) FROM VALUES (0), (1) AS tab(col);
+
+-- parse_url with a 1 MB plain key (std::regex recursion overflowed the stack: nightly fuzz SIGSEGV)
+SELECT parse_url('http://spark.apache.org/path?query=1', 'QUERY', repeat('a', 1000000));

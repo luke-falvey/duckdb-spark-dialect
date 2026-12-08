@@ -1695,6 +1695,43 @@ ParsedUrl ParseUrl(const string &url) {
 	return result;
 }
 
+//! parse_url(url, 'QUERY', key): Spark compiles "(&|^)" + key + "=([^&]*)" as a Java regex, the key unescaped
+//! (urlExpressions.scala getPattern), and returns group 2 of the first match (NULL when that group did not take
+//! part, as with a key 'a|q' that matches through its first alternative). A key without regex metacharacters is a
+//! plain search (no regex: a huge key must not exhaust std::regex's recursion or RE2's memory); otherwise the
+//! pattern goes through CompileRegex (RE2, std::regex only for lookaround and backreferences), which raises Java's
+//! unclassified PatternSyntaxException for an invalid key like Spark.
+bool UrlQueryValue(const string &query, const string &key, string &out) {
+	if (key.find_first_of("\\^$.|?*+()[]{}") == string::npos) {
+		for (size_t p = 0; p + key.size() < query.size(); p++) {
+			if ((p == 0 || query[p - 1] == '&') && query.compare(p, key.size(), key) == 0 &&
+			    query[p + key.size()] == '=') {
+				auto start = p + key.size() + 1;
+				auto end = query.find('&', start);
+				out = query.substr(start, end == string::npos ? string::npos : end - start);
+				return true;
+			}
+		}
+		return false;
+	}
+	auto pattern = "(&|^)" + key + "=([^&]*)";
+	auto &regex = CompileRegex(pattern);
+	if (regex.re2) {
+		duckdb_re2::StringPiece groups[3];
+		if (!regex.re2->Match(query, 0, query.size(), duckdb_re2::RE2::UNANCHORED, groups, 3) || !groups[2].data()) {
+			return false;
+		}
+		out = string(groups[2].data(), groups[2].size());
+		return true;
+	}
+	std::smatch match;
+	if (!std::regex_search(query, match, *regex.fallback) || !match[2].matched) {
+		return false;
+	}
+	out = match[2];
+	return true;
+}
+
 bool UrlPart(const string &url, const string &part, const string *key, string &out) {
 	auto parsed = ParseUrl(url);
 	if (!parsed.valid) {
@@ -1719,14 +1756,7 @@ bool UrlPart(const string &url, const string &part, const string *key, string &o
 			out = parsed.query;
 			return true;
 		}
-		std::regex re("(&|^)" + std::regex_replace(*key, std::regex(R"([.^$|()\[\]{}*+?\\])"), R"(\$&)") +
-		              "=([^&]*)");
-		std::smatch match;
-		if (std::regex_search(parsed.query, match, re)) {
-			out = match[2];
-			return true;
-		}
-		return false;
+		return UrlQueryValue(parsed.query, *key, out);
 	}
 	if (part == "REF") {
 		if (!parsed.has_ref) {

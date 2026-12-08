@@ -140,3 +140,21 @@ SELECT g, (-2147483648) FROM VALUES ('x', 1), ('y', 2) AS t(g, a) GROUP BY g, (-
 SELECT g FROM VALUES ('x', 1), ('y', 2) AS t(g, a) ORDER BY -2147483648;
 
 SELECT g, -2147483648 AS m FROM VALUES ('x', 1), ('y', 2) AS t(g, a) GROUP BY g, m ORDER BY g;
+
+-- parse_url's key is a Java regex, unescaped (Spark compiles "(&|^)" + key + "=([^&]*)"); a 1 MB key crashed the
+-- dialect's std::regex (nightly fuzz, SIGSEGV)
+SELECT parse_url('http://x/p?a=1', 'QUERY', repeat('a', 1000000));
+
+SELECT parse_url('http://x/p?abc=1&q=2', 'QUERY', 'a.c'), parse_url('http://x/p?abc=1&q=2', 'QUERY', 'a.d');
+
+SELECT parse_url('http://x/p?a=b=c', 'QUERY', 'a'), parse_url('http://x/p?xa=1&a=2', 'QUERY', 'a');
+
+SELECT parse_url('http://x/p?a=1', 'QUERY', 'a|q'), parse_url('http://x/p?q=5&a=1', 'QUERY', 'a|q');
+
+SELECT parse_url('http://x/p?a=1', 'QUERY', ''), parse_url('http://x/p?=7', 'QUERY', '');
+
+SELECT parse_url('http://x/p?a+=1', 'QUERY', 'a+'), parse_url('http://x/p?aa=1', 'QUERY', 'a+');
+
+SELECT parse_url(u, 'QUERY', k) FROM VALUES ('http://x/p?a=1&b=2', 'b'), ('http://x/p?ab=1', 'a[bc]'), ('http://x/p?a=1', NULL) AS t(u, k);
+
+SELECT parse_url(u, 'QUERY', k) FROM VALUES ('http://x/p?a=1', '(') AS t(u, k);
