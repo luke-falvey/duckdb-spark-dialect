@@ -13651,6 +13651,42 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		// a DATE plus or minus a day interval is DateAdd(date, ExtractANSIIntervalDays(i)) (the parser knows the type
 		// of a DATE literal only)
 		bool computed = expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF; // not a stored column's name
+		// BooleanEquality (TypeCoercion): a BOOLEAN compared with a literal 0 / 1 is rewritten before Spark names the
+		// column: (b = 0) is (NOT b), (b = 1) is b, (b <=> 0) is ((b IS NOT NULL) AND (NOT b)), (b <=> 1) is
+		// ((b IS NOT NULL) AND b), with the literal on either side (the parser, not knowing b's type, named the comparison)
+		if (computed && (name.find(" = ") != string::npos || name.find(" <=> ") != string::npos)) {
+			std::set<string> boolean_columns;
+			std::function<void(const Expression &)> find = [&](const Expression &node) {
+				if (node.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+				    node.GetReturnType().id() == LogicalTypeId::BOOLEAN && !node.GetAlias().GetIdentifierName().empty()) {
+					boolean_columns.insert(node.GetAlias().GetIdentifierName());
+				}
+				ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
+			};
+			find(*projection->expressions[i]);
+			auto renamed = name;
+			for (auto &column : boolean_columns) {
+				for (auto literal : {"0", "1", "0.0", "1.0"}) {
+					bool one = literal[0] == '1';
+					auto equal = one ? column : "(NOT " + column + ")";
+					auto null_safe = "((" + column + " IS NOT NULL) AND " + (one ? column : "(NOT " + column + ")") + ")";
+					for (auto &pair : {std::make_pair("(" + column + " = " + literal + ")", equal),
+					                   std::make_pair("(" + string(literal) + " = " + column + ")", equal),
+					                   std::make_pair("(" + column + " <=> " + literal + ")", null_safe),
+					                   std::make_pair("(" + string(literal) + " <=> " + column + ")", null_safe)}) {
+						for (auto at = renamed.find(pair.first); at != string::npos;
+						     at = renamed.find(pair.first, at + pair.second.size())) {
+							// a whole operand: not inside a longer name (b1 = 0) or literal (0 = b2)
+							renamed.replace(at, pair.first.size(), pair.second);
+						}
+					}
+				}
+			}
+			if (renamed != name) {
+				statement.names[i] = Identifier(renamed);
+				name = renamed;
+			}
+		}
 		if (computed && name.find("TIMESTAMP '") != string::npos && SparkHasZonedTimestampLiterals(context)) {
 			auto resolved = ResolveZonedTimestampNames(context, name);
 			if (resolved != name) {
