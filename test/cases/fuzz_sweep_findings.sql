@@ -50,3 +50,62 @@ SELECT regr_slope(y, x), regr_intercept(y, x), regr_r2(y, x), regr_sxx(y, x) FRO
 SELECT regr_r2(y, x), regr_syy(y, x), covar_pop(y, x) FROM VALUES (5D, 1D), (5D, 2D) AS tab(y, x);
 
 SELECT regr_slope(y, x), regr_sxx(y, x), covar_pop(x, y) FROM VALUES (CAST(NULL AS DOUBLE), 1D) AS tab(y, x);
+
+-- to_csv as Spark's UnivocityGenerator writes a record: nullValue, emptyValue (""), trimming, quoting (separator, quote,
+-- line break, a leading #), escaping, quoteAll, sep / quote / escape options; an empty line is NULL
+
+SELECT to_csv(named_struct('a', CAST(NULL AS INT)));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS INT), 'b', CAST(NULL AS INT)));
+
+SELECT to_csv(named_struct('a', ''));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS STRING)), map('nullValue', 'N'));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS STRING)), map('nullValue', ''));
+
+SELECT to_csv(named_struct('a', '', 'b', CAST(NULL AS INT)));
+
+SELECT to_csv(named_struct('a', ' '));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS TIMESTAMP)), map('timestampFormat', 'dd/MM/yyyy'));
+
+SELECT to_csv(named_struct('a', ''), map('emptyValue', ''));
+
+SELECT to_csv(named_struct('a', 'x,y', 'b', 'a"b', 'c', ' a ', 'd', 'l1
+l2', 'e', 'p\\q'));
+
+SELECT to_csv(named_struct('a', 'x;y', 'b', 'q'), map('sep', ';'));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS INT), 'b', 'x'), map('nullValue', 'NA'));
+
+SELECT to_csv(named_struct('a', 'x', 'b', 1), map('quoteAll', 'true'));
+
+SELECT to_csv(named_struct('a', '"q"'), map('escapeQuotes', 'false'));
+
+SELECT to_csv(named_struct('a', ' a '), map('ignoreLeadingWhiteSpace', 'false', 'ignoreTrailingWhiteSpace', 'false'));
+
+SELECT to_csv(named_struct('a', 'a"b'), map('escape', '"'));
+
+SELECT to_csv(named_struct('a', 'a,b'), map('quote', ''''));
+
+SELECT to_csv(named_struct('a', '#x', 'b', 'tab	x'));
+
+
+-- pow over a FLOAT cast of a local relation (rounded through FLOAT as Spark does there), covar_pop / regr_sxy near 2^31,
+-- map_from_arrays / transform_values over a NULL values array, aes_decrypt with a NULL mode or padding and an empty ECB input
+SELECT i, pow(CAST(i AS FLOAT), 5) FROM VALUES (2147483647), (16777217) AS t(i);
+
+SELECT pow(CAST(2147483647 AS FLOAT), 5), CAST(CAST(2147483647 AS FLOAT) AS DOUBLE);
+
+SELECT covar_pop(x, y), regr_sxy(y, x) FROM VALUES (2147483648D, 1D), (1D, 2D), (3D, 2D) AS t(x, y);
+
+SELECT transform_values(map_from_arrays(array(NULL), CAST(NULL AS ARRAY<INT>)), (k, v) -> v) AS r;
+
+SELECT map_from_arrays(array(1), CAST(NULL AS ARRAY<INT>));
+
+SELECT aes_decrypt(unbase64(' '), '1234567890abcdef', 'ECB', 'PKCS');
+
+SELECT aes_decrypt(unbase64('4Hv0UKCx6nfUeAoPZo1z+w=='), '1234567890abcdef', 'ECB', CAST(NULL AS STRING));
+
+SELECT aes_decrypt(unbase64('4Hv0UKCx6nfUeAoPZo1z+w=='), '1234567890abcdef', CAST(NULL AS STRING), 'PKCS');
