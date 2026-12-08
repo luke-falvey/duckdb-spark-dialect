@@ -649,6 +649,7 @@ sweep_findings.sql                           PASS=48  LENIENT=0  PHASE=0  FAIL=0
 tpch_small.sql                               PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 trim_call_arguments.sql                      PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 trunc_far_dates.sql                          PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+try_aes_decrypt_arguments.sql                PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__assert_true_bind.sql[ansi.enabled=false] PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__assert_true_bind.sql[ansi.enabled=true] PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__by_error_precedence.sql[ansi.enabled=false] PASS=7  LENIENT=9  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -733,7 +734,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=83798  LENIENT=6173  PHASE=1496  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=83803  LENIENT=6173  PHASE=1496  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -1380,6 +1381,7 @@ sweep_findings.sql                           PASS=48  LENIENT=0  PHASE=0  FAIL=0
 tpch_small.sql                               PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 trim_call_arguments.sql                      PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 trunc_far_dates.sql                          PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+try_aes_decrypt_arguments.sql                PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__assert_true_bind.sql[ansi.enabled=false] PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__assert_true_bind.sql[ansi.enabled=true] PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__by_error_precedence.sql[ansi.enabled=false] PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1464,7 +1466,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=91464  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=91469  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1484,13 +1486,13 @@ TOTAL                                        PASS=91464  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 47759 of 47761 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 47762 of 47764 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 41645 of 41661 compared cases (100.0%): every case where Spark and the dialect both raise an error; 928 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 41647 of 41663 compared cases (100.0%): every case where Spark and the dialect both raise an error; 930 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 41652 of 41661 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 41654 of 41663 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
