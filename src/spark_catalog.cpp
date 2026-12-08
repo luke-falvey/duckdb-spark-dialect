@@ -619,7 +619,8 @@ static vector<DescribedColumn> RelationColumns(ClientContext &context, SparkRela
 	vector<DescribedColumn> result;
 	if (!relation.is_view) {
 		for (auto &column : relation.entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
-			result.push_back({column.Name().GetIdentifierName(), SparkCatalogTypeName(column.Type()), column.Comment()});
+			result.push_back(
+			    {SparkVisibleName(column.Name().GetIdentifierName()), SparkCatalogTypeName(column.Type()), column.Comment()});
 		}
 		return result;
 	}
@@ -643,7 +644,7 @@ static vector<DescribedColumn> RelationColumns(ClientContext &context, SparkRela
 				comment = Value(item.second);
 			}
 		}
-		result.push_back({name.GetIdentifierName(), SparkCatalogTypeName(columns->types[i]), comment});
+		result.push_back({SparkVisibleName(name.GetIdentifierName()), SparkCatalogTypeName(columns->types[i]), comment});
 	}
 	return result;
 }
