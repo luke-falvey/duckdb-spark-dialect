@@ -399,10 +399,6 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - With that setting off, `spark_strict` still accepts a double-quoted name after `FROM` / `JOIN` / `INTO` /
   `TABLE`, because DuckDB's Python client generates such statements (upstream U18, a duckdb-python change).
 - `TABLE(t)` as a function argument is a syntax error; Spark raises a type error (planned).
-- The `xpath` functions evaluate location paths (names, `*`, `@attribute`, `text()`, `node()`, `//` and `[n]`) and, in
-  the number functions, `sum()` / `count()` of one path. Any other XPath (operators, other functions, axes, `.`, `..`,
-  other predicates) raises `SPARK_DIALECT_UNSUPPORTED_XPATH` (SQLSTATE `0A000`, a class of the dialect) instead of
-  a wrong value (planned: a full XPath 1.0 evaluator).
 - Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2. The owner decided
   against a second regex engine (D4), so these are accepted.
 - Every semantic setting the dialect does not emulate is rejected by `SET` with `SPARK_DIALECT_UNSUPPORTED_CONF`

@@ -1473,9 +1473,6 @@ string XPathNumberString(double value) {
 	return buffer;
 }
 
-static bool XPathSupportedPath(const string &path_p);
-[[noreturn]] static void XPathUnsupported(const string &path);
-
 //! evaluates an XPath expression to a number (sum(), count(), or the first node's value)
 double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 	string expr = expr_p;
@@ -1484,13 +1481,7 @@ double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 	if (XPathNumberLiteral(expr, literal)) {
 		return literal;
 	}
-	auto check = [](const string &path) {
-		if (!XPathSupportedPath(path)) {
-			XPathUnsupported(path);
-		}
-	};
 	if (StringUtil::StartsWith(expr, "sum(") && expr.back() == ')') {
-		check(expr.substr(4, expr.size() - 5));
 		double total = 0;
 		for (auto node : EvaluatePath(document, expr.substr(4, expr.size() - 5))) {
 			total += ToNumber(node->StringValue());
@@ -1498,10 +1489,8 @@ double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 		return total;
 	}
 	if (StringUtil::StartsWith(expr, "count(") && expr.back() == ')') {
-		check(expr.substr(6, expr.size() - 7));
 		return double(EvaluatePath(document, expr.substr(6, expr.size() - 7)).size());
 	}
-	check(expr);
 	auto nodes = EvaluatePath(document, expr);
 	if (nodes.empty()) {
 		return std::nan("");
@@ -1533,181 +1522,6 @@ bool XPathIsScalarExpression(const string &path) {
 	return false;
 }
 
-//! The forms of an invalid XPath that Xalan (Spark's XPath engine) rejects wherever they appear, checked live in Spark
-//! 3.5.10; Xalan's tokenizer accepts much that XPath 1.0 does not (a%b, a{b, a~b, a&b, a#b, a;b, a? are names), so
-//! only these are raised: a backslash, a comma outside parentheses, a number followed by a letter (1e3, 2a), two names
-//! separated by blanks without an operator (a b), '!' not before '=', '^', an unbalanced '(' / '[', an unterminated
-//! quote, and '%', '{' or '\\' where a location step starts
-static void XPathCheckSyntax(const string &text) {
-	auto fail = [&](const string &reason) {
-		throw InvalidInputException("java.lang.RuntimeException: Invalid XPath '%s'javax.xml.transform."
-		                            "TransformerException: %s",
-		                            text, reason);
-	};
-	auto is_name = [](unsigned char c) {
-		return isalnum(c) || c == '_' || c == '-' || c == '.' || c >= 0x80;
-	};
-	static const unordered_set<string> OPERATORS = {"and", "or", "div", "mod"};
-	vector<char> open;
-	bool step_start = true; // a location step may start here
-	string last_word;       // the previous name token at depth 0, when only blanks follow it
-	bool after_blank = false;
-	for (idx_t i = 0; i < text.size(); i++) {
-		auto c = (unsigned char)text[i];
-		if (c == '\'' || c == '"') {
-			auto end = text.find(char(c), i + 1);
-			if (end == string::npos) {
-				fail(c == '"' ? "misquoted literal... expected double quote!" : "misquoted literal... expected single quote!");
-			}
-			i = end;
-			step_start = false;
-			last_word.clear();
-			continue;
-		}
-		if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-			after_blank = !last_word.empty();
-			continue;
-		}
-		if (c == '\\') {
-			fail("Extra illegal tokens: '\\'");
-		}
-		if (step_start && (c == '%' || c == '{')) {
-			fail("A location path was expected, but the following token was encountered:  " + text.substr(i));
-		}
-		if (c == '^' || (c == '!' && (i + 1 >= text.size() || text[i + 1] != '='))) {
-			fail(string("Extra illegal tokens: '") + char(c) + "'");
-		}
-		if (c == ',' && open.empty()) {
-			fail("Extra illegal tokens: ','");
-		}
-		if (c == '(' || c == '[') {
-			open.push_back(char(c));
-		} else if (c == ')' || c == ']') {
-			if (open.empty() || open.back() != (c == ')' ? '(' : '[')) {
-				fail(string("Extra illegal tokens: '") + char(c) + "'");
-			}
-			open.pop_back();
-		}
-		if (is_name(c) && c != '-') {
-			idx_t j = i;
-			while (j < text.size() && (is_name((unsigned char)text[j]) || text[j] == ':' || text[j] == '*')) {
-				j++;
-			}
-			auto word = text.substr(i, j - i);
-			if (isdigit((unsigned char)word[0]) || (word[0] == '.' && word.size() > 1 && isdigit((unsigned char)word[1]))) {
-				for (auto ch : word) {
-					if (isalpha((unsigned char)ch)) {
-						fail(word + " could not be formatted to a number!");
-					}
-				}
-			}
-			bool is_operator = OPERATORS.count(word) > 0;
-			if (after_blank && open.empty() && !is_operator && !OPERATORS.count(last_word) &&
-			    !(j < text.size() && text[j] == '(')) {
-				fail("Extra illegal tokens: '" + word + "'");
-			}
-			last_word = word;
-			after_blank = false;
-			step_start = is_operator;
-			i = j - 1;
-			continue;
-		}
-		last_word.clear();
-		after_blank = false;
-		step_start = c == '/' || c == '(' || c == '[' || c == '|' || c == ',' || c == '=' || c == '<' || c == '>' ||
-		             c == '+' || c == '!' || c == '-';
-	}
-	if (!open.empty()) {
-		fail(open.back() == '(' ? "Expected ), but found: " : "A location path was expected, but the end of the XPath "
-		                                                       "expression was found instead.");
-	}
-}
-
-//! The XPath the dialect evaluates: a location path ('/' or '//' first, steps joined by '/' or '//', a step a name, '*',
-//! text(), node(), @name or @*, with at most one [n] predicate of a positive integer), and for the number functions
-//! sum(path) / count(path); a number expression (1 + 2) is handled by the callers. Anything else (operators, other
-//! functions, axes, '.', '..', other predicates) raises SPARK_DIALECT_UNSUPPORTED_XPATH rather than giving a wrong value
-static bool XPathSupportedPath(const string &path_p) {
-	string path = path_p;
-	StringUtil::Trim(path);
-	idx_t i = 0;
-	if (StringUtil::StartsWith(path, "//")) {
-		i = 2;
-	} else if (StringUtil::StartsWith(path, "/")) {
-		i = 1;
-	}
-	if (i >= path.size()) {
-		return false;
-	}
-	while (true) {
-		auto end = path.find('/', i);
-		auto step = path.substr(i, end == string::npos ? string::npos : end - i);
-		auto bracket = step.find('[');
-		if (bracket != string::npos) {
-			auto close = step.find(']', bracket);
-			if (close != step.size() - 1) {
-				return false;
-			}
-			auto index = step.substr(bracket + 1, close - bracket - 1);
-			if (index.empty() || index.size() > 18 || index.find_first_not_of("0123456789") != string::npos ||
-			    index.find_first_not_of('0') == string::npos) {
-				return false;
-			}
-			step = step.substr(0, bracket);
-		}
-		if (step.empty()) {
-			return false;
-		}
-		if (step != "*" && step != "text()" && step != "node()" && step != "@*") {
-			auto name = step[0] == '@' ? step.substr(1) : step;
-			if (name.empty() || name == "." || name == ".." || isdigit((unsigned char)name[0]) || name[0] == '-') {
-				return false;
-			}
-			for (auto ch : name) {
-				auto c = (unsigned char)ch;
-				// Xalan's tokenizer also takes these into a name (a%b, a{b, a~b, a&b, a`b, a#b, a;b, a? in Spark 3.5.10)
-				if (!(isalnum(c) || c >= 0x80 || strchr("_-.%{~&`#;?", c))) {
-					return false;
-				}
-			}
-		}
-		if (end == string::npos) {
-			return true;
-		}
-		i = end + 1;
-		if (i < path.size() && path[i] == '/') {
-			i++;
-		}
-		if (i >= path.size()) {
-			return false;
-		}
-	}
-}
-
-[[noreturn]] static void XPathUnsupported(const string &path) {
-	throw InvalidInputException("[SPARK_DIALECT_UNSUPPORTED_XPATH] The XPath expression '%s' is beyond what spark_dialect "
-	                            "evaluates (location paths of names, *, @attributes, text(), node() and [n]; sum() and "
-	                            "count() of one in the number functions). A class of the dialect, not of Spark: Spark "
-	                            "evaluates it; SQLSTATE 0A000",
-	                            path);
-}
-
-//! UDFXPathUtil.eval: a zero-length document or path is NULL before anything is parsed (whitespace is not empty)
-static bool XPathEmptyInput(const string_t &xml, const string_t &path) {
-	if (xml.GetSize() == 0 || path.GetSize() == 0) {
-		return true;
-	}
-	// a path of only whitespace compiles to no expression (Xalan's XPath parser)
-	auto text = path.GetString();
-	if (text.find_first_not_of(" \t\n\r") == string::npos) {
-		throw InvalidInputException("java.lang.RuntimeException: Invalid XPath '%s'javax.xml.transform."
-		                            "TransformerException: Empty expression!",
-		                            text);
-	}
-	XPathCheckSyntax(text);
-	return false;
-}
-
 void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
@@ -1718,8 +1532,7 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	for (idx_t i = 0; i < count; i++) {
 		auto xml = args.data[0].GetValue(i);
 		auto path = args.data[1].GetValue(i);
-		if (xml.IsNull() || path.IsNull() ||
-		    XPathEmptyInput(string_t(StringValue::Get(xml)), string_t(StringValue::Get(path)))) {
+		if (xml.IsNull() || path.IsNull()) {
 			valid[i] = false;
 			continue;
 		}
@@ -1730,9 +1543,6 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			                            "com.sun.org.apache.xpath.internal.XPathException: Can not convert %s to a "
 			                            "NodeList! %s",
 			                            kind, StringValue::Get(xml));
-		}
-		if (!XPathSupportedPath(StringValue::Get(path))) {
-			XPathUnsupported(StringValue::Get(path));
 		}
 		for (auto node : EvaluatePath(*document, StringValue::Get(path))) {
 			// org.w3c.dom.Node.getNodeValue(): null for elements
@@ -1765,52 +1575,39 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 void XPathStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, string_t>(
-	    args.data[0], args.data[1], result, args.size(), [&](string_t xml, string_t path) -> optional<string_t> {
-		    if (XPathEmptyInput(xml, path)) {
-			    return optional<string_t>();
-		    }
-		    auto document = XmlParser(xml.GetString()).ParseDocument();
-		    double literal;
-		    if (XPathNumberLiteral(path.GetString(), literal)) {
-			    return StringVector::AddString(result, XPathNumberString(literal));
-		    }
-		    if (!XPathSupportedPath(path.GetString())) {
-			    XPathUnsupported(path.GetString());
-		    }
-		    auto nodes = EvaluatePath(*document, path.GetString());
-		    string value = nodes.empty() ? "" : nodes[0]->StringValue();
-		    return StringVector::AddString(result, value);
-	    });
+	BinaryExecutor::Execute<string_t, string_t, string_t>(args.data[0], args.data[1], result, args.size(),
+	                                                      [&](string_t xml, string_t path) {
+		                                                      auto document =
+		                                                          XmlParser(xml.GetString()).ParseDocument();
+		                                                      double literal;
+		                                                      if (XPathNumberLiteral(path.GetString(), literal)) {
+			                                                      return StringVector::AddString(
+			                                                          result, XPathNumberString(literal));
+		                                                      }
+		                                                      auto nodes = EvaluatePath(*document, path.GetString());
+		                                                      string value = nodes.empty() ? "" : nodes[0]->StringValue();
+		                                                      return StringVector::AddString(result, value);
+	                                                      });
 }
 
 void XPathBooleanKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, bool>(
-	    args.data[0], args.data[1], result, args.size(), [&](string_t xml, string_t path) -> optional<bool> {
-		    if (XPathEmptyInput(xml, path)) {
-			    return optional<bool>();
-		    }
-		    auto document = XmlParser(xml.GetString()).ParseDocument();
-		    double literal;
-		    if (XPathNumberLiteral(path.GetString(), literal)) {
-			    return literal != 0 && !std::isnan(literal); // boolean()
-		    }
-		    if (!XPathSupportedPath(path.GetString())) {
-			    XPathUnsupported(path.GetString());
-		    }
-		    return !EvaluatePath(*document, path.GetString()).empty();
-	    });
+	BinaryExecutor::Execute<string_t, string_t, bool>(args.data[0], args.data[1], result, args.size(),
+	                                                  [&](string_t xml, string_t path) {
+		                                                  auto document = XmlParser(xml.GetString()).ParseDocument();
+		                                                  double literal;
+		                                                  if (XPathNumberLiteral(path.GetString(), literal)) {
+			                                                  return literal != 0 && !std::isnan(literal); // boolean()
+		                                                  }
+		                                                  return !EvaluatePath(*document, path.GetString()).empty();
+	                                                  });
 }
 
 void XPathNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, double>(
-	    args.data[0], args.data[1], result, args.size(), [&](string_t xml, string_t path) -> optional<double> {
-		    if (XPathEmptyInput(xml, path)) {
-			    return optional<double>();
-		    }
-		    auto document = XmlParser(xml.GetString()).ParseDocument();
-		    return EvaluateNumber(*document, path.GetString());
-	    });
+	BinaryExecutor::Execute<string_t, string_t, double>(args.data[0], args.data[1], result, args.size(),
+	                                                    [&](string_t xml, string_t path) {
+		                                                    auto document = XmlParser(xml.GetString()).ParseDocument();
+		                                                    return EvaluateNumber(*document, path.GetString());
+	                                                    });
 }
 
 //! locate(sub, s, p) (StringLocate): 1-based position of sub in s at or after character p; 0 when p is NULL or

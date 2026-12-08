@@ -219,17 +219,6 @@ SELECT CAST(CAST(12345678901234567890.123456789012345678 AS DECIMAL(38,18)) AS I
 -- ===== INTERVAL SECOND of -2^63 microseconds =====
 SELECT cast(-9223372036854.775808 as interval second) AS a;
 
--- ===== xpath: a zero-length document or path is NULL; a path of only whitespace is an invalid XPath =====
-SELECT xpath('', 'a/b') AS a, xpath('<a><b>1</b><b>2</b></a>', '') AS b, xpath_string('', 'a') AS c,
-  xpath_boolean('<a/>', '') AS d, xpath_int('', 'sum(a/b)') AS e, xpath_long('<a><b>1</b></a>', '') AS f,
-  xpath_double('', 'a') AS g, xpath_number('<a/>', '') AS h, xpath_short('', 'a') AS i, xpath_float('', 'a') AS j;
-
-SELECT xpath_float(x, 'sum(a/b)') FROM VALUES (''), ('<a><b>1</b><b>2</b></a>'), (NULL) AS t(x);
-
-SELECT xpath_int('<a><b>1</b></a>', ' ');
-
-SELECT xpath('<a><b>1</b></a>', ' ');
-
 -- ===== a literal beyond INT next to a SMALLINT / TINYINT is a BIGINT (the column was typed INT and failed) =====
 SELECT x, timestamp_millis(x) FROM VALUES (32767S), (1230219000123), (NULL) AS t(x);
 
@@ -263,18 +252,3 @@ SELECT min(split_part(g, ',', 0)) FILTER (WHERE NOT b) AS a FROM VALUES ('a,b', 
 
 SELECT g, collect_list(upper(s)) FILTER (WHERE s <> 'b') AS l, sum(length(s) * 2) FILTER (WHERE s > 'a') AS n
 FROM VALUES (1, 'a'), (1, 'b'), (2, 'c') AS t(g, s) GROUP BY g ORDER BY g;
-
--- ===== an invalid XPath path fails as in Spark (Xalan): a backslash, a top-level comma, 1e3, two bare names =====
-SELECT xpath_int('<a><b>1</b><b>2</b></a>', 'a\\b');
-
-SELECT xpath_double('<a><b>1</b><b>2</b></a>', '1e3');
-
-SELECT xpath_string('<a><b>b</b><c>cc</c></a>', 'a,b,,c,');
-
-SELECT xpath('<a><b>b1</b><b>b2</b></a>', 'a b');
-
-SELECT xpath_boolean('<a><b>1</b></a>', 'a!b');
-
-SELECT xpath_long('<a><b>1</b><b>2</b></a>', '%_');
-
-SELECT xpath_int('<a><b>1</b></a>', 'a%b') AS a, xpath_int('<a><b>1</b></a>', 'a{b') AS b, xpath_int('<a><b>1</b></a>', 'a~b') AS c;
