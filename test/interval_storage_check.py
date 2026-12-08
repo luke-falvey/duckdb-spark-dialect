@@ -93,10 +93,35 @@ REOPENED = [
     ("SELECT d + INTERVAL 1 HOUR FROM t", "ERROR Binder Error: No function matches"),
     ("SELECT d > h FROM t", "ERROR Binder Error: No function matches"),
     ("SELECT d FROM t UNION SELECT h FROM t", "ERROR Binder Error: No function matches"),
+    ("SELECT d FROM t ORDER BY d", "ERROR Binder Error: No function matches"),
+    ("SELECT d, count(*) FROM t GROUP BY d", "ERROR Binder Error: No function matches"),
+    ("SELECT count(*) FROM t a JOIN t b ON a.d = b.d", "ERROR Binder Error: No function matches"),
     ("SELECT count(*) FROM t WHERE d IN (SELECT h FROM t)", "ERROR Binder Error: No function matches"),
     ("SELECT CAST(d AS INTERVAL) FROM t", "ERROR Conversion Error: Unimplemented type for cast"),
     ("INSERT INTO u VALUES (INTERVAL 7 DAY)", "ERROR Conversion Error: Unimplemented type for cast"),
     ("CHECKPOINT", []),
+]
+
+# left in the write-ahead log (no checkpoint), then replayed by a connection without the extension
+WAL_CREATE = [
+    "CREATE TABLE w (x INTERVAL HOUR) USING parquet",
+    "INSERT INTO w VALUES (INTERVAL '5' HOUR)",
+    "CREATE TABLE wc USING parquet AS SELECT INTERVAL '2' DAY AS d, array(INTERVAL '1-2' YEAR TO MONTH) AS a",
+    "ALTER TABLE w ADD COLUMNS (y INTERVAL MINUTE TO SECOND)",
+    "INSERT INTO w VALUES (INTERVAL '6' HOUR, INTERVAL '1:02' MINUTE TO SECOND)",
+]
+WAL_ALTER_REJECTED = [
+    "ALTER TABLE w ALTER COLUMN x TYPE INTERVAL DAY",
+    "ALTER TABLE w CHANGE COLUMN x x INTERVAL DAY",
+]
+WAL_REPLAYED = [
+    ("SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_name IN ('w', 'wc') "
+     "ORDER BY ALL",
+     [("w", "x", "spark_interval_hour"), ("w", "y", "spark_interval_minute_to_second"),
+      ("wc", "a", "spark_interval_year_to_month[]"), ("wc", "d", "spark_interval_day")]),
+    ("SELECT CAST(x AS VARCHAR), CAST(y AS VARCHAR) FROM w ORDER BY 1",
+     [("05:00:00", None), ("06:00:00", "00:01:02")]),
+    ("SELECT CAST(d AS VARCHAR), CAST(a AS VARCHAR) FROM wc", [("2 days", "[1 year 2 months]")]),
 ]
 
 # reopened WITH the extension: the Spark types again
@@ -157,15 +182,18 @@ def main():
             con.execute(f"LOAD '{extension_path()}'")
             con.execute("PRAGMA disable_checkpoint_on_shutdown")
             con.execute(f"SET current_dialect = '{dialect}'")
-            con.execute("CREATE TABLE w (x INTERVAL HOUR) USING parquet")
-            con.execute("INSERT INTO w VALUES (INTERVAL '5' HOUR)")
+            for sql in WAL_CREATE:
+                con.execute(sql)
+            # Spark 3.5 changes no column type of these tables: the Spark dialects never write the ALTER COLUMN TYPE
+            # record that DuckDB cannot replay without the extension
+            for sql in WAL_ALTER_REJECTED:
+                run(con, sql, "ERROR Binder Error: [NOT_SUPPORTED_CHANGE_COLUMN]", failures, verbose,
+                    f"{dialect} WAL setup")
             con.execute("RESET current_dialect")
             con.close()
             con = duckdb.connect(db, config=CONFIG)
-            run(con, "SELECT data_type FROM information_schema.columns WHERE table_name = 'w'",
-                [("spark_interval_hour",)], failures, verbose, f"{dialect} WAL without the extension")
-            run(con, "SELECT CAST(x AS VARCHAR) FROM w", [("05:00:00",)], failures, verbose,
-                f"{dialect} WAL without the extension")
+            for sql, expected in WAL_REPLAYED:
+                run(con, sql, expected, failures, verbose, f"{dialect} WAL without the extension")
             con.close()
     for f in failures:
         print(f"FAIL {f}")

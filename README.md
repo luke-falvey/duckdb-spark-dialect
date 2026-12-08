@@ -111,6 +111,24 @@ with a from-to unit (`_LEGACY_ERROR_TEMP_0024`), typed literals of other types (
 resolves (`INSERT ... REPLACE WHERE`, `ALTER TABLE ... REPLACE COLUMNS` / `SET SERDE`, `LOAD DATA`, `CREATE` /
 `DROP INDEX`, time travel). Names in statements DuckDB's clients generate (`"unnamed_relation_..."`) stay names.
 
+## Database files with interval columns (decision D6)
+
+In the Spark dialects a table column of an interval range type (`INTERVAL DAY`, `INTERVAL HOUR TO SECOND`,
+`INTERVAL YEAR TO MONTH`, ..., also inside `ARRAY` / `MAP` / `STRUCT`) is stored with the extension's alias type
+(`spark_interval_day`, ...), so the column keeps its Spark type. **Such a database file needs the extension to use
+that column.** Without the extension the file still opens, and DuckDB cannot refuse it up front: the failures come
+per query, as binder or conversion errors (never a crash).
+
+| without the extension | |
+|---|---|
+| works | opening the file (also replaying its write-ahead log), `information_schema` / `DESCRIBE` (the alias names), `SELECT` of the column, `CAST(x AS VARCHAR)`, `max` / `min`, `COPY ... TO` (Parquet `INTERVAL`, CSV text), `INSERT ... SELECT` of the same column, `CHECKPOINT`, everything on the other columns |
+| fails (binder / conversion error) | arithmetic (`x + INTERVAL 1 HOUR`), comparisons, `ORDER BY` / `GROUP BY` / `UNION` / `IN` / joins on the column, `CAST(x AS INTERVAL)`, `INSERT` of a plain `INTERVAL` value |
+
+With the extension loaded (any dialect) everything works, and a value of the other interval family (a month into a
+day-time column) is rejected. DuckDB's own dialect keeps storing plain `INTERVAL`, and tables created before D6 keep
+their plain `INTERVAL` columns. Details: *Interval ranges in tables* in `docs/behaviour-notes.md`; the contract is
+checked by `test/interval_storage_check.py`.
+
 ## How it works
 
 | Layer | File | What it does |
