@@ -133,3 +133,20 @@ SELECT try_to_number('<>', '999PR');
 SELECT try_to_number('-', 'S999');
 
 SELECT try_to_number(' ', '999.99'), to_number('', '999.99'), try_to_number('.', '999.99'), to_number(' ', '999D99'), try_to_number('a', '999');
+
+-- ===== format_number with a huge digit count: Spark runs out of JVM heap (2 GB driver: 10^8 digits) =====
+SELECT format_number(12332.123456, 2147483647);
+
+SELECT length(format_number(12332.123456, 100000)), length(format_number(-1.5D, 1000000));
+
+-- ===== format_number of a DOUBLE / FLOAT: Double.toString's digits padded with zeros, at most 340 fraction digits =====
+SELECT format_number(0.1D, 30), format_number(1234567.891D, 25), format_number(CAST(0.1 AS FLOAT), 20), format_number(1e-7D, 10);
+
+SELECT format_number(2.675D, 2), format_number(0.125D, 2), format_number(1.005D, 2), format_number(-0.0D, 3), format_number(1e300D, 2);
+
+SELECT length(format_number(1.5D, 341)), length(format_number(CAST(2.5 AS FLOAT), 400)), format_number(x, 18) FROM VALUES (0.3D), (1e20D), (-2.5e-5D) AS t(x);
+
+-- (cases from Phase 7, recorded on Spark 3.5.10: integral padding beyond the digits, ties on the exact value, sign)
+SELECT format_number(CAST(3.4028235E38 AS FLOAT), 0), format_number(1e30D, 0), format_number(0.15D, 1), format_number(0.45D, 1), format_number(-0.001D, 1), format_number(1e-300D, 3);
+
+SELECT format_number(CASE si WHEN 1S THEN i ELSE f END, 0) FROM VALUES (1S, 7, CAST(3.4028235E38 AS FLOAT)), (2S, 7, CAST(3.4028235E38 AS FLOAT)) AS t(si, i, f);

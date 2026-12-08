@@ -29,7 +29,7 @@ struct SparkMacro {
 // Shared ordering implementation; array_min/max must not inherit sort_array's argument validation.
 // a lambda reads a struct field with struct_extract: `e.v` is a dotted name, which the HAVING binder takes for a
 // column of the grouped table ("column v must appear in the GROUP BY clause")
-#define NESTED_SORT_ASC "list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: struct_extract(e, 'v'))"
+#define NESTED_SORT_ASC "list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), 'ASC'), lambda __l_e: struct_extract(__l_e, 'v'))"
 
 // clang-format off
 const SparkMacro SPARK_MACROS[] = {
@@ -52,7 +52,7 @@ const SparkMacro SPARK_MACROS[] = {
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN 1 END)"},
     {"isnan", "(a) AS coalesce(isnan(" S "as_double(a)), false)"},
-    {"flatten", "(a) AS CASE WHEN list_bool_or(list_transform(" S "flatten_input(a), lambda x: x IS NULL)) THEN NULL ELSE flatten(a) END"},
+    {"flatten", "(a) AS CASE WHEN list_bool_or(list_transform(" S "flatten_input(a), lambda __l_x: __l_x IS NULL)) THEN NULL ELSE flatten(a) END"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
     {"isnotnull", "(a) AS a IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
@@ -137,7 +137,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"unbase64", "(s) AS " S "unbase64_text(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
     // ... and decodes a last unit of two or three characters without its padding ('QQ' is 0x41)
     {"unbase64_text", "(t) AS from_base64(CASE WHEN contains(t, '=') THEN t ELSE t || repeat('=', CAST((4 - length(t) % 4) % 4 AS BIGINT)) END)"},
-    {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN array_to_string(list_transform(range(0, len(to_base64(" S "as_binary(b))), 76), lambda i: substr(to_base64(" S "as_binary(b)), i + 1, 76)), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
+    {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN array_to_string(list_transform(range(0, len(to_base64(" S "as_binary(b))), 76), lambda __l_i: substr(to_base64(" S "as_binary(b)), __l_i + 1, 76)), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
     {"unhex", "(s) AS TRY(unhex(s))"},
     {"parse_url", "(u, p) AS " S "parse_url_impl(u, p), (u, p, k) AS " S "parse_url_impl(u, p, k)"},
     {"crc32", "(b) AS " S "crc32_impl(" S "as_binary(b))"},
@@ -211,8 +211,8 @@ const SparkMacro SPARK_MACROS[] = {
     // the wall clock is used once (as the lambda's list element, with the zone, which keeps subqueries out of the lambda): an expression that raises (make_timestamp's range check)
     // must not be hoisted out of a conditional branch by common subexpression elimination
     {"normalize_wall", "(w) AS CASE WHEN current_setting('TimeZone') IN ('UTC', 'Etc/UTC', 'GMT') OR left(current_setting('TimeZone'), 1) IN ('+', '-') THEN w "
-                       "ELSE list_transform([w], lambda x: timezone(current_setting('TimeZone'), CASE WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), x) - INTERVAL 1 HOUR) = x THEN timezone(current_setting('TimeZone'), x) - INTERVAL 1 HOUR "
-                       "WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), x) - INTERVAL 30 MINUTE) = x THEN timezone(current_setting('TimeZone'), x) - INTERVAL 30 MINUTE ELSE timezone(current_setting('TimeZone'), x) END))[1] END"},
+                       "ELSE list_transform([w], lambda __l_x: timezone(current_setting('TimeZone'), CASE WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), __l_x) - INTERVAL 1 HOUR) = __l_x THEN timezone(current_setting('TimeZone'), __l_x) - INTERVAL 1 HOUR "
+                       "WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), __l_x) - INTERVAL 30 MINUTE) = __l_x THEN timezone(current_setting('TimeZone'), __l_x) - INTERVAL 30 MINUTE ELSE timezone(current_setting('TimeZone'), __l_x) END))[1] END"},
     {"epoch_seconds_wall", "(n) AS CAST(timezone('UTC', " S "epoch_seconds_wrap(n)) AS TIMESTAMP)"},
     {"unix_timestamp", "() AS CAST(floor(epoch(now())) AS BIGINT), "
                        "(t) AS CAST(floor(epoch(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1), current_setting('TimeZone'), " S "as_string(t)) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)) AS BIGINT), "
@@ -249,9 +249,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"months_between", "(a, b) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), true), "
                        "(a, b, r) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
     // the unit is looked up in a map (a CASE on upper(f) would copy f into every branch)
-    {"trunc",
-     "(d, f) AS CAST(date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
-     "'MM': 'month', 'MON': 'month', 'WEEK': 'week'}[upper(f)], " S "as_date(d)) AS DATE)"},
+    // computed on the DATE (DuckDB's date_trunc goes through TIMESTAMP and fails past its range)
+    {"trunc", "(d, f) AS " S "trunc_date(" S "as_date(d), f)"},
     {"date_trunc",
      "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
      "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
@@ -294,31 +293,31 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
     {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(" S "elem_array(a, v), " S "elem_value(" S "elem_interval_check(v, a), a)) END"},
     {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(" S "elem_value(" S "elem_interval_check(v, a), a), " S "elem_array(a, v)) END"},
-    {"array_compact", "(a) AS list_filter(a, lambda x: x IS NOT NULL)"},
-    {"array_distinct", "(a) AS list_filter(a, lambda x, i: list_position(" S "binary_collated(list_transform(a, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) = i + 1)"},
+    {"array_compact", "(a) AS list_filter(a, lambda __l_x: __l_x IS NOT NULL)"},
+    {"array_distinct", "(a) AS list_filter(a, lambda __l_x, __l_i: list_position(" S "binary_collated(list_transform(a, lambda __l_y: " S "zero_key(__l_y))), " S "binary_collated(" S "zero_key(__l_x))) = __l_i + 1)"},
     // NULL if either array is NULL (DuckDB's list functions treat a NULL list as empty); array_pair(a, b) is `a`. The
     // public macros widen both arrays to the tightest common element type first (array_widen, BINARY_ARRAY_DIFF_TYPES
     // without one); the *_typed bodies come first so that their subquery variants exist when the callers register
     {"array_union_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE " S "array_distinct(list_concat(a, b)) END"},
-    {"array_intersect_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NOT NULL) END"},
-    {"array_except_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NULL) END"},
+    {"array_intersect_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda __l_x: list_position(" S "binary_collated(list_transform(b, lambda __l_y: " S "zero_key(__l_y))), " S "binary_collated(" S "zero_key(__l_x))) IS NOT NULL) END"},
+    {"array_except_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda __l_x: list_position(" S "binary_collated(list_transform(b, lambda __l_y: " S "zero_key(__l_y))), " S "binary_collated(" S "zero_key(__l_x))) IS NULL) END"},
     {"arrays_overlap_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
                        "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
     {"array_union", "(a, b) AS " S "array_union_typed(" S "array_widen(a, b, 'array_union'), " S "array_widen(b, a, 'array_union'))"},
     {"array_intersect", "(a, b) AS " S "array_intersect_typed(" S "array_widen(a, b, 'array_intersect'), " S "array_widen(b, a, 'array_intersect'))"},
     {"array_except", "(a, b) AS " S "array_except_typed(" S "array_widen(a, b, 'array_except'), " S "array_widen(b, a, 'array_except'))"},
-    {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d), "
-                   "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d, r)"},
+    {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d), "
+                   "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d, r)"},
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
-    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" NESTED_SORT_ASC ", lambda e: e IS NOT NULL)) END"},
-    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" NESTED_SORT_ASC ", lambda e: e IS NOT NULL)) END"},
+    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
+    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
     {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(" S "elem_array(a, v)), " S "binary_collated(" S "elem_value(v, a))) AS BIGINT), 0) END"},
-    {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(" S "elem_array(a, v), lambda x: x IS NULL OR x != " S "elem_value(v, a)) END"},
-    {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
+    {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(" S "elem_array(a, v), lambda __l_x: __l_x IS NULL OR __l_x != " S "elem_value(v, a)) END"},
+    {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda __l_i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
-    {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: struct_extract(e, 'v')) END"},
-    {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: struct_extract(e, 'v')) END"},
+    {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), 'ASC'), lambda __l_e: struct_extract(__l_e, 'v')) END"},
+    {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda __l_e: struct_extract(__l_e, 'v')) END"},
     {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap'))"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(" S "elem_array(a, v), CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, " S "elem_value(v, a))"},
     {"array_insert_impl",
@@ -326,14 +325,14 @@ const SparkMacro SPARK_MACROS[] = {
      // Spark's array size limit. The padding lengths are capped too: constant folding evaluates every branch
      "WHEN p > 2147483632 OR p < -2147483632 THEN error('[_LEGACY_ERROR_TEMP_2159] Unsuccessful try to concat arrays with ' || abs(p) || ' elements due to exceeding the array size limit 2147483632.') "
      "WHEN p > 0 AND p <= len(a) + 1 THEN list_concat(list_slice(a, 1, p - 1), [v], list_slice(a, p, len(a))) "
-     "WHEN p > 0 THEN list_concat(a, list_transform(range(CASE WHEN p > 2147483632 THEN 0 ELSE p - 1 - len(a) END), lambda i: NULL), [v]) "
+     "WHEN p > 0 THEN list_concat(a, list_transform(range(CASE WHEN p > 2147483632 THEN 0 ELSE p - 1 - len(a) END), lambda __l_i: NULL), [v]) "
      "WHEN p < 0 AND -p <= len(a) THEN list_concat(list_slice(a, 1, len(a) + p + 1), [v], list_slice(a, len(a) + p + 2, len(a))) "
-     "WHEN p < 0 THEN list_concat([v], list_transform(range(CASE WHEN p < -2147483632 THEN 0 ELSE -p - len(a) - 1 END), lambda i: NULL), a) "
+     "WHEN p < 0 THEN list_concat([v], list_transform(range(CASE WHEN p < -2147483632 THEN 0 ELSE -p - len(a) - 1 END), lambda __l_i: NULL), a) "
      "ELSE error('[INVALID_INDEX_OF_ZERO] The index 0 is invalid.') END"},
     {"slice", "(a, s, l) AS CASE WHEN a IS NULL OR s IS NULL OR l IS NULL THEN NULL WHEN l < 0 THEN error('Unexpected value for length in function slice: length must be greater than or equal to 0.') "
               "WHEN s > 0 THEN list_slice(a, s, CAST(s AS BIGINT) + l - 1) WHEN s < 0 AND len(a) + s + 1 >= 1 THEN list_slice(a, len(a) + s + 1, len(a) + s + l) "
               "WHEN s < 0 THEN [] ELSE error('Unexpected value for start in function slice: SQL array indices start at 1.') END"},
-    {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda x: {'r': random(), 'v': x})), lambda e: struct_extract(e, 'v'))"},
+    {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda __l_x: {'r': random(), 'v': __l_x})), lambda __l_e: struct_extract(__l_e, 'v'))"},
     {"get", "(a, i) AS " S "get_value(a, i)"},
     {"exists", "(a, f) AS " S "exists_result(list_transform(a, f), " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists'))"},
     {"forall", "(a, f) AS " S "forall_result(list_transform(a, f), true)"},
@@ -348,8 +347,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"map_values", "(m) AS map_values(m)"},
     {"map_entries", "(m) AS map_entries(m)"},
     // a NULL delimiter makes the map NULL (StringToMap reads both delimiters before the text)
-    {"str_to_map", "(s, p, k) AS CASE WHEN p IS NULL OR k IS NULL THEN NULL ELSE " S "map_from_entries_value(list_transform(" S "split(s, p), lambda kv: {'key': " S "split(kv, k, 2)[1], 'value': " S "split(kv, k, 2)[2]})) END"},
-    {"str_to_map_2", "(s, p) AS " S "map_from_entries_value(list_transform(" S "split(s, p), lambda kv: {'key': " S "split(kv, ':', 2)[1], 'value': " S "split(kv, ':', 2)[2]}))"},
+    {"str_to_map", "(s, p, k) AS CASE WHEN p IS NULL OR k IS NULL THEN NULL ELSE " S "map_from_entries_value(list_transform(" S "split(s, p), lambda __l_kv: {'key': " S "split(__l_kv, k, 2)[1], 'value': " S "split(__l_kv, k, 2)[2]})) END"},
+    {"str_to_map_2", "(s, p) AS " S "map_from_entries_value(list_transform(" S "split(s, p), lambda __l_kv: {'key': " S "split(__l_kv, ':', 2)[1], 'value': " S "split(__l_kv, ':', 2)[2]}))"},
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
     // ---- json ----
@@ -364,7 +363,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
     {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), " S "window_duration(d), " S "window_duration(s)), "
-                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), " S "window_duration(d), " S "window_duration(s)), lambda w: " S "window_from_utc(w)))"},
+                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), " S "window_duration(d), " S "window_duration(s)), lambda __l_w: " S "window_from_utc(__l_w)))"},
     {"bool_and", "(x) AS bool_and(x)"},
     {"bool_or", "(x) AS bool_or(x)"},
     {"first", "(x) AS first(x), (x, n) AS CASE WHEN n THEN first(x) FILTER (WHERE x IS NOT NULL) ELSE first(x) END"},
@@ -375,7 +374,7 @@ const SparkMacro SPARK_MACROS[] = {
     // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
     // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
     // ignore_args binds an argument the emulation does not use, so that its type is still checked
-    {"histogram_numeric", "(x, n) AS list_transform(" S "histogram_numeric_bins(" S "histogram_input(x), n), lambda e: {'x': " S "histogram_x(struct_extract(e, 'x')), 'y': struct_extract(e, 'y')})"},
+    {"histogram_numeric", "(x, n) AS list_transform(" S "histogram_numeric_bins(" S "histogram_input(x), n), lambda __l_e: {'x': " S "histogram_x(struct_extract(__l_e, 'x')), 'y': struct_extract(__l_e, 'y')})"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "
