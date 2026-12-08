@@ -7451,6 +7451,8 @@ const ArgValueRange *FindArgValueRange(const string &function, idx_t position) {
 	                                       {"approx_percentile", 2, "accuracy", 1, "(0, 2147483647]", false},
 	                                       {"percentile_approx", 2, "accuracy", 1, "(0, 2147483647]", false},
 	                                       {"nth_value", 1, "offset", 1, "(0, 2147483647]", true},
+	                                       // NTile.checkInputDataTypes: the buckets
+	                                       {"ntile", 0, "buckets", 1, "(0, 2147483647]", false},
 	                                       // RegExpReplace.checkInputDataTypes: a position below 1
 	                                       {"regexp_replace", 3, "position", 1, "[1, 2147483647]", false}};
 	for (auto &range : RANGES) {

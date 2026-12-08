@@ -124,3 +124,10 @@ SELECT transform_values(map_from_arrays(CAST(NULL AS ARRAY<INT>), array(2, 4)), 
 SELECT map_from_arrays(CAST(NULL AS ARRAY<INT>), NULL) AS r;
 
 SELECT map_from_arrays(NULL, array(2, 4)) AS r;
+
+-- 4b sweep: NTile's buckets are checked when the call is analyzed (spark_strict; the lenient dialect raises when run)
+SELECT ntile(0) OVER (ORDER BY a) FROM VALUES (1) AS t(a);
+
+SELECT ntile(-1) OVER (ORDER BY a) FROM VALUES (1) AS t(a);
+
+SELECT ntile(1 + 1) OVER (ORDER BY a) AS r FROM VALUES (1), (2) AS t(a);
