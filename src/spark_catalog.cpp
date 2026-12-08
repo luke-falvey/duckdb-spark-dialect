@@ -2401,9 +2401,14 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	loader.RegisterFunction(redacted);
 	ScalarFunction partition_string(Identifier("spark_partition_string"), {varchar, varchar}, varchar,
 	                                PartitionStringFunction);
+	// (both read the JSON of a side-table row: they may run only on the rows the query's filter keeps, so they are not
+	// folded while the plan is optimized, e.g. by the statistics of a side table whose key column holds one value,
+	// a table property's key)
+	partition_string.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
 	loader.RegisterFunction(partition_string);
 	ScalarFunction partition_matches(Identifier("spark_partition_matches"), {varchar, varchar}, LogicalType::BOOLEAN,
 	                                 PartitionMatchesFunction);
+	partition_matches.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
 	loader.RegisterFunction(partition_matches);
 	TableFunction static_partition("spark_static_partition",
 	                               FunctionSignature()
