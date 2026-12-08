@@ -2185,6 +2185,8 @@ ExprPtr FoldSizeOfConstructor(FunctionExpression &func, const string &name) {
 	return result;
 }
 
+bool SparkNameText(const ParsedExpression &expr, string &out);
+
 ExprPtr RewriteFunction(ExprPtr expr) {
 	if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
@@ -2230,6 +2232,26 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
 	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
 	WrapArgTypeChecks(*expr, false, &name);
+	if ((func.Distinct() || func.Filter()) && !func.ExportState() && (!func.OrderBy() || func.OrderBy()->orders.empty()) &&
+	    IsSparkMacroAggregate(name)) {
+		// DuckDB rejects DISTINCT and FILTER on a macro: the body, with them on its aggregates, in a marker that keeps
+		// the call's column name (bound to the body)
+		string text;
+		bool named;
+		if (name == "array_agg") {
+			// Spark's ArrayAgg is CollectList (RuntimeReplaceable) and prints as collect_list
+			auto renamed = expr->Copy();
+			renamed->Cast<FunctionExpression>().SetQualifiedName(QualifiedName(Identifier("collect_list")));
+			named = SparkNameText(*renamed, text);
+		} else {
+			named = SparkNameText(*expr, text);
+		}
+		if (auto expanded = ExpandSparkMacroAggregate(name, func)) {
+			auto result = SparkCall("macro_aggregate", std::move(expanded), ConstantExpression::String(named ? text : ""));
+			result->SetAlias(expr->GetAlias());
+			return result;
+		}
+	}
 	if (name == "mode" && func.GetArguments().size() == 1 && !func.Distinct() && !func.Filter() &&
 	    (!func.OrderBy() || func.OrderBy()->orders.empty())) {
 		// mode(x): the counts of the values (histogram) and Spark's pick of the most frequent (mode_pick: a tie goes
@@ -2910,13 +2932,14 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			auto alias = expr->GetAlias();
 			operands.push_back(std::move(expr));
 			operands.push_back(make_uniq<FunctionExpression>(Identifier("list_value"), vector<ExprPtr>()));
-			auto result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(operands));
+			ExprPtr result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(operands));
 			if (named) {
-				result->SetAlias(Identifier(spark_name));
+				// the name also inside another expression (an alias would name only a select-list item)
+				result = SparkCall("name_as", std::move(result), ConstantExpression::String(spark_name));
 			} else if (!alias.empty()) {
 				result->SetAlias(alias);
 			}
-			return std::move(result);
+			return result;
 		}
 		if (name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" ||
 		    name == "row_number") {
@@ -2926,6 +2949,19 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		if (name == "rank" || name == "dense_rank" || name == "row_number" || name == "ntile") {
 			// Spark's ranking functions return INT (DuckDB: BIGINT)
 			return make_uniq<CastExpression>(LogicalType::INTEGER, std::move(expr));
+		}
+		if (name == "count_if" || name == "regr_count") {
+			// the macros' BIGINT (CountIf and RegrCount are Count); over a window DuckDB's own aggregates run, whose
+			// count_if is HUGEINT and regr_count UINTEGER
+			string spark_name;
+			bool named = expr->GetAlias().empty() && SparkWindowNameText(window, spark_name);
+			auto alias = expr->GetAlias();
+			ExprPtr result = make_uniq<CastExpression>(LogicalType::BIGINT, std::move(expr));
+			if (named) {
+				return SparkCall("name_as", std::move(result), ConstantExpression::String(spark_name));
+			}
+			result->SetAlias(alias);
+			return result;
 		}
 		if ((name == "first_value" || name == "last_value" || name == "first" || name == "last" ||
 		     name == "nth_value" || name == "any_value") &&
@@ -4036,12 +4072,39 @@ string SubqueryOuterReferences(const SubqueryExpression &subquery) {
 //! Spark's WindowExpression.sql: `f(args) OVER (PARTITION BY .. ORDER BY .. <frame>)` with the frame Spark resolves:
 //! the frame a ranking or offset function requires, else the user's, else the default (RANGE BETWEEN UNBOUNDED
 //! PRECEDING AND CURRENT ROW with an ORDER BY, ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING without)
+
+//! IGNORE NULLS written with the call (`f(x) IGNORE NULLS`, or `first(x IGNORE NULLS)`), not an ignoreNulls argument,
+//! which the grammar turns into the same flag
+bool IgnoreNullsWrittenAfterCall(const ParsedExpression &call) {
+	idx_t depth = 0;
+	for (idx_t ahead = 1; ahead < 512; ahead++) {
+		auto token = StringUtil::Lower(WrittenToken(call, ahead));
+		if (token.empty()) {
+			return false;
+		}
+		if (token == "(") {
+			depth++;
+		} else if (token == ")") {
+			if (depth <= 1) {
+				// the tokenizer moves `f(x) IGNORE NULLS` into the call: `f(x IGNORE NULLS)`
+				return depth == 1 && ahead >= 3 && StringUtil::Lower(WrittenToken(call, ahead - 2)) == "ignore" &&
+				       StringUtil::Lower(WrittenToken(call, ahead - 1)) == "nulls";
+			}
+			depth--;
+		}
+	}
+	return false;
+}
+
 bool SparkWindowNameText(const WindowExpression &window, string &out) {
 	auto lower_name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
 	// lag / lead IGNORE NULLS: Spark's Lag / Lead print without it (ignoreNulls is no child)
 	bool offset_function = lower_name == "lag" || lower_name == "lead" || lower_name == "postfix_lag" ||
 	                       lower_name == "postfix_lead";
-	if (window.Filter() || window.Distinct() || (window.IgnoreNulls() && !offset_function) ||
+	// first / last / first_value / last_value / any_value print only their child: ignoreNulls is no child of First /
+	// Last (their sql is prettyName(child)), whether given as an argument or as IGNORE NULLS
+	bool first_last = lower_name == "first_value" || lower_name == "last_value";
+	if (window.Filter() || window.Distinct() || (window.IgnoreNulls() && !offset_function && !first_last) ||
 	    !window.ArgOrders().empty() || window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
 		return false;
 	}
@@ -4054,14 +4117,19 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 	    {"spark_sum", "sum"},       {"spark_avg", "avg"},         {"spark_mean", "mean"},
 	    {"spark_try_sum", "try_sum"}, {"spark_try_avg", "try_avg"}, {"postfix_lag", "lag"},
 	    {"postfix_lead", "lead"},   {"rank", "RANK"},             {"dense_rank", "DENSE_RANK"},
-	    {"percent_rank", "PERCENT_RANK"}, {"count_star", "count"}};
+	    {"percent_rank", "PERCENT_RANK"}, {"count_star", "count"}, {"array_agg", "collect_list"}};
 	auto renamed = RENAMED.find(name);
 	string function = renamed == RENAMED.end() ? name : renamed->second;
 	if (name == "first_value" || name == "last_value") {
 		// first(x) / last(x) OVER (...), which the dialect runs as first_value / last_value, keep the written name
 		auto written = StringUtil::Lower(WrittenToken(window));
-		if (written == "first" || written == "last") {
+		if (written == "first" || written == "last" || (name == "first_value" && written == "any_value")) {
 			function = written;
+		}
+		if (window.IgnoreNulls() && written != "any_value" && IgnoreNullsWrittenAfterCall(window)) {
+			// `first_value(x) IGNORE NULLS`: Spark's analyzer sets ignoreNulls with First.copy / Last.copy, which
+			// drops the alias the function was called by (prettyName is then first / last)
+			function = name == "first_value" ? "first" : "last";
 		}
 	}
 	vector<string> args;
@@ -4978,6 +5046,16 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				return false;
 			}
 			out = "mode(" + value + ")";
+			return true;
+		}
+		if ((name == "macro_aggregate" || name == "name_as") && args.size() == 2 &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+			// a macro aggregate with DISTINCT / FILTER (RewriteFunction): the name of the call as written
+			auto value = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+			if (value.IsNull() || StringValue::Get(value).empty()) {
+				return false;
+			}
+			out = StringValue::Get(value);
 			return true;
 		}
 		if (name == "ignore_args" && args.size() == 2 &&
@@ -8107,8 +8185,9 @@ bool ContainsSparkAggregate(const ParsedExpression &expr) {
 	case ExpressionClass::FUNCTION: {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
-		if (name == "count_star" || (StringUtil::StartsWith(name, "spark_") && names.count(name.substr(6)))) {
-			return true; // count(*), and the dialect's own sum / avg / ... (spark_sum)
+		if (name == "count_star" || (StringUtil::StartsWith(name, "spark_") && names.count(name.substr(6))) ||
+		    name == "macro_aggregate") {
+			return true; // count(*), the dialect's own sum / avg / ... (spark_sum), an expanded macro aggregate
 		}
 		if (names.count(name) &&
 		    (func.GetQualifiedName().Schema().empty() ||
@@ -9625,7 +9704,7 @@ bool IsSparkAggregateName(const string &name) {
 	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2",
 	    "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev", "stddev_pop",
 	    "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star", "hll_sketch_agg",
-	    "hll_union_agg",
+	    "hll_union_agg", "macro_aggregate",
 	    // the internal aggregates of rewritten forms (mode, WITHIN GROUP, percentile_approx(DISTINCT ...))
 	    "histogram", "list", "quantile_cont", "quantile_disc"};
 	auto lower = StringUtil::Lower(name);

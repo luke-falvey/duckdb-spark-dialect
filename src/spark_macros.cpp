@@ -11,6 +11,10 @@
 #include "duckdb/catalog/default/default_functions.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
 
 namespace duckdb {
 
@@ -440,6 +444,104 @@ static bool NeedsSubqueryVariant(const string &body) {
 	return false;
 }
 
+namespace {
+
+//! The aggregates the dialect defines as macros, and the aggregates their bodies call. DuckDB rejects DISTINCT and
+//! FILTER on a macro call, so the grammar expands such a call (ExpandSparkMacroAggregate) and puts them on the
+//! aggregates of the body.
+const unordered_set<string> &MacroAggregateNames() {
+	static const unordered_set<string> names = {
+	    "any_value",  "array_agg",   "bitmap_construct_agg", "bitmap_or_agg", "bool_and",         "bool_or",
+	    "collect_list", "count_if",  "count_min_sketch",     "first",         "first_value",      "histogram_numeric",
+	    "hll_sketch_agg", "hll_union_agg", "last",           "last_value",    "regr_count"};
+	return names;
+}
+
+const unordered_set<string> &MacroBodyAggregateNames() {
+	static const unordered_set<string> names = {"first", "last", "list", "count", "bool_and", "bool_or", "regr_count",
+	                                            "histogram_numeric_bins"};
+	return names;
+}
+
+//! the parsed overloads of the macro aggregates (filled when the macros are registered)
+unordered_map<string, vector<unique_ptr<ScalarMacroFunction>>> &MacroAggregateBodies() {
+	static unordered_map<string, vector<unique_ptr<ScalarMacroFunction>>> bodies;
+	return bodies;
+}
+
+void SubstituteParameters(unique_ptr<ParsedExpression> &expr, const vector<string> &parameters,
+                          const vector<unique_ptr<ParsedExpression>> &arguments) {
+	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &ref = expr->Cast<ColumnRefExpression>();
+		if (!ref.IsQualified()) {
+			for (idx_t i = 0; i < parameters.size(); i++) {
+				if (StringUtil::CIEquals(ref.GetColumnName().GetIdentifierName(), parameters[i])) {
+					expr = arguments[i]->Copy();
+					return;
+				}
+			}
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { SubstituteParameters(child, parameters, arguments); });
+}
+
+void AddModifiers(ParsedExpression &expr, bool distinct, const ParsedExpression *filter) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (MacroBodyAggregateNames().count(name)) {
+			if (func.GetQualifiedName().Schema().empty()) {
+				// DuckDB's own aggregate, as in the macro body (the dialect's name would be the macro again)
+				func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), func.FunctionName());
+			}
+			func.DistinctMutable() = func.Distinct() || distinct;
+			if (filter) {
+				auto &existing = func.FilterMutable();
+				existing = existing ? unique_ptr<ParsedExpression>(make_uniq<ConjunctionExpression>(
+				                          ExpressionType::CONJUNCTION_AND, std::move(existing), filter->Copy()))
+				                    : filter->Copy();
+			}
+			return;
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](ParsedExpression &child) { AddModifiers(child, distinct, filter); });
+}
+
+} // namespace
+
+bool IsSparkMacroAggregate(const string &lower_name) {
+	return MacroAggregateNames().count(lower_name) > 0;
+}
+
+unique_ptr<ParsedExpression> ExpandSparkMacroAggregate(const string &lower_name, const FunctionExpression &call) {
+	auto entry = MacroAggregateBodies().find(lower_name);
+	if (entry == MacroAggregateBodies().end()) {
+		return nullptr;
+	}
+	for (auto &overload : entry->second) {
+		if (overload->parameters.size() != call.GetArguments().size() || !overload->default_parameters.empty()) {
+			continue;
+		}
+		vector<string> parameters;
+		vector<unique_ptr<ParsedExpression>> arguments;
+		for (idx_t i = 0; i < overload->parameters.size(); i++) {
+			if (!call.GetArguments()[i].GetName().empty()) {
+				return nullptr; // a named argument: left to the macro
+			}
+			parameters.push_back(overload->parameters[i]->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			arguments.push_back(call.GetArguments()[i].GetExpression().Copy());
+		}
+		auto body = overload->expression->Copy();
+		SubstituteParameters(body, parameters, arguments);
+		AddModifiers(*body, call.Distinct(), call.Filter().get());
+		return body;
+	}
+	return nullptr;
+}
+
 void RegisterSparkMacros(ExtensionLoader &loader) {
 	for (auto &macro : SPARK_MACROS) {
 		DefaultMacro default_macro {SPARK_SCHEMA, macro.name, macro.definition};
@@ -448,6 +550,16 @@ void RegisterSparkMacros(ExtensionLoader &loader) {
 			info = DefaultFunctionGenerator::CreateInternalMacroInfo(default_macro);
 		} catch (std::exception &ex) {
 			throw InternalException("spark dialect: failed to parse macro %s: %s", macro.name, ex.what());
+		}
+		if (MacroAggregateNames().count(macro.name)) {
+			auto &bodies = MacroAggregateBodies()[macro.name];
+			bodies.clear();
+			for (auto &function : info->macros) {
+				if (function->type == MacroType::SCALAR_MACRO) {
+					auto copy = function->Copy();
+					bodies.push_back(unique_ptr<ScalarMacroFunction>(&copy.release()->Cast<ScalarMacroFunction>()));
+				}
+			}
 		}
 		// DuckDB rejects a subquery inside a lambda, and these macros use their arguments inside one. The call
 		// with an argument that contains a subquery (see SubqueryMacroName) goes to a variant that passes the

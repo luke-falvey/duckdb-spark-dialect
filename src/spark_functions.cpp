@@ -22255,6 +22255,10 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},
 	    {"ignore_args", BindIgnoreArgs},
+	    // macro_aggregate(body, name): a macro aggregate called with DISTINCT / FILTER, expanded by the grammar
+	    {"macro_aggregate", BindIgnoreArgs},
+	    // name_as(expr, name): an expression the grammar rewrote, named as written (a window over a macro aggregate)
+	    {"name_as", BindIgnoreArgs},
 	    {"json_tuple_arg", BindJsonTupleArg},
 	    {"timestamp_literal", BindTimestampLiteral},
 	    {"by_filter", BindByFilter},
