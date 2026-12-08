@@ -11,3 +11,14 @@ SELECT i, negative(pow(CAST(i AS FLOAT), 5)) FROM VALUES (0), (1), (-1), (214748
 SELECT i + f, i - f, i * f, i / f, pmod(i, f), f % i FROM VALUES (2147483647, CAST(-2.25 AS FLOAT)), (16777217, CAST(1.0 AS FLOAT)), (-2147483648, CAST(0.1 AS FLOAT)), (123456789, CAST(7.0 AS FLOAT)) AS t(i, f);
 
 SELECT bi % f, bi + f, si % f FROM VALUES (9223372036854775807L, CAST(-2.25 AS FLOAT), 32767S), (123456789012L, CAST(7.0 AS FLOAT), -5S) AS t(bi, f, si);
+
+-- P6 seeds 187007404 / 5551212: DecimalFormat.format(double) prints the digits of Double.toString, zero-padded, and
+-- decides a HALF_EVEN tie on the exact binary value
+SELECT format_number(CAST(3.4028235E38 AS FLOAT), 0) AS a, format_number(1e30D, 0) AS b, format_number(0.15D, 1) AS c, format_number(0.125D, 2) AS d, format_number(0.45D, 1) AS e, format_number(2.675D, 2) AS f, format_number(0.1D, 20) AS g, format_number(-0.001D, 1) AS h, format_number(1e-300D, 3) AS i;
+
+SELECT format_number(CASE si WHEN 1S THEN i ELSE f END, 0) AS r FROM VALUES (2S, 1, CAST(3.4028235E38 AS FLOAT)) AS t(si, i, f);
+
+-- P6: CASE x WHEN v compares with Spark's EqualTo (an INT key against a STRING value: NULL for a non-number)
+SELECT CASE i WHEN coalesce(i, s2) THEN array() ELSE ast END AS r FROM VALUES (CAST(NULL AS INT), ',', array('a')), (1, 'b', array('b')) AS t(i, s2, ast);
+
+SELECT CASE 1 WHEN '1' THEN 'a' WHEN 2 THEN 'b' END AS a, CASE 'x' WHEN 1 THEN 'a' ELSE 'z' END AS b;
