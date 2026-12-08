@@ -151,11 +151,11 @@ const SparkMacro SPARK_MACROS[] = {
     {"string", "(x) AS " S "as_string(x)"},
 
     // ---- math ----
-    {"e", "() AS exp(1)"},
-    {"ln", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE ln(" S "as_double(x)) END"},
-    {"log", "(x) AS " S "ln(x), (b, x) AS CASE WHEN " S "as_double(b) <= 0 OR " S "as_double(x) <= 0 THEN NULL ELSE ln(" S "as_double(x)) / ln(" S "as_double(b)) END"},
-    {"log10", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE log10(" S "as_double(x)) END"},
-    {"log2", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE log2(" S "as_double(x)) END"},
+    {"e", "() AS CAST(2.718281828459045 AS DOUBLE)"},
+    {"ln", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) END"},
+    {"log", "(x) AS " S "ln(x), (b, x) AS CASE WHEN " S "as_double(b) <= 0 OR " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) / " S "java_ln(" S "as_double(b)) END"},
+    {"log10", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_log10(" S "as_double(x)) END"},
+    {"log2", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) / " S "java_ln(2.0) END"},
     {"log1p", "(x) AS CASE WHEN " S "as_double(x) <= -1 THEN NULL ELSE " S "log1p_impl(" S "as_double(x)) END"},
     {"sqrt", "(x) AS CASE WHEN " S "as_double(x) < 0 THEN CAST('NaN' AS DOUBLE) ELSE sqrt(" S "as_double(x)) END"},
     {"csc", "(x) AS 1 / sin(" S "as_double(x))"},
@@ -328,7 +328,7 @@ const SparkMacro SPARK_MACROS[] = {
      "WHEN p > 0 THEN list_concat(a, list_transform(range(CASE WHEN p > 2147483632 THEN 0 ELSE p - 1 - len(a) END), lambda __l_i: NULL), [v]) "
      "WHEN p < 0 AND -p <= len(a) THEN list_concat(list_slice(a, 1, len(a) + p + 1), [v], list_slice(a, len(a) + p + 2, len(a))) "
      "WHEN p < 0 THEN list_concat([v], list_transform(range(CASE WHEN p < -2147483632 THEN 0 ELSE -p - len(a) - 1 END), lambda __l_i: NULL), a) "
-     "ELSE error('[INVALID_INDEX_OF_ZERO] The index 0 is invalid.') END"},
+     "ELSE error('[INVALID_INDEX_OF_ZERO] The index 0 is invalid.' || left(CAST(len(a) AS VARCHAR), 0)) END"},
     {"slice", "(a, s, l) AS CASE WHEN a IS NULL OR s IS NULL OR l IS NULL THEN NULL WHEN l < 0 THEN error('Unexpected value for length in function slice: length must be greater than or equal to 0.') "
               "WHEN s > 0 THEN list_slice(a, s, CAST(s AS BIGINT) + l - 1) WHEN s < 0 AND len(a) + s + 1 >= 1 THEN list_slice(a, len(a) + s + 1, len(a) + s + l) "
               "WHEN s < 0 THEN [] ELSE error('Unexpected value for start in function slice: SQL array indices start at 1.') END"},

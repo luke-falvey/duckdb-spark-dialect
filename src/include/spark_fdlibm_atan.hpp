@@ -3,6 +3,16 @@
 #include <cstdint>
 #include <cstring>
 
+// Java evaluates every operation rounded: no fused multiply-add (the extension builds with -march=x86-64-v3, where GCC
+// would otherwise contract a * b + c into an FMA and move results by an ulp)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+
 namespace duckdb {
 
 //! fdlibm 5.3 (Sun Microsystems; permission to use, copy, modify and distribute freely granted, provided this notice is
@@ -166,3 +176,7 @@ inline double Atan2(double y, double x) {
 
 } // namespace fdlibm
 } // namespace duckdb
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif

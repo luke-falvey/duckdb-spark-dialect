@@ -419,7 +419,10 @@ def main():
                    "spark": {"ok": s.ok, "rows": repr(s.rows)[:500], "error": s.error, "phase": s.phase},
                    "duck": {"status": duck.status, "rows": repr(duck.rows)[:500], "error": duck.error}}
             rec["signature"] = f"{kind}|{fn}|{diff or triage.mask_message(duck.error or s.error)[:60]}"
-            k = compare.is_known(rec["signature"], known, rec["sql"])
+            rel = compare.rel_diff_of(kind, s, duck)
+            if rel is not None:
+                rec["max_rel_diff"] = rel
+            k = compare.is_known(rec["signature"], known, rec["sql"], rel)
             rec["known"] = bool(k)
             counts[("known:" if k else "") + kind] += 1
             findings.append(rec)

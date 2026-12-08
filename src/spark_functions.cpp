@@ -836,20 +836,19 @@ bool IsNullLiteralArgument(const Expression &e) {
 //! NULL, so its other children are never evaluated, and a scalar subquery among them never runs (no
 //! SCALAR_SUBQUERY_TOO_MANY_ROWS, no error of its own). Such a subquery argument is replaced by a NULL of its type
 //! before DuckDB plans it; the call is bound with the same argument types (and keeps its analysis errors).
-void NullPropagation(FunctionBindExpressionInput &input) {
+bool NullPropagation(FunctionBindExpressionInput &input) {
 	static const unordered_set<string> NULL_INTOLERANT = {
 	    "add",    "subtract", "multiply", "divide", "div",    "remainder",  "mod",       "negative",  "positive",
 	    "cmp_eq", "cmp_ne",   "cmp_lt",   "cmp_gt", "cmp_le", "cmp_ge",     "op_bit_and", "op_bit_or", "op_bit_xor",
 	    "op_bit_not", "abs"};
 	if (!NULL_INTOLERANT.count(input.bound_function.GetName().GetIdentifierName())) {
-		return;
+		return false;
 	}
 	bool has_subquery = false;
+	bool can_throw = false;
 	for (auto &child : input.children) {
 		has_subquery = has_subquery || ContainsSubquery(*child);
-	}
-	if (!has_subquery) {
-		return;
+		can_throw = can_throw || child->CanThrow();
 	}
 	bool has_null = false;
 	for (auto &child : input.children) {
@@ -866,15 +865,20 @@ void NullPropagation(FunctionBindExpressionInput &input) {
 				constant = func.GetChildren()[0].get();
 			}
 		}
+		// (only when an argument is left unevaluated by it: otherwise the call is NULL for that argument anyway)
 		Value value;
-		if (constant->IsFoldable() && !ContainsSubquery(*constant) &&
+		if ((has_subquery || can_throw) && constant->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
+		    constant->IsFoldable() && !ContainsSubquery(*constant) &&
 		    ExpressionExecutor::TryEvaluateScalar(input.context, *constant, value) && value.IsNull()) {
 			has_null = true;
 			break;
 		}
 	}
 	if (!has_null) {
-		return;
+		return false;
+	}
+	if (!has_subquery) {
+		return true;
 	}
 	// a subquery that reads a column two or more levels up has already registered that correlation with the
 	// enclosing binder (bind_subquery_expression.cpp): dropping it would leave a needless dependent join
@@ -892,7 +896,7 @@ void NullPropagation(FunctionBindExpressionInput &input) {
 	};
 	for (auto &child : input.children) {
 		if (ContainsSubquery(*child) && deep_correlation(*child)) {
-			return;
+			return false;
 		}
 	}
 	for (auto &child : input.children) {
@@ -903,18 +907,37 @@ void NullPropagation(FunctionBindExpressionInput &input) {
 			child->SetAlias(alias);
 		}
 	}
+	return true;
 }
 
 //! A bound subquery cannot be copied, and a dispatcher that uses an argument twice (the value and the text of its
 //! error) copies it. When an argument contains a subquery, the dispatcher is bound against references to its
 //! arguments and the result is wrapped in invoke(lambda, arguments...), which evaluates every argument once; constants
 //! stay in place, as dispatchers read them (formats, zones).
+static ExprP BindSharingSubqueriesInner(FunctionBindExpressionInput &input, const function_bind_expression_t &bind);
+
 ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
+	if (NullPropagation(input)) {
+		// Spark's NullPropagation: a NullIntolerant call with a NULL argument is NULL, and its other arguments are
+		// never evaluated (`unix_seconds(NULL) % split_part(vc, ', ', 0)`); bound as usual first, for its analysis
+		// errors and its type
+		auto result = BindSharingSubqueriesInner(input, bind);
+		if (!result) {
+			return result;
+		}
+		auto alias = result->GetAlias();
+		ExprP null_value = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
+		null_value->SetAlias(alias);
+		return null_value;
+	}
+	return BindSharingSubqueriesInner(input, bind);
+}
+
+static ExprP BindSharingSubqueriesInner(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
 	bool subquery = false;
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
-	NullPropagation(input);
 	if (name == "element_at" || name == "try_element_at" ||
 	    (name == "subtract" && input.children.size() == 2 &&
 	     (ArgType(input, 0).id() == LogicalTypeId::DATE ||
@@ -6217,12 +6240,16 @@ ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
 
 //! The BINARY a STRING value was cast from (CAST(bin AS STRING), string(bin)), or null. A VARCHAR is valid UTF-8, so
 //! the cast replaced malformed bytes with U+FFFD; Spark's UTF8String keeps the bytes. Functions of the bytes (hex,
-//! octet_length, bit_length, length, a cast back to BINARY) read them from the BINARY instead.
-ExprP BinaryOfCastString(const ExprP &e) {
-	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+//! octet_length, bit_length, length, md5, hash, a cast back to BINARY) read them from the BINARY instead. A CASE (IF)
+//! or COALESCE with such a branch becomes the same expression over BINARY branches, the others cast to BINARY.
+ExprP BinaryOfCastString(ClientContext &context, ExprP &e);
+
+//! The cast kernel whose BINARY argument holds the bytes, or null
+const Expression *CastStringBinary(const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return nullptr;
 	}
-	auto &func = e->Cast<BoundFunctionExpression>();
+	auto &func = e.Cast<BoundFunctionExpression>();
 	auto &children = func.GetChildren();
 	// a kernel is bound as spark_kernel, its own name the start of its registry key
 	if (children.size() != 1 || func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo() ||
@@ -6230,8 +6257,77 @@ ExprP BinaryOfCastString(const ExprP &e) {
 	    children[0]->GetReturnType().id() != LogicalTypeId::BLOB) {
 		return nullptr;
 	}
-	return children[0]->Copy();
+	return children[0].get();
 }
+
+//! Whether a STRING is the cast of a BINARY, or a CASE / COALESCE with such a branch
+bool HasCastStringBinary(const Expression &e) {
+	if (!IsString(Normalize(e.GetReturnType()))) {
+		return false;
+	}
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &expr = e.Cast<BoundCaseExpression>();
+		bool any = HasCastStringBinary(expr.Else());
+		for (auto &check : expr.CaseChecks()) {
+			any = any || HasCastStringBinary(*check.then_expr);
+		}
+		return any;
+	}
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+	    e.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		for (auto &child : e.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (HasCastStringBinary(*child)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return CastStringBinary(e) != nullptr;
+}
+
+ExprP StringBranchAsBinary(ClientContext &context, ExprP &e) {
+	if (auto bytes = BinaryOfCastString(context, e)) {
+		return bytes;
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && e->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::BLOB));
+	}
+	vector<ExprP> args;
+	args.push_back(std::move(e));
+	return BindSparkKernel(context,
+	                       ScalarFunction(Identifier("spark_string_to_binary"), {LogicalType::VARCHAR},
+	                                      LogicalType::BLOB, StringToBlobKernel),
+	                       std::move(args));
+}
+
+//! Takes the parts of e (its callers replace e by the result); null and e untouched when there are no bytes
+ExprP BinaryOfCastString(ClientContext &context, ExprP &e) {
+	if (!HasCastStringBinary(*e)) {
+		return nullptr;
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &expr = e->Cast<BoundCaseExpression>();
+		auto result = make_uniq<BoundCaseExpression>(LogicalType::BLOB);
+		for (auto &check : expr.CaseChecksMutable()) {
+			BoundCaseCheck moved;
+			moved.when_expr = std::move(check.when_expr);
+			moved.then_expr = StringBranchAsBinary(context, check.then_expr);
+			result->CaseChecksMutable().push_back(std::move(moved));
+		}
+		result->ElseMutable() = StringBranchAsBinary(context, expr.ElseMutable());
+		return std::move(result);
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		auto result = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BLOB);
+		for (auto &child : e->Cast<BoundOperatorExpression>().GetChildrenMutable()) {
+			result->GetChildrenMutable().push_back(StringBranchAsBinary(context, child));
+		}
+		return std::move(result);
+	}
+	return std::move(e->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
+}
+
+void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result);
 
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
@@ -6247,6 +6343,12 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (IsString(target)) {
 		return ToSparkString(b, std::move(e));
+	}
+	if (source.id() == LogicalTypeId::DOUBLE && target.id() == LogicalTypeId::FLOAT) {
+		// Java's (float) d in every mode: out of range is +-Infinity (DuckDB's cast fails, NULL under TRY)
+		return b.Kernel(ScalarFunction(Identifier("spark_double_to_float"), {LogicalType::DOUBLE}, LogicalType::FLOAT,
+		                               DoubleToFloatKernel),
+		                std::move(e));
 	}
 	if (source.id() == LogicalTypeId::INTERVAL && (IsIntegral(target) || IsDecimal(target))) {
 		return IntervalToNumber(b, std::move(e), target, true);
@@ -6460,7 +6562,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		return b.Kernel(IntegralToBlobFunction(source), std::move(e));
 	}
 	if (target.id() == LogicalTypeId::BLOB && IsString(source)) {
-		if (auto bytes = BinaryOfCastString(e)) {
+		if (auto bytes = BinaryOfCastString(b.context, e)) {
 			return bytes; // CAST(CAST(bin AS STRING) AS BINARY): the bytes as they were
 		}
 		return b.Kernel(
@@ -10509,6 +10611,72 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 	(*children)[0] = std::move(constant);
 }
 
+//! count(...) / count_if(...) / count(*) are never NULL: Spark's NullPropagation folds `count(...) IS [NOT] NULL` to
+//! false / true (expressions.scala:828-829) before the aggregate is computed, so its argument is never evaluated
+//! (HAVING count_if(exists(slice(ai, 3, -1), ...)) IS NOT NULL returns the groups instead of slice's error,
+//! differential seed 9002). Folded here, in a filter / projection right above the aggregate; DuckDB then drops it.
+//! The aggregates whose output reaches `op` unchanged in nullability: `op`'s children that are aggregates, or are
+//! reached through filters only. Above a join (a scalar subquery's count is flattened into a LEFT JOIN, where it can be
+//! NULL) a reference is nullable and is not folded.
+void CollectDirectAggregates(LogicalOperator &op, unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+	for (auto &child : op.children) {
+		LogicalOperator *current = child.get();
+		while (current->type == LogicalOperatorType::LOGICAL_FILTER && current->children.size() == 1) {
+			current = current->children[0].get();
+		}
+		if (current->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			auto &aggregate = current->Cast<LogicalAggregate>();
+			aggregates[aggregate.aggregate_index.index] = &aggregate;
+		}
+	}
+}
+
+bool IsCountReference(const Expression &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+	auto entry = aggregates.find(binding.table_index.index);
+	if (entry == aggregates.end() || binding.column_index >= entry->second->expressions.size()) {
+		return false;
+	}
+	auto &aggregate = *entry->second->expressions[binding.column_index];
+	if (aggregate.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+		return false;
+	}
+	auto &name = aggregate.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
+	return name == "count" || name == "count_star";
+}
+
+void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { FoldCountNullTests(child, aggregates); });
+	auto type = expr->GetExpressionType();
+	if ((type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL) ||
+	    expr->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
+		return;
+	}
+	auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
+	if (children.size() != 1 || !IsCountReference(*children[0], aggregates)) {
+		return;
+	}
+	expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(type == ExpressionType::OPERATOR_IS_NOT_NULL));
+}
+
+void FoldCountNullTestsPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		FoldCountNullTestsPlan(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER && op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	unordered_map<idx_t, LogicalAggregate *> aggregates;
+	CollectDirectAggregates(op, aggregates);
+	if (aggregates.empty()) {
+		return;
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates); });
+}
+
 void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CountOfConstructorPlan(context, *child);
@@ -13986,6 +14154,23 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 	}
 }
 
+//! A call to one of Spark's higher-order functions (transform, filter, exists, aggregate, ...): Spark never folds one
+//! (HigherOrderFunction keeps Expression.foldable = false), even over a literal array. DuckDB folds it like any other
+//! call with constant arguments.
+static bool ContainsHigherOrderFunction(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info && dynamic_cast<const ListLambdaBindData *>(info.get())) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsHigherOrderFunction(child);
+	});
+	return found;
+}
+
 //! Spark's ConstantFolding evaluates every foldable expression of a plan while optimizing it, rows or no rows: an
 //! ANSI cast of 'bad' fails `SELECT CAST('bad' AS INT) WHERE false`, which DuckDB never evaluates. A foldable,
 //! fallible part of a projection's column that something reads (ColumnPruning drops the others first) is evaluated
@@ -14000,7 +14185,8 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		                           expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR);
 		return;
 	}
-	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr)) {
+	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr) &&
+	    !ContainsHigherOrderFunction(expr)) {
 		try {
 			ExpressionExecutor::EvaluateScalar(context, expr);
 		} catch (std::exception &ex) {
@@ -14013,18 +14199,11 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		}
 		return;
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
-		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
-		if (!checks.empty()) {
-			RaiseFoldErrors(context, *checks[0].when_expr);
-		}
-		return;
-	}
-	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
-		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
-		if (!children.empty()) {
-			RaiseFoldErrors(context, *children[0]);
-		}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// a conditional that is not foldable itself: ConstantFolding folds its children with isConditionalBranch =
+		// true (all of them, the first condition included) and keeps the one that fails for evaluation (it raises
+		// when a row reaches it, unless SimplifyConditionals drops it first)
 		return;
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
@@ -14115,6 +14294,105 @@ static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededCo
 	}
 }
 
+//! Spark's NullPropagation (optimizer/expressions.scala), bottom up and before ConstantFolding raises anything: a
+//! NullIntolerant expression with a NULL literal child (after folding) is that NULL, whatever the child's position,
+//! so its other children are never evaluated (`element_at(ai, 0) + NULL` raises nothing). DuckDB's executor stops at a
+//! constant NULL argument only left to right, after evaluating the arguments before it. A call that returns NULL for
+//! any NULL argument (DEFAULT_NULL_HANDLING) stands for Spark's NullIntolerant expressions, except concatenation
+//! (Spark's Concat is not NullIntolerant: its arguments before a NULL are evaluated). Comparisons are calls too (<=>,
+//! IS DISTINCT FROM, has SPECIAL_HANDLING); NOT is NullIntolerant.
+static bool IsNullConstant(const Expression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       expr.Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
+static bool NullIntolerantCall(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &func = expr.Cast<BoundFunctionExpression>().Function();
+		if (func.GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING ||
+		    func.GetStability() == FunctionStability::VOLATILE) {
+			return false;
+		}
+		static const unordered_set<string> NOT_NULL_INTOLERANT = {"||", "concat", "concat_ws", "list_concat",
+		                                                         "array_concat"};
+		return !NOT_NULL_INTOLERANT.count(func.GetName().GetIdentifierName());
+	}
+	case ExpressionClass::BOUND_OPERATOR:
+		return expr.GetExpressionType() == ExpressionType::OPERATOR_NOT;
+	default:
+		return false;
+	}
+}
+
+static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		NullPropagationExpression(context, child);
+	});
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// SimplifyConditionals: CASE (and IF) whose every branch value is semantically the ELSE value, with
+		// deterministic conditions, is that value; its conditions are never evaluated
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		auto &else_expr = case_expr.ElseExpression();
+		bool same = else_expr && !else_expr->IsVolatile() && !ContainsSubquery(*else_expr);
+		for (auto &check : case_expr.CaseChecks()) {
+			same = same && !check.when_expr->IsVolatile() && !ContainsSubquery(*check.when_expr) &&
+			       check.then_expr->Equals(*else_expr);
+		}
+		if (same) {
+			auto alias = expr->GetAlias();
+			auto type = expr->GetReturnType();
+			expr = Expression::PreserveReturnType(type, std::move(case_expr.ElseMutable()));
+			if (!alias.empty()) {
+				expr->SetAlias(alias);
+			}
+		}
+		return;
+	}
+	if (!NullIntolerantCall(*expr)) {
+		return;
+	}
+	// only a call that DuckDB would not fold whole: a constant one is folded (and its errors raised) as Spark folds it
+	bool foldable = true;
+	ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &child) {
+		foldable = foldable && child.IsFoldable();
+	});
+	if (foldable) {
+		return;
+	}
+	bool has_null = false;
+	ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &child) {
+		if (has_null || !child.IsFoldable()) {
+			return;
+		}
+		if (IsNullConstant(child)) {
+			has_null = true;
+			return;
+		}
+		// ConstantFolding first: CAST(NULL AS INT), nullif(1, 1)
+		Value value;
+		if (child.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT && !child.IsVolatile() &&
+		    !ContainsSubquery(child) && !ContainsHigherOrderFunction(child) &&
+		    ExpressionExecutor::TryEvaluateScalar(context, child, value) && value.IsNull()) {
+			has_null = true;
+		}
+	});
+	if (has_null) {
+		auto alias = expr->GetAlias();
+		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+		expr->SetAlias(alias);
+	}
+}
+
+static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		NullPropagationExpression(context, *expr);
+	});
+	for (auto &child : op.children) {
+		NullPropagationPlan(context, *child);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -14133,6 +14411,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CalendarDistinctPlan(*plan);
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
+	// NullPropagation and SimplifyConditionals' equal branches, before ConstantFolding raises what they remove; before
+	// FilteredAggregateInputsPlan, whose CASE WHEN filter THEN arg END would hide a non-nullable argument from it
+	NullPropagationPlan(input.context, *plan);
 	FilteredAggregateInputsPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
@@ -14161,6 +14442,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	ScalarSubqueryErrorPlan(*plan);
 	CountOfConstructorPlan(input.context, *plan);
+	FoldCountNullTestsPlan(*plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
@@ -19810,10 +20092,43 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		}
 		auto map_type = LogicalType::MAP(LogicalType::SQLNULL, ListType::GetChildType(values->GetReturnType()));
 		empty = BoundCastExpression::AddCastToType(input.context, std::move(empty), map_type);
+		Value constant_key_list;
+		bool keys_empty = keys->IsFoldable() && !keys->HasParameter() &&
+		                  ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_key_list) &&
+		                  !constant_key_list.IsNull() && ListValue::GetChildren(constant_key_list).empty();
+		if (keys_empty) {
+			// MAP() / map_from_arrays(array(), v): the empty map as before (a constant map_contains_key can see),
+			// NULL for a NULL values array
+			auto values_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+			values_null->GetChildrenMutable().push_back(std::move(values));
+			return make_uniq<BoundCaseExpression>(std::move(values_null),
+			                                      make_uniq<BoundConstantExpression>(Value(map_type)), std::move(empty));
+		}
+		// keys of type array<void> that are not empty are all NULL (map(NULL, x), map_from_arrays(array(NULL), ...)):
+		// ArrayBasedMapBuilder raises NULL_MAP_KEY for the row, after putAll's length check (map_from_arrays)
+		auto key_count = b.Call("len", keys->Copy());
+		auto raise_message = make_uniq<BoundConstantExpression>(Value("[NULL_MAP_KEY] Cannot use null as map key."));
+		ExprP raise = b.Cast(b.Call("error", std::move(raise_message)), map_type);
+		if (check_lengths) {
+			auto length_message = make_uniq<BoundConstantExpression>(
+			    Value("[_LEGACY_ERROR_TEMP_2128] The key array and value array of MapData must have the same length."));
+			auto differ = b.Compare(ExpressionType::COMPARE_NOTEQUAL, key_count->Copy(), b.Call("len", values->Copy()));
+			raise = make_uniq<BoundCaseExpression>(std::move(differ),
+			                                       b.Cast(b.Call("error", std::move(length_message)), map_type),
+			                                       std::move(raise));
+		}
+		auto has_keys = b.Compare(ExpressionType::COMPARE_GREATERTHAN, std::move(key_count),
+		                          make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
 		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 		is_null->GetChildrenMutable().push_back(std::move(values));
-		return make_uniq<BoundCaseExpression>(std::move(is_null), make_uniq<BoundConstantExpression>(Value(map_type)),
-		                                      std::move(empty));
+		ExprP result = make_uniq<BoundCaseExpression>(std::move(has_keys), std::move(raise), std::move(empty));
+		result = make_uniq<BoundCaseExpression>(std::move(is_null), make_uniq<BoundConstantExpression>(Value(map_type)),
+		                                        std::move(result));
+		// a NULL keys array is a NULL map too (len(NULL) > 0 is NULL: the empty map branch), before the values check
+		auto keys_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+		keys_null->GetChildrenMutable().push_back(std::move(keys));
+		return make_uniq<BoundCaseExpression>(std::move(keys_null),
+		                                      make_uniq<BoundConstantExpression>(Value(map_type)), std::move(result));
 	}
 	if (check_lengths && keys->GetReturnType().id() == LogicalTypeId::LIST &&
 	    values->GetReturnType().id() == LogicalTypeId::LIST) {
@@ -21257,7 +21572,7 @@ ExprP BindHex(FunctionBindExpressionInput &input) {
 		return b.Call("hex", std::move(as_long));
 	}
 	if (type.id() == LogicalTypeId::BLOB || IsString(type)) {
-		if (auto bytes = BinaryOfCastString(e)) {
+		if (auto bytes = BinaryOfCastString(b.context, e)) {
 			e = std::move(bytes);
 		}
 		return b.Call("hex", std::move(e));
@@ -21358,7 +21673,7 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::BLOB) {
 		return b.Cast(b.Call("octet_length", std::move(e)), LogicalType::INTEGER);
 	}
-	if (auto bytes = BinaryOfCastString(e)) {
+	if (auto bytes = BinaryOfCastString(b.context, e)) {
 		// UTF8String.numChars of the bytes: each first byte counts one character and skips its sequence length
 		return b.Kernel(ScalarFunction(Identifier("spark_utf8_num_chars"), {LogicalType::BLOB}, LogicalType::INTEGER,
 		                               Utf8NumCharsKernel),
@@ -21426,7 +21741,7 @@ ExprP BindByteLength(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
-	if (auto bytes = BinaryOfCastString(e)) {
+	if (auto bytes = BinaryOfCastString(b.context, e)) {
 		e = std::move(bytes);
 		type = LogicalType::BLOB;
 	}
@@ -23613,6 +23928,11 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 		// types): "1.5" is malformed
 		return b.Kernel(StringToIntegralFunction(target, true), std::move(e));
 	}
+	if (IsString(target) && !IsNull(source) && source != target) {
+		// TRY_CAST is an ANSI cast here too (Cast.ansiEnabled, canUseLegacyCastForTryCast is false into a string):
+		// a decimal is its plain string, also inside an array / struct / map (0.0000000000, not 0E-10)
+		return ToSparkString(b, std::move(e), true);
+	}
 	if (IsIntegral(target) && target.id() != LogicalTypeId::BIGINT &&
 	    (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ)) {
 		// the seconds overflow the narrower type: NULL (the CAST wraps)
@@ -25493,6 +25813,10 @@ bool SparkHasZonedTimestampLiterals(ClientContext &context) {
 
 bool SparkParseIntervalRangeString(const string &text, int start, int end, interval_t &out) {
 	return ParseIntervalRangeStringImpl(text, start, end, out);
+}
+
+unique_ptr<Expression> SparkBinaryOfCastString(ClientContext &context, unique_ptr<Expression> &e) {
+	return BinaryOfCastString(context, e);
 }
 
 } // namespace duckdb
