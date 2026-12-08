@@ -51,12 +51,13 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 37,
-      "ids": 20,
-      "cases": 112,
+      "entries": 41,
+      "ids": 21,
+      "cases": 143,
       "by_id": {
         "central-moment-partitions": 2,
-        "decimal-sum-distinct-partitions": 5,
+        "decimal-sum-distinct-one-distinct-plan": 33,
+        "decimal-sum-distinct-partitions": 3,
         "duckdb-derived-duplicate-names": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-column-result": 2,
@@ -95,25 +96,25 @@
     }
   },
   "xfail": {
-    "entries": 137,
-    "ids": 37,
-    "cases": 632
+    "entries": 141,
+    "ids": 38,
+    "cases": 663
   },
   "run": {
     "spark": {
-      "PASS": 79169,
+      "PASS": 79263,
       "LENIENT": 8144,
       "PHASE": 2196,
       "FAIL": 0,
-      "XFAIL": 215,
+      "XFAIL": 234,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89278,
+      "PASS": 89369,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 446,
+      "XFAIL": 468,
       "XPASS": 0
     }
   },
@@ -123,18 +124,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 46445,
-    "match": 46408,
+    "compared": 46532,
+    "match": 46495,
     "differ": 37
   },
   "error_class": {
-    "compared": 40996,
-    "agree": 40848,
-    "disagree": 148
+    "compared": 41003,
+    "agree": 40852,
+    "disagree": 151
   },
   "sqlstate": {
-    "compared": 40996,
-    "agree": 40862,
+    "compared": 41003,
+    "agree": 40869,
     "disagree": 134
   },
   "corpus": {
