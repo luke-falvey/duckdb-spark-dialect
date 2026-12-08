@@ -9799,8 +9799,9 @@ void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { visit(**expr); });
 }
 
-//! A cast between two interval types (Spark's ranges are aliases of INTERVAL) keeps the value. DuckDB binds some casts
-//! with its built-in cast set only (the column of an IN subquery), which has no cast between the aliases.
+//! A cast between two interval types (Spark's ranges are aliases of INTERVAL) keeps the value (into a range: if it is of
+//! the range's family, SparkIntervalAliasCastInfo). DuckDB binds some casts with its built-in cast set only (the column
+//! of an IN subquery), which has no cast between the aliases.
 void IntervalAliasCast(ExprP &expr) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { IntervalAliasCast(child); });
 	if (!BoundCastExpression::IsCast(*expr) || expr->GetReturnType().id() != LogicalTypeId::INTERVAL) {
@@ -9813,7 +9814,7 @@ void IntervalAliasCast(ExprP &expr) {
 	}
 	auto target = expr->GetReturnType();
 	auto alias = expr->GetAlias();
-	expr = BoundCastExpression::Create(std::move(child), target, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	expr = BoundCastExpression::Create(std::move(child), target, SparkIntervalAliasCastInfo(target));
 	expr->SetAlias(alias);
 }
 

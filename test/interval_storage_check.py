@@ -1,13 +1,24 @@
-"""Spark's interval ranges are extension alias types of INTERVAL (spark_interval_day, ...): a table must store
-DuckDB's INTERVAL so the database file stays usable without the extension, and DuckDB's dialect must accept the alias
-types where its binder casts with the built-in cast set only (the column of an IN subquery).
+"""Storage contract of Spark's interval ranges (decision D6).
+
+Spark's interval ranges are extension alias types of INTERVAL (spark_interval_day, spark_interval_hour_to_second, ...).
+In the Spark dialects a table column keeps its range: CTAS, CREATE TABLE ... (x INTERVAL DAY), nested types. The alias
+names are a storage format and must never be renamed. A database file with such a column:
+
+- WITH the extension loaded: the columns have their Spark types again (typeof, DESCRIBE), arithmetic, comparisons,
+  UNION / IN, and inserts work; a write of the other interval family (a month into a day-time column) is a conversion
+  error, from any dialect.
+- WITHOUT the extension: the file opens, information_schema shows the alias names, SELECT, CAST(... AS VARCHAR), max,
+  COPY TO, INSERT ... SELECT of the same column and CHECKPOINT work; arithmetic, comparisons, UNION, IN, CAST(... AS
+  INTERVAL) and INSERT of a plain INTERVAL are clear binder / conversion errors (not crashes). DuckDB v2.0.1 has no hook
+  to refuse such a file when it is opened.
+
+DuckDB's own dialect still stores INTERVAL for the ranges it infers (its files stay portable), and tables created before
+D6 keep their plain INTERVAL columns, which accept every interval as before.
 
 usage: SPARK_EXTENSION=<path> python test/interval_storage_check.py [-v]   (default: build/spark_dialect.duckdb_extension)
-
-Creates tables with interval-range columns in both Spark dialects (CTAS, nested types, CREATE TABLE ... (x INTERVAL
-DAY)), closes the database, reopens it WITHOUT the extension and runs +, -, comparisons, UNION, IN, CAST and INSERT.
 Exit status 1 when a check fails.
 """
+import datetime
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +28,9 @@ import duckdb
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from engines import extension_path  # noqa: E402
 
+CONFIG = {"allow_unsigned_extensions": "true", "allow_extensions_metadata_mismatch": "true"}
+
+# in a Spark dialect
 CREATE = [
     "CREATE TABLE t USING parquet AS SELECT INTERVAL '1' DAY AS d, INTERVAL '2' HOUR AS h, INTERVAL '1-2' YEAR TO MONTH AS ym",
     "CREATE TABLE n USING parquet AS SELECT array(INTERVAL '1' DAY) AS a, named_struct('x', INTERVAL '3' MINUTE) AS s",
@@ -24,63 +38,134 @@ CREATE = [
     "INSERT INTO u VALUES (INTERVAL '4' DAY)",
 ]
 
-# (sql, expected rows) in DuckDB's dialect without the extension
-REOPENED = [
-    ("SELECT column_name, data_type FROM information_schema.columns WHERE table_name IN ('t', 'u') ORDER BY ALL",
-     [("d", "INTERVAL"), ("h", "INTERVAL"), ("x", "INTERVAL"), ("ym", "INTERVAL")]),
-    ("SELECT typeof(a), typeof(s) FROM n", [("INTERVAL[]", "STRUCT(x INTERVAL)")]),
-    ("SELECT d + INTERVAL 1 HOUR = INTERVAL 25 HOUR, d - h = INTERVAL 22 HOUR, CAST(ym + INTERVAL 1 MONTH AS VARCHAR) FROM t",
-     [(True, True, "1 year 3 months")]),
-    ("SELECT d > INTERVAL 1 HOUR, h < d FROM t", [(True, True)]),
-    ("SELECT CAST(x AS VARCHAR) FROM (SELECT d AS x FROM t UNION SELECT h FROM t) ORDER BY x",
-     [("02:00:00",), ("1 day",)]),
-    ("SELECT count(*) FROM t WHERE d IN (SELECT h + INTERVAL 22 HOUR FROM t)", [(1,)]),
-    ("SELECT CAST(d AS INTERVAL) = INTERVAL 1 DAY, CAST(a[1] AS VARCHAR), CAST(s.x AS VARCHAR) FROM t, n",
-     [(True, "1 day", "00:03:00")]),
-    ("INSERT INTO t VALUES (INTERVAL 3 DAY, INTERVAL 4 HOUR, INTERVAL 5 MONTH)", [(1,)]),
-    ("SELECT count(*), max(d) = INTERVAL 3 DAY FROM t", [(2, True)]),
-    ("SELECT x = INTERVAL 4 DAY FROM u", [(True,)]),
+# in DuckDB's dialect, before D6's tables: a plain INTERVAL column (also what DuckDB's dialect stores for a range)
+CREATE_PLAIN = [
+    "CREATE TABLE p (x INTERVAL)",
+    "INSERT INTO p VALUES (INTERVAL 1 MONTH)",
+    "CREATE TABLE q AS SELECT CAST(INTERVAL 1 DAY AS system.spark.spark_interval_day) AS d",
 ]
 
-# (sql, expected rows) in DuckDB's dialect with the extension loaded: values of the alias types
+COLUMN_TYPES = ("SELECT table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE table_name IN ('t', 'n', 'u', 'p', 'q') ORDER BY ALL")
+STORED_TYPES = [("n", "a", "spark_interval_day[]"), ("n", "s", "STRUCT(x spark_interval_minute)"),
+                ("p", "x", "INTERVAL"), ("q", "d", "INTERVAL"), ("t", "d", "spark_interval_day"),
+                ("t", "h", "spark_interval_hour"), ("t", "ym", "spark_interval_year_to_month"),
+                ("u", "x", "spark_interval_day")]
+
+# (sql, expected rows, or "ERROR <prefix>") in DuckDB's dialect with the extension loaded
 LOADED = [
-    ("SELECT count(*) FROM (SELECT CAST(INTERVAL 1 DAY AS system.spark.spark_interval_day) AS d) WHERE d IN "
-     "(SELECT CAST(INTERVAL 24 HOUR AS system.spark.spark_interval_hour))", [(1,)]),
-    ("CREATE TABLE a AS SELECT CAST(INTERVAL 1 DAY AS system.spark.spark_interval_day) AS d", [(1,)]),
-    ("SELECT typeof(d) FROM a", [("INTERVAL",)]),
+    (COLUMN_TYPES, STORED_TYPES),
+    ("SELECT d + INTERVAL 1 HOUR = INTERVAL 25 HOUR, d > h, CAST(ym + INTERVAL 1 MONTH AS VARCHAR) FROM t",
+     [(True, True, "1 year 3 months")]),
+    ("SELECT count(*) FROM t WHERE d IN (SELECT h + INTERVAL 22 HOUR FROM t)", [(1,)]),
+    ("INSERT INTO u VALUES (INTERVAL 5 DAY)", [(1,)]),
+    ("INSERT INTO u VALUES (INTERVAL 1 MONTH)", "ERROR Conversion Error: Could not convert interval '1 month' to "
+                                                "spark_interval_day"),
+    ("INSERT INTO u VALUES ('2 months')", "ERROR Conversion Error: Could not convert interval '2 months'"),
+    ("UPDATE t SET ym = ym + INTERVAL 1 DAY", "ERROR Conversion Error: Could not convert interval"),
+    ("INSERT INTO p VALUES (INTERVAL 2 HOUR)", [(1,)]),
+    ("SELECT count(*) FROM u", [(2,)]),
+]
+
+# in the Spark dialect with the extension loaded
+LOADED_SPARK = [
+    ("SELECT typeof(d), typeof(h), typeof(ym), typeof(a), typeof(s) FROM t, n",
+     [("interval day", "interval hour", "interval year to month", "array<interval day>",
+       "struct<x:interval minute>")]),
+    ("SELECT typeof(x), CAST(x AS STRING) FROM u ORDER BY x", [("interval day", "INTERVAL '4' DAY"),
+                                                               ("interval day", "INTERVAL '5' DAY")]),
+    ("SELECT typeof(d + h), CAST(d + h AS STRING) FROM t", [("interval day to hour", "INTERVAL '1 02' DAY TO HOUR")]),
+    ("INSERT INTO u VALUES (INTERVAL '6' DAY)", [(1,)]),
+    ("INSERT INTO u VALUES (INTERVAL '36' HOUR)", "ERROR Binder Error: [INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST]"),
+    ("INSERT INTO p VALUES (INTERVAL '3' DAY)", [(1,)]),
+]
+
+# (sql, expected rows, or "ERROR <prefix>") in DuckDB's dialect without the extension
+REOPENED = [
+    (COLUMN_TYPES, STORED_TYPES),
+    ("SELECT d, h FROM t", [(datetime.timedelta(days=1), datetime.timedelta(hours=2))]),
+    ("SELECT CAST(d AS VARCHAR), CAST(ym AS VARCHAR), CAST(a[1] AS VARCHAR), CAST(s.x AS VARCHAR) FROM t, n",
+     [("1 day", "1 year 2 months", "1 day", "00:03:00")]),
+    ("SELECT CAST(max(x) AS VARCHAR), count(*) FROM u", [("6 days", 3)]),
+    ("INSERT INTO u SELECT x FROM u", [(3,)]),
+    ("SELECT x + INTERVAL 1 MONTH = INTERVAL 1 MONTH FROM p WHERE x = INTERVAL 1 MONTH", [(False,)]),
+    ("INSERT INTO p VALUES (INTERVAL 4 DAY)", [(1,)]),
+    ("SELECT d + INTERVAL 1 HOUR FROM t", "ERROR Binder Error: No function matches"),
+    ("SELECT d > h FROM t", "ERROR Binder Error: No function matches"),
+    ("SELECT d FROM t UNION SELECT h FROM t", "ERROR Binder Error: No function matches"),
+    ("SELECT count(*) FROM t WHERE d IN (SELECT h FROM t)", "ERROR Binder Error: No function matches"),
+    ("SELECT CAST(d AS INTERVAL) FROM t", "ERROR Conversion Error: Unimplemented type for cast"),
+    ("INSERT INTO u VALUES (INTERVAL 7 DAY)", "ERROR Conversion Error: Unimplemented type for cast"),
+    ("CHECKPOINT", []),
+]
+
+# reopened WITH the extension: the Spark types again
+REOPENED_LOADED = [
+    ("SELECT typeof(d), typeof(ym), CAST(d + h AS STRING) FROM t",
+     [("interval day", "interval year to month", "INTERVAL '1 02' DAY TO HOUR")]),
+    ("SELECT count(*), CAST(max(x) AS STRING) FROM u", [(6, "INTERVAL '6' DAY")]),
 ]
 
 
-def run(con, sql, expected, failures, verbose):
+def run(con, sql, expected, failures, verbose, label):
     try:
         got = con.execute(sql).fetchall()
     except duckdb.Error as e:
         got = f"ERROR {str(e).splitlines()[0]}"
-    if got != expected:
-        failures.append(f"{sql}\n    expected {expected}\n    got      {got}")
+    ok = got.startswith(expected) if isinstance(expected, str) and isinstance(got, str) else got == expected
+    if not ok:
+        failures.append(f"[{label}] {sql}\n    expected {expected}\n    got      {got}")
     elif verbose:
-        print(f"ok  {sql}")
+        print(f"ok  [{label}] {sql}")
 
 
 def main():
     verbose = "-v" in sys.argv
     failures = []
-    config = {"allow_unsigned_extensions": "true", "allow_extensions_metadata_mismatch": "true"}
     for dialect in ("spark", "spark_strict"):
         with tempfile.TemporaryDirectory(prefix="ivr-") as tmp:
             db = str(Path(tmp) / "t.db")
-            con = duckdb.connect(db, config=config)
+            con = duckdb.connect(db, config=CONFIG)
             con.execute(f"LOAD '{extension_path()}'")
+            for sql in CREATE_PLAIN:
+                con.execute(sql)
             con.execute(f"SET current_dialect = '{dialect}'")
             for sql in CREATE:
                 con.execute(sql)
             con.execute("RESET current_dialect")
             for sql, expected in LOADED:
-                run(con, sql, expected, failures, verbose)
+                run(con, sql, expected, failures, verbose, f"{dialect} loaded")
+            con.execute(f"SET current_dialect = '{dialect}'")
+            for sql, expected in LOADED_SPARK:
+                run(con, sql, expected, failures, verbose, f"{dialect} loaded")
+            con.execute("RESET current_dialect")
             con.close()
-            con = duckdb.connect(db)
+            con = duckdb.connect(db, config=CONFIG)
             for sql, expected in REOPENED:
-                run(con, sql, expected, failures, verbose)
+                run(con, sql, expected, failures, verbose, f"{dialect} without the extension")
+            con.close()
+            con = duckdb.connect(db, config=CONFIG)
+            con.execute(f"LOAD '{extension_path()}'")
+            con.execute(f"SET current_dialect = '{dialect}'")
+            for sql, expected in REOPENED_LOADED:
+                run(con, sql, expected, failures, verbose, f"{dialect} reopened with the extension")
+            con.close()
+        # the WAL: a table with a range column and its rows, replayed without the extension
+        with tempfile.TemporaryDirectory(prefix="ivr-wal-") as tmp:
+            db = str(Path(tmp) / "w.db")
+            con = duckdb.connect(db, config=CONFIG)
+            con.execute(f"LOAD '{extension_path()}'")
+            con.execute("PRAGMA disable_checkpoint_on_shutdown")
+            con.execute(f"SET current_dialect = '{dialect}'")
+            con.execute("CREATE TABLE w (x INTERVAL HOUR) USING parquet")
+            con.execute("INSERT INTO w VALUES (INTERVAL '5' HOUR)")
+            con.execute("RESET current_dialect")
+            con.close()
+            con = duckdb.connect(db, config=CONFIG)
+            run(con, "SELECT data_type FROM information_schema.columns WHERE table_name = 'w'",
+                [("spark_interval_hour",)], failures, verbose, f"{dialect} WAL without the extension")
+            run(con, "SELECT CAST(x AS VARCHAR) FROM w", [("05:00:00",)], failures, verbose,
+                f"{dialect} WAL without the extension")
             con.close()
     for f in failures:
         print(f"FAIL {f}")

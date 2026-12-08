@@ -3077,6 +3077,14 @@ static BoundCastInfo IntervalFamilyBind(BindCastInput &, const LogicalType &, co
 	return BoundCastInfo(end < 2 ? IntervalFamilyCast<true> : IntervalFamilyCast<false>);
 }
 
+BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &target) {
+	int start, end;
+	if (!SparkIntervalRange(target, start, end)) {
+		return BoundCastInfo(DefaultCasts::ReinterpretCast);
+	}
+	return BoundCastInfo(end < 2 ? IntervalFamilyCast<true> : IntervalFamilyCast<false>);
+}
+
 //! The types SparkRejectedAliasCast is registered for: the types DuckDB has no cast from INTERVAL to (an implicit cast to one of
 //! them costs -1 either way)
 static vector<LogicalType> IntervalAliasRejectedTargets() {
