@@ -15732,6 +15732,15 @@ ExprP BindRemainder(FunctionBindExpressionInput &input) {
 	int precision = MinValue(DecimalType::GetWidth(ld) - s1, DecimalType::GetWidth(rd) - s2) + scale;
 	auto result_type = AdjustDecimal(precision, scale);
 	auto common = LogicalType::DECIMAL(38, uint8_t(scale));
+	if (DecimalType::GetWidth(rd) - s2 > 38 - scale) {
+		// a divisor with more integral digits than DECIMAL(38, scale) holds: one that does not fit is larger than
+		// any dividend that does, which is then the remainder (Spark's BigDecimal.remainder is exact)
+		auto fits = b.IsNotNull(b.Cast(right->Copy(), common, true));
+		auto divisor_is_null = b.IsNull(right->Copy());
+		auto small = b.Op("%", b.Cast(left->Copy(), common), ZeroToNull(b, b.Cast(std::move(right), common)));
+		auto when = b.Or(std::move(fits), std::move(divisor_is_null));
+		return b.Case(std::move(when), b.Cast(std::move(small), result_type), b.Cast(std::move(left), result_type));
+	}
 	auto remainder = b.Op("%", b.Cast(std::move(left), common), ZeroToNull(b, b.Cast(std::move(right), common)));
 	return b.Cast(std::move(remainder), result_type);
 }
