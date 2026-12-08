@@ -38,22 +38,20 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 21,
-      "ids": 5,
-      "cases": 82,
+      "entries": 18,
+      "ids": 3,
+      "cases": 78,
       "by_id": {
         "grammar-lenient-dml": 4,
         "grammar-out-of-scope": 71,
-        "strict-double-quoted-relation": 3,
-        "strict-unbound-parameters": 2,
-        "table-argument": 2
+        "strict-double-quoted-relation": 3
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 41,
-      "ids": 21,
-      "cases": 143,
+      "entries": 39,
+      "ids": 20,
+      "cases": 139,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-one-distinct-plan": 33,
@@ -73,7 +71,6 @@
         "spark-defect-to-timestamp-numeric-format": 11,
         "spark-defect-values-subquery": 4,
         "spark-jvm-identity-hash": 14,
-        "strict-routine-before-relation": 4,
         "struct-empty-field-name": 5,
         "timestamp-extreme-instants": 12
       }
@@ -93,13 +90,13 @@
     }
   },
   "xfail": {
-    "entries": 99,
-    "ids": 35,
-    "cases": 583
+    "entries": 94,
+    "ids": 32,
+    "cases": 575
   },
   "run": {
     "spark": {
-      "PASS": 79377,
+      "PASS": 79394,
       "LENIENT": 8173,
       "PHASE": 2201,
       "FAIL": 0,
@@ -107,11 +104,11 @@
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89567,
+      "PASS": 89590,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 400,
+      "XFAIL": 394,
       "XPASS": 0
     }
   },
@@ -121,19 +118,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46578,
-    "match": 46559,
+    "compared": 46589,
+    "match": 46570,
     "differ": 19
   },
   "error_class": {
-    "compared": 41089,
-    "agree": 40986,
-    "disagree": 103
+    "compared": 41092,
+    "agree": 40995,
+    "disagree": 97
   },
   "sqlstate": {
-    "compared": 41089,
-    "agree": 40993,
-    "disagree": 96
+    "compared": 41092,
+    "agree": 41002,
+    "disagree": 90
   },
   "corpus": {
     "statements": 11089,
