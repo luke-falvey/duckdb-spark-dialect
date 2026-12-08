@@ -50,10 +50,10 @@ cases = ["16-22"]
 
 [[xfail]]
 id = "struct-empty-field-name"
-reason = "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field names as an unnamed ROW and cannot mix them with named fields"
+reason = "the result type of a struct with an empty field name (named_struct('', v), struct(v AS ``)): DuckDB's STRUCT reads empty field names as an unnamed ROW and cannot mix them with named fields, so the dialect names the field __spark_empty_name; its values, field access, to_json and typeof show Spark's empty name, the result column's type does not"
 file = "sweep_findings.sql"
 config = ""
-cases = ["8-11"]
+cases = ["8-9"]
 
 [[xfail]]
 id = "types-interval"

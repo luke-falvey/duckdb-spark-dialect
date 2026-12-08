@@ -18055,7 +18055,9 @@ ExprP BindNamedStruct(FunctionBindExpressionInput &input) {
 		if (name.IsNull()) {
 			continue; // A later name may still raise an evaluation error before Spark checks for nulls.
 		}
-		fields.emplace_back(Identifier(StringValue::Get(name)), Arg(input, i + 2));
+		// Spark's empty field name: the placeholder (DuckDB reads an empty name as an unnamed field)
+		auto text = StringValue::Get(name);
+		fields.emplace_back(Identifier(text.empty() ? string(SPARK_EMPTY_NAME) : text), Arg(input, i + 2));
 	}
 	if (fields.size() != args.size() / 3) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Field name in named_struct must not be null");

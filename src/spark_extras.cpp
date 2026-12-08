@@ -2497,7 +2497,7 @@ void AppendJson(string &out, const Value &v, const string &ts_format, const stri
 			if (!first) {
 				out += ',';
 			}
-			AppendJsonString(out, fields[i].first.GetIdentifierName());
+			AppendJsonString(out, SparkVisibleName(fields[i].first.GetIdentifierName()));
 			out += ':';
 			AppendJson(out, children[i], ts_format, date_format);
 			first = false;
@@ -2630,7 +2630,7 @@ void ToJsonSimpleStruct(Vector &input, idx_t count, Vector &result) {
 	for (idx_t f = 0; f < fields.size(); f++) {
 		entries[f].ToUnifiedFormat(cf[f]);
 		string name;
-		AppendJsonString(name, fields[f].first.GetIdentifierName());
+		AppendJsonString(name, SparkVisibleName(fields[f].first.GetIdentifierName()));
 		name += ':';
 		names.push_back(std::move(name));
 	}

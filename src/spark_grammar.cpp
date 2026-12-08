@@ -6310,7 +6310,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				generated = generated && own;
 				plain += (i ? ", " : "") + part;
 				aliased += (i ? ", " : "") + part + (own ? "" : " AS " + (field == SPARK_EMPTY_NAME ? string("``") : field));
-				named += (i ? ", " : "") + field + ", " + part;
+				named += (i ? ", " : "") + SparkVisibleName(field) + ", " + part;
 				// a row constructor's aliased value keeps its Alias in the sql: (1 AS x) is named_struct(x, 1 AS x)
 				tuple_named += (i ? ", " : "") + field + ", " + part +
 				               (value.GetExpressionClass() == ExpressionClass::COLUMN_REF || field == DefaultFieldName(value, i) ||
@@ -11190,7 +11190,9 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 		return SparkCall("__named_struct", std::move(triples));
 	}
 	for (idx_t i = 0; i < triples.size(); i += 3) {
-		fields.emplace_back(triples[i + 1]->Cast<ConstantExpression>().GetLiteral().text, std::move(triples[i + 2]));
+		// Spark's empty field name: the placeholder (DuckDB reads an empty name as an unnamed field)
+		auto &name = triples[i + 1]->Cast<ConstantExpression>().GetLiteral().text;
+		fields.emplace_back(name.empty() ? string(SPARK_EMPTY_NAME) : name, std::move(triples[i + 2]));
 	}
 	return StructPack(std::move(fields));
 }
