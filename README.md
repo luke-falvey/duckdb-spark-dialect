@@ -341,20 +341,18 @@ error is enough; D8).
 - File sizes and `transient_lastDdlTime` in `DESCRIBE ... PARTITION` of file-based tables.
 - `%s` of a binary in `format_string` / `printf` / `to_csv`, which Spark prints as the JVM's `[B@<hash>`.
 
-**Spark 3.5.10 bugs the dialect does not reproduce.** Where Spark fails internally, the dialects give the result or
-error Spark intends. Closed by: planned. The owner decided (D7) that `spark_strict` reproduces the deterministic
-defects below, and the lenient dialect keeps the intended result; plan-dependent defects are not reproduced.
+**Spark 3.5.10 bugs.** Where Spark 3.5.10 fails deterministically with an unclassified exception or `INTERNAL_ERROR`,
+`spark_strict` reproduces the failure (owner decision D7) and the lenient dialect gives the result or error Spark
+intends:
 
-- `get`, `schema_of_csv` and `schema_of_json` of an argument of the wrong type. Spark raises a `ClassCastException`
-  with no error class; the dialect raises `DATATYPE_MISMATCH`.
-- `aes_decrypt` of input too short for its mode: Spark raises a bare `IllegalArgumentException`.
-- A window function inside `explode` / `posexplode`'s argument: Spark raises `INTERNAL_ERROR`.
-- `to_timestamp(<number>, <format>)`: Spark 3.5 raises `INTERNAL_ERROR`; the dialect parses the number as text, as
-  Spark's `master` does.
-- `range()` with `nvl`, `ifnull`, `nvl2`, `nullif` or a scalar subquery as a bound: Spark raises `INTERNAL_ERROR`;
-  the dialect evaluates the constant.
-- An `IN` / `EXISTS` subquery over grouping columns in an aggregate's select list. Spark fails to plan it
-  (SPARK-47070, fixed in 4.0). `spark_strict` reproduces the failure; the lenient dialect returns the rows.
+- `get`, `schema_of_csv` and `schema_of_json` of an argument of the wrong type (`ClassCastException`);
+- `aes_decrypt` of input too short for its mode (`IllegalArgumentException`);
+- a window function inside `explode` / `posexplode`'s argument, `to_timestamp(<number>, <format>)`, and `range()`
+  with `nvl`, `ifnull`, `nvl2`, `nullif` or a scalar subquery as a bound (`INTERNAL_ERROR`);
+- an `IN` / `EXISTS` subquery over grouping columns in an aggregate's select list (SPARK-47070, fixed in 4.0).
+
+Not reproduced, because Spark's failure depends on its plan (closed by: none): a correlated `EXISTS` / `IN` in a
+join's `ON` clause, which the dialect runs with standard semantics.
 
 **Types DuckDB cannot represent.** Closed by: upstream, except where noted.
 
