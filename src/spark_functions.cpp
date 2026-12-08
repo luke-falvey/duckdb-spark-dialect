@@ -18766,6 +18766,14 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 		}
 		throw BinderException("No such struct field %s in %s", name, SparkTypeName(type));
 	}
+	if (type.id() != LogicalTypeId::STRUCT && type.id() != LogicalTypeId::MAP && type.id() != LogicalTypeId::LIST &&
+	    !IsNull(type)) {
+		// ExtractValue of a value that is not complex
+		auto base_name = base->GetAlias().empty() ? base->ToString() : base->GetAlias().GetIdentifierName();
+		throw BinderException("[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"%s\". Need a complex type "
+		                      "[STRUCT, ARRAY, MAP] but got \"%s\".",
+		                      base_name, StringUtil::Upper(SparkTypeName(base->GetReturnType())));
+	}
 	return b.Call("struct_extract", std::move(base), Arg(input, 1));
 }
 
