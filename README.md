@@ -127,7 +127,9 @@ an object is created is in its catalog entry's tags (`spark.id`, `spark.provider
 stored with the entry, kept by every `ALTER` and `RENAME`, also DuckDB's own, and gone with `DROP`); what changes
 later (`SET` / `UNSET TBLPROPERTIES`, registered partitions, `ALTER DATABASE ... SET DBPROPERTIES`, `COMMENT ON
 DATABASE`) is a row of a hidden table `<database>.__spark.meta`, keyed by the entry's `spark.id` and written in the same
-statement as the change (one `MultiStatement`, one transaction). A database file stays readable without the extension.
+statement as the change (one `MultiStatement`, one transaction). A database file stays readable without the extension,
+except for what decision D6 stores: a table column of a Spark interval range type (see *Interval ranges in tables* in
+`docs/behaviour-notes.md`).
 The catalog commands are table functions of `system.spark` that read this: `DESCRIBE [EXTENDED | FORMATTED]` table /
 column / `PARTITION (...)` / `QUERY`, `DESC FUNCTION [EXTENDED]` (rows recorded from Spark 3.5.10), `DESCRIBE
 DATABASE [EXTENDED]`, `SHOW TABLES / VIEWS / DATABASES / COLUMNS / TBLPROPERTIES / PARTITIONS / CREATE TABLE /
@@ -336,9 +338,6 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 
 **Types DuckDB cannot represent.** Closed by: upstream, except where noted.
 
-- Interval ranges are kept in expressions, but a table column stores plain `INTERVAL`, so after storage
-  year-month and day-time intervals behave alike (owner: D6). Some operations Spark accepts or rejects per range
-  differ (`interval-typing`).
 - `spark.sql.legacy.allowNegativeScaleOfDecimal=true` is rejected: DuckDB's DECIMAL has no negative scale (U15).
 - A `TIMESTAMP` at Spark's saturated extremes: INT64 microseconds is DuckDB's `infinity` (U14), and in a session zone
   west of UTC the minimum has no wall clock. Two cases in a western zone are planned.
