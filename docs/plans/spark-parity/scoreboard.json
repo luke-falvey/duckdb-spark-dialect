@@ -34,28 +34,26 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 21,
-      "ids": 5,
-      "cases": 82,
+      "entries": 18,
+      "ids": 3,
+      "cases": 78,
       "by_id": {
         "grammar-lenient-dml": 4,
         "grammar-out-of-scope": 71,
-        "strict-double-quoted-relation": 3,
-        "strict-unbound-parameters": 2,
-        "table-argument": 2
+        "strict-double-quoted-relation": 3
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 41,
-      "ids": 21,
-      "cases": 143,
+      "entries": 34,
+      "ids": 17,
+      "cases": 113,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-one-distinct-plan": 33,
         "decimal-sum-distinct-partitions": 3,
         "duckdb-derived-duplicate-names": 1,
-        "duckdb-struct-duplicate-field-names": 6,
+        "duckdb-struct-duplicate-field-names": 2,
         "duckdb-zero-column-result": 2,
         "float-signed-zero-ties": 4,
         "histogram-numeric-partitions": 9,
@@ -65,49 +63,42 @@
         "spark-defect-element-at-ansi-null-index": 1,
         "spark-defect-in-subquery-in-aggregate": 7,
         "spark-defect-join-condition-correlated-subquery": 5,
-        "spark-defect-range-runtime-replaceable": 5,
-        "spark-defect-to-timestamp-numeric-format": 11,
-        "spark-defect-values-subquery": 4,
         "spark-jvm-identity-hash": 14,
-        "strict-routine-before-relation": 4,
-        "struct-empty-field-name": 5,
+        "struct-empty-field-name": 3,
         "timestamp-extreme-instants": 12
       }
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 20,
-      "ids": 5,
-      "cases": 160,
+      "entries": 2,
+      "ids": 2,
+      "cases": 2,
       "by_id": {
-        "error-class-spark-classcast-defect": 118,
-        "error-class-spark-internal-error": 4,
-        "error-class-spark-unwrapped-jdk": 18,
-        "names-analyzer-type-coercion": 11,
-        "names-open": 9
+        "error-class-spark-internal-error": 1,
+        "names-open": 1
       }
     }
   },
   "xfail": {
-    "entries": 83,
-    "ids": 32,
-    "cases": 386
+    "entries": 55,
+    "ids": 23,
+    "cases": 194
   },
   "run": {
     "spark": {
-      "PASS": 79536,
-      "LENIENT": 8090,
+      "PASS": 79651,
+      "LENIENT": 8093,
       "PHASE": 2209,
       "FAIL": 0,
-      "XFAIL": 181,
+      "XFAIL": 160,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89727,
+      "PASS": 89947,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 289,
+      "XFAIL": 166,
       "XPASS": 0
     }
   },
@@ -117,19 +108,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46636,
-    "match": 46617,
-    "differ": 19
+    "compared": 46678,
+    "match": 46676,
+    "differ": 2
   },
   "error_class": {
-    "compared": 41181,
-    "agree": 41078,
-    "disagree": 103
+    "compared": 41243,
+    "agree": 41227,
+    "disagree": 16
   },
   "sqlstate": {
-    "compared": 41181,
-    "agree": 41085,
-    "disagree": 96
+    "compared": 41243,
+    "agree": 41234,
+    "disagree": 9
   },
   "corpus": {
     "statements": 11089,
