@@ -340,8 +340,9 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 
 **Column names.** Spark's generated names are reproduced (99.8% of the tested statements), except:
 
-- A column with the empty name: `SELECT ''`, `int('')`, ``` IDENTIFIER('``') ``` (planned).
-- Duplicate output names of a derived table or CTE (`x`, `x_1` instead of `x`, `x`) (planned).
+- Duplicate output names of a derived table are kept (`x`, `x`) except in one shape: a `LATERAL` join of subqueries
+  that repeat a name through `*` (`join-lateral.sql` 40, planned). A struct field with the empty name keeps a
+  placeholder name in the result type (`struct(1 AS ``)`; upstream U4).
 - Names Spark derives from resolution: `outer(...)`, `lateralColumnAlias(...)`, implicit casts of columns (in
   progress).
 - The remaining forms of `names-open` (in progress).
@@ -352,8 +353,6 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
   (distinct columns with `true`, `AMBIGUOUS_REFERENCE` in `spark_strict` with `false`). Such columns from a join, a
   table, a view or `*` are not (DuckDB names the second `A_1`), and `CREATE VIEW / TABLE` with them does not raise
   Spark's `COLUMN_ALREADY_EXISTS` under `false` (upstream U2).
-- In a `LATERAL` subquery, a select item that refers to its own alias's name (`c1 + 1 AS c1`) is an error; Spark
-  reads the outer column (planned).
 - An unknown function in a subquery of a query over a missing table: `spark_strict` reports
   `UNRESOLVED_ROUTINE`, Spark `TABLE_OR_VIEW_NOT_FOUND` (planned).
 - `SELECT ?` / `SELECT :p` run without parameters: DuckDB's own missing-parameter error, not
@@ -374,8 +373,6 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 - `TABLE(t)` as a function argument is a syntax error; Spark raises a type error (planned).
 - Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2 (owner: D4, a second
   regex engine).
-- `RANGE` frames whose bound overflows the key type, or casts to NULL: Spark's frame is empty, the dialect raises
-  (planned).
 - Every semantic setting the dialect does not emulate is rejected by `SET` with `SPARK_DIALECT_UNSUPPORTED_CONF`
   (SQLSTATE `0A000`). After the phase 4 work, only `legacy.allowNegativeScaleOfDecimal` is left (see types above).
 
