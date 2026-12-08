@@ -241,7 +241,7 @@ signature:
 
 | signature | ruling |
 |---|---|
-| `range(9223372036854775807L)` with a scalar subquery and ORDER BY; `range(1e38)` in a CTAS or `approx_count_distinct`; `range(999…992)` with ORDER BY | unbounded by construction. Spark accepts the decimal bounds too (`LIMIT 1` returns 0) and would scan about 9.2e18 rows |
+| `range(9223372036854775807L)` with a scalar subquery and ORDER BY; `range(1e38)` in a CTAS or `approx_count_distinct`; `range(999…992)` with ORDER BY | unbounded by construction. Spark accepts the decimal bounds too; `count(*)` over the last two ran for more than 150 s in live Spark 3.5.10. Phase 2c's empty result for 2^63 or more elements (`RangeExec` codegen, emulated at `dba5a99`) does not apply to these |
 | `WITH RECURSIVE ... SELECT v, + 1 ...` (the mutation deleted the counter) | infinite recursion; native DuckDB times out too |
 | `lpad('hi', 2147483647, '??')` | native DuckDB, a 2 GB string; also times out without the extension |
 | `SET` with a huge backquoted key (DuckDB's own dialect) | the log truncated the statement; a 300-character version fails at once; not reproducible |
