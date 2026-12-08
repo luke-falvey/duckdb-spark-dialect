@@ -50,3 +50,19 @@ so 2147483647 stays exact. But only when the projection reaches that rule: over 
 or a constant (ConstantFolding) the FLOAT rounding stays (2147483648). Plan-dependent in Spark (live 3.5.10: over range() or a
 CROSS JOIN of views 2147483647 stays exact, the same projection over VALUES gives 2147483648); the dialect rounds like the local plan."""
 example = "SELECT pow(CAST(i AS FLOAT), 5) FROM (SELECT CAST(id AS INT) + 2147483646 AS i FROM range(1, 2))"
+
+[[difference]]
+signature = "duck_error|*|Out of Range Error: Date out of range"
+sql = '2147483647|2147483648'
+reason = """A DATE whose day count is INT_MIN or +-INT_MAX (date_from_unix_date(-2147483648 / 2147483647), date_add /
+date_sub / dateadd / try_add whose wrapped day count lands there): Spark's DATE is any int; DuckDB reserves INT_MAX and
+-INT_MAX for its infinities and does not hold INT_MIN (owner decision U14). Wrapped results inside DuckDB's range match
+Spark (date_add_days / date_sub_days, also for date +/- int and try_add / try_subtract)."""
+example = "SELECT date_from_unix_date(-2147483648)"
+
+[[difference]]
+signature = "duck_error|timestamp_micros|Conversion Error: Timestamp microseconds out of range*"
+sql = '9223372036854775807'
+reason = """timestamp_micros(Long.MaxValue): Spark's instant of INT64_MAX microseconds is DuckDB's infinity
+(timestamp_t::infinity), which is not a value (timestamp-extreme-instants, docs/plans/spark-parity/engine_limits.md)."""
+example = "SELECT timestamp_micros(9223372036854775807L)"
