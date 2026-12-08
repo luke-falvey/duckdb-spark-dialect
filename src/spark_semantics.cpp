@@ -5669,6 +5669,32 @@ bool HasBareSubqueryReference(const ParsedExpression &expr) {
 	return found;
 }
 
+//! A select item (not itself the bare word) holding CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_USER / USER without
+//! parentheses outside any subquery: the parser named it as the function, but a column of that name in the block's
+//! FROM clause is what Spark resolves (typeof(current_date) over a relation with a column current_date)
+bool HasNestedBareCurrentLike(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return false; // the bare word alone keeps DuckDB's name (renamed after binding when it is the function)
+	}
+	bool found = false;
+	std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &node) {
+		if (found || node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &column = node.Cast<ColumnRefExpression>();
+			if (!column.IsQualified()) {
+				auto name = StringUtil::Lower(column.GetColumnName().GetIdentifierName());
+				found = name == "current_date" || name == "current_timestamp" || name == "current_user" || name == "user";
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(node, [&](const ParsedExpression &child) { visit(child); });
+	};
+	visit(expr);
+	return found;
+}
+
 void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &statement) {
 	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
 	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
@@ -5683,6 +5709,12 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 		if ((alias.find("scalarsubquery(") != string::npos || alias.find("exists(") != string::npos ||
 		     alias.find("listquery(") != string::npos) &&
 		    HasBareSubqueryReference(*item)) {
+			candidate = true;
+			break;
+		}
+		if ((alias.find("current_date()") != string::npos || alias.find("current_timestamp()") != string::npos ||
+		     alias.find("current_user()") != string::npos) &&
+		    HasNestedBareCurrentLike(*item)) {
 			candidate = true;
 			break;
 		}
@@ -5746,8 +5778,13 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 	bool enclosing_bound = false;
 	for (auto &item : select.select_list) {
 		auto &alias = item->GetAlias().GetIdentifierName();
-		if (alias.empty() || (alias.find("scalarsubquery(") == string::npos && alias.find("exists(") == string::npos &&
-		                      alias.find("listquery(") == string::npos)) {
+		bool subquery_name = alias.find("scalarsubquery(") != string::npos || alias.find("exists(") != string::npos ||
+		                     alias.find("listquery(") != string::npos;
+		bool current_like = (alias.find("current_date()") != string::npos ||
+		                     alias.find("current_timestamp()") != string::npos ||
+		                     alias.find("current_user()") != string::npos) &&
+		                    HasNestedBareCurrentLike(*item);
+		if (alias.empty() || (!subquery_name && !current_like)) {
 			continue;
 		}
 		string before;
