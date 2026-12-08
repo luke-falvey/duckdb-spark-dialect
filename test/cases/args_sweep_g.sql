@@ -62,3 +62,21 @@ SELECT from_csv('  a  ', '\t\n');
 SELECT from_json('{}', ' ');
 
 SELECT from_csv('1', 'a INT');
+
+-- ===== x IS [NOT] UNKNOWN: IsUnknown's BOOLEAN input check holds for an operand the parser resolves (a literal or an
+-- operator tree of literals); a column, call, CAST or NULL is IS [NOT] NULL of any type (differential fuzz, Spark
+-- expert) =====
+
+SELECT 5S IS UNKNOWN;
+
+SELECT 'abc' IS NOT UNKNOWN;
+
+SELECT (5S + 1S) IS UNKNOWN;
+
+SELECT DATE '2020-01-01' IS UNKNOWN;
+
+SELECT true IS UNKNOWN, NULL IS UNKNOWN, (1 = 1) IS NOT UNKNOWN;
+
+SELECT CAST(5 AS SMALLINT) IS UNKNOWN, abs(5S) IS NOT UNKNOWN;
+
+SELECT c IS UNKNOWN, c IS NOT UNKNOWN FROM VALUES (5S), (NULL) AS t(c);
