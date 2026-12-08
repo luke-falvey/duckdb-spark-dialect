@@ -556,7 +556,7 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key_p, bool has_value, const
 }
 
 unique_ptr<SQLStatement> BuildResetConf(const string &key_p, ClientContext *context) {
-	auto key = context ? SparkSubstitutedConfKey(*context, key_p) : key_p;
+	auto key = context ? SparkSubstitutedConfKey(*context, key_p, true) : key_p;
 	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
 	try {
 		SparkConfCheckStatic(key, context);

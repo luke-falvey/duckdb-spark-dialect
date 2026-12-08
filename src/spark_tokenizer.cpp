@@ -6633,7 +6633,23 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 			StringUtil::Trim(value);
 		}
-		if (value.size() >= 2 && value.front() == '`' && value.back() == '`') {
+		bool backquoted_value = value.size() >= 2 && value.front() == '`' && value.back() == '`';
+		if (!backquoted_value && value.find(';') != string::npos) {
+			// a ';' in the value ('a;b'): Spark parses the whole input as one SET, whose value may hold a ';' only in
+			// backquotes (SparkSqlAstBuilder.visitSetConfiguration; spark_strict's lexer stops at it first)
+			if (backquoted_key) {
+				throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+				                      "[INVALID_PROPERTY_VALUE] \"%s\" is an invalid property value, please use quotes, "
+				                      "e.g. SET \"%s\"=\"%s\"",
+				                      value, key, value);
+			}
+			throw ParserException(
+			    QueryLocation(ts[0].offset, ts[0].text.size()),
+			    "[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to include "
+			    "special characters in key, or include semicolon in value, please use backquotes, e.g., SET "
+			    "`key`=`value`.");
+		}
+		if (backquoted_value) {
 			value = StringUtil::Replace(value.substr(1, value.size() - 2), "``", "`");
 		}
 		ts = Lex("SET " + DuckStringLiteral(key) + " = " + DuckStringLiteral(value), offset);
