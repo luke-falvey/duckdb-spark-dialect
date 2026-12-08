@@ -11274,6 +11274,16 @@ void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope, bool ha
 //! The operator produces at most one row, for NON_DETERMINISTIC_LATERAL_SUBQUERIES (Spark's maxRows <= 1)
 bool AtMostOneRow(LogicalOperator &op);
 
+//! The NULL_MAP_KEY / DUPLICATED_MAP_KEY check of a map's keys (BindMapFromArraysImpl): VOLATILE only so that a
+//! constant key list is not checked when the plan is optimized (Spark builds the map, and raises, per row)
+bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
+	if (func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo()) {
+		return false;
+	}
+	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
+	return kernel && StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys");
+}
+
 //! Expression::IsVolatile, except DuckDB's error() (VOLATILE so that it is not folded; raise_error and assert_true
 //! are deterministic in Spark), as plan_subquery.cpp's IsVolatileIgnoringError
 bool SparkIsNondeterministic(const Expression &expr) {
@@ -11281,7 +11291,7 @@ bool SparkIsNondeterministic(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		own = func.Function().GetStability() == FunctionStability::VOLATILE &&
-		      func.Function().GetName().GetIdentifierName() != "error";
+		      func.Function().GetName().GetIdentifierName() != "error" && !IsMapKeyCheckKernel(func);
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
 	} else if (expr.IsVolatile()) {
@@ -20427,6 +20437,12 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		ScalarFunction check_fn(Identifier("map_duplicate_check_keys"), {keys->GetReturnType()}, keys->GetReturnType(),
 		                        MapDuplicateCheckKernel<false>);
 		check_fn.SetFallible();
+		// not folded unless the whole map is constant: map(CAST(NULL AS STRING), a.k) over no rows builds no map and
+		// raises nothing (Spark's CreateMap with a column is not foldable); a constant map (an options map) still is.
+		// Deterministic for Spark (SparkIsNondeterministic)
+		if (!keys->IsFoldable() || !values->IsFoldable()) {
+			check_fn.SetVolatile();
+		}
 		keys = b.Kernel(check_fn, std::move(keys));
 	}
 	return b.Call("map", std::move(keys), std::move(values));
