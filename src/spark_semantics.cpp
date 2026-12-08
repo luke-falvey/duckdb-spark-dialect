@@ -1677,17 +1677,6 @@ private:
 	//! statement (no expression or LATERAL subquery around): the subquery cannot read the relations before it
 	//! (UNRESOLVED_COLUMN; DuckDB binds every FROM subquery laterally).
 	void LateralJoinRules(JoinRef &join) {
-		if (settings.strict && join.right && SparkIsWrittenLateral(*join.right)) {
-			// Spark's AstBuilder (withJoinRelations): a LATERAL right side takes no NATURAL and no USING
-			if (join.ref_type == JoinRefType::NATURAL) {
-				throw ParserException("[INCOMPATIBLE_JOIN_TYPES] The join types LATERAL and NATURAL are incompatible.");
-			}
-			if (!join.using_columns.empty()) {
-				throw ParserException(
-				    "[UNSUPPORTED_FEATURE.LATERAL_JOIN_USING] The feature is not supported: JOIN USING with LATERAL "
-				    "correlation.");
-			}
-		}
 		if (join.right && join.right->type == TableReferenceType::TABLE_FUNCTION && join.left && outer_scopes > 0 &&
 		    SparkIsWrittenLateral(*join.right)) {
 			// LATERAL explode(...) inside another subquery: its arguments see the relations before it only
@@ -4942,9 +4931,11 @@ private:
 			if (!item->GetAlias().empty() && !SparkIsGeneratedAlias(*item)) {
 				continue;
 			}
+			// the expression as Spark prints it: its generated name, not the dialect's rewritten form
+			auto text = item->GetAlias().empty() ? item->ToString() : item->GetAlias().GetIdentifierName();
 			throw BinderException("[CREATE_PERMANENT_VIEW_WITHOUT_ALIAS] Not allowed to create the permanent view %s "
 			                      "without explicitly assigning an alias for the expression %s.",
-			                      view.GetViewName().GetIdentifierName(), item->ToString());
+			                      view.GetViewName().GetIdentifierName(), text);
 		}
 	}
 };
@@ -6062,6 +6053,106 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 	}
 }
 
+//! spark_strict: each aggregate's FILTER condition goes through spark.aggregate_filter, whose bind checks it as Spark's
+//! ResolveFunctions does when it builds the AggregateExpression: before DuckDB binds the arguments and their checks
+//! (DuckDB binds an aggregate's FILTER first). Only statements whose text has the word are walked.
+void StrictAggregateFilters(SQLStatement &statement) {
+	auto &text = statement.query;
+	bool has_filter = false;
+	for (idx_t i = 0; !has_filter && i + 6 <= text.size(); i++) {
+		has_filter = (text[i] | 0x20) == 'f' && StringUtil::CIEquals(text.substr(i, 6), "filter");
+	}
+	if (!has_filter) {
+		return;
+	}
+	QueryNode *node = nullptr;
+	if (statement.type == StatementType::SELECT_STATEMENT) {
+		node = statement.Cast<SelectStatement>().node.get();
+	} else if (statement.type == StatementType::INSERT_STATEMENT && statement.Cast<InsertStatement>().node &&
+	           statement.Cast<InsertStatement>().node->select_statement) {
+		node = statement.Cast<InsertStatement>().node->select_statement->node.get();
+	} else if (statement.type == StatementType::CREATE_STATEMENT) {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
+			node = info.Cast<CreateTableInfo>().query->node.get();
+		} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query) {
+			node = info.Cast<CreateViewInfo>().query->node.get();
+		}
+	}
+	if (!node) {
+		return;
+	}
+	std::function<void(QueryNode &)> visit_node;
+	std::function<void(unique_ptr<ParsedExpression> &)> on_expr = [&](unique_ptr<ParsedExpression> &child) {
+		if (child->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &filter = child->Cast<FunctionExpression>().FilterMutable();
+			bool wrapped = filter && filter->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			               filter->Cast<FunctionExpression>().FunctionName().GetIdentifierName() == "aggregate_filter" &&
+			               filter->Cast<FunctionExpression>().GetQualifiedName().Schema().GetIdentifierName() == SPARK_SCHEMA;
+			if (filter && !wrapped) {
+				// the aggregate's column references first: Spark checks the FILTER once the call resolves, so a name
+				// none has is UNRESOLVED_COLUMN (not inside lambdas, whose parameters are no columns, or subqueries)
+				vector<unique_ptr<ParsedExpression>> args;
+				std::function<void(ParsedExpression &)> columns = [&](ParsedExpression &e) {
+					if (e.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+						args.push_back(e.Copy());
+						return;
+					}
+					if (e.GetExpressionClass() == ExpressionClass::LAMBDA ||
+					    e.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+						return;
+					}
+					ParsedExpressionIterator::EnumerateChildren(e, columns);
+				};
+				for (auto &argument : child->Cast<FunctionExpression>().GetArgumentsMutable()) {
+					columns(*argument.GetExpressionMutable());
+				}
+				args.push_back(std::move(filter));
+				filter = make_uniq<FunctionExpression>(
+				    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("aggregate_filter")),
+				    std::move(args));
+			}
+		}
+		if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = child->Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				visit_node(*subquery.SubqueryMutable()->node);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*child, on_expr);
+	};
+	// (EnumerateQueryNodeChildren walks the node's CTEs, FROM and set operation children itself)
+	visit_node = [&](QueryNode &current) {
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(current, on_expr);
+	};
+	visit_node(*node);
+}
+
+//! INSERT INTO t of a relation no catalog has: CheckAnalysis's first, top-down check (before anything in the query,
+//! which DuckDB binds after the table) is TABLE_OR_VIEW_NOT_FOUND; a CTE of the statement is no target. The name is
+//! resolved as DuckDB's INSERT binder resolves it (BindTableName: a qualifier naming an attached database is its
+//! catalog); a schema that does not exist is a relation that does not exist too.
+void StrictInsertTarget(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type != StatementType::INSERT_STATEMENT || !statement.Cast<InsertStatement>().node) {
+		return;
+	}
+	auto &name = statement.Cast<InsertStatement>().node->qualified_name;
+	optional_ptr<CatalogEntry> entry;
+	try {
+		auto &retriever = input.binder.EntryRetriever();
+		auto bound = Binder::BindTableName(retriever, name);
+		entry = retriever.GetEntry(EntryLookupInfo(CatalogType::TABLE_ENTRY, bound), OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &ex) {
+		RethrowFatalProbeError(ex);
+		return; // (DuckDB's own error when it binds the statement)
+	}
+	if (!entry) {
+		throw CatalogException("[TABLE_OR_VIEW_NOT_FOUND] The table or view `%s` cannot be found. Verify the spelling "
+		                       "and correctness of the schema and catalog.",
+		                       name.Name().GetIdentifierName());
+	}
+}
+
 //! GROUP BY ALL in a query that also names `all` (nightly fuzz): the dialect's grammar does not reserve ALL, so DuckDB's
 //! Spark compatibility mode reads GROUP BY ALL as the lone column `all` and turns it into GROUP BY ALL in
 //! Binder::BindSelectNode when no binding of the node's FROM clause is named `all`. By then the group map already
@@ -6450,6 +6541,8 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	LoneAllGroupsInStatement(input.context, statement);
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
+		StrictInsertTarget(input, statement);
+		StrictAggregateFilters(statement);
 	}
 	SubqueryOuterReferenceNames(input, statement);
 	if (SparkAnsiEnabled(input.context)) {

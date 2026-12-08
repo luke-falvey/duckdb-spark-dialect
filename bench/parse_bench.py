@@ -31,6 +31,7 @@ SHAPES = {
     "and_chain": lambda n: "SELECT * FROM t WHERE " + " AND ".join(f"c{i % 7} > {i}" for i in range(n)),
     "pred_chain": lambda n: "SELECT * FROM t WHERE " + " AND ".join(PREDICATES[i % len(PREDICATES)].format(c=f"c{i % 7}", i=i) for i in range(n)),
     "function_calls": lambda n: "SELECT " + ", ".join(f"upper(concat(s, '{i}'))" for i in range(n)) + " FROM t",
+    "window_refs": lambda n: "SELECT " + ", ".join(f"sum(c1) OVER w AS a{i}" for i in range(n)) + " FROM t WINDOW w AS (ORDER BY c1)",
 }
 
 

@@ -152,6 +152,11 @@ inline void RegisterFallible(ExtensionLoader &loader, ScalarFunction function) {
 //! Register the Spark function library in the `spark` schema.
 void RegisterSparkFunctions(ExtensionLoader &loader);
 void RegisterSparkMacros(ExtensionLoader &loader);
+//! an aggregate the dialect defines as a macro (lower-case name)
+bool IsSparkMacroAggregate(const string &lower_name);
+//! the body of macro aggregate `lower_name` for `call`'s arguments, with the call's DISTINCT and FILTER put on the
+//! aggregates of the body; null when no overload fits
+unique_ptr<ParsedExpression> ExpandSparkMacroAggregate(const string &lower_name, const FunctionExpression &call);
 void RegisterSparkAggregates(ExtensionLoader &loader);
 //! spark.sql.ansi.enabled (the `spark_ansi_enabled` setting): overflow, invalid casts, division by zero and invalid
 //! array indexes are errors instead of NULL / wrap-around
@@ -319,6 +324,8 @@ bool HasSparkConstantArguments(const string &lower_name);
 //! answers with NULL in each argument)
 const char *FindSparkNullArgumentError(const string &lower_name, idx_t arity, idx_t position);
 bool IsSparkIntString(const string &text);
+//! The INT a string converts to with Spark's ANSI cast (UTF8String.toIntExact), false when it does not
+bool SparkIntStringValue(const string &text, int32_t &value);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)
 unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func);
