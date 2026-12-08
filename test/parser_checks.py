@@ -90,6 +90,14 @@ def tuple_label_checks():
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
     *tuple_label_checks(),
+    # the tokenizer's pending state is kept per tokenized text: a statement that parses other SQL while the outer text
+    # is transformed (PRAGMA show_tables) leaves the later statements' ${x} references and quoted names pending
+    ("pending_state_pragma_variable", None, ("script", ["set v.ps = 5"], "PRAGMA show_tables; SELECT ${v.ps} AS a"),
+     [[5]], ["spark"]),
+    ("pending_state_pragma_quoted_name", None, ("script", ["create temp view ps_t as select 1 as a"],
+     'PRAGMA show_tables; SELECT ps_t."a" FROM ps_t'), ("error", "[PARSE_SYNTAX_ERROR] Syntax error at or near '\"a\"'"),
+     ["spark"]),
+    ("pending_state_later_statement", None, ("script", ["set v.ps = 5"], "SELECT 1; SELECT ${v.ps} + 1 AS a"), [[6]]),
     ("lambda_tuple_native_row", None, ("script", ["reset current_dialect"],
      "select row(10, 20)[2], (1, 2) in ((1, 2), (3, 4))"), [[20, True]]),
     ("stack_count_native", None, ("script", ["reset current_dialect"],
