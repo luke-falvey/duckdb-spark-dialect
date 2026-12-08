@@ -13199,6 +13199,46 @@ bool AtMostOneRow(LogicalOperator &op) {
 	}
 }
 
+//! An aggregate's FILTER (WHERE c) decides which rows reach it before Spark evaluates its argument (the aggregate's
+//! input is computed only for the rows that pass), so `min(split_part(g, ',', 0)) FILTER (WHERE b)` raises nothing when
+//! no row passes. DuckDB computes the arguments for every row below the aggregate: a computed argument becomes
+//! CASE WHEN c THEN arg END, which evaluates arg only where c holds (the FILTER still drops the other rows). Runs before
+//! the plan's errors are folded. A constant argument is left as it is (Spark folds it first, failing or not), and so
+//! is an aggregate with a volatile filter (it would be evaluated twice).
+void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		FilteredAggregateInputsPlan(context, *child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		auto &filter = aggregate.GetFilterMutable();
+		if (!filter || filter->IsVolatile()) {
+			continue;
+		}
+		for (auto &arg : aggregate.GetChildrenMutable()) {
+			auto cls = arg->GetExpressionClass();
+			if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
+			    cls == ExpressionClass::BOUND_CONSTANT) {
+				continue;
+			}
+			if (arg->IsFoldable()) {
+				// Spark's ConstantFolding evaluates a constant argument before any row is filtered (element_at(array(1),
+				// 0) fails under any FILTER), and string_agg's separator must stay constant
+				continue;
+			}
+			auto type = arg->GetReturnType();
+			arg = make_uniq<BoundCaseExpression>(filter->Copy(), std::move(arg),
+			                                     make_uniq<BoundConstantExpression>(Value(type)));
+		}
+	}
+}
+
 void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		PlanningErrors(context, *child);
@@ -13642,6 +13682,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CalendarDistinctPlan(*plan);
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
+	FilteredAggregateInputsPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
 		AddAllColumns(*plan, needed);

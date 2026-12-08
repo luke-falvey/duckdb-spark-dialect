@@ -253,3 +253,13 @@ GROUP BY b HAVING array_sort(collect_list(named_struct('a', vc))) IS NOT NULL OR
 
 SELECT b FROM VALUES (true, 1.0D), (false, 2.0D), (true, 3.0D) AS t(b, d)
 GROUP BY b HAVING size(histogram_numeric(d, 2)) = 2 ORDER BY b;
+
+-- ===== an aggregate's argument is evaluated only for the rows its FILTER passes (split_part index 0, element_at 0) =====
+SELECT min(split_part(g, ',', 0)) FILTER (WHERE b) AS a, count(*) AS n FROM VALUES ('a,b', false), ('c,d', false) AS t(g, b);
+
+SELECT min(element_at(array(1), 0)) FILTER (WHERE b) AS a FROM VALUES ('a,b', false), ('c,d', false) AS t(g, b);
+
+SELECT min(split_part(g, ',', 0)) FILTER (WHERE NOT b) AS a FROM VALUES ('a,b', false), ('c,d', true) AS t(g, b);
+
+SELECT g, collect_list(upper(s)) FILTER (WHERE s <> 'b') AS l, sum(length(s) * 2) FILTER (WHERE s > 'a') AS n
+FROM VALUES (1, 'a'), (1, 'b'), (2, 'c') AS t(g, s) GROUP BY g ORDER BY g;
