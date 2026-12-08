@@ -236,3 +236,14 @@ SELECT xpath_float(x, 'sum(a/b)') FROM VALUES (''), ('<a><b>1</b><b>2</b></a>'),
 SELECT xpath_int('<a><b>1</b></a>', ' ');
 
 SELECT xpath('<a><b>1</b></a>', ' ');
+
+-- ===== a literal beyond INT next to a SMALLINT / TINYINT is a BIGINT (the column was typed INT and failed) =====
+SELECT x, timestamp_millis(x) FROM VALUES (32767S), (1230219000123), (NULL) AS t(x);
+
+SELECT x FROM VALUES (1Y), (3000000000), (-2147483649) AS t(x);
+
+SELECT x FROM VALUES (1S), (2147483647), (-2147483648) AS t(x);
+
+SELECT coalesce(32767S, 1230219000123) AS a, if(true, 1Y, 3000000000) AS b, greatest(1S, 9223372036854775807) AS c;
+
+SELECT CASE WHEN x > 0 THEN 1S ELSE 3000000000 END FROM VALUES (1), (0) AS t(x);
