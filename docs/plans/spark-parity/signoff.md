@@ -199,6 +199,9 @@ of them is an xfail entry, so a regression in them would not fail CI.
 | Seeded `rand` / `randn` match Spark only for a single partition, read in order | README |
 | Under whole-stage codegen, Spark's `rlike` with a bad column pattern (or a computed subject) is a bare exception; the dialect raises PATTERN | plan, phase 6 |
 | A truly volatile map in the NULL-map guard (`rand() >= 0.5`) is looked up eagerly | engine_limits.md |
+| Inside a nested `CAST` (`array<interval day>`, `struct<a:interval day>`), a number or string cast to an interval range skips the interval-range rules: `cast(array(1) as array<interval day>)` is `[NULL]`, `cast(array('1') as array<interval day>)` is `[0 DAY]`; the top-level casts give `1 DAY` | engine review of the night-1 assertion fixes |
+| A number cast to `TIMESTAMP_NTZ` in a session zone other than UTC: the top-level cast and the same cast inside an array differ (`16:00:01` against `00:00:01` for `1` in America/Los_Angeles); which one Spark 3.5.10 gives, if it allows the cast, is not checked yet | engine review of the night-1 assertion fixes |
+| A `struct<x:timestamp_ntz>` column: `INSERT ... SELECT named_struct('x', timestamp_ntz'...')` fails with "Type with name spark_timestamp_ntz does not exist" (a top-level `array<timestamp_ntz>` column works) | engine review of the night-1 assertion fixes |
 | A prepared statement keeps the parser settings of its `PREPARE`; the Python relation API binds without the rebind hook or post-bind names (U7) | README |
 
 Catch-all ids: `names-open` and `error-class-open` are catch-alls, both in flight. No other id is a catch-all after
@@ -249,3 +252,28 @@ signature:
 | `lpad('hi', 2147483647, '??')` | native DuckDB, a 2 GB string; also times out without the extension |
 | `SET` with a huge backquoted key (DuckDB's own dialect) | the log truncated the statement; a 300-character version fails at once; not reproducible |
 | `encode(-1, 'no-such-charset')` | fails in 0.1 s here; not reproducible (load on the runner) |
+
+### Night 1 re-run (run 47979892028 on `48c498d`, 2026-12-08)
+
+Failed in the sanitizer phase of Fuzz:
+
+| finding | cause | ruling / fix |
+|---|---|---|
+| AddressSanitizer stack overflow, 500 nested `NOT`s | native DuckDB overflows at the same depth under ASan with the shell's default stack | the sanitizer shell gets a 64 MB stack (`test/engines.py`), so `max_expression_depth` = 1000 stays reachable; crash regression |
+| assertion `result.GetType() == expr.GetReturnType()` (execute_function.cpp) | replayed from seed 2984927180 with a FORCE_ASSERT build: `cast(array(1) as array<timestamp_ntz>)`. The element conversion of a nested cast returned `TIMESTAMP` into the list kernel's `TIMESTAMP_NTZ` child | fixed in `ConvertNested`; crash regression |
+
+The coordinator asked for the whole class, not one finding. Every case-file statement was run through a FORCE_ASSERT
+shell (with UBSan) in `spark` and `spark_strict`, and the engine expert reviewed the fixes and looked for the same
+class. Found and fixed, each with a crash regression and, where the value is new, a Spark-recorded case:
+
+| finding | where | fix |
+|---|---|---|
+| `Vector::Reference` between `TIMESTAMP_NTZ` and `TIMESTAMP` (vector.cpp assertion) for a DST-gap wall clock in a non-UTC zone | `ShiftGapWalls`, the wall-only lambda | `Reinterpret` |
+| the same for an order key of a nested value with an NTZ or interval-range leaf (`max` of a struct, `ORDER BY` an array, `sort_array`, `array_max`) | `OrderKeyConvert` (engine review) | `Reinterpret` for a scalar leaf |
+| UBSan signed `__int128` overflow: a 38-digit decimal times the unit's microseconds | `NumberToIntervalRange` | an exact unsigned split with HALF_UP, saturating into CAST_OVERFLOW |
+| UBSan index 39 of `Hugeint::POWERS_OF_TEN`: `DECIMAL(38,38) * DECIMAL(38,38)` drops 39 digits of scale | `SparkWideDecimalMultiply` | the 256-bit rounding path for every product past a 10^38 divisor |
+| `cast(-9223372036854.775808 as interval second)` failed with `basic_string::_M_create` | `AnsiIntervalString` | the -2^63 magnitude printed |
+
+Before landing, the sweep runs once more on the merged tree with all the fixes. Three older wrong-result bugs the
+review found are in the known gaps above.
+
