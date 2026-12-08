@@ -5178,16 +5178,61 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			return true;
 		}
 		string keyword = conjunction.GetExpressionType() == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ";
-		string text;
+		vector<string> parts;
 		for (auto &child : conjunction.GetChildren()) {
 			string part;
 			if (!SparkNameText(*child, part)) {
 				return false;
 			}
+			parts.push_back(part);
+		}
+		if (parts.empty()) {
+			return false;
+		}
+		// Spark's parser makes a chain of one operator a balanced tree (AstBuilder.visitLogicalBinary); DuckDB flattens
+		// the chain, parenthesized groups included, so the tree is rebuilt only for a chain written without groups:
+		// between each child's position and the next one's the parentheses balance
+		bool flat = parts.size() >= 4;
+		auto tokens = NamingTokens();
+		for (idx_t k = 0; flat && k + 1 < conjunction.GetChildren().size(); k++) {
+			auto from = WrittenTokenIndex(*conjunction.GetChildren()[k]);
+			auto to = WrittenTokenIndex(*conjunction.GetChildren()[k + 1]);
+			if (!tokens || !from.IsValid() || !to.IsValid() || from.GetIndex() >= to.GetIndex()) {
+				flat = false;
+				break;
+			}
+			idx_t depth = 0;
+			for (idx_t t = from.GetIndex(); flat && t < to.GetIndex(); t++) {
+				auto &token = tokens->GetToken(t).text;
+				if (token == "(") {
+					depth++;
+				} else if (token == ")") {
+					flat = depth > 0;
+					depth -= flat ? 1 : 0;
+				}
+			}
+			flat = flat && depth == 0;
+		}
+		std::function<string(idx_t, idx_t)> balanced = [&](idx_t low, idx_t high) -> string {
+			if (low == high) {
+				return parts[low];
+			}
+			if (high == low + 1) {
+				return "(" + parts[low] + keyword + parts[high] + ")";
+			}
+			auto mid = low + (high - low) / 2;
+			return "(" + balanced(low, mid) + keyword + balanced(mid + 1, high) + ")";
+		};
+		if (flat) {
+			out = balanced(0, parts.size() - 1);
+			return true;
+		}
+		string text;
+		for (auto &part : parts) {
 			text = text.empty() ? part : "(" + text + keyword + part + ")";
 		}
 		out = text;
-		return !text.empty();
+		return true;
 	}
 	case ExpressionClass::FUNCTION: {
 		auto &func = expr.Cast<FunctionExpression>();
