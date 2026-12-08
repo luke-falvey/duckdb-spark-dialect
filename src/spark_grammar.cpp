@@ -1201,6 +1201,18 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near 'NULL': the escape character must be a "
 			                      "single-character string literal");
 		}
+		if (args.back()->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			// Spark's grammar takes only a string literal after ESCAPE (escapeChar=stringLit): a column or an expression is
+			// a syntax error at its first token (both dialects: like_escape rejects a non-constant escape when it runs)
+			auto &escape_expr = *args.back();
+			string near = escape_expr.ToString();
+			if (escape_expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				near = escape_expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+			} else if (escape_expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+				near = escape_expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+			}
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", near);
+		}
 		if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT &&
 		    args.back()->Cast<ConstantExpression>().GetLiteral().ToValue().type().id() == LogicalTypeId::VARCHAR) {
 			// AstBuilder: the escape string is one Java char (UTF-16 unit) long, else INVALID_ESC
