@@ -27,7 +27,9 @@ struct SparkMacro {
 
 #define S "system.spark."
 // Shared ordering implementation; array_min/max must not inherit sort_array's argument validation.
-#define NESTED_SORT_ASC "list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v)"
+// a lambda reads a struct field with struct_extract: `e.v` is a dotted name, which the HAVING binder takes for a
+// column of the grouped table ("column v must appear in the GROUP BY clause")
+#define NESTED_SORT_ASC "list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: struct_extract(e, 'v'))"
 
 // clang-format off
 const SparkMacro SPARK_MACROS[] = {
@@ -314,8 +316,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
-    {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END"},
-    {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: e.v) END"},
+    {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: struct_extract(e, 'v')) END"},
+    {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: struct_extract(e, 'v')) END"},
     {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap'))"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(" S "elem_array(a, v), CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, " S "elem_value(v, a))"},
     {"array_insert_impl",
@@ -330,7 +332,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"slice", "(a, s, l) AS CASE WHEN a IS NULL OR s IS NULL OR l IS NULL THEN NULL WHEN l < 0 THEN error('Unexpected value for length in function slice: length must be greater than or equal to 0.') "
               "WHEN s > 0 THEN list_slice(a, s, s + l - 1) WHEN s < 0 AND len(a) + s + 1 >= 1 THEN list_slice(a, len(a) + s + 1, len(a) + s + l) "
               "WHEN s < 0 THEN [] ELSE error('Unexpected value for start in function slice: SQL array indices start at 1.') END"},
-    {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda x: {'r': random(), 'v': x})), lambda e: e.v)"},
+    {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda x: {'r': random(), 'v': x})), lambda e: struct_extract(e, 'v'))"},
     {"get", "(a, i) AS " S "get_value(a, i)"},
     {"exists", "(a, f) AS " S "exists_result(list_transform(a, f), " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists'))"},
     {"forall", "(a, f) AS " S "forall_result(list_transform(a, f), true)"},
@@ -372,7 +374,7 @@ const SparkMacro SPARK_MACROS[] = {
     // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
     // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
     // ignore_args binds an argument the emulation does not use, so that its type is still checked
-    {"histogram_numeric", "(x, n) AS list_transform(" S "histogram_numeric_bins(" S "histogram_input(x), n), lambda e: {'x': " S "histogram_x(e.x), 'y': e.y})"},
+    {"histogram_numeric", "(x, n) AS list_transform(" S "histogram_numeric_bins(" S "histogram_input(x), n), lambda e: {'x': " S "histogram_x(struct_extract(e, 'x')), 'y': struct_extract(e, 'y')})"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "

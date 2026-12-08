@@ -240,3 +240,16 @@ SELECT x FROM VALUES (1S), (2147483647), (-2147483648) AS t(x);
 SELECT coalesce(32767S, 1230219000123) AS a, if(true, 1Y, 3000000000) AS b, greatest(1S, 9223372036854775807) AS c;
 
 SELECT CASE WHEN x > 0 THEN 1S ELSE 3000000000 END FROM VALUES (1), (0) AS t(x);
+
+-- ===== the sort macros and histogram_numeric in HAVING (a lambda's e.v was bound as a grouped column) =====
+SELECT b, count(*) AS n FROM VALUES (true, 'a'), (false, 'b'), (true, 'c') AS t(b, vc)
+GROUP BY b HAVING sort_array(collect_list(vc)) IS NOT NULL ORDER BY b;
+
+SELECT b FROM VALUES (true, 'a'), (false, 'b'), (true, 'c') AS t(b, vc)
+GROUP BY b HAVING size(sort_array(collect_list(vc), false)) > 1 ORDER BY b;
+
+SELECT b, array_sort(collect_list(named_struct('a', vc))) AS s FROM VALUES (true, 'c'), (false, 'b'), (true, 'a') AS t(b, vc)
+GROUP BY b HAVING array_sort(collect_list(named_struct('a', vc))) IS NOT NULL ORDER BY b;
+
+SELECT b FROM VALUES (true, 1.0D), (false, 2.0D), (true, 3.0D) AS t(b, d)
+GROUP BY b HAVING size(histogram_numeric(d, 2)) = 2 ORDER BY b;
