@@ -2585,6 +2585,9 @@ struct SparkProperty {
 
 vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
 	vector<SparkProperty> result;
+	if (!OpAt(ts, open, "(")) {
+		return false;
+	}
 	auto close = SkipParens(ts, open);
 	if (close <= open + 1) {
 		return result;
@@ -5158,8 +5161,30 @@ static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t
 	if (open == DConstants::INVALID_INDEX || open < 2 || !IsNameToken(ts[open - 1])) {
 		return false;
 	}
-	if (!WordAt(ts, open - 2, "FROM") && !WordAt(ts, open - 2, "JOIN") && !WordAt(ts, open - 2, "LATERAL") &&
-	    !OpAt(ts, open - 2, ",")) {
+	bool from_item = WordAt(ts, open - 2, "FROM") || WordAt(ts, open - 2, "JOIN") || WordAt(ts, open - 2, "LATERAL");
+	if (!from_item && OpAt(ts, open - 2, ",")) {
+		// `FROM a, range(...)`: the nearest clause word before it at the same parenthesis depth is FROM
+		int64_t depth = 0;
+		for (idx_t m = open - 2; m-- > 0;) {
+			if (OpAt(ts, m, ")")) {
+				depth++;
+			} else if (OpAt(ts, m, "(")) {
+				if (--depth < 0) {
+					break;
+				}
+			} else if (depth == 0 && IsWord(ts[m])) {
+				if (WordAt(ts, m, "FROM") || WordAt(ts, m, "JOIN")) {
+					from_item = true;
+					break;
+				}
+				if (WordAt(ts, m, "SELECT") || WordAt(ts, m, "WHERE") || WordAt(ts, m, "GROUP") || WordAt(ts, m, "BY") ||
+				    WordAt(ts, m, "ORDER") || WordAt(ts, m, "HAVING") || WordAt(ts, m, "VALUES") || WordAt(ts, m, "ON")) {
+					break;
+				}
+			}
+		}
+	}
+	if (!from_item) {
 		return false;
 	}
 	auto function = StringUtil::Lower(LiteralText(ts[open - 1]));
@@ -5169,26 +5194,21 @@ static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t
 	if (!range && !GENERATORS.count(function)) {
 		return false;
 	}
-	// the relation: TABLE name or TABLE(name), a dotted name
+	// the relation: TABLE name or TABLE(name) (RelationName: quoted parts, spark_catalog dropped)
 	idx_t k = i + 1;
 	bool parenthesized = OpAt(ts, k, "(");
 	if (parenthesized) {
 		k++;
 	}
-	string relation;
-	while (k < ts.size() && IsNameToken(ts[k])) {
-		if (WordAt(ts, k, "SELECT") || WordAt(ts, k, "WITH") || WordAt(ts, k, "VALUES") || WordAt(ts, k, "FROM")) {
-			return false; // TABLE(query)
-		}
-		relation += (relation.empty() ? "" : ".") + LiteralText(ts[k]);
-		if (!OpAt(ts, k + 1, ".")) {
-			k++;
-			break;
-		}
-		k += 2;
+	if (WordAt(ts, k, "SELECT") || WordAt(ts, k, "WITH") || WordAt(ts, k, "VALUES") || WordAt(ts, k, "FROM")) {
+		return false; // TABLE(query)
 	}
-	if (relation.empty() || (parenthesized && !OpAt(ts, k, ")"))) {
+	auto relation = RelationName(ts, k);
+	if (relation.empty() || OpAt(ts, k, ".") || (parenthesized && !OpAt(ts, k, ")"))) {
 		return false;
+	}
+	if (range && !OpAt(ts, i - 1, "(")) {
+		return false; // (a table argument after another argument: its parameter number is not reproduced)
 	}
 	auto close = SkipParens(ts, open);
 	auto message = range ? "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range` requires the \"BIGINT\" type, "
@@ -5203,6 +5223,9 @@ static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t
 	MatcherToken text(DuckStringLiteral(message), offset, TokenType::STRING_LITERAL);
 	call.push_back(std::move(text));
 	call.emplace_back(")", offset, TokenType::OPERATOR);
+	for (auto &token : call) {
+		token.length = 0; // (no text of the statement: error positions point at the call's start)
+	}
 	auto size = call.size();
 	Replace(ts, open - 1, close, call);
 	end = open - 1 + size - 1;
@@ -5347,6 +5370,7 @@ void StrictSparkSyntax(Tokens &ts) {
 				auto close = SkipParens(ts, i + 1);
 				if (OpAt(ts, close, "(")) {
 					Erase(ts, close, SkipParens(ts, close));
+					enclosing_table.clear();
 				}
 				continue;
 			}
@@ -5356,16 +5380,18 @@ void StrictSparkSyntax(Tokens &ts) {
 		// :name, Spark's named parameter marker, where an operand starts (not after a name, a literal or a closing
 		// bracket: STRUCT<a: INT>): DuckDB's $name, so that a statement run without its value raises
 		// UNBOUND_SQL_PARAMETER (SparkErrorClassState::QueryEnd) instead of a syntax error
-		if (type == TokenType::OPERATOR && ts[i].text == ":" && i > 0 && i + 1 < ts.size() &&
+		// (a word before it only if it starts an expression and is not a struct field name: STRUCT<values:INT>)
+		if (type == TokenType::OPERATOR && ts[i].text == ":" && i > 0 && i + 1 < ts.size() && !command &&
 		    (ts[i + 1].type == TokenType::IDENTIFIER || ts[i + 1].type == TokenType::KEYWORD) &&
 		    ts[i + 1].offset == ts[i].offset + 1 && ts[i - 1].type != TokenType::IDENTIFIER &&
-		    (ts[i - 1].type != TokenType::KEYWORD || expression_start(i - 1)) &&
-		    ts[i - 1].type != TokenType::NUMBER_LITERAL &&
-		    ts[i - 1].type != TokenType::STRING_LITERAL && !OpAt(ts, i - 1, ")") && !OpAt(ts, i - 1, "]") &&
-		    !OpAt(ts, i - 1, ">")) {
-			auto parameter = Lex("$" + ts[i + 1].text, ts[i].offset);
-			Replace(ts, i, i + 2, parameter);
-			enclosing_table.clear();
+		    (ts[i - 1].type != TokenType::KEYWORD ||
+		     (expression_start(i - 1) && !(i >= 2 && (OpAt(ts, i - 2, "<") || OpAt(ts, i - 2, ","))))) &&
+		    ts[i - 1].type != TokenType::NUMBER_LITERAL && ts[i - 1].type != TokenType::STRING_LITERAL &&
+		    !OpAt(ts, i - 1, ")") && !OpAt(ts, i - 1, "]")) {
+			// DuckDB's $name is the operator '$' and the name (ColLabelParameter): only the ':' changes
+			auto length = ts[i].length;
+			ts[i] = MatcherToken("$", ts[i].offset, TokenType::OPERATOR);
+			ts[i].length = length;
 			continue;
 		}
 		// a double-quoted string (spark.sql.ansi.doubleQuotedIdentifiers off) where Spark wants a name

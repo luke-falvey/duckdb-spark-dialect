@@ -301,6 +301,19 @@ struct HookDepthGuard {
 //! Runs `fn`, a step that recurses once per level of nesting, under HookDepthGuard. Nested in another guarded step,
 //! it just runs (a step nested too deeply throws NESTED_TOO_DEEPLY up to the outermost one). The outermost step
 //! runs right here; one nested too deeply for this thread's stack runs again on a thread with a large stack.
+struct RoutineDeferral {
+	idx_t depth = 0;
+	//! per subquery depth, the message of its first unknown function (empty: none)
+	vector<string> pending;
+	//! and its position in the query
+	vector<QueryLocation> locations;
+};
+
+RoutineDeferral &DeferredRoutines() {
+	static thread_local RoutineDeferral state;
+	return state;
+}
+
 template <class F>
 void RunWithStackGuard(F &&fn) {
 	auto &state = HookDepthGuard::Get();
@@ -309,6 +322,10 @@ void RunWithStackGuard(F &&fn) {
 		fn();
 		return;
 	}
+	// (the subquery depth of RoutineDeferral: the first attempt can leave it raised, and the retry runs on another
+	// thread, whose thread_local state is carried over and back)
+	auto &deferral = DeferredRoutines();
+	auto saved_depth = deferral.depth;
 	try {
 		HookDepthGuard guard;
 		fn();
@@ -318,7 +335,13 @@ void RunWithStackGuard(F &&fn) {
 			throw;
 		}
 	}
+	deferral.depth = saved_depth;
+	deferral.pending.resize(saved_depth + 1);
+	deferral.locations.resize(saved_depth + 1);
+	auto *outer_deferral = &deferral;
 	bool ran = RunOnLargeStack([&]() {
+		auto &inner_deferral = DeferredRoutines();
+		inner_deferral = *outer_deferral;
 		auto &inner = HookDepthGuard::Get();
 		inner.large_stack = true;
 		// enough for several thousand levels of nesting (the default max_expression_depth is 1000); with a raised
@@ -329,9 +352,11 @@ void RunWithStackGuard(F &&fn) {
 			fn();
 		} catch (...) {
 			inner.large_stack = false;
+			*outer_deferral = inner_deferral;
 			throw;
 		}
 		inner.large_stack = false;
+		*outer_deferral = inner_deferral;
 	});
 	if (!ran) {
 		throw ParserException(NESTED_TOO_DEEPLY);
@@ -10191,6 +10216,18 @@ void StrictCheckHaving(QueryNode &node) {
 
 unique_ptr<SQLStatement> StrictStatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                              idx_t state) {
+	// (a deferred unknown function that no subquery took: fail closed)
+	auto &deferral = DeferredRoutines();
+	for (idx_t k = 0; k < deferral.pending.size(); k++) {
+		if (!deferral.pending[k].empty()) {
+			auto message = deferral.pending[k];
+			auto location = k < deferral.locations.size() ? deferral.locations[k] : QueryLocation();
+			deferral.pending.clear();
+			deferral.locations.clear();
+			deferral.depth = 0;
+			throw BinderException(location, "%s", message);
+		}
+	}
 	if (statement->type == StatementType::SELECT_STATEMENT && statement->Cast<SelectStatement>().node) {
 		StrictCheckHaving(*statement->Cast<SelectStatement>().node);
 	}
@@ -11794,19 +11831,6 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 //! the analyzer resolves only once the enclosing operator's relations resolve (Spark expert, live 3.5.10). So a name
 //! inside such a subquery is not rejected while parsing: the subquery's FROM becomes spark_bind_error(message), which
 //! DuckDB binds after the enclosing FROM and before the subquery's own relations and expressions.
-struct RoutineDeferral {
-	idx_t depth = 0;
-	//! per subquery depth, the message of its first unknown function (empty: none)
-	vector<string> pending;
-	//! and its position in the query
-	vector<QueryLocation> locations;
-};
-
-RoutineDeferral &DeferredRoutines() {
-	static thread_local RoutineDeferral state;
-	return state;
-}
-
 idx_t ExpressionSubqueryPre(PEGTransformer &, ParseResult &) {
 	auto &state = DeferredRoutines();
 	state.depth++;
@@ -11828,19 +11852,28 @@ void ApplyDeferredRoutine(ParsedExpression *expr) {
 	auto location = state.locations[state.depth];
 	state.pending[state.depth].clear();
 	state.depth--;
-	if (message.empty() || !expr || expr->GetExpressionClass() != ExpressionClass::SUBQUERY) {
+	if (message.empty()) {
 		return;
 	}
-	auto &subquery = expr->Cast<SubqueryExpression>();
-	if (!subquery.Subquery() || !subquery.Subquery()->node) {
-		return;
+	// (NOT EXISTS is a NOT over the subquery)
+	if (expr && expr->GetExpressionType() == ExpressionType::OPERATOR_NOT &&
+	    expr->GetExpressionClass() == ExpressionClass::OPERATOR &&
+	    expr->Cast<OperatorExpression>().GetChildren().size() == 1) {
+		expr = expr->Cast<OperatorExpression>().GetChildrenMutable()[0].get();
 	}
-	QueryNode *node = subquery.SubqueryMutable()->node.get();
+	QueryNode *node = nullptr;
+	if (expr && expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr->Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			node = subquery.SubqueryMutable()->node.get();
+		}
+	}
 	while (node && node->type == QueryNodeType::SET_OPERATION_NODE && !node->Cast<SetOperationNode>().children.empty()) {
 		node = node->Cast<SetOperationNode>().children[0].get();
 	}
 	if (!node || node->type != QueryNodeType::SELECT_NODE) {
-		return;
+		// (no query block to carry it: reported now rather than lost)
+		throw BinderException(location, "%s", message);
 	}
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::String(message));
@@ -13042,8 +13075,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost, StrictStatementPre>(g, "Statement");
 		HookRule<ExprPtr, ExpressionSubqueryPost, ExpressionSubqueryPre>(g, "SubqueryExpression");
+		// (DuckDB's IN / ANY subquery rules are reached only from a column's DEFAULT expression; queries go through the
+		// dialect's SpExistsQuery / SpInQuery, which track the depth themselves)
 		HookRule<ExprPtr, ExpressionSubqueryPost, ExpressionSubqueryPre>(g, "InSelectStatement");
-		HookRule<ExprPtr, ExpressionSubqueryPost, ExpressionSubqueryPre>(g, "ArrayParensSelect");
 		HookRule<OtherOperatorTail, AnyAllSubqueryPost, ExpressionSubqueryPre>(g, "AnyAllSubqueryTail");
 	} else {
 		HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
