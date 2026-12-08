@@ -2534,6 +2534,15 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &resul
 		    for (auto c : int_pattern) {
 			    min_int += c == '0';
 		    }
+		    if (point != string::npos && number.find('0') == string::npos && number.find('#') != string::npos) {
+			    // DecimalFormat.applyPattern without a '0' ('#.#', '.#'): the digit just before the point is required,
+			    // or the first after it when the point comes first ('.#' formats like '.0')
+			    if (int_pattern.find('#') != string::npos) {
+				    min_int = 1;
+			    } else {
+				    min_frac = MinValue<int32_t>(1, max_frac);
+			    }
+		    }
 		    auto comma = int_pattern.rfind(',');
 		    if (comma != string::npos) {
 			    for (idx_t i = comma + 1; i < int_pattern.size(); i++) {
@@ -2566,6 +2575,18 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &resul
 			    if (out.back() == '.') {
 				    out.pop_back();
 			    }
+		    }
+		    if (min_int == 0 && out.size() > 2 && (StringUtil::StartsWith(out, "0.") || StringUtil::StartsWith(out, "-0."))) {
+			    // no minimum integer digits: a zero integer part before printed fraction digits is not written ('.2')
+			    out.erase(out.find('0'), 1);
+		    }
+		    // DecimalFormat.applyPattern: a '.' with no digit before or after it in the pattern ('#.', '0.', '-1.5' whose
+		    // number part is '.') sets decimalSeparatorAlwaysShown: the separator is written without fraction digits
+		    auto has_digit = [](const string &part) { return part.find_first_of("#0") != string::npos; };
+		    if (point != string::npos && (!has_digit(int_pattern) || !has_digit(frac_pattern)) &&
+		        out.find('.') == string::npos && out != "Infinity" && out != "-Infinity" && out != "\xE2\x88\x9E" &&
+		        out != "-\xE2\x88\x9E") {
+			    out += '.';
 		    }
 		    bool negative = !out.empty() && out[0] == '-';
 		    if (negative) {

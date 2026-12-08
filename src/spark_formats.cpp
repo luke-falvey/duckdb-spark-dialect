@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include "utf8proc_wrapper.hpp"
 
 namespace duckdb {
 
@@ -2315,12 +2316,22 @@ void SchemaOfJsonKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
 		auto str = s.GetString();
+		if (str.find_first_not_of(" \t\r\n") == string::npos) {
+			// JsonInferSchema: no token at all is a STRING (schema_of_json('') = 'STRING')
+			return StringVector::AddString(result, "STRING");
+		}
 		JsonReader reader(str);
 		reader.primitives_as_string = primitives_as_string;
 		reader.prefers_decimal = prefers_decimal;
 		auto type = reader.Infer();
+		// canonicalizeType: a NullType anywhere (a top-level null, a null field or element) becomes STRING
 		if (type == "NULL") {
 			type = "STRING";
+		}
+		for (auto pattern : {": NULL,", ": NULL>", "<NULL>"}) {
+			string replacement = pattern;
+			replacement.replace(replacement.find("NULL"), 4, "STRING");
+			type = StringUtil::Replace(type, pattern, replacement);
 		}
 		return StringVector::AddString(result, type);
 	});
@@ -2960,6 +2971,137 @@ void MonotonicIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+//! schema_of_json(json): Spark's SchemaOfJson requires a foldable json argument (checkInputDataTypes)
+ExprP CheckSchemaOfJsonFoldable(FunctionBindExpressionInput &input) {
+	if (!input.children.empty() && !input.children[0]->IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"schema_of_json(%s)\" due to data "
+		                      "type mismatch: the input json should be a foldable \"STRING\" expression; however, got "
+		                      "\"%s\".",
+		                      input.children[0]->ToString(), input.children[0]->ToString());
+	}
+	return nullptr;
+}
+
+//! The value get_json_object / json_tuple return for an extracted JSON value, as Spark's Jackson generator writes it
+//! (copyCurrentStructure): a string unescaped, null a NULL, anything else its JSON text with each floating-point
+//! number written as a Java double (1.50 -> 1.5, 1e10 -> 1.0E10, 1e-400 -> 0.0), one past the double range as the
+//! quoted "Infinity" / "-Infinity" (QUOTE_NON_NUMERIC_NUMBERS); integers keep their digits
+void JsonValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(
+	    args.data[0], result, args.size(), [&](string_t value) -> optional<string_t> {
+		    auto text = value.GetString();
+		    if (text == "null") {
+			    return {};
+		    }
+		    string out;
+		    if (!text.empty() && text[0] == '"') {
+			    // a JSON string: its content, unescaped
+			    for (idx_t i = 1; i + 1 < text.size(); i++) {
+				    char c = text[i];
+				    if (c != '\\' || i + 2 >= text.size()) {
+					    out += c;
+					    continue;
+				    }
+				    char e = text[++i];
+				    switch (e) {
+				    case 'n':
+					    out += '\n';
+					    break;
+				    case 't':
+					    out += '\t';
+					    break;
+				    case 'r':
+					    out += '\r';
+					    break;
+				    case 'b':
+					    out += '\b';
+					    break;
+				    case 'f':
+					    out += '\f';
+					    break;
+				    case 'u': {
+					    auto hex = [&](idx_t at) -> int32_t {
+						    if (at + 4 > text.size()) {
+							    return -1;
+						    }
+						    int32_t v = 0;
+						    for (idx_t k = at; k < at + 4; k++) {
+							    char h = text[k];
+							    v = v * 16 + (isdigit((unsigned char)h) ? h - '0' : (tolower(h) - 'a' + 10));
+						    }
+						    return v;
+					    };
+					    int32_t code = hex(i + 1);
+					    if (code < 0) {
+						    out += e;
+						    break;
+					    }
+					    i += 4;
+					    if (code >= 0xD800 && code < 0xDC00 && i + 6 < text.size() && text[i + 1] == '\\' &&
+					        text[i + 2] == 'u') {
+						    auto low = hex(i + 3);
+						    if (low >= 0xDC00 && low < 0xE000) {
+							    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+							    i += 6;
+						    }
+					    }
+					    char buffer[4];
+					    int length = 0;
+					    if (Utf8Proc::CodepointToUtf8(code, length, buffer)) {
+						    out.append(buffer, length);
+					    }
+					    break;
+				    }
+				    default:
+					    out += e; // \" \\ \/
+				    }
+			    }
+			    return StringVector::AddString(result, out);
+		    }
+		    bool in_string = false;
+		    for (idx_t i = 0; i < text.size(); i++) {
+			    char c = text[i];
+			    if (in_string) {
+				    out += c;
+				    if (c == '\\' && i + 1 < text.size()) {
+					    out += text[++i];
+				    } else if (c == '"') {
+					    in_string = false;
+				    }
+				    continue;
+			    }
+			    if (c == '"') {
+				    in_string = true;
+				    out += c;
+				    continue;
+			    }
+			    if (c != '-' && !isdigit((unsigned char)c)) {
+				    out += c;
+				    continue;
+			    }
+			    idx_t end = i;
+			    bool floating = false;
+			    while (end < text.size() && (isdigit((unsigned char)text[end]) || strchr("+-.eE", text[end]))) {
+				    floating = floating || text[end] == '.' || text[end] == 'e' || text[end] == 'E';
+				    end++;
+			    }
+			    auto token = text.substr(i, end - i);
+			    i = end - 1;
+			    if (!floating) {
+				    out += token;
+				    continue;
+			    }
+			    double number = std::strtod(token.c_str(), nullptr);
+			    if (std::isinf(number)) {
+				    out += number > 0 ? "\"Infinity\"" : "\"-Infinity\"";
+			    } else {
+				    out += SparkJavaDoubleString(number, false);
+			    }
+		    }
+		    return StringVector::AddString(result, out);
+	    });
+}
+
 ScalarFunction Dispatch(const string &name, function_bind_expression_t bind) {
 	ScalarFunction fun(Identifier(name), {}, LogicalType::ANY,
 	                   [](DataChunk &, ExpressionState &, Vector &) { throw InternalException("not rewritten"); },
@@ -3019,16 +3161,26 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 			                                           return StringVector::AddString(result, quoted + "\"");
 		                                           });
 	                                       }));
-	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                       SchemaOfJsonKernel));
+	{
+		ScalarFunction schema_of_json(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+		                              SchemaOfJsonKernel);
+		schema_of_json.SetBindExpressionCallback(CheckSchemaOfJsonFoldable);
+		RegisterFallible(loader, schema_of_json);
+	}
+	RegisterFallible(loader, ScalarFunction(Identifier("spark_json_value"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                       JsonValueKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                       SchemaOfCsvKernel));
 	// with an options map (a constant, as Spark requires)
 	auto options_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR, options_type},
 	                                        LogicalType::VARCHAR, SchemaOfCsvKernel));
-	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR, options_type},
-	                                        LogicalType::VARCHAR, SchemaOfJsonKernel));
+	{
+		ScalarFunction schema_of_json(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR, options_type},
+		                              LogicalType::VARCHAR, SchemaOfJsonKernel);
+		schema_of_json.SetBindExpressionCallback(CheckSchemaOfJsonFoldable);
+		RegisterFallible(loader, schema_of_json);
+	}
 	ScalarFunction sentences(Identifier("sentences"), {LogicalType::VARCHAR},
 	                         LogicalType::LIST(LogicalType::LIST(LogicalType::VARCHAR)), SentencesKernel);
 	RegisterFallible(loader, sentences);

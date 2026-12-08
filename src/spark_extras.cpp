@@ -611,12 +611,12 @@ struct NumberFormat {
 		while (!frac.empty() && frac.back() == '0') {
 			frac.pop_back();
 		}
-		if (int_part.size() > int_digits || frac.size() > frac_digits) {
-			out.clear();
-			for (auto c : format) {
-				out += (c == '0' || c == '9') ? '#' : c;
-			}
-			return true;
+		bool overflow = int_part.size() > int_digits || frac.size() > frac_digits;
+		if (overflow) {
+			// ToNumberParser.format of a value that does not fit: every digit position a '#', formatted like a number
+			// otherwise (a ',' / G after a '#' is a space, D a '.', S / MI / PR the value's sign: '-# ###', '<# ###>')
+			int_part = string(int_digits, '#');
+			frac = string(frac_digits, '#');
 		}
 		while (frac.size() < frac_digits) {
 			frac += '0';
@@ -879,7 +879,9 @@ struct NumberFormat {
 		if (at < input.size() || opened != closed) {
 			return false;
 		}
-		if (before.empty() && after.empty()) {
+		if (before.empty() && after.empty() && scale == 0) {
+			// parseResultToDecimalValue builds BigDecimal(""), which throws (to_number('', '99')); with a scale the text
+			// is ".00", zero (to_number('', '$99.99') = 0.00, to_number(' ', '99.9') = 0.0: whitespace is skipped)
 			return false;
 		}
 		while (after.size() < scale) {
