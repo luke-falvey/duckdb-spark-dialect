@@ -19831,6 +19831,18 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		}
 		auto map_type = LogicalType::MAP(LogicalType::SQLNULL, ListType::GetChildType(values->GetReturnType()));
 		empty = BoundCastExpression::AddCastToType(input.context, std::move(empty), map_type);
+		Value constant_key_list;
+		bool keys_empty = keys->IsFoldable() && !keys->HasParameter() &&
+		                  ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_key_list) &&
+		                  !constant_key_list.IsNull() && ListValue::GetChildren(constant_key_list).empty();
+		if (keys_empty) {
+			// MAP() / map_from_arrays(array(), v): the empty map as before (a constant map_contains_key can see),
+			// NULL for a NULL values array
+			auto values_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+			values_null->GetChildrenMutable().push_back(std::move(values));
+			return make_uniq<BoundCaseExpression>(std::move(values_null),
+			                                      make_uniq<BoundConstantExpression>(Value(map_type)), std::move(empty));
+		}
 		// keys of type array<void> that are not empty are all NULL (map(NULL, x), map_from_arrays(array(NULL), ...)):
 		// ArrayBasedMapBuilder raises NULL_MAP_KEY for the row, after putAll's length check (map_from_arrays)
 		auto key_count = b.Call("len", keys->Copy());
