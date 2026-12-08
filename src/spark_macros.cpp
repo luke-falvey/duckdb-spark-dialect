@@ -37,7 +37,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"rlike", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'rlike')"},
     {"regexp", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
     {"regexp_like", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
-    {"json_tuple_field", "(j, k) AS json_extract_string(TRY(CAST(" S "strict_no_interval(j, 'json_tuple', 0, 'NON_STRING_TYPE') AS JSON)), " S "json_tuple_path('' || " S "strict_no_interval(k, 'json_tuple', 1, 'NON_STRING_TYPE')))"},
+    {"json_tuple_field", "(j, k) AS " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(" S "strict_no_interval(j, 'json_tuple', 0, 'NON_STRING_TYPE')) AS JSON)), " S "json_tuple_path('' || " S "strict_no_interval(k, 'json_tuple', 1, 'NON_STRING_TYPE'))))"},
 
     // ---- conditional / null handling ----
     {"nvl", "(a, b) AS " S "coalesce_value(a, b)"},
@@ -87,7 +87,7 @@ const SparkMacro SPARK_MACROS[] = {
                    "WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) "
                    "ELSE split_part(" S "as_string(s), d, i) END"},
     {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
-    {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d)"},
+    {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d, typeof(x) IN ('FLOAT', 'DOUBLE'))"},
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     // a NULL string is NULL also for n <= 0
@@ -349,9 +349,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
     // ---- json ----
-    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(p, '$') THEN NULL ELSE json_extract_string(TRY(CAST(j AS JSON)), p) END"},
-    {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(j AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(j AS JSON))) AS INTEGER) END"},
-    {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(j AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(j AS JSON))) END"},
+    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(p, '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END"},
+    {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(" S "spark_json_controls(j) AS JSON))) AS INTEGER) END"},
+    {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(" S "spark_json_controls(j) AS JSON))) END"},
 
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},

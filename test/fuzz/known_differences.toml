@@ -44,3 +44,14 @@ dialect answers like every other out-of-range index (NULL, INVALID_ARRAY_INDEX_I
 reproduce the crash or its text (Spark expert, live 3.5.10). After repeated failures in one JVM the exception's
 message can be null (the JIT's fast throw), so the entry matches any message of these two functions for this index."""
 example = "SELECT element_at(array(1, 2, 3), -2147483648)"
+
+[[difference]]
+signature = "*|format_number|*"
+sql = "E0'"
+reason = """format_number with a malformed literal pattern that commits exponent notation before applyPattern throws
+('#,E0'): Spark swallows the first such IllegalArgumentException in a query (ConstantFolding throws while the formatted
+plan description is built; the second planning pass reuses the half-applied DecimalFormat) and prints the value in
+the leftover exponent state, '1234567.891E0'. The dialect emulates that swallow for every other malformed pattern
+(fresh DecimalFormat state), but raises Spark's 'Malformed pattern' error here. Owner-accepted residual (coordinator,
+2026-12-08)."""
+example = "SELECT format_number(1234567.891, '#,E0')"
