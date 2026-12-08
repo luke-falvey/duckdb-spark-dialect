@@ -22536,6 +22536,20 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 			}
 		}
 		ExprP lookup_copy = key_copy ? key->Copy() : nullptr;
+		if (!key_copy && guard && !ContainsSubquery(*key)) {
+			// a lookup that cannot be copied (volatile: date_format(ts, fmt) can raise) is still evaluated once per row:
+			// DuckDB's list_contains is NULL for a NULL lookup except over an empty list, where it is false; Spark's
+			// ArrayContains is NULL there too, so an empty map takes the branch that only tests the lookup for NULL
+			auto keys_copy = keys->Copy();
+			auto key_for_empty = key->Copy();
+			auto contains = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
+			auto empty = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("len", std::move(keys_copy)),
+			                       b.Constant(Value::BIGINT(0)));
+			auto on_empty = b.Case(b.IsNull(std::move(key_for_empty)), b.NullOf(LogicalType::BOOLEAN),
+			                       b.Constant(Value::BOOLEAN(false)));
+			ExprP found = b.Case(std::move(empty), std::move(on_empty), std::move(contains));
+			return b.Case(b.IsNull(std::move(map_copy)), b.NullOf(LogicalType::BOOLEAN), std::move(found));
+		}
 		ExprP found = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
 		if (key_copy) {
 			// a NULL lookup is NULL also for an empty map (DuckDB's list_contains: false); the lookup is read again only

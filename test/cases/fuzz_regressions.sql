@@ -252,3 +252,8 @@ SELECT min(split_part(g, ',', 0)) FILTER (WHERE NOT b) AS a FROM VALUES ('a,b', 
 
 SELECT g, collect_list(upper(s)) FILTER (WHERE s <> 'b') AS l, sum(length(s) * 2) FILTER (WHERE s > 'a') AS n
 FROM VALUES (1, 'a'), (1, 'b'), (2, 'c') AS t(g, s) GROUP BY g ORDER BY g;
+
+-- ===== map_contains_key over an empty map with a NULL lookup that cannot be copied (date_format) is NULL =====
+SELECT map_contains_key(map_filter(map(), (k, v) -> v IS NULL), date_format(x, 'yyyy-MM-dd HH:mm')) AS a,
+  map_contains_key(map(), date_format(x, 'yyyy')) AS b, map_contains_key(map('a', 1), date_format(x, 'yyyy')) AS c
+FROM VALUES (CAST(NULL AS TIMESTAMP)), (TIMESTAMP '2024-01-01 00:00:00') AS t(x);
