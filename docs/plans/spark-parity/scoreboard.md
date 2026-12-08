@@ -8,16 +8,16 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 
 | group | | ids | entries | cases |
 |---|---|---|---|---|
-| A | Analyzer leniency | 1 | 2 | 2 |
+| A | Analyzer leniency | 0 | 0 | 0 |
 | B | Type identity | 3 | 16 | 197 |
 | C | ANSI mode | 0 | 0 | 0 |
 | D | Settings | 4 | 5 | 5 |
 | E | Commands and catalog | 5 | 21 | 82 |
 | F | Engine limits | 23 | 51 | 176 |
 | G | Names and error classes | 8 | 91 | 285 |
-| | **total** | **44** | **186** | **747** |
+| | **total** | **43** | **184** | **745** |
 
-- **A** (Analyzer leniency): `from-json-invalid-datetime-pattern` 2
+- **A** (Analyzer leniency): 
 - **B** (Type identity): `interval-typing` 176, `interval-values` 16, `types-interval` 5
 - **C** (ANSI mode): 
 - **D** (Settings): `settings-caseSensitive` 2, `conf-rejected` 1, `corpus-settings` 1, `settings-ansi_doubleQuotedIdentifiers` 1
@@ -31,14 +31,14 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 78362 | 8407 | 2517 | 0 | 294 | 0 |
-| `spark_strict` | 89051 | 0 | 0 | 0 | 529 | 0 |
+| `spark` | 78374 | 8407 | 2517 | 0 | 294 | 0 |
+| `spark_strict` | 89065 | 0 | 0 | 0 | 527 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (gate, `names-open`) | 46254 of 46362 statements (108 differ) | 99.8% |
-| `spark_strict` error class agreement (gate, `error-class-*`) | 40788 of 40941 cases (153 disagree) | 99.6% |
-| `spark_strict` SQLSTATE agreement (gate) | 40802 of 40941 cases (139 disagree) | 99.7% |
+| generated column names equal to Spark's (gate, `names-open`) | 46262 of 46370 statements (108 differ) | 99.8% |
+| `spark_strict` error class agreement (gate, `error-class-*`) | 40794 of 40945 cases (151 disagree) | 99.6% |
+| `spark_strict` SQLSTATE agreement (gate) | 40808 of 40945 cases (137 disagree) | 99.7% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)
