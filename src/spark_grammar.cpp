@@ -5392,6 +5392,29 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			out = call + " FILTER (WHERE " + condition + ")";
 			return true;
 		}
+		if (name == "invoke" && args.size() >= 2 && args[0].GetExpression().GetExpressionClass() == ExpressionClass::LAMBDA) {
+			// arrays_zip with a subquery argument: invoke((lambda __spark_zip0, ...: zip), arg0, ...) (the arguments
+			// are passed in): named arrays_zip(arg0, ...)
+			string error;
+			auto params = args[0].GetExpression().Cast<LambdaExpression>().ExtractColumnRefExpressions(error);
+			bool zip = error.empty() && params.size() == args.size() - 1;
+			for (auto &param : params) {
+				zip = zip && StringUtil::StartsWith(param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+				                                    "__spark_zip");
+			}
+			if (zip) {
+				string text;
+				for (idx_t a = 1; a < args.size(); a++) {
+					string part;
+					if (!SparkNameText(args[a].GetExpression(), part)) {
+						return false;
+					}
+					text += (a > 1 ? ", " : "") + part;
+				}
+				out = "arrays_zip(" + text + ")";
+				return true;
+			}
+		}
 		if (func.GetQualifiedName().Schema().empty() && name == "count_star" && args.empty() && !func.Filter() &&
 		    !func.Distinct()) {
 			// count(*) inside an expression: Spark's Count(Literal(1))
