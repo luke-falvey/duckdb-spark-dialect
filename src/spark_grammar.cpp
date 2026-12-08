@@ -1091,6 +1091,95 @@ static bool NonBooleanLiteralOperand(const ParsedExpression &expr, idx_t depth =
 	}
 }
 
+//! The value of a text of integer literals, + - * and parentheses (a Spark generated name such as "(1 + 1)")
+bool FoldIntegerText(const string &text, int64_t &out) {
+	idx_t i = 0;
+	std::function<bool(int64_t &)> expr, term, factor;
+	auto skip = [&]() {
+		while (i < text.size() && text[i] == ' ') {
+			i++;
+		}
+	};
+	factor = [&](int64_t &v) {
+		skip();
+		if (i < text.size() && text[i] == '-') {
+			i++;
+			if (!factor(v)) {
+				return false;
+			}
+			v = -v;
+			return true;
+		}
+		if (i < text.size() && text[i] == '(') {
+			i++;
+			if (!expr(v)) {
+				return false;
+			}
+			skip();
+			if (i >= text.size() || text[i] != ')') {
+				return false;
+			}
+			i++;
+			return true;
+		}
+		idx_t start = i;
+		while (i < text.size() && isdigit((unsigned char)text[i])) {
+			i++;
+		}
+		if (i == start || i - start > 9) {
+			return false;
+		}
+		v = std::stoll(text.substr(start, i - start));
+		return true;
+	};
+	term = [&](int64_t &v) {
+		if (!factor(v)) {
+			return false;
+		}
+		while (true) {
+			skip();
+			if (i < text.size() && text[i] == '*') {
+				i++;
+				int64_t r;
+				if (!factor(r)) {
+					return false;
+				}
+				v *= r;
+				continue;
+			}
+			return true;
+		}
+	};
+	expr = [&](int64_t &v) {
+		if (!term(v)) {
+			return false;
+		}
+		while (true) {
+			skip();
+			if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+				char op = text[i++];
+				int64_t r;
+				if (!term(r)) {
+					return false;
+				}
+				v = op == '+' ? v + r : v - r;
+				continue;
+			}
+			return true;
+		}
+	};
+	int64_t v;
+	if (!expr(v)) {
+		return false;
+	}
+	skip();
+	if (i != text.size() || v > NumericLimits<int32_t>::Maximum() || v < NumericLimits<int32_t>::Minimum()) {
+		return false;
+	}
+	out = v;
+	return true;
+}
+
 //! value SpPredicate (opt is the SpPredicate? of SpPredicated or SpPositionArgs)
 ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 	if (!HasOptional(opt)) {
@@ -3137,6 +3226,14 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			// Lag() / Lead() is Lag(NULL) / Lead(NULL)
 			window_args.emplace_back(ConstantExpression::Null());
 		}
+		if ((name == "lag" || name == "lead") && window_args.size() >= 2) {
+			// the offset's type check (check_arg's lag_offset / lead_offset rule, spark_strict)
+			auto &offset = window_args[1].GetExpressionMutable();
+			vector<ExprPtr> check;
+			check.push_back(std::move(offset));
+			check.push_back(ConstantExpression::String(name + "_offset:1"));
+			offset = SparkCall("check_arg", std::move(check));
+		}
 		if (name == "rank" || name == "dense_rank" || name == "row_number" || name == "ntile") {
 			// Spark's ranking functions return INT (DuckDB: BIGINT)
 			return make_uniq<CastExpression>(LogicalType::INTEGER, std::move(expr));
@@ -4465,10 +4562,15 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 			args.push_back("NULL");
 		}
 		auto offset = (lag ? (StringUtil::StartsWith(args[1], "-") ? args[1].substr(1) : "-" + args[1]) : args[1]);
+		int64_t folded;
+		if (lag && FoldIntegerText(args[1], folded)) {
+			// UnaryMinus(offset) is folded when foldable: lag(b, 0) is 0 FOLLOWING, lag(b, 1 + 1) -2 FOLLOWING
+			offset = std::to_string(-folded);
+		}
 		if (lag && window.GetArguments().size() >= 2) {
 			// Lag's frame offset is UnaryMinus(offset), folded to a literal when foldable: a cast of a constant is
 			// its value (NULL when it does not cast)
-			if (auto cast = NamedCall(window.GetArguments()[1].GetExpression(), "cast_value", 2)) {
+			if (auto cast = NamedCall(WithoutArgumentCheck(window.GetArguments()[1].GetExpression()), "cast_value", 2)) {
 				auto &source = cast->GetArguments()[0].GetExpression();
 				auto &target = cast->GetArguments()[1].GetExpression();
 				if (source.GetExpressionClass() == ExpressionClass::CONSTANT &&
