@@ -51,3 +51,29 @@ CREATE TEMPORARY VIEW jw AS SELECT * FROM VALUES (10, 'x', 1) AS jw(k, s, id);
 SELECT c.* FROM jt a JOIN jw c USING (id) ORDER BY 1;
 
 SELECT c.*, a.* FROM jt a JOIN jw c USING (k) ORDER BY 1;
+
+CREATE TEMPORARY VIEW jx AS SELECT * FROM VALUES (1, 10, 'xa', 100), (2, 20, 'xb', 200) AS jx(id, k, a, b);
+
+CREATE TEMPORARY VIEW jy AS SELECT * FROM VALUES (7, 10, 'ya', 700), (8, 30, 'yb', 800) AS jy(id, k, a, b);
+
+SELECT a.id, b.k FROM jx a JOIN jy b USING (k);
+
+SELECT a.id, a.k FROM jx a JOIN jy b USING (k);
+
+SELECT b.id FROM jx a JOIN jy b USING (k) WHERE b.k > 0;
+
+SELECT a.id, b.k FROM jx a LEFT JOIN jy b USING (k) ORDER BY a.id;
+
+SELECT b.id, b.k FROM jx a RIGHT JOIN jy b USING (k) ORDER BY b.id;
+
+SELECT b.id, a.k FROM jx a RIGHT JOIN jy b USING (k) ORDER BY b.id;
+
+SELECT a.k, b.k FROM jx a FULL JOIN jy b USING (k);
+
+SELECT a.id, b.k FROM jx a JOIN ju b USING (k);
+
+SELECT a.id, b.k FROM jt a JOIN jy b USING (k);
+
+SELECT a.id, b.k FROM jx a JOIN jy b USING (id);
+
+SELECT p.id, q.k FROM jx p JOIN jy q USING (k);
