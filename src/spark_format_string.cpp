@@ -3,6 +3,7 @@
 // number prints its two's complement in the width of the argument's type, %b prints false for NULL.
 
 #include "spark_dialect.hpp"
+#include "spark_round.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -45,23 +46,11 @@ Number NumberFromDouble(double d, bool is_float) {
 	if (d == 0) {
 		return n;
 	}
-	char buffer[64];
-	for (int precision = 1; precision <= 17; precision++) {
-		snprintf(buffer, sizeof(buffer), "%.*e", precision - 1, d);
-		bool same = is_float ? float(strtod(buffer, nullptr)) == float(d) : strtod(buffer, nullptr) == d;
-		if (same || precision == 17) {
-			break;
-		}
-	}
-	string text = buffer;
-	auto e = text.find('e');
-	n.exponent = atoi(text.c_str() + e + 1);
-	n.digits.clear();
-	for (idx_t i = 0; i < e; i++) {
-		if (text[i] != '.') {
-			n.digits += text[i];
-		}
-	}
+	char digits[32];
+	int exponent;
+	auto nd = is_float ? JavaDigits(float(d), digits, exponent) : JavaDigits(d, digits, exponent);
+	n.exponent = exponent;
+	n.digits = string(digits, nd);
 	StripDigits(n);
 	return n;
 }
