@@ -49,7 +49,9 @@ sql = 'CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)'
 reason = """A BINARY cast to STRING whose bytes are not valid UTF-8: Spark's UTF8String keeps the bytes, DuckDB's VARCHAR must
 be valid UTF-8, so the dialect replaces each malformed byte with U+FFFD and different malformed values become equal
 strings (comparisons, DISTINCT, GROUP BY, EXCEPT / INTERSECT, and string functions of the text). hex, length,
-octet_length, bit_length and a cast back to BINARY of the cast read the original bytes and match Spark. Upstream U25
+octet_length, bit_length, md5, sha1, sha2, crc32, base64, hash, xxhash64 and a cast back to BINARY of the cast read the
+original bytes and match Spark, also through CASE / IF / COALESCE branches, except in an argument that holds an IN /
+EXISTS subquery (bound once through invoke(lambda), whose body sees a reference). Upstream U25
 (docs/plans/spark-parity/upstream_drafts.md); README limitation."""
 example = "SELECT count(DISTINCT CAST(bin AS STRING)) FROM VALUES (X'FF'), (X'FE') AS t(bin)"
 
@@ -122,36 +124,17 @@ reason = """timestamp_micros(Long.MaxValue): Spark's instant of INT64_MAX micros
 example = "SELECT timestamp_micros(9223372036854775807L)"
 
 [[difference]]
-signature = "mismatch|*|value:str"
-sql = '(?i)(expm1|log1p|pow|power|exp|sqrt)\('
-reason = """Double.toString on the JDKs Spark 3.5 runs on (8 / 11 / 17) is FloatingDecimal's dtoa, which at times prints one
-digit more than the shortest decimal that reads back as the value (9.2233720368547451E18; JDK-4511638, changed in JDK
-19); the dialect prints the shortest form (9.223372036854745E18), about 0.26% of doubles. A bit-exact port is held for
-the owner's licensing decision (OpenJDK GPLv2+CE source); pending that, this is a known difference."""
-example = "SELECT CAST(expm1(log1p(bi)) AS STRING) FROM VALUES (9223372036854775807L) AS t(bi)"
-
-[[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
 sql = '(?i)(size|cardinality|array_size)\s*\(\s*map\s*\('
 reason = """Plan-dependent in Spark 3.5.10: size(map(k, v, ...)) of columns and literals is folded to the number of pairs
 by ConstantFolding's Size(CreateMap) case (expressions.scala:73; CreateMap is NoThrow) without building the map (the
-same mechanism as SimplifyExtractValueOps for map(...)['x'], another rule), so a NULL or duplicate key
+same mechanism as SimplifyExtractValueOps for map(...)['x'], which the dialect emulates), so a NULL or duplicate key
 never raises, unless ConvertToLocalRelation ('LocalRelation early' batch) has already evaluated the projection: over a
 VALUES inline table or a view of one, reached only through Project / Filter, every row's map is built and NULL_MAP_KEY is
 raised. A subquery predicate, join, UNION, aggregate or a Sort in a subquery blocks that and the fold wins. Deterministic
 for a given plan (codegen, AQE and partitions do not matter). The dialect always builds the map, as Spark does over a
 VALUES table (Spark expert, live 3.5.10)."""
 example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) WHERE k IN (SELECT 1 UNION ALL SELECT 2)"
-
-[[difference]]
-signature = "mismatch|*format_number*|value:str"
-sql = '(?i)format_number\('
-reason = """format_number of a DOUBLE is DecimalFormat.format(double), which zero-pads the digits of FloatingDecimal (JDK 8 /
-11 / 17's Double.toString); for an integral value below 2^63 its long fast path keeps more than the shortest digits
-(1.9917348683727206E17 is "1.99173486837272064E17", so Spark prints ...272,064.00000 where the dialect's shortest digits
-give ...272,060.00000; JDK-4511638). Same cause as the Double.toString entry above; the held FloatingDecimal port fixes
-both (owner's licensing decision pending)."""
-example = "SELECT format_number(1.9917348683727206e17D, 5)"
 
 [[difference]]
 signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
@@ -174,3 +157,52 @@ A map with a NULL key inside such an x is never built. The dialect applies the r
 constructor argument (count_non_nullable.sql) but does not infer Spark's nullability of other expressions, so it
 evaluates them and raises NULL_MAP_KEY (differential seed 9102; Spark expert)."""
 example = "SELECT count(CASE WHEN b THEN map(s, 1) ELSE m END) FROM VALUES (true, CAST(NULL AS STRING), map('a', 1)) AS v(b, s, m)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)\b(var_pop|var_samp|variance|stddev_pop|stddev_samp|stddev|std|skewness|kurtosis|covar_pop|covar_samp|corr|regr_slope|regr_intercept|regr_r2|regr_sxx|regr_syy|regr_sxy)\s*\('
+rel_tol = 1e-7
+reason = """Not reproducible: the last bits of Spark 3.5.10's CentralMomentAgg / Covariance / PearsonCorrelation / regr_*
+depend on its partition layout. Spark applies updateExpressions row by row within each input partition and
+mergeExpressions across the partial buffers; the two round differently. A VALUES table is LocalTableScan =
+parallelize(rows, min(rows, parallelism)), so local[1] and local[2] give different results for the same query
+(var_pop of 2147483664, 2147483664, 2147483672, 2147483672, 2147483656, 2147483664, 2147483664: local[1]
+26.12244902111237, local[2] (the harness) 26.122448771989273, a Python model of the slices reproduces both to the
+bit). The dialect uses Spark's formulas but merges every row as a one-row state, which is Spark whenever no partition
+has more than one row (26.122449021112367 here); a DuckDB aggregate cannot see Spark's row-to-partition layout (it
+follows the global row position, joins and shuffles). Bounded to a relative difference of 1e-7, so a formula bug is
+not covered (moment_partition_layout.sql pins the cases that agree; coordinator decision, round 4). The signature
+is any mismatch: the rel_tol check already requires a numbers-only difference, and the difference label is taken
+from the rows in their returned order (a ROLLUP reads as null_vs_value; differential seed 9002)."""
+example = "SELECT var_pop(x) FROM VALUES (2147483664D), (2147483664D), (2147483672D), (2147483672D), (2147483656D), (2147483664D), (2147483664D) AS v(x)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)CAST\(\s*(?:[\w.]+\.)?(?:hash|xxhash64|crc32|length|size|bit_count)\s*\([^()]*\)\s+AS\s+FLOAT\s*\)'
+reason = """The SimplifyCasts entry above, for an integral function result cast to FLOAT where a DOUBLE is wanted (a CASE
+with a DECIMAL branch): Spark drops the FLOAT rounding of CAST(hash(s) AS FLOAT) unless the projection folds over a local
+relation, so hash 1470728161 stays exact and a later % or floor differs by whole units (2c seed 9004:
+mod(..., 2) is 1.0 in Spark, 0.0 here). Plan-dependent in Spark (SPARK-37922's nested-cast rule; Cast.canUpCast ranks
+INT below FLOAT); the dialect keeps the rounding, as Spark's local plans do."""
+example = "SELECT CASE WHEN b THEN CAST(hash(s) AS FLOAT) ELSE d END AS r FROM VALUES ('2024-02-29', true, 1.5BD) AS t(s, b, d) WHERE b = (SELECT true)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)\b(sin|cos|tan|cot|sec|csc)\s*\('
+reason = """Spark's Sin / Cos / Tan (and Cot / Sec / Csc, built on them) call java.lang.Math, which HotSpot replaces with
+CPU-specific intrinsics (x86_64: Intel LIBM stubs; aarch64: other stubs or fdlibm), so Spark's own results depend on the
+JVM and CPU. The dialect uses the C library; the two differ in the last ulp for about 0.1-0.4% of inputs (live 3.5.10 on Java 17: none of 20000 sin values, 36 cos, 83 tan). Every other
+math function Spark calls through StrictMath (or Math methods that delegate to it) is bit for bit fdlibm in the dialect
+(test/test_fdlibm.py)."""
+example = "SELECT CAST(cos(-7.466015348994606D) * 1e16D AS BIGINT) % 10 AS c, CAST(tan(1.4788237585620156D) * 1e14D AS BIGINT) % 10 AS t"
+
+[[difference]]
+signature = "mismatch|*concat*|*"
+sql = '(?i)CAST\s*\(\s*concat\s*\(.*\)\s*AS\s+STRING\s*\)\s*\|\|'
+reason = """Spark 3.5.10 defect (plan-dependent, not a target): CombineConcats (optimizer/expressions.scala:1129-1131)
+flattens Cast(Concat(children), StringType) inside another concat (||) into string concatenations of each child, a
+rule meant for binary concats; for an array concat it turns CAST(concat(array(0, 0), ai) AS STRING) || ch into
+'[0, 0][1, 2]ch' instead of '[0, 0, 1, 2]ch'. Over a VALUES table reached only through Project / Filter,
+ConvertToLocalRelation evaluates the projection before the rule runs and Spark gives the array concat; over a join or
+a file the rule runs. The dialect gives the array concat (differential seed 9003; Spark source)."""
+example = "SELECT CAST(concat(array(0, 0), a.ai) AS STRING) || a.ch FROM VALUES (array(1, 2), 'x') AS a(ai, ch) CROSS JOIN (SELECT 1) AS b"

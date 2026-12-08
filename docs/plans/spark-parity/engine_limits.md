@@ -49,6 +49,22 @@ Known differences of the fuzzers that are no xfail ids (`test/fuzz/known_differe
 differences: a DOUBLE `avg` / `sum` under GROUPING SETS / ROLLUP / CUBE whose partial sums pass 2^53 rounds otherwise
 than Spark, which aggregates each set from the rows; DuckDB combines the finest groups' states (U24).
 
+**Without an xfail id: float aggregates follow Spark's partition layout.** Spark 3.5.10 updates each input
+partition's rows with an aggregate's update formula and merges the partial buffers with its merge formula, so the
+last bits of a DOUBLE result depend on how the rows were split. For a VALUES table (LocalTableScan,
+`parallelize(rows, min(rows, parallelism))`) `local[1]` and `local[2]` give different answers to the same query:
+`var_pop` of 2147483664, 2147483664, 2147483672, 2147483672, 2147483656, 2147483664, 2147483664 is 26.12244902111237
+on `local[1]` and 26.122448771989273 on `local[2]` (the harness; a Python model of the two slices reproduces both to
+the bit). The dialect uses Spark's CentralMomentAgg / Covariance / PearsonCorrelation formulas but merges every row
+as a one-row state, which is Spark whenever no partition holds more than one row: 26.122449021112367 here. A DuckDB
+aggregate cannot see Spark's row-to-partition layout (it follows the global row position, joins and shuffles), so
+this is a known difference of the fuzzers bounded to a relative difference of 1e-7 (`rel_tol` in
+`test/fuzz/known_differences.toml`; covar_pop / covar_samp / corr / regr_* differ the same way, around 1e-9), with
+`moment_partition_layout.sql` (`@exact`) pinning the cases that agree: two rows, exact arithmetic, ROLLUP and
+window frames over exact inputs. A DOUBLE `sum` / `avg` reassociates the same way (1e16 and six 1.0 sum to
+1.0000000000000004E16 on `local[2]`, 1.0E16 in the dialect and on `local[1]`); that is within the harness's 1e-9
+relative float tolerance unless the sum cancels.
+
 **Without an xfail id: a huge list is killed, not refused (U26).** DuckDB builds a list's elements outside
 `memory_limit` (about 90 bytes per element in `generate_series` / `range`, and in the dialect's `sequence`), so a list
 under Spark's array size limit of 2147483632 elements but above roughly the free memory / 90 elements (for example

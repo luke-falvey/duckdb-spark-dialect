@@ -112,10 +112,19 @@ def check_known():
             stale += 1
             print(f"FAIL entry without an example: {entry['signature']} {entry['reason'][:60]!r}")
             continue
-        findings = compare.classify(spark.run(sql), lenient.run(sql), strict.run(sql), ordered=False)
+        s, d, t = spark.run(sql), lenient.run(sql), strict.run(sql)
+        findings = compare.classify(s, d, t, ordered=False)
         if not findings:
             stale += 1
             print(f"STALE example no longer differs from Spark: {sql}")
+        elif "rel_tol" in entry:
+            # the example must be covered by its own tolerance: a difference above it is a bug, not this entry
+            for kind, dialect, _ in findings:
+                rel = compare.rel_diff_of(kind, s, d if dialect == "spark" else t)
+                if rel is None or rel > entry["rel_tol"]:
+                    stale += 1
+                    print(f"FAIL example differs by more than rel_tol {entry['rel_tol']} ({rel}): {sql}")
+                    break
     for r in (lenient, strict):
         r.close()
     spark.stop()

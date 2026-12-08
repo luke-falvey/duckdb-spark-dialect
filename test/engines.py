@@ -845,7 +845,9 @@ class DuckRunner:
         try:
             status, rows, error, types, elapsed, info = self._conn.recv()
         except (EOFError, ConnectionResetError):
-            self._proc.join(5)
+            # a worker that dumps core or is reaped by the OOM killer can take longer than a few seconds to exit;
+            # wait for it, so that the finding names the signal instead of "exit None"
+            self._proc.join(60)
             code = self._proc.exitcode
             sig = -code if code is not None and code < 0 else None
             name = signal.Signals(sig).name if sig else f"exit {code}"

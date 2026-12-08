@@ -40,9 +40,20 @@ def is_ordered(sql):
     return Case("gen", 0, sql, {}).ordered
 
 
+# The fuzz tables t and u are views of VALUES. Over them Spark's ConvertToLocalRelation (the "LocalRelation early"
+# batch) evaluates projections and filters while optimizing, with the interpreted path and before ConstantFolding: a
+# failing constant under a WHERE no row passes raises nothing, size(map(...)) and map(...)['x'] are not simplified the
+# way they are over a table, and per-row NULL short-circuits follow interpreted rather than generated code. A user's
+# table gets the latter, so the oracle excludes the rule (checked live in 3.5.10: the exclusion takes effect).
+EXCLUDE_LOCAL_RELATION = ("spark.sql.optimizer.excludedRules",
+                          "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation")
+
+
 class Differential:
-    def __init__(self, timeout=20.0, strict=True, setup=None):
+    def __init__(self, timeout=20.0, strict=True, setup=None, table_semantics=True):
         self.spark = SparkOracle()
+        if table_semantics:
+            self.spark.set_conf(*EXCLUDE_LOCAL_RELATION)
         self.lenient = DuckRunner(dialect="spark", timeout=timeout)
         self.strict = DuckRunner(dialect="spark_strict", timeout=timeout) if strict else None
         self.setup_sql = setup if setup is not None else gen.setup_statements()
@@ -101,6 +112,9 @@ class Differential:
         rec = {"kind": kind, "dialect": dialect, "sql": sql, "difference": diff, "setup": "gen.setup_statements()",
                "spark": {"ok": s.ok, "rows": repr(s.rows)[:800], "error": s.error, "phase": s.phase},
                "duck": {"status": duck.status, "rows": repr(duck.rows)[:800], "error": duck.error}, **extra}
+        rel = compare.rel_diff_of(kind, s, duck)
+        if rel is not None:
+            rec["max_rel_diff"] = rel  # a known difference with a rel_tol covers it only within that tolerance
         if getattr(self, "conf", None):
             rec["conf"] = dict(self.conf)  # reduce.py and replays reproduce the finding under these settings
         rec["signature"] = triage.signature(rec)
@@ -146,6 +160,9 @@ def main():
     ap.add_argument("--reduce-limit", type=int, default=40, help="reduce at most this many new signatures")
     ap.add_argument("--sql-file", help="statements (one per blank-line separated block) to run instead")
     ap.add_argument("--timeout", type=float, default=20.0)
+    ap.add_argument("--local-relation", action="store_true",
+                    help="keep Spark's ConvertToLocalRelation over the VALUES fixture (by default it is excluded, so "
+                         "Spark plans the fuzz tables as it would a table)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--conf-fuzz", action="store_true",
                     help="each batch of 100 queries runs under a random assignment of the emulated semantic settings")
@@ -169,7 +186,7 @@ def main():
         shapes = set(args.shapes.split(",")) if args.shapes else None
         queries = list(gen.generate(args.seed, args.budget, args.depth, shapes))
 
-    diff = Differential(args.timeout, strict=not args.no_strict)
+    diff = Differential(args.timeout, strict=not args.no_strict, table_semantics=not args.local_relation)
     conf_space = emulated_settings() if args.conf_fuzz else {}
     conf_rng = random.Random(args.seed + 1)
     if args.conf:
@@ -217,7 +234,7 @@ def main():
                     and pre not in reduced_sigs and len(reduced_sigs) < args.reduce_limit):
                 reduced_sigs.add(pre)
                 rec = diff.reduce(rec)
-            k = compare.is_known(rec["signature"], known, rec["sql"])
+            k = compare.is_known(rec["signature"], known, rec["sql"], rec.get("max_rel_diff"))
             rec["known"] = bool(k)
             counts[("known:" if k else "") + kind] += 1
             findings.append(rec)
