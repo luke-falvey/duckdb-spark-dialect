@@ -18500,13 +18500,16 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto entries = Arg(input, 0);
 	auto entries_type = entries->GetReturnType();
-	if (entries_type.id() == LogicalTypeId::LIST && ListType::GetChildType(entries_type).id() == LogicalTypeId::SQLNULL) {
-		// array() / array(NULL): ARRAY<VOID> is no array of pairs
+	bool void_entries =
+	    entries_type.id() == LogicalTypeId::LIST && ListType::GetChildType(entries_type).id() == LogicalTypeId::SQLNULL;
+	if (void_entries && InStrictDialect(input.context)) {
+		// array() / array(NULL): ARRAY<VOID> is no array of pairs (the lenient dialect accepts it: array(NULL) is NULL)
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"map_from_entries\" due to "
 		                      "data type mismatch: Parameter 1 requires the \"ARRAY\" of pair \"STRUCT\" type, however "
 		                      "the argument has the type \"ARRAY<VOID>\".");
 	}
-	if (entries_type.id() == LogicalTypeId::LIST && ListType::GetChildType(entries_type).id() == LogicalTypeId::STRUCT) {
+	if (entries_type.id() == LogicalTypeId::LIST &&
+	    (void_entries || ListType::GetChildType(entries_type).id() == LogicalTypeId::STRUCT)) {
 		ScalarFunction null_fn(Identifier("map_null_for_null_entry"), {entries_type}, entries_type,
 		                       NullForNullEntryKernel);
 		entries = b.Kernel(null_fn, std::move(entries));
