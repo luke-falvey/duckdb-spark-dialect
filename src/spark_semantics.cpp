@@ -1677,6 +1677,18 @@ private:
 	//! statement (no expression or LATERAL subquery around): the subquery cannot read the relations before it
 	//! (UNRESOLVED_COLUMN; DuckDB binds every FROM subquery laterally).
 	void LateralJoinRules(JoinRef &join) {
+		if (!settings.strict && join.right && SparkIsWrittenLateral(*join.right)) {
+			// owner decision D11: the lenient dialect rejects a LATERAL right side with NATURAL / USING as Spark's
+			// AstBuilder does (spark_strict raises it in the tokenizer, StrictWindowAndLateral)
+			if (join.ref_type == JoinRefType::NATURAL) {
+				throw ParserException("[INCOMPATIBLE_JOIN_TYPES] The join types LATERAL and NATURAL are incompatible.");
+			}
+			if (!join.using_columns.empty()) {
+				throw ParserException(
+				    "[UNSUPPORTED_FEATURE.LATERAL_JOIN_USING] The feature is not supported: JOIN USING with LATERAL "
+				    "correlation.");
+			}
+		}
 		if (join.right && join.right->type == TableReferenceType::TABLE_FUNCTION && join.left && outer_scopes > 0 &&
 		    SparkIsWrittenLateral(*join.right)) {
 			// LATERAL explode(...) inside another subquery: its arguments see the relations before it only

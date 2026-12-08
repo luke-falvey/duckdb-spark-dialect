@@ -9630,11 +9630,19 @@ void OrderByAllAlias(QueryNode &node) {
 	}
 }
 
+void StrictJoinConditions(TableRef &ref);
+
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &t, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
 		OrderByAllAlias(*statement->node);
+	}
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
+	    statement->node->Cast<SelectNode>().from_table) {
+		// both dialects (owner decision D11 for the lenient one): an ON condition that is not a boolean is Spark's
+		// JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE (spark.join_condition)
+		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
 	}
 	if (statement->node) {
 		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
@@ -10201,7 +10209,10 @@ void StrictJoinConditions(TableRef &ref) {
 	if (join.right) {
 		StrictJoinConditions(*join.right);
 	}
-	if (join.condition) {
+	bool wrapped = join.condition && join.condition->GetExpressionClass() == ExpressionClass::FUNCTION &&
+	               StringUtil::CIEquals(join.condition->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+	                                    "join_condition");
+	if (join.condition && !wrapped) {
 		join.condition = SparkCall("join_condition", std::move(join.condition));
 	}
 }
@@ -11747,7 +11758,7 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 			continue;
 		}
 		bool spec = HasArgTypeSpec(name, args.size(), i);
-		if (!spec && !(strict && HasArgTypeRule(name, i))) {
+		if (!spec && !(strict ? HasArgTypeRule(name, i) : HasD11ArgTypeRule(name, i))) {
 			continue;
 		}
 		if (!spec && argument->GetExpressionClass() == ExpressionClass::FUNCTION) {
