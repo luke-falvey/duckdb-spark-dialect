@@ -26,6 +26,43 @@ SELECT format_number(12332.5, '#.'), format_number(12332.5, '0.'), format_number
 
 SELECT format_number(12, '.#'), format_number(0.25, '.0'), format_number(0.5, '#.#'), format_number(0, '.#'), format_number(-0.25, '.0');
 
+-- ===== format_number with a malformed pattern: a foldable call formats with what the swallowed throw left =====
+SELECT format_number(12332.123456, 'a,b,,c,'), format_number(1234567.891, 'a,b'), format_number(0.12345, ','), format_number(-1234567.891D, '#,'), format_number(5, 'x,y.z');
+
+SELECT format_number(0.5D, 'ab,'), format_number(0, 'a#,b'), format_number(-0.25, ','), format_number(1234567, '#.#,#');
+
+SELECT format_number(1234.56, '0.0;x%%'), format_number(12.345, '#,##0%;x%%'), format_number(12.5, '#;#;'), format_number(-1234.56, '0.0;x%%');
+
+-- only the first malformed call of a query is rescued (above: the second raises); one call per query
+SELECT format_number(12332.123456, 'a,b,,c,');
+
+SELECT format_number(0.12345, ',') AS a, 1 AS b;
+
+SELECT format_number(-1234567.891D, '#,');
+
+SELECT format_number(5, 'x,y.z');
+
+SELECT format_number(0, 'a#,b');
+
+SELECT format_number(1e-7D, ',');
+
+SELECT format_number(1234.56, '0.0;x%%');
+
+SELECT format_number(-1234.56, '0.0;x%%');
+
+SELECT format_number(12.345, '#,##0%;x%%');
+
+SELECT format_number(12.5, '#;#;');
+
+SELECT format_number(CAST(-0.5 AS DECIMAL(3, 1)), '#.#,#');
+
+-- a column value or pattern is not folded: the IllegalArgumentException
+SELECT format_number(x, 'a,b') FROM VALUES (1.5), (2.5) AS t(x);
+
+SELECT format_number(1.5, p) FROM VALUES ('#,') AS t(p);
+
+SELECT format_number(x, '0.0;x%%') FROM VALUES (1.25) AS t(x);
+
 -- ===== get_json_object / json_tuple: numbers as Spark's Jackson writes them =====
 SELECT get_json_object(x, '$.a') FROM VALUES ('{"a":1e400}'), ('{"a":"b"}'), (NULL) AS t(x);
 

@@ -18121,8 +18121,15 @@ void CastToCommonType(Builder &b, vector<ExprP> &args) {
 				arg = ToSparkString(b, std::move(arg));
 				continue;
 			}
-			// Spark's Cast in the common type (non-ANSI: a double as a Java double, 1.0E10; an invalid string NULL)
-			arg = AnsiEnabled(b.context) ? SparkImplicitCast(b, std::move(arg), common) : SparkCast(b, std::move(arg), common);
+			// Spark's Cast in the common type (non-ANSI: a double as a Java double, 1.0E10; an invalid string NULL).
+			// A CHAR common type keeps the padding cast (c7 IN ('N', 'x') pads the literals)
+			if (AnsiEnabled(b.context)) {
+				arg = SparkImplicitCast(b, std::move(arg), common);
+			} else if (CharLength(common) >= 0) {
+				arg = b.Cast(std::move(arg), common);
+			} else {
+				arg = SparkCast(b, std::move(arg), common);
+			}
 		}
 	}
 }
