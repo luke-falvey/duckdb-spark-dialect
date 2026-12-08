@@ -558,6 +558,15 @@ def test_bind_error_fallback():
     missing = CatalogException("Table with name t does not exist!")
     found = BinderException("[TABLE_OR_VIEW_NOT_FOUND] The table or view `t` cannot be found.")
     assert engines.bind_error_fallback("SELECT * FROM t", "bind", missing, raising(found)) == ("bind", found)
+    # parameter markers without values: con.sql() raises at bind (?) or at execution ($name), execute() reports Spark's
+    # UNBOUND_SQL_PARAMETER; an analysis error either way
+    class InvalidInputException(Exception):
+        pass
+
+    unbound = BinderException("[UNBOUND_SQL_PARAMETER] Found the unbound parameter: 1.")
+    missing_values = InvalidInputException("Values were not provided for the following parameters: 1")
+    assert engines.bind_error_fallback("SELECT ?", "bind", missing_values, raising(unbound)) == ("bind", unbound)
+    assert engines.bind_error_fallback("SELECT :p", "exec", unbound, raising(unbound)) == ("bind", unbound)
     # DESCRIBE and SHOW are bound as queries over the catalog: the same fallback
     assert engines.bind_error_fallback("DESC t", "bind", missing, raising(found)) == ("bind", found)
     assert engines.bind_error_fallback("SHOW COLUMNS IN t", "bind", missing, raising(found)) == ("bind", found)
