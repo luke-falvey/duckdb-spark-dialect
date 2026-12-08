@@ -11430,10 +11430,18 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		}
 		const BoundWindowExpression *window = nullptr;
 		if (name.find(" RANGE BETWEEN ") != string::npos) {
-			window = expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW
-			             ? &expr.Cast<BoundWindowExpression>()
-			             : expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF
-			                   ? WindowOfColumn(*projection, expr.Cast<BoundColumnRefExpression>().Binding())
+			// (a RANGE frame whose bound can wrap is CASE WHEN range_frame_empty(...) THEN ... ELSE <window> END)
+			auto *target = &expr;
+			if (target->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+				auto &case_expr = target->Cast<BoundCaseExpression>();
+				if (case_expr.CaseChecks().size() == 1) {
+					target = &WithoutCasts(case_expr.Else());
+				}
+			}
+			window = target->GetExpressionClass() == ExpressionClass::BOUND_WINDOW
+			             ? &target->Cast<BoundWindowExpression>()
+			             : target->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF
+			                   ? WindowOfColumn(*projection, target->Cast<BoundColumnRefExpression>().Binding())
 			                   : nullptr;
 		}
 		if (window) {
@@ -15123,6 +15131,114 @@ ExprP RangeBoundOverflowCheck(Builder &b, ExprP offset, ExprP key, int64_t sign)
 	return b.Kernel(function, std::move(args));
 }
 
+//! Without ANSI, Spark's RANGE bound Add(key, sign * offset) of an integral key wraps past the wider type's range
+//! (an empty frame, range_frame_empty). The offset DuckDB is given for such a row is 0 (DuckDB raises an overflow), and
+//! the frame's value is replaced by range_frame_empty's CASE.
+ExprP RangeBoundWrapCheck(Builder &b, ExprP offset, ExprP key, int64_t sign, bool clamp) {
+	auto offset_type = offset->GetReturnType(), key_type = key->GetReturnType();
+	auto width = [](const LogicalType &t) {
+		switch (Normalize(t).id()) {
+		case LogicalTypeId::TINYINT:
+			return 8;
+		case LogicalTypeId::SMALLINT:
+			return 16;
+		case LogicalTypeId::INTEGER:
+			return 32;
+		default:
+			return 64;
+		}
+	};
+	int bits = MaxValue(width(offset_type), width(key_type));
+	auto wraps = [bits, sign](int64_t o, int64_t k) {
+		__int128 max = (__int128(1) << (bits - 1)) - 1, min = -max - 1;
+		__int128 bound = __int128(k) + __int128(sign) * o;
+		return bound > max || bound < min;
+	};
+	if (!clamp) {
+		ScalarFunction function(Identifier("spark_range_bound_wraps@@" + to_string(bits) + "_" + to_string(sign)),
+		                        {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BOOLEAN,
+		                        [wraps](DataChunk &args, ExpressionState &, Vector &result) {
+			                        BinaryExecutor::Execute<int64_t, int64_t, bool>(
+			                            args.data[0], args.data[1], result, args.size(),
+			                            [&](int64_t o, int64_t k) { return wraps(o, k); });
+		                        });
+		vector<ExprP> args;
+		args.push_back(b.Cast(std::move(offset), LogicalType::BIGINT));
+		args.push_back(b.Cast(std::move(key), LogicalType::BIGINT));
+		return b.Kernel(function, std::move(args));
+	}
+	// (offset as BIGINT, key as BIGINT, offset as written): the offset as written, or 0 where the bound wraps
+	ScalarFunction function(Identifier("spark_range_bound_clamp@@" + to_string(bits) + "_" + to_string(sign)),
+	                        {LogicalType::BIGINT, LogicalType::BIGINT, offset_type}, offset_type,
+	                        [wraps](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto count = args.size();
+		                        UnifiedVectorFormat offsets, keys;
+		                        args.data[0].ToUnifiedFormat(count, offsets);
+		                        args.data[1].ToUnifiedFormat(count, keys);
+		                        auto o = UnifiedVectorFormat::GetData<int64_t>(offsets);
+		                        auto k = UnifiedVectorFormat::GetData<int64_t>(keys);
+		                        bool any = false;
+		                        for (idx_t i = 0; i < count && !any; i++) {
+			                        auto oi = offsets.sel->get_index(i), ki = keys.sel->get_index(i);
+			                        any = offsets.validity.RowIsValid(oi) && keys.validity.RowIsValid(ki) &&
+			                              wraps(o[oi], k[ki]);
+		                        }
+		                        if (!any) {
+			                        result.Reference(args.data[2]);
+			                        return;
+		                        }
+		                        result.SetVectorType(VectorType::FLAT_VECTOR);
+		                        for (idx_t i = 0; i < count; i++) {
+			                        auto oi = offsets.sel->get_index(i), ki = keys.sel->get_index(i);
+			                        bool wrapped = offsets.validity.RowIsValid(oi) && keys.validity.RowIsValid(ki) &&
+			                                       wraps(o[oi], k[ki]);
+			                        auto value = wrapped ? Value::BIGINT(0).DefaultCastAs(result.GetType())
+			                                             : args.data[2].GetValue(i);
+			                        result.SetValue(i, value);
+		                        }
+	                        });
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	vector<ExprP> args;
+	args.push_back(b.Cast(offset->Copy(), LogicalType::BIGINT));
+	args.push_back(b.Cast(std::move(key), LogicalType::BIGINT));
+	args.push_back(std::move(offset));
+	return b.Kernel(function, std::move(args));
+}
+
+//! A string offset next to a numeric key that Spark's cast makes NULL ('NaN' over a DECIMAL or an integral key): a NULL
+//! bound, which RangeBoundOrdering sorts like a NULL key, so the frame is empty (under ANSI the cast raises
+//! CAST_INVALID_INPUT, BindRangeOffset)
+bool RangeOffsetCastsToNull(Builder &b, const Expression &offset, const LogicalType &key_type) {
+	if (AnsiEnabled(b.context) || !IsString(Normalize(offset.GetReturnType())) || !offset.IsFoldable() ||
+	    !(IsIntegral(key_type) || IsDecimal(key_type))) {
+		return false;
+	}
+	try {
+		auto value = ExpressionExecutor::EvaluateScalar(b.context, *SparkCast(b, offset.Copy(), key_type));
+		return value.IsNull();
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+//! range_frame_empty(offset, key, sign): Spark's frame is empty for this row (see RangeOffsets in spark_semantics.cpp)
+ExprP BindRangeFrameEmpty(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "range_frame_empty", 3, 3);
+	Builder b(input.context);
+	auto key_type = Normalize(input.children[1]->GetReturnType());
+	auto offset = Arg(input, 0);
+	if (RangeOffsetCastsToNull(b, *offset, key_type)) {
+		return b.Constant(Value::BOOLEAN(true));
+	}
+	int start, end;
+	if (!AnsiEnabled(input.context) && !SparkIntervalRange(offset->GetReturnType(), start, end) &&
+	    IsIntegral(key_type) && IsIntegral(Normalize(offset->GetReturnType()))) {
+		auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+		return RangeBoundWrapCheck(b, std::move(offset), Arg(input, 1), sign, false);
+	}
+	return b.Constant(Value::BOOLEAN(false));
+}
+
 ExprP BindRangeOffset(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "range_offset", 2, 3);
 	Builder b(input.context);
@@ -15135,6 +15251,15 @@ ExprP BindRangeOffset(FunctionBindExpressionInput &input) {
 		    IsIntegral(Normalize(offset->GetReturnType()))) {
 			auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
 			return RangeBoundOverflowCheck(b, std::move(offset), Arg(input, 1), sign);
+		}
+		if (input.children.size() == 3 && RangeOffsetCastsToNull(b, *offset, key_type)) {
+			// an empty frame (range_frame_empty): any valid offset for DuckDB
+			return b.Constant(Value::INTEGER(0).DefaultCastAs(key_type));
+		}
+		if (input.children.size() == 3 && !AnsiEnabled(input.context) && IsIntegral(key_type) &&
+		    IsIntegral(Normalize(offset->GetReturnType()))) {
+			auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+			return RangeBoundWrapCheck(b, std::move(offset), Arg(input, 1), sign, true);
 		}
 		if (AnsiEnabled(input.context) && IsString(Normalize(offset->GetReturnType())) &&
 		    (IsIntegral(key_type) || IsDecimal(key_type) || IsFloating(key_type))) {
@@ -21809,6 +21934,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
 	    {"range_offset", BindRangeOffset},
+	    {"range_frame_empty", BindRangeFrameEmpty},
 	    {"ansi_flag", BindAnsiFlag},
 	    {"days_arg", BindDaysArg},
 	    {"invalid_literal_days", BindInvalidLiteralDays},

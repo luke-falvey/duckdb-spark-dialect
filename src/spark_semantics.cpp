@@ -2486,7 +2486,8 @@ private:
 	//! A RANGE frame offset next to its ORDER BY key: range_offset(offset, key) is bound with the key's type (Spark's
 	//! WindowFrameCoercion casts an interval offset to a numeric key; DuckDB binds key - offset, which has no such
 	//! overload). The key's copy only gives its type.
-	static void RangeOffsets(ParsedExpression &expr) {
+	static void RangeOffsets(ExprPtr &expr_ptr) {
+		auto &expr = *expr_ptr;
 		if (expr.GetExpressionClass() != ExpressionClass::WINDOW) {
 			return;
 		}
@@ -2494,6 +2495,9 @@ private:
 		if (window.OrderBy().size() != 1) {
 			return;
 		}
+		// range_frame_empty(offset, key, sign) per rewritten bound: Spark's bound Add(key, offset) wraps past the key
+		// type's range without ANSI, and an offset that casts to NULL is a NULL bound; both are empty frames
+		vector<unique_ptr<ParsedExpression>> empty_checks;
 		auto wrap = [&](WindowBoundary boundary, unique_ptr<ParsedExpression> &offset) {
 			if ((boundary != WindowBoundary::EXPR_PRECEDING_RANGE && boundary != WindowBoundary::EXPR_FOLLOWING_RANGE) ||
 			    !offset) {
@@ -2515,6 +2519,13 @@ private:
 			// in descending order (WindowExecBase.createBoundOrdering)
 			bool descending = window.OrderBy()[0].type == OrderType::DESCENDING;
 			bool negated = (boundary == WindowBoundary::EXPR_PRECEDING_RANGE) != descending;
+			vector<unique_ptr<ParsedExpression>> check;
+			check.push_back(offset->Copy());
+			check.push_back(window.OrderBy()[0].expression->Copy());
+			check.push_back(ConstantExpression::Integer(negated ? -1 : 1));
+			empty_checks.push_back(make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_frame_empty")),
+			    std::move(check)));
 			vector<unique_ptr<ParsedExpression>> args;
 			args.push_back(std::move(offset));
 			args.push_back(window.OrderBy()[0].expression->Copy());
@@ -2525,6 +2536,38 @@ private:
 		};
 		wrap(window.WindowStart(), window.StartExprMutable());
 		wrap(window.WindowEnd(), window.EndExprMutable());
+		if (empty_checks.empty()) {
+			return;
+		}
+		// the value of the window function over an empty frame (ranking and offset functions do not read the frame)
+		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		static const unordered_set<string> FRAMELESS = {"rank",       "dense_rank", "row_number", "percent_rank",
+		                                                "cume_dist",  "ntile",      "lag",        "lead"};
+		if (FRAMELESS.count(name)) {
+			return;
+		}
+		unique_ptr<ParsedExpression> empty;
+		if (name == "count" || name == "count_star" || name == "count_if" || name == "approx_count_distinct") {
+			empty = ConstantExpression::Integer(0);
+		} else if (name == "collect_list" || name == "collect_set" || name == "array_agg" || name == "list") {
+			empty = make_uniq<FunctionExpression>(Identifier("list_value"), vector<unique_ptr<ParsedExpression>>());
+		} else {
+			empty = ConstantExpression::Null();
+		}
+		unique_ptr<ParsedExpression> condition = std::move(empty_checks[0]);
+		for (idx_t i = 1; i < empty_checks.size(); i++) {
+			condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(condition),
+			                                             std::move(empty_checks[i]));
+		}
+		auto alias = expr_ptr->GetAlias();
+		auto result = make_uniq<CaseExpression>();
+		CaseCheck check;
+		check.when_expr = std::move(condition);
+		check.then_expr = std::move(empty);
+		result->CaseChecksMutable().push_back(std::move(check));
+		result->ElseMutable() = std::move(expr_ptr);
+		result->SetAlias(alias);
+		expr_ptr = std::move(result);
 	}
 
 	//! The expression subqueries of `expr`: Spark checks their WITH clauses as the start of a query
@@ -2641,7 +2684,7 @@ private:
 		UnpackStarArguments(*expr);
 		MergeStructNames(*expr);
 		OffsetWindowFrame(*expr);
-		RangeOffsets(*expr);
+		RangeOffsets(expr);
 		if (!settings.null_in_empty_list_legacy) {
 			NullInSubquery(expr);
 		}
