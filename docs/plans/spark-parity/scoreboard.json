@@ -31,14 +31,11 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 5,
-      "ids": 4,
-      "cases": 5,
+      "entries": 1,
+      "ids": 1,
+      "cases": 1,
       "by_id": {
-        "conf-rejected": 1,
-        "corpus-settings": 1,
-        "settings-ansi_doubleQuotedIdentifiers": 1,
-        "settings-caseSensitive": 2
+        "conf-rejected": 1
       }
     },
     "E": {
@@ -103,25 +100,25 @@
     }
   },
   "xfail": {
-    "entries": 186,
-    "ids": 44,
-    "cases": 747
+    "entries": 182,
+    "ids": 41,
+    "cases": 743
   },
   "run": {
     "spark": {
-      "PASS": 78362,
-      "LENIENT": 8407,
+      "PASS": 78399,
+      "LENIENT": 8411,
       "PHASE": 2517,
       "FAIL": 0,
-      "XFAIL": 294,
+      "XFAIL": 291,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89051,
+      "PASS": 89093,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 529,
+      "XFAIL": 525,
       "XPASS": 0
     }
   },
@@ -131,18 +128,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 46362,
-    "match": 46254,
+    "compared": 46376,
+    "match": 46268,
     "differ": 108
   },
   "error_class": {
-    "compared": 40941,
-    "agree": 40788,
+    "compared": 40956,
+    "agree": 40803,
     "disagree": 153
   },
   "sqlstate": {
-    "compared": 40941,
-    "agree": 40802,
+    "compared": 40956,
+    "agree": 40817,
     "disagree": 139
   },
   "corpus": {
