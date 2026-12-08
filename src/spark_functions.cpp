@@ -24384,10 +24384,18 @@ ExprP BindWidthBucket(FunctionBindExpressionInput &input) {
 }
 
 //! null_type_check(v, 'function'): v unchanged; spark_strict: DATATYPE_MISMATCH.NULL_TYPE when v's type is Spark's
-//! NullType (array_contains rejects a VOID array or value, also one an expression yields: array_min(array()))
+//! NullType (array_contains rejects a VOID array or value, also one an expression yields: array_min(array()));
+//! null_type_check(v, 'function', a): only while a's element type is NULL too (array_position)
 ExprP BindNullTypeCheck(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "null_type_check", 2, 2);
-	if (InStrictDialect(input.context) && IsNull(Normalize(input.children[0]->GetReturnType())) &&
+	CheckArgs(input, "null_type_check", 2, 3);
+	// with a third argument (an array), only when that array's element type is NULL too: Spark widens the value to the
+	// element type first (array_position(array(1), NULL) is fine, array_position(array(), NULL) is not)
+	bool element_null = true;
+	if (input.children.size() == 3) {
+		auto array_type = Normalize(input.children[2]->GetReturnType());
+		element_null = array_type.id() == LogicalTypeId::LIST && IsNull(Normalize(ListType::GetChildType(array_type)));
+	}
+	if (InStrictDialect(input.context) && element_null && IsNull(Normalize(input.children[0]->GetReturnType())) &&
 	    input.children[1]->IsFoldable()) {
 		auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
 		throw BinderException("[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"%s\" due to data type mismatch: Null "

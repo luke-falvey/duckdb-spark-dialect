@@ -311,7 +311,7 @@ const SparkMacro SPARK_MACROS[] = {
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
     {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
     {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
-    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(" S "elem_array(a, v)), " S "binary_collated(" S "elem_value(v, a))) AS BIGINT), 0) END"},
+    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR " S "null_type_check(v, 'array_position', a) IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(" S "elem_array(a, v)), " S "binary_collated(" S "elem_value(v, a))) AS BIGINT), 0) END"},
     {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(" S "elem_array(a, v), lambda __l_x: __l_x IS NULL OR __l_x != " S "elem_value(v, a)) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda __l_i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
