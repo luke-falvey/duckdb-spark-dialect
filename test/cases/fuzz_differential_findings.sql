@@ -42,3 +42,8 @@ SELECT try_cast(expm1(log1p(bi)) AS STRING) AS r FROM VALUES (922337203685477580
 
 -- P6 seed 9102: format_number zero-pads FloatingDecimal's digits (1.99173486837272064E17 on JDK 17)
 SELECT format_number(1.9917348683727206e17D, 5) AS a, format_number(8.557620465947324e+87D, 0) AS b, format_number(1e23D, 0) AS c;
+
+-- 3b seed 9017: Pmod's (r + n) % n adds bytes and shorts as ints (no wrap); ints and longs wrap like Java
+SELECT pmod(-1Y, -32768S) AS a, pmod(CAST(-1 AS SMALLINT), CAST(-32768 AS SMALLINT)) AS b, pmod(-1, -2147483648) AS c, pmod(-1L, -9223372036854775808L) AS d, pmod(-1Y, -128Y) AS e, pmod(-7, 3) AS g;
+
+SELECT pmod(ti, si) AS r FROM VALUES (CAST(-1 AS TINYINT), CAST(-32768 AS SMALLINT)), (CAST(-128 AS TINYINT), CAST(300 AS SMALLINT)), (CAST(5 AS TINYINT), CAST(-3 AS SMALLINT)) AS t(ti, si);
