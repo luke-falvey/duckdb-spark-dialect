@@ -1873,6 +1873,7 @@ ExprP CoalesceOf(ExprP first, ExprP second) {
 	return std::move(result);
 }
 
+void JsonControlsKernel(DataChunk &args, ExpressionState &, Vector &result);
 ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields);
 
 //! from_json(json, schema[, options]). JacksonParser converts a JSON string to an interval field with Cast(text, type)
@@ -1955,6 +1956,15 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 	JsonParseMode mode;
 	mode.legacy_fallback = LegacyReadFallback(input, "json");
 	mode.ntz_fields = schema_parser.ntz_fields;
+	if (StringUtil::CIEquals(OptionValue(input, 2, "allowUnquotedControlChars"), "true")) {
+		// JSONOptions.allowUnquotedControlChars: a raw control character in a string is read as itself
+		ScalarFunction controls(Identifier("spark_json_controls"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+		                        JsonControlsKernel);
+		vector<ExprP> controls_args;
+		controls_args.push_back(
+		    BoundCastExpression::AddCastToType(input.context, std::move(input.children[0]), LogicalType::VARCHAR));
+		input.children[0] = BindSparkKernel(input.context, std::move(controls), std::move(controls_args));
+	}
 	auto mode_option = StringUtil::Upper(OptionValue(input, 2, "mode"));
 	if (mode_option == "DROPMALFORMED") {
 		// Spark raises this when the expression is evaluated, not at analysis
@@ -2138,6 +2148,10 @@ struct JsonReader {
 		string out;
 		pos++; // opening quote
 		while (pos < text.size() && text[pos] != '"') {
+			if ((unsigned char)text[pos] < 0x20) {
+				// Jackson's default (JSONOptions): an unescaped control character in a string is malformed
+				throw InvalidInputException("Malformed JSON");
+			}
 			if (text[pos] == '\\') {
 				pos++;
 			}
@@ -3102,6 +3116,64 @@ void JsonValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
+//! get_json_object / json_tuple / json_array_length / json_object_keys read JSON with Spark's shared Jackson factory,
+//! which allows unescaped control characters in strings (ALLOW_UNQUOTED_CONTROL_CHARS); DuckDB's reader rejects them.
+//! A raw character below U+0020 inside a JSON string becomes its escape, so both read the same value (the generator
+//! writes it escaped again: get_json_object('{"a":"x<TAB>y"}', '$') = '{"a":"x\\ty"}')
+void JsonControlsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t value) {
+		auto data = value.GetData();
+		auto size = value.GetSize();
+		bool any = false;
+		for (idx_t i = 0; i < size && !any; i++) {
+			any = (unsigned char)data[i] < 0x20;
+		}
+		if (!any) {
+			return value;
+		}
+		string out;
+		bool in_string = false;
+		for (idx_t i = 0; i < size; i++) {
+			unsigned char c = data[i];
+			if (in_string && c == '\\' && i + 1 < size) {
+				out += char(c);
+				out += data[++i];
+				continue;
+			}
+			if (c == '"') {
+				in_string = !in_string;
+			}
+			if (in_string && c < 0x20) {
+				switch (c) {
+				case '\n':
+					out += "\\n";
+					break;
+				case '\t':
+					out += "\\t";
+					break;
+				case '\r':
+					out += "\\r";
+					break;
+				case '\b':
+					out += "\\b";
+					break;
+				case '\f':
+					out += "\\f";
+					break;
+				default: {
+					char buffer[8];
+					snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+					out += buffer;
+				}
+				}
+				continue;
+			}
+			out += char(c);
+		}
+		return StringVector::AddString(result, out);
+	});
+}
+
 ScalarFunction Dispatch(const string &name, function_bind_expression_t bind) {
 	ScalarFunction fun(Identifier(name), {}, LogicalType::ANY,
 	                   [](DataChunk &, ExpressionState &, Vector &) { throw InternalException("not rewritten"); },
@@ -3169,6 +3241,8 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	}
 	RegisterFallible(loader, ScalarFunction(Identifier("spark_json_value"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                       JsonValueKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("spark_json_controls"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                       JsonControlsKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                       SchemaOfCsvKernel));
 	// with an options map (a constant, as Spark requires)

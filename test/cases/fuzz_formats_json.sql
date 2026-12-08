@@ -47,3 +47,15 @@ SELECT schema_of_json(''), schema_of_json(' '), schema_of_json('null'), schema_o
 SELECT schema_of_json('[null]'), schema_of_json('{"a":[null]}'), schema_of_json('{"a":{"b":null}}'), schema_of_json('{"a":null, "b":1}');
 
 SELECT schema_of_json(x) FROM VALUES ('not json'), ('[{"col":0}]'), (NULL) AS t(x);
+
+-- ===== an unescaped control character in a JSON string: allowed by get_json_object / json_tuple / json_array_length /
+-- json_object_keys (Spark's shared Jackson factory) and by from_json with allowUnquotedControlChars =====
+SELECT get_json_object('{"a":"x
+y"}', '$.a'), get_json_object('{"a":"x	y"}', '$'), json_tuple('{"a":"x
+y"}', 'a'), json_array_length('["x
+y"]');
+
+SELECT json_object_keys('{"a
+b":1}'), from_json('{"a":"x
+y"}', 'a STRING'), from_json('{"a":"x
+y"}', 'a STRING', map('allowUnquotedControlChars', 'true'));
