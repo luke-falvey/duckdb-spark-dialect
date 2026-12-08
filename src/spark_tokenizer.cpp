@@ -5146,6 +5146,69 @@ void QuotedNameChains(Tokens &ts) {
 	}
 }
 
+//! spark_strict: TABLE t / TABLE(t) as an argument of a table-valued function in FROM (`range(TABLE(t))`,
+//! `explode(collection => TABLE(v))`). Spark 3.5 passes the relation's rows as a struct, which range and the
+//! generators reject once the relation resolves (Spark expert, live 3.5.10): range's UNEXPECTED_INPUT_TYPE, a
+//! generator's DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; a relation no catalog has is TABLE_OR_VIEW_NOT_FOUND first.
+//! The call becomes spark_table_command_error(relation, message), which resolves the relation and raises. `end` is the
+//! index after the replacement. Not for TABLE(query) (no relation to resolve) or another function.
+template <class ENCLOSING>
+static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t &end) {
+	auto open = enclosing(i);
+	if (open == DConstants::INVALID_INDEX || open < 2 || !IsNameToken(ts[open - 1])) {
+		return false;
+	}
+	if (!WordAt(ts, open - 2, "FROM") && !WordAt(ts, open - 2, "JOIN") && !WordAt(ts, open - 2, "LATERAL") &&
+	    !OpAt(ts, open - 2, ",")) {
+		return false;
+	}
+	auto function = StringUtil::Lower(LiteralText(ts[open - 1]));
+	static const unordered_set<string> GENERATORS {"explode", "explode_outer", "posexplode", "posexplode_outer",
+	                                               "inline",  "inline_outer",  "stack",      "json_tuple"};
+	bool range = function == "range";
+	if (!range && !GENERATORS.count(function)) {
+		return false;
+	}
+	// the relation: TABLE name or TABLE(name), a dotted name
+	idx_t k = i + 1;
+	bool parenthesized = OpAt(ts, k, "(");
+	if (parenthesized) {
+		k++;
+	}
+	string relation;
+	while (k < ts.size() && IsNameToken(ts[k])) {
+		if (WordAt(ts, k, "SELECT") || WordAt(ts, k, "WITH") || WordAt(ts, k, "VALUES") || WordAt(ts, k, "FROM")) {
+			return false; // TABLE(query)
+		}
+		relation += (relation.empty() ? "" : ".") + LiteralText(ts[k]);
+		if (!OpAt(ts, k + 1, ".")) {
+			k++;
+			break;
+		}
+		k += 2;
+	}
+	if (relation.empty() || (parenthesized && !OpAt(ts, k, ")"))) {
+		return false;
+	}
+	auto close = SkipParens(ts, open);
+	auto message = range ? "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range` requires the \"BIGINT\" type, "
+	                       "however the table argument {table} has the type \"STRUCT\"."
+	                     : "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"" + function +
+	                           "\" due to data type mismatch: the table argument {table} has the type \"STRUCT\".";
+	auto offset = ts[open - 1].offset;
+	Tokens call = Lex("system . spark . spark_table_command_error (", offset);
+	MatcherToken name(DuckStringLiteral(relation), offset, TokenType::STRING_LITERAL);
+	call.push_back(std::move(name));
+	call.emplace_back(",", offset, TokenType::OPERATOR);
+	MatcherToken text(DuckStringLiteral(message), offset, TokenType::STRING_LITERAL);
+	call.push_back(std::move(text));
+	call.emplace_back(")", offset, TokenType::OPERATOR);
+	auto size = call.size();
+	Replace(ts, open - 1, close, call);
+	end = open - 1 + size - 1;
+	return true;
+}
+
 void StrictSparkSyntax(Tokens &ts) {
 	auto syntax_error = [&](idx_t i) {
 		auto text = i < ts.size() && !IsEnd(ts[i]) ? ts[i].text : string();
@@ -5265,6 +5328,16 @@ void StrictSparkSyntax(Tokens &ts) {
 				StrictWindowAndLateral(ts, i, window_word, over_word, enclosing, window_names);
 				continue;
 			}
+			if (letter == 'T' && size == 5 && IsWord(ts[i], "TABLE") && i > 0 &&
+			    (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ",") || OpAt(ts, i - 1, "=>"))) {
+				idx_t end;
+				if (StrictTableArgument(ts, i, enclosing, end)) {
+					// (the call was replaced: positions after it moved)
+					enclosing_table.clear();
+					i = end;
+					continue;
+				}
+			}
 			if (!before_string && (letter == 0 || !strchr("GRCTIPFJ`", letter))) {
 				continue;
 			}
@@ -5278,6 +5351,21 @@ void StrictSparkSyntax(Tokens &ts) {
 				continue;
 			}
 		} else if (type != TokenType::STRING_LITERAL && type != TokenType::OPERATOR) {
+			continue;
+		}
+		// :name, Spark's named parameter marker, where an operand starts (not after a name, a literal or a closing
+		// bracket: STRUCT<a: INT>): DuckDB's $name, so that a statement run without its value raises
+		// UNBOUND_SQL_PARAMETER (SparkErrorClassState::QueryEnd) instead of a syntax error
+		if (type == TokenType::OPERATOR && ts[i].text == ":" && i > 0 && i + 1 < ts.size() &&
+		    (ts[i + 1].type == TokenType::IDENTIFIER || ts[i + 1].type == TokenType::KEYWORD) &&
+		    ts[i + 1].offset == ts[i].offset + 1 && ts[i - 1].type != TokenType::IDENTIFIER &&
+		    (ts[i - 1].type != TokenType::KEYWORD || expression_start(i - 1)) &&
+		    ts[i - 1].type != TokenType::NUMBER_LITERAL &&
+		    ts[i - 1].type != TokenType::STRING_LITERAL && !OpAt(ts, i - 1, ")") && !OpAt(ts, i - 1, "]") &&
+		    !OpAt(ts, i - 1, ">")) {
+			auto parameter = Lex("$" + ts[i + 1].text, ts[i].offset);
+			Replace(ts, i, i + 2, parameter);
+			enclosing_table.clear();
 			continue;
 		}
 		// a double-quoted string (spark.sql.ansi.doubleQuotedIdentifiers off) where Spark wants a name

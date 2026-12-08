@@ -2100,6 +2100,23 @@ public:
 	bool CanRequestRebind() override {
 		return strict.load();
 	}
+	//! A statement run without values for its parameter markers (SELECT ?, SELECT :p): DuckDB checks them before the
+	//! statement binds (PreparedStatement::VerifyParameters); Spark's analyzer raises UNBOUND_SQL_PARAMETER for the
+	//! first one. The query's error is rewritten when the query ends.
+	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		static const string MISSING = "Values were not provided for the following parameters: ";
+		if (!error || !error->HasError() || error->Type() != ExceptionType::INVALID_INPUT || !strict.load() ||
+		    !StringUtil::StartsWith(error->RawMessage(), MISSING)) {
+			return;
+		}
+		auto names = error->RawMessage().substr(MISSING.size());
+		auto first = names.substr(0, names.find(','));
+		StringUtil::Trim(first);
+		*error = ErrorData(ExceptionType::BINDER,
+		                   "[UNBOUND_SQL_PARAMETER] Found the unbound parameter: " + first +
+		                       ". Please, fix `args` and provide a mapping of the parameter to either a SQL literal or "
+		                       "collection constructor functions such as `map()`, `array()`, `struct()`.");
+	}
 	//! The query of `statement` whose errors are classified: the statement itself, or the query of CREATE VIEW,
 	//! CREATE TABLE AS and INSERT ... SELECT (`query_only`: only the errors of that query are classified, an inline table
 	//! Spark rejects and a relation no catalog has; `target`: the table INSERT writes to, whose absence is not the

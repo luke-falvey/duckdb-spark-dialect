@@ -1993,6 +1993,13 @@ static unique_ptr<Expression> CheckChangeColumnBind(FunctionBindExpressionInput 
 // `spark_catalog`.`db`.`t` and {db.table} db.t
 //===----------------------------------------------------------------------===//
 
+//! spark_bind_error(message): raises `message` when the query block it is the FROM of is bound (spark_strict: an
+//! unknown function inside a subquery, reported when Spark analyzes that subquery: after the enclosing relations
+//! resolve, before the subquery's own)
+static unique_ptr<TableRef> BindErrorBind(ClientContext &, TableFunctionBindInput &input) {
+	throw BinderException(input.inputs[0].ToString());
+}
+
 static unique_ptr<TableRef> TableCommandErrorBind(ClientContext &context, TableFunctionBindInput &input) {
 	// (raised here: the statement may be run through an API without the planning-error hook that classifies a
 	// missing table)
@@ -2419,6 +2426,7 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	               ShowTableExtendedBind);
 	table_function("spark_show_partitions", {{"relation", varchar}, {"spec", varchar}}, ShowPartitionsBind);
 	table_function("spark_table_command_error", {{"relation", varchar}, {"message", varchar}}, TableCommandErrorBind);
+	table_function("spark_bind_error", {{"message", varchar}}, BindErrorBind);
 	table_function("spark_repair_table", {{"relation", varchar}}, RepairTableBind);
 	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}}, ShowFunctionsBind);
 }

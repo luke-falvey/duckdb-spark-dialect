@@ -81,6 +81,10 @@ namespace duckdb {
 
 namespace {
 
+idx_t ExpressionSubqueryPre(PEGTransformer &, ParseResult &);
+void ApplyDeferredRoutine(ParsedExpression *expr);
+
+
 using ExprPtr = unique_ptr<ParsedExpression>;
 typedef ExprPtr (*expr_fn_t)(PEGTransformer &, ParseResult &);
 
@@ -1052,8 +1056,11 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 		auto &in = Alt(body.GetChild(2)).Cast<ListParseResult>();
 		if (StringUtil::CIEquals(in.Name(), "SpInQuery")) {
 			auto subquery = make_uniq<SubqueryExpression>();
+			// (an expression subquery: see RoutineDeferral)
+			ExpressionSubqueryPre(t, in);
 			subquery->SubqueryMutable() = t.Transform<unique_ptr<SelectStatement>>(in.GetChild(0));
 			subquery->GetSubqueryTypeMutable() = SubqueryType::ANY;
+			ApplyDeferredRoutine(subquery.get());
 			subquery->GetChildMutable() = std::move(value);
 			subquery->GetComparisonTypeMutable() = ExpressionType::COMPARE_EQUAL;
 			return MaybeNot(negate, std::move(subquery));
@@ -1256,8 +1263,11 @@ ExprPtr TransformMapCtor(PEGTransformer &t, ParseResult &pr) {
 //! that a parenthesized query (EXISTS ((SELECT 1))) is a query, like Spark's `EXISTS '(' query ')'` alternative
 ExprPtr TransformExistsQuery(PEGTransformer &t, ParseResult &pr) {
 	auto subquery = make_uniq<SubqueryExpression>();
+	// (an expression subquery: see RoutineDeferral)
+	ExpressionSubqueryPre(t, pr);
 	subquery->SubqueryMutable() = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(2));
 	subquery->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+	ApplyDeferredRoutine(subquery.get());
 	return std::move(subquery);
 }
 
@@ -11779,6 +11789,81 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 	}
 }
 
+//! spark_strict: unknown functions inside expression subqueries (scalar, EXISTS, IN, ANY / ALL, ARRAY(SELECT ...)).
+//! Spark's LookupFunctions checks a plan's own expressions before anything else, but not those of a subquery, which
+//! the analyzer resolves only once the enclosing operator's relations resolve (Spark expert, live 3.5.10). So a name
+//! inside such a subquery is not rejected while parsing: the subquery's FROM becomes spark_bind_error(message), which
+//! DuckDB binds after the enclosing FROM and before the subquery's own relations and expressions.
+struct RoutineDeferral {
+	idx_t depth = 0;
+	//! per subquery depth, the message of its first unknown function (empty: none)
+	vector<string> pending;
+};
+
+RoutineDeferral &DeferredRoutines() {
+	static thread_local RoutineDeferral state;
+	return state;
+}
+
+idx_t ExpressionSubqueryPre(PEGTransformer &, ParseResult &) {
+	auto &state = DeferredRoutines();
+	state.depth++;
+	if (state.pending.size() <= state.depth) {
+		state.pending.resize(state.depth + 1);
+	}
+	state.pending[state.depth].clear();
+	return 0;
+}
+
+//! The subquery of a transformed expression subquery: its leftmost query block gets spark_bind_error as its FROM
+void ApplyDeferredRoutine(ParsedExpression *expr) {
+	auto &state = DeferredRoutines();
+	if (state.depth == 0) {
+		return;
+	}
+	auto message = std::move(state.pending[state.depth]);
+	state.pending[state.depth].clear();
+	state.depth--;
+	if (message.empty() || !expr || expr->GetExpressionClass() != ExpressionClass::SUBQUERY) {
+		return;
+	}
+	auto &subquery = expr->Cast<SubqueryExpression>();
+	if (!subquery.Subquery() || !subquery.Subquery()->node) {
+		return;
+	}
+	QueryNode *node = subquery.SubqueryMutable()->node.get();
+	while (node && node->type == QueryNodeType::SET_OPERATION_NODE && !node->Cast<SetOperationNode>().children.empty()) {
+		node = node->Cast<SetOperationNode>().children[0].get();
+	}
+	if (!node || node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(message));
+	auto function = make_uniq<TableFunctionRef>();
+	function->function = make_uniq<FunctionExpression>(
+	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("spark_bind_error")),
+	    std::move(args));
+	node->Cast<SelectNode>().from_table = std::move(function);
+}
+
+ExprPtr ExpressionSubqueryPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
+	ApplyDeferredRoutine(expr.get());
+	return expr;
+}
+
+OtherOperatorTail AnyAllSubqueryPost(PEGTransformer &, ParseResult &, OtherOperatorTail tail, idx_t) {
+	ApplyDeferredRoutine(tail.expression.get());
+	return tail;
+}
+
+idx_t StrictStatementPre(PEGTransformer &, ParseResult &) {
+	auto &state = DeferredRoutines();
+	state.depth = 0;
+	state.pending.clear();
+	return 0;
+}
+
 //! FunctionExpression in spark_strict: the name the user wrote must be a Spark function (checked before the
 //! arguments are transformed and before DuckDB's own rewrites such as count() -> count_star)
 idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
@@ -11795,7 +11880,19 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 		throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", quoted);
 	}
 	if (tokens.size() == 1) {
-		CheckSparkFunctionName(tokens[0], location);
+		auto &deferred = DeferredRoutines();
+		if (deferred.depth > 0) {
+			// (inside an expression subquery: reported when the subquery is bound, see RoutineDeferral)
+			try {
+				CheckSparkFunctionName(tokens[0], location);
+			} catch (BinderException &e) {
+				if (deferred.pending[deferred.depth].empty()) {
+					deferred.pending[deferred.depth] = ErrorData(e).RawMessage();
+				}
+			}
+		} else {
+			CheckSparkFunctionName(tokens[0], location);
+		}
 	}
 	return FunctionCallPre(t, pr);
 }
@@ -12935,7 +13032,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<unique_ptr<TableRef>, TableFunctionLateralPost>(g, "TableFunctionLateralOpt");
 	HookRule<unique_ptr<SelectStatement>, ValuesClausePost>(g, "ValuesClause");
 	if (strict) {
-		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
+		HookRule<unique_ptr<SQLStatement>, StrictStatementPost, StrictStatementPre>(g, "Statement");
+		HookRule<ExprPtr, ExpressionSubqueryPost, ExpressionSubqueryPre>(g, "SubqueryExpression");
+		HookRule<ExprPtr, ExpressionSubqueryPost, ExpressionSubqueryPre>(g, "InSelectStatement");
+		HookRule<ExprPtr, ExpressionSubqueryPost, ExpressionSubqueryPre>(g, "ArrayParensSelect");
+		HookRule<OtherOperatorTail, AnyAllSubqueryPost, ExpressionSubqueryPre>(g, "AnyAllSubqueryTail");
 	} else {
 		HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
 	}
