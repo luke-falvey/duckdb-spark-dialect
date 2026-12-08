@@ -478,7 +478,9 @@ unique_ptr<SQLStatement> ConfStatements(vector<unique_ptr<SQLStatement>> stateme
 	return std::move(multi);
 }
 
-unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value_p, ClientContext *context) {
+unique_ptr<SQLStatement> BuildSetConf(const string &key_p, bool has_value, const string &value_p, ClientContext *context) {
+	// SET ${k} = v: Spark substitutes the statement's text before parsing it, the key included
+	auto key = context ? SparkSubstitutedConfKey(*context, key_p) : key_p;
 	if (!has_value && (key.empty() || key == "-v")) {
 		// SET: the settings changed in this session; SET -v: the same with an empty meaning column
 		vector<ExprPtr> columns;
@@ -553,7 +555,8 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 	return ConfStatements(std::move(statements));
 }
 
-unique_ptr<SQLStatement> BuildResetConf(const string &key, ClientContext *context) {
+unique_ptr<SQLStatement> BuildResetConf(const string &key_p, ClientContext *context) {
+	auto key = context ? SparkSubstitutedConfKey(*context, key_p) : key_p;
 	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
 	try {
 		SparkConfCheckStatic(key, context);

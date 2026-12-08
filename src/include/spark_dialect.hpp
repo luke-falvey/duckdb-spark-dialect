@@ -63,6 +63,8 @@ bool SparkPendingQuotedName(const string *source, idx_t start, idx_t end, string
 vector<pair<idx_t, idx_t>> SparkPendingVariables(const string *source, idx_t start, idx_t end);
 //! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
 //! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
+//! A SET / RESET key written with ${...}: the substituted key (INVALID_SET_SYNTAX when it is no key SetCommand takes)
+string SparkSubstitutedConfKey(ClientContext &context, const string &key);
 idx_t SparkTokenizedStatements();
 bool SparkStatementSpan(const string *source, idx_t start, idx_t &end);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
