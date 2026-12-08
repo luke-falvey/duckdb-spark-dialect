@@ -3668,7 +3668,42 @@ void CheckLikePatternKernel(DataChunk &args, ExpressionState &, Vector &result) 
 		    if (n <= 0 || n != size) {
 			    return StringVector::AddString(result, p); // not one character: like_escape's own error
 		    }
-		    return check(p, cp);
+		    auto checked = check(p, cp);
+		    if (size == 1) {
+			    return checked;
+		    }
+		    // a character of more than one byte (ESCAPE 'é'), which Spark takes and DuckDB's like_escape does not: the
+		    // pattern with a backslash for it (the macro passes '\\' as the escape then)
+		    auto pattern = p.GetString();
+		    auto pdata = reinterpret_cast<const utf8proc_uint8_t *>(pattern.data());
+		    auto psize = utf8proc_ssize_t(pattern.size());
+		    string out;
+		    utf8proc_ssize_t i = 0;
+		    while (i < psize) {
+			    utf8proc_int32_t c;
+			    auto m = utf8proc_iterate(pdata + i, psize - i, &c);
+			    if (m <= 0) {
+				    out.append(pattern, size_t(i), string::npos);
+				    break;
+			    }
+			    if (c == cp && i + m < psize) {
+				    utf8proc_int32_t next;
+				    auto k = utf8proc_iterate(pdata + i + m, psize - i - m, &next);
+				    if (k > 0 && next != cp) {
+					    out += '\\'; // an escaped _ or %
+				    }
+				    out.append(pattern, size_t(i + m), size_t(k > 0 ? k : 0)); // (an escaped escape: the character)
+				    i += m + (k > 0 ? k : 0);
+				    continue;
+			    }
+			    if (c == '\\') {
+				    out += "\\\\"; // a literal backslash
+			    } else {
+				    out.append(pattern, size_t(i), size_t(m));
+			    }
+			    i += m;
+		    }
+		    return StringVector::AddString(result, out);
 	    });
 }
 

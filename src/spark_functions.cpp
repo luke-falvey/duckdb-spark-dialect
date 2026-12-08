@@ -18682,6 +18682,17 @@ void MapConcatCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
+//! window_duration_check(d): a duration of window(ts, ...) that is no string, INT or LONG literal (the tokenizer's
+//! RewriteGroupingWindow wraps it): TimeWindow.parseExpression's _LEGACY_ERROR_TEMP_1207 in spark_strict
+ExprP BindWindowDurationCheck(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window", 1, 1);
+	if (InStrictDialect(input.context)) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1207] The duration and time inputs to window must be an integer, long "
+		                      "or string literal.");
+	}
+	return Arg(input, 0);
+}
+
 //! flatten_input(a): flatten's argument (spark_macros.cpp), checked as Flatten.checkInputDataTypes does in
 //! spark_strict: an array of arrays (not ARRAY<VOID>, array() / array(NULL), nor an untyped NULL: Flatten does not cast
 //! its input)
@@ -24109,6 +24120,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"map_from_entries_value", BindMapFromEntries},
 	    {"map_from_entries", BindMapFromEntries},
 	    {"flatten_input", BindFlattenInput},
+	    {"window_duration_check", BindWindowDurationCheck},
 	    {"inline_rows", BindInlineRows},
 	    {"__stack_list", BindStackList},
 	    {"stack_rows", BindStackRows},

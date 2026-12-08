@@ -7418,7 +7418,25 @@ bool RewriteGroupingWindow(Tokens &ts) {
 				if (a > 0) {
 					fn.emplace_back(",", offset, TokenType::OPERATOR);
 				}
-				Append(fn, args[a]);
+				// TimeWindow.parseExpression takes a duration that is a string, INT or LONG literal: NULL, an INTERVAL
+				// literal, a CAST or a fractional number is _LEGACY_ERROR_TEMP_1207 (live 3.5.10), raised by
+				// window_duration_check in spark_strict
+				auto &arg = args[a];
+				bool invalid = a > 0 && !arg.empty() &&
+				               (IsWord(arg[0], "NULL") || IsWord(arg[0], "INTERVAL") || IsWord(arg[0], "CAST") ||
+				                (arg.size() == 1 && arg[0].type == TokenType::NUMBER_LITERAL &&
+				                 arg[0].text.find_first_of(".eE") != string::npos));
+				for (idx_t k = 0; a > 0 && k < arg.size() && !invalid; k++) {
+					// (an INTERVAL literal or a CAST the earlier rewrites turned into a call)
+					invalid = IsWord(arg[k], "interval_typed") || IsWord(arg[k], "cast_value");
+				}
+				if (invalid) {
+					Append(fn, Lex("system . spark . window_duration_check (", offset));
+				}
+				Append(fn, arg);
+				if (invalid) {
+					fn.emplace_back(")", offset, TokenType::OPERATOR);
+				}
 			}
 			fn.emplace_back(")", offset, TokenType::OPERATOR);
 			if (args.size() > 2) {

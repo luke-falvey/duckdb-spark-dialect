@@ -80,3 +80,27 @@ SELECT true IS UNKNOWN, NULL IS UNKNOWN, (1 = 1) IS NOT UNKNOWN;
 SELECT CAST(5 AS SMALLINT) IS UNKNOWN, abs(5S) IS NOT UNKNOWN;
 
 SELECT c IS UNKNOWN, c IS NOT UNKNOWN FROM VALUES (5S), (NULL) AS t(c);
+
+-- ===== LIKE / ILIKE with an escape character of more than one byte (both dialects: Spark takes one character, DuckDB's
+-- like_escape one byte) =====
+
+SELECT '%SystemDrive%/Users/John' like '/%SystemDrive/%//Users%' ESCAPE 'é';
+
+SELECT 'a_b' LIKE 'aé_b' ESCAPE 'é', 'axb' LIKE 'aé_b' ESCAPE 'é', 'a%b' ILIKE 'Aé%B' ESCAPE 'é', 'aéb' LIKE 'aééb' ESCAPE 'é';
+
+SELECT 'ab' LIKE 'aéx' ESCAPE 'é';
+
+-- ===== window(ts, duration): a string, INT or LONG literal (TimeWindow.parseExpression; _LEGACY_ERROR_TEMP_1207) =====
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW asg_w AS SELECT * FROM VALUES ('A1', TIMESTAMP '2021-01-01 00:00:00'), ('A1', TIMESTAMP '2021-01-01 00:06:00') AS tab(a, b);
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, NULL);
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, '5 minutes', NULL);
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, INTERVAL '5' MINUTE);
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, CAST('5 minutes' AS STRING));
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, '5 minutes') ORDER BY 2;
