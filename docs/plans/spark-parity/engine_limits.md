@@ -21,7 +21,7 @@ source. The table shows the corrected kinds; [signoff.md](signoff.md) has the ev
 | id | cases | kind (after the audit) | ruling | upstream / decision |
 |---|---:|---|---|---|
 | `duckdb-derived-duplicate-names` | 1 | engine limit (names) | Spark keeps duplicate names; DuckDB renames them in `AliasColumnNames` and `BindCTE`. The dialect's post-bind undoes a `_<n>` suffix (UndoDuplicateNameSuffixes: an earlier result column is the stem, the statement and the views it reads never spell the name outside literals and comments, the column is not a table column of that name, and no aggregate or set operation sits between). Left: `join-lateral` 40, a column of an aggregate. A reference to a duplicate (AMBIGUOUS_REFERENCE) stays DuckDB's. | U12 (corrected, low priority) |
-| `struct-empty-field-name` | 4 | engine limit | A release build accepts a mixed empty / named STRUCT, but the invariant is asserted only in DEBUG builds, `struct_extract(s, '')` rejects the empty key, and Arrow output renames the field: a workaround would rely on behaviour DuckDB does not guarantee. | U4 (corrected) |
+| `struct-empty-field-name` | 5 | engine limit | A release build accepts a mixed empty / named STRUCT, but the invariant is asserted only in DEBUG builds, `struct_extract(s, '')` rejects the empty key, and Arrow output renames the field: a workaround would rely on behaviour DuckDB does not guarantee. | U4 (corrected) |
 | `duckdb-struct-duplicate-field-names` | 6 | engine limit | As above. Also: Spark rejects a reference to a duplicated field (AMBIGUOUS_REFERENCE_TO_FIELDS), and Python's dict drops duplicates. | U13 (corrected) |
 | `timestamp-extreme-instants` | 12 | engine limit | Spark saturates at INT64 microseconds (`Cast.scala:680`), deterministically. INT64_MAX is DuckDB's `infinity` (NULL in the dialect), and INT64_MIN west of UTC overflows the dialect's wall clock. Integral seconds now go through a saturating kernel in every zone, so 1027 / 1028 under `America/Los_Angeles` are NULL as in UTC instead of DuckDB's range error; they still differ from Spark by the `infinity` sentinel. | U14 |
 | `duckdb-zero-column-result` | 2 | engine limit | Confirmed. Also blocked in execution (`ExpressionExecutor`, `DataChunk::DeriveSize`, `LogicalDummyScan`). | U16 |
@@ -59,8 +59,8 @@ FAILFAST cannot see them yet.
 Fixed after the phase 8 audit (phase 6): `range-frame-bounds` (a CASE over the window with an empty-frame predicate,
 `range_frame_empty`: Spark's bound wrapped at the key type's width without ANSI, or a NULL bound from a `'NaN'` offset;
 DuckDB is given offset 0 for those rows), `duckdb-zero-length-identifier` (a placeholder name for ``` `` ```,
-`IDENTIFIER('``')` and empty generated names, renamed to `""` after binding; DESCRIBE, a CTAS table's column and a
-struct field still show the placeholder) and `duckdb-lateral-alias-before-outer-reference` (an item of a derived table
+`IDENTIFIER('``')` and empty generated names, renamed to `""` after binding, in DESCRIBE, SHOW COLUMNS, type text and
+generated names too; only a struct field's name in a result type keeps the placeholder, `struct-empty-field-name`) and `duckdb-lateral-alias-before-outer-reference` (an item of a derived table
 without FROM that reads its own alias's name gets a placeholder alias; the derived table's column list restores it).
 
 Fixed during the phase 8 review: `membership-null-map-evaluation`. Spark expert ruling (3.5.10, live): MapContainsKey
