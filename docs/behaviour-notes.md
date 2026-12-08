@@ -73,3 +73,8 @@ The checks compare the two operand types once when the operator is bound; nothin
 build before and after (bench/latency_bench.py, tiny statements, median of 300 runs, three alternating rounds, warm
 connection): no measurable change; the geometric mean of the after/before ratios is 0.94 in the lenient dialect and
 0.96 in the strict one (run-to-run noise).
+
+TPC-H at scale factor 0.1 in the lenient dialect (bench/ab.py, the two builds interleaved): the geometric mean of the
+after/before ratios over the 22 queries is 1.013. The two queries outside noise on the first pass did not reproduce:
+Q02 (1.18) measured 1.006 over 25 runs and Q01 (1.06) measured 1.000 [0.980, 1.025] over 41 runs. PREPARE of Q01 and
+Q02 takes the same time in both builds (2.5 ms and 5.0–5.3 ms), so the bind-time checks add no visible cost.
