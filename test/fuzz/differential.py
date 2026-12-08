@@ -101,6 +101,9 @@ class Differential:
         rec = {"kind": kind, "dialect": dialect, "sql": sql, "difference": diff, "setup": "gen.setup_statements()",
                "spark": {"ok": s.ok, "rows": repr(s.rows)[:800], "error": s.error, "phase": s.phase},
                "duck": {"status": duck.status, "rows": repr(duck.rows)[:800], "error": duck.error}, **extra}
+        rel = compare.rel_diff_of(kind, s, duck)
+        if rel is not None:
+            rec["max_rel_diff"] = rel  # a known difference with a rel_tol covers it only within that tolerance
         if getattr(self, "conf", None):
             rec["conf"] = dict(self.conf)  # reduce.py and replays reproduce the finding under these settings
         rec["signature"] = triage.signature(rec)
@@ -217,7 +220,7 @@ def main():
                     and pre not in reduced_sigs and len(reduced_sigs) < args.reduce_limit):
                 reduced_sigs.add(pre)
                 rec = diff.reduce(rec)
-            k = compare.is_known(rec["signature"], known, rec["sql"])
+            k = compare.is_known(rec["signature"], known, rec["sql"], rec.get("max_rel_diff"))
             rec["known"] = bool(k)
             counts[("known:" if k else "") + kind] += 1
             findings.append(rec)

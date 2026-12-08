@@ -129,7 +129,10 @@ def run(args):
                        "spark": {"ok": s.ok, "rows": repr(s.rows)[:500], "error": s.error, "phase": s.phase},
                        "duck": {"status": duck.status, "rows": repr(duck.rows)[:500], "error": duck.error}}
                 rec["signature"] = triage.signature(rec)
-                rec["known"] = bool(compare.is_known(rec["signature"], known, sql))
+                rel = compare.rel_diff_of(kind, s, duck)
+                if rel is not None:
+                    rec["max_rel_diff"] = rel
+                rec["known"] = bool(compare.is_known(rec["signature"], known, sql, rel))
                 counts[("known:" if rec["known"] else "") + kind] += 1
                 findings.append(rec)
                 with open(out_dir / "findings.jsonl", "a") as f:
