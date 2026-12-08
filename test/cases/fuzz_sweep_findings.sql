@@ -112,3 +112,6 @@ SELECT aes_decrypt(unbase64('4Hv0UKCx6nfUeAoPZo1z+w=='), '1234567890abcdef', CAS
 
 -- seeds 2718 / 161803: aes_decrypt with a NULL aad (AesDecrypt is null-safe over every argument)
 SELECT aes_decrypt(unbase64('AAAAAAAAAAAAAAAAQiYi+sTLm7KD9UcZ2nlRdYDe/PX4'), 'abcdefghijklmnop12345678ABCDEFGH', 'GCM', 'DEFAULT', NULL) AS r;
+
+-- 4b sweep: an untyped NULL next to a TINYINT / SMALLINT bitwise operand takes that type
+SELECT NULL & 32767S AS a, NULL | 32767S AS b, 1Y ^ NULL AS c, NULL & 1L AS d, NULL & NULL AS e;

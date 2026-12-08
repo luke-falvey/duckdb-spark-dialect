@@ -18174,6 +18174,7 @@ ExprP BindPositive(FunctionBindExpressionInput &input) {
 }
 
 ExprP BitwiseOperands(Builder &b, FunctionBindExpressionInput &input, ExprP &right) {
+	SmallIntegralNullOperand(input);
 	auto left = Arg(input, 0);
 	right = Arg(input, 1);
 	auto lt = Normalize(left->GetReturnType());
