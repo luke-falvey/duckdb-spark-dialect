@@ -354,3 +354,63 @@ On the D11 build the sweep's report-only lenient findings barely change (265 to 
 D11 boundary leaves lenient except for `ntile` / `nth_value`. An xpath path that Spark's Xalan rejects as invalid
 (`a b`, `a\b`, `1e3`, a top-level comma) still returns a value in the dialect (report-only, `lenient_runtime`).
 
+### The differential's oracle plans the fuzz tables as tables (`ConvertToLocalRelation` excluded)
+
+The differential fuzzer's tables `t` and `u` are views of VALUES. Over them Spark's `ConvertToLocalRelation` (the
+"LocalRelation early" batch) evaluates projections and filters while optimizing, with the interpreted path and before
+`ConstantFolding`. A user's table never takes that path, and the fixture hid or invented differences (found by phase
+3b): a failing constant under a WHERE no row passes raised nothing; `size(map(...))` and `map(...)['x']` were not
+simplified as over a table; interpreted `Concat` / `EqualTo` / `IN` evaluated every child where generated code stops at
+the first NULL. Since the next round the oracle's session sets
+`spark.sql.optimizer.excludedRules=org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation` (checked live in
+3.5.10: the exclusion takes effect, and `SparkOracle` re-applies it after a restart); `--local-relation` keeps the old
+behaviour. The function-argument sweep keeps Spark's default: its VALUES are inline literals, as a user writes them.
+Users who query a VALUES view directly still get the early, interpreted evaluation; that narrow case is not what the
+fuzzer measures.
+
+Before / after on the build at `b89a0eb` (Java 17, budget 3,000): the CI smoke seed stays at 0 failing findings; seed
+9004 goes from 3 to 2 failing findings; seed 9003 from 1 to 2, the new one being a `Concat` that generated code stops at
+a NULL child before an invalid `regexp_extract` group index (phase 3b's NULL short-circuit work). Of phase 3b's shapes,
+a literal fold error under an emptying WHERE now raises in Spark as in the dialect (a fixture artefact gone), and
+`CASE ti WHEN element_at(ai, 0) THEN bin ELSE bin END` now shows the table behaviour (SimplifyConditionals), handled in
+round 4.
+
+### A lookup in a map written in place (SimplifyExtractValueOps)
+
+Phase 2c's nightly differential reported 8 `NULL_MAP_KEY` findings (seeds 9011 / 9012), all `map(k, v, ...)['x']`
+where Spark returns a value or NULL. Over a table Spark's `SimplifyExtractValueOps` turns the lookup into
+`CaseKeyWhen(key, k1, v1, k2, v2, ...)`: the first equal key wins and no map is built, so a NULL or repeated key
+raises nothing. The dialect now does the same when it binds a subscript of a map constructor (`MapConstructorLookup`
+in `spark_functions.cpp`), with the value typed as the map's value type and the key cast to the map's key type. Two
+plans still build the map in Spark, and the dialect follows them where it can: a lookup made only of literals is
+constant-folded first (`ConstantFolding` runs earlier in the batch), so `map('x', 1, 'x', 2)['x']` raises
+`DUPLICATED_MAP_KEY` in both; a projection read directly from a `VALUES` table is evaluated by
+`ConvertToLocalRelation` and raises in Spark, while the dialect returns the table answer (a residual of the kind
+above, not a fuzz target). All 8 statements and 8 hand-written shapes (NULL key, repeated keys, a later key, key
+casts, a missing key) match live Spark 3.5.10; four Spark-recorded cases went into `fuzz_regressions.sql`, and the
+`map(...)['x']` known difference is gone.
+
+### Call forms the documented examples never show
+
+Phase D6b found `trim(trimStr, str)` (and `ltrim` / `rtrim`) reaching DuckDB's `trim(string, characters)` with
+the arguments swapped. No sweep could see it: `args_sweep.py` varies the values of the documented examples, never
+their arity, and no example has the 2-argument form. To close the class, every function `SHOW SYSTEM FUNCTIONS`
+lists was called in live 3.5.10 with 0 to 8 NULL arguments; an arity counts as accepted unless analysis fails with
+an arity error (`WRONG_NUM_ARGS`, `REQUIRED_PARAMETER_NOT_FOUND`, ...; every other error class was checked to be a
+type error; window functions retried with `OVER`). Of the 414 functions callable by name, 56 had about 80 accepted
+(function, arity) pairs no seed exercised. `test/fuzz/manual_seeds.sql` (named by the sweep, never created) now holds
+70 seeds for them: 2-argument `trim` / `ltrim` / `rtrim`, 1-argument `round` / `bround` / `log` / `sort_array`,
+the optional arguments of the `regexp_*` functions, `sentences`, `percentile`, `make_*_interval`, the cast aliases
+(`int(x)`, `date(x)`, ...), `and` / `or` / `not` / `div` / `extract` / `overlay` called as functions, the `hll_*`
+options, `lag` / `lead` / `ntile`, `map` / `named_struct` sizes, `try_aes_decrypt` modes and the 4-argument
+`window`. What stays unswept is excluded on purpose: nondeterministic or session-dependent functions, error raisers
+and `reflect`. The seeds feed the value sweep only; `--types --emit` keeps the documented examples, so the C6 case
+file is unchanged. Their first sweep (seed 7, both dialects) found, besides D6b's trim: `regexp_instr(s, re, NULL)`
+returned the position instead of NULL and `sentences(s, NULL[, country])` returned NULL where Spark uses
+`Locale.US` (both fixed here, Spark-recorded cases in `fuzz_regressions.sql`); `unbase64` raises on characters
+outside the alphabet that Spark's MIME decoder skips (routed to D6b); `and` / `or` / `not` do not exist as
+functions and the 4-argument `window` does not bind (routed to P7). The differential generator gets the 2-argument
+trim signatures together with D6b's fix, so that the CI smoke seed stays green.
+`scripts/dev/arity_coverage.py` repeats the probe and lists any accepted (function, arity) without a seed (none
+now); run it after adding a function or moving to another Spark release.
+

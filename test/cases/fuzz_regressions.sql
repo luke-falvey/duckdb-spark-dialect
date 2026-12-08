@@ -279,3 +279,25 @@ FROM VALUES (1, 'a'), (1, 'b'), (2, 'c') AS t(g, s) GROUP BY g ORDER BY g;
 SELECT map_contains_key(map_filter(map(), (k, v) -> v IS NULL), date_format(x, 'yyyy-MM-dd HH:mm')) AS a,
   map_contains_key(map(), date_format(x, 'yyyy')) AS b, map_contains_key(map('a', 1), date_format(x, 'yyyy')) AS c
 FROM VALUES (CAST(NULL AS TIMESTAMP)), (TIMESTAMP '2024-01-01 00:00:00') AS t(x);
+
+-- ===== a lookup in a map written in place is CASE key WHEN k1 THEN v1 ... (SimplifyExtractValueOps): no map is built =====
+SELECT max(map('ABC' || x, x)['x']) AS a, max(map(x, 1, x, 2)[x]) AS first_wins, max(map(x, 1, 'z', 2)['z']) AS later,
+  max(map(y, 'a', 2, 'b')['2']) AS cast_key, max(map(x, y)['nope']) AS miss
+FROM VALUES (CAST(NULL AS STRING), 1), ('a', 2) AS t(x, y);
+
+SELECT a.id, map(a.s, b.v)['x'] AS l, map(b.s, a.id, 'x', -1)['x'] AS dup_later
+FROM VALUES (1, CAST(NULL AS STRING)), (2, 'x') AS a(id, s) JOIN VALUES (1, 10, NULL), (2, 20, 'x') AS b(id, v, s) ON a.id = b.id
+ORDER BY a.id;
+
+SELECT g, sum(map(s, v)[g]) AS n FROM VALUES ('a', 'a', 1), ('a', NULL, 2), ('b', 'b', 3) AS t(g, s, v) GROUP BY g ORDER BY g;
+
+-- a lookup made only of literals is constant-folded first, which builds the map
+SELECT map('x', 1, 'x', 2)['x'];
+
+-- ===== call forms the documented examples never show (test/fuzz/manual_seeds.sql) =====
+-- regexp_instr's group index only makes a NULL: any value, even out of range, gives the match position
+SELECT regexp_instr('user@spark.apache.org', '@[^.]*', x) AS a FROM VALUES (CAST(NULL AS INT)), (0), (7) AS t(x);
+
+-- sentences with a NULL language or country splits with Locale.US; only a NULL string is NULL
+SELECT sentences('Hi there! Good morning.', NULL) AS a, sentences('Hi there! Good morning.', NULL, 'US') AS b,
+  sentences('Hi there! Good morning.', 'en', NULL) AS c, sentences(CAST(NULL AS STRING), 'en', 'US') AS d;
