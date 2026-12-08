@@ -88,7 +88,13 @@ VALUES = {
 
 
 def setup_statements():
-    """CREATE TEMPORARY VIEW statements for the fuzz tables t (12 rows) and u (8 rows)."""
+    """CREATE TEMPORARY VIEW statements for the fuzz tables t (12 rows) and u (8 rows).
+
+    Every column but id is nullable, as in a table: Spark's ResolveInlineTables marks a VALUES column that holds no
+    NULL as not nullable, and NullPropagation then rewrites count(<that column's expression>) to count(1), so an
+    argument that raises is never evaluated (phase 3b, seed 9017). Each VALUES therefore ends with an all-NULL row
+    that `WHERE c0 IS NOT NULL` removes again: the rows are unchanged, and the filter's constraint makes only id
+    not nullable."""
     stmts = []
     for name, nrows, shift in (("t", 12, 0), ("u", 8, 5)):
         rows = []
@@ -98,10 +104,11 @@ def setup_statements():
                 vs = VALUES[col]
                 vals.append(vs[(r + shift) % len(vs)])
             rows.append("(" + ", ".join(vals) + ")")
+        rows.append("(" + ", ".join(["NULL"] * len(COLUMNS)) + ")")
         raw = ", ".join(f"c{j}" for j in range(len(COLUMNS)))
         casts = ", ".join(f"CAST(c{j} AS {typ}) AS {col}" for j, (col, _, typ) in enumerate(COLUMNS))
         stmts.append(f"CREATE OR REPLACE TEMPORARY VIEW {name} AS SELECT {casts} FROM VALUES "
-                     + ", ".join(rows) + f" AS v({raw})")
+                     + ", ".join(rows) + f" AS v({raw}) WHERE c0 IS NOT NULL")
     return stmts
 
 
