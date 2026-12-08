@@ -77,6 +77,10 @@ def main():
               "`to_csv()` / `to_parquet()` (`COPY`): generated statements go through the same Spark syntax rules as "
               "user SQL; the lenient dialect runs them. Expected failures in `test/relation_api_check.py` "
               "(GENERATED_STRICT_GAP); the upstream fix is draft U22."]
+    # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
+    emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
+    if emulated.exists():
+        lines += ["", emulated.read_text().rstrip("\n")]
     out = ROOT / "docs" / "plans" / "spark-parity" / "known_differences.md"
     out.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
