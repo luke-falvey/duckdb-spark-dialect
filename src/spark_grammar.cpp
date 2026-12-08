@@ -11120,6 +11120,53 @@ bool EligibleFoldableSource(ParseResult &pr, FoldableArgument argument, idx_t de
 	}
 }
 
+//! A named_struct field name as Spark's CheckAnalysis sees it: CreateNamedStruct wants a foldable name, and every
+//! built-in over foldable arguments is foldable except a RuntimeReplaceable one, which inherits Expression.foldable =
+//! false and is replaced only by the optimizer (Spark expert, live 3.5.10: lower('A'), concat, || are accepted, ifnull /
+//! nvl / nvl2 / nullif are not). The dialect rewrites some of those at parse time (ifnull to coalesce), so a written
+//! call to one is told here; columns, subqueries and nondeterministic calls are not foldable when bound.
+bool StructNameWithoutReplaceable(ParseResult &pr, idx_t depth = 0) {
+	if (depth > 256) {
+		return false;
+	}
+	if (pr.Name() == "NullIfExpression") {
+		return false;
+	}
+	if (pr.Name() == "FunctionExpression" || pr.Name() == "SpKeywordFunction") {
+		// a class Spark never folds (spark_foldable.inc, generated from Spark); a keyword's call (left, right) is
+		// SpKeywordFunction
+		vector<string> parts;
+		CollectTokens(pr.Name() == "FunctionExpression" ? AsList(pr).GetChild(0) : pr, parts);
+		// (a schema-qualified call is no Spark built-in: not foldable as a name)
+		bool qualified = pr.Name() == "FunctionExpression" ? parts.size() != 1 : parts.empty();
+		if (qualified || SparkFunctionNotFoldable(StringUtil::Lower(parts[0]))) {
+			return false;
+		}
+	}
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		return StructNameWithoutReplaceable(pr.Cast<ChoiceParseResult>().GetResult(), depth + 1);
+	case ParseResultType::OPTIONAL:
+		return !HasOptional(pr) || StructNameWithoutReplaceable(OptionalValue(pr), depth + 1);
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			if (!StructNameWithoutReplaceable(child.get(), depth + 1)) {
+				return false;
+			}
+		}
+		return true;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			if (!StructNameWithoutReplaceable(child.get(), depth + 1)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		return true;
+	}
+}
+
 vector<reference<ParseResult>> FunctionArgumentSources(ParseResult &pr) {
 	// FunctionExpressionArguments -> Parens(FunctionExpressionArgumentList) -> FunctionArgumentList -> List
 	auto &parens = AsList(AsList(pr).GetChild(1)).GetChild(0);
@@ -11294,7 +11341,7 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 			args[i] = SubstitutedLiteral(*t.options.context, text);
 		}
 		bool eligible =
-		    sources.size() == args.size() && EligibleFoldableSource(sources[i], FoldableArgument::STRUCT_NAME);
+		    sources.size() == args.size() && StructNameWithoutReplaceable(sources[i]);
 		literals = literals && eligible && args[i]->GetExpressionClass() == ExpressionClass::CONSTANT &&
 		           args[i]->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
 		triples.push_back(ConstantExpression::Boolean(eligible));

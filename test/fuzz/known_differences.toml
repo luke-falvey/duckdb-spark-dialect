@@ -23,3 +23,11 @@ reason = """Date arithmetic beyond DuckDB's date range (about year 5,881,580) ra
 differently: its int day count wraps around silently (and its optimizer may never evaluate the out-of-range side).
 Where both sides are evaluated and the value is out of range, both engines raise an error."""
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
+
+[[difference]]
+signature = "mismatch|histogram_numeric|*"
+reason = """histogram_numeric depends on Spark's partition layout (plan decision D5, xfail id histogram-numeric-partitions):
+NumericHistogram.add merges an equal value into its bin within a partition, but merge() of partial histograms only trims
+when over nbins, so equal values read by different partitions stay separate bins (VALUES is split into
+min(rows, defaultParallelism) partitions). The dialect's bins are Spark's on local[1]."""
+example = "SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (1), (10) AS tab(col)"
