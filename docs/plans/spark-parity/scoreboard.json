@@ -34,22 +34,20 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 21,
-      "ids": 5,
-      "cases": 82,
+      "entries": 18,
+      "ids": 3,
+      "cases": 78,
       "by_id": {
         "grammar-lenient-dml": 4,
         "grammar-out-of-scope": 71,
-        "strict-double-quoted-relation": 3,
-        "strict-unbound-parameters": 2,
-        "table-argument": 2
+        "strict-double-quoted-relation": 3
       }
     },
     "F": {
       "name": "Engine limits",
       "entries": 37,
       "ids": 18,
-      "cases": 121,
+      "cases": 120,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-one-distinct-plan": 33,
@@ -63,10 +61,10 @@
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
+        "spark-defect-element-at-int-min-index": 3,
         "spark-defect-in-subquery-in-aggregate": 7,
         "spark-defect-join-condition-correlated-subquery": 5,
         "spark-jvm-identity-hash": 14,
-        "strict-routine-before-relation": 4,
         "struct-empty-field-name": 3,
         "timestamp-extreme-instants": 16
       }
@@ -83,25 +81,25 @@
     }
   },
   "xfail": {
-    "entries": 61,
-    "ids": 26,
-    "cases": 206
+    "entries": 58,
+    "ids": 24,
+    "cases": 201
   },
   "run": {
     "spark": {
-      "PASS": 82536,
-      "LENIENT": 6145,
-      "PHASE": 1488,
+      "PASS": 83318,
+      "LENIENT": 6106,
+      "PHASE": 1489,
       "FAIL": 0,
-      "XFAIL": 164,
+      "XFAIL": 167,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 90157,
+      "PASS": 90910,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 176,
+      "XFAIL": 170,
       "XPASS": 0
     }
   },
@@ -111,19 +109,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46827,
-    "match": 46825,
+    "compared": 47412,
+    "match": 47410,
     "differ": 2
   },
   "error_class": {
-    "compared": 41309,
-    "agree": 41287,
-    "disagree": 22
+    "compared": 41469,
+    "agree": 41453,
+    "disagree": 16
   },
   "sqlstate": {
-    "compared": 41309,
-    "agree": 41294,
-    "disagree": 15
+    "compared": 41469,
+    "agree": 41460,
+    "disagree": 9
   },
   "corpus": {
     "statements": 11089,

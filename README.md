@@ -66,7 +66,12 @@ dialect's grammar once.
   or `UNRESOLVED_COLUMN`), `range` / `json_tuple` argument counts. An aggregate's `FILTER` is checked (1024 / 1025)
   before the aggregate's own inputs, `INSERT` into a relation no catalog has is `TABLE_OR_VIEW_NOT_FOUND` before
   anything in its query, and `WINDOW` / `OVER` names and `NATURAL` / `USING` with `JOIN LATERAL` are checked when the
-  statement is parsed, as Spark's parser does. `X'1'` (an odd number of digits) is `0x01` in both dialects.
+  statement is parsed, as Spark's parser does. `X'1'` (an odd number of digits) is `0x01` in both dialects. A function name that is no Spark
+  function is rejected while the statement is parsed (Spark's LookupFunctions), except inside an expression subquery,
+  where it is reported when the subquery binds (after the enclosing relations: a missing table is reported first).
+  `TABLE(t)` as an argument of `range` or a generator in FROM raises Spark's type error once `t` resolves. `:name`
+  is a named parameter, and a statement run without its parameter values is `UNBOUND_SQL_PARAMETER` (`execute()` and
+  the CLI; the Python relation API checks `?` values itself).
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
 - **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
@@ -238,9 +243,9 @@ by a pass over the parsed statement right before DuckDB binds it (`src/spark_sem
 `partitionOverwriteMode` option wins), `crossJoin.enabled` (Spark's cartesian product check after its join
 reordering, raised when the query runs; a column the pass cannot place before binding leaves the query unchecked),
 and `caseSensitive` partly: a reference in another case than its column, alias,
-relation or struct field is unresolved; columns that differ only in case in one relation's column list
-(`t(a, A)`) are distinct columns, or `AMBIGUOUS_REFERENCE` with `false` in `spark_strict`, but not in a join, `*`
-(DuckDB names the second `A_1`), a view or a table); further
+relation or struct field is unresolved; columns that differ only in case (`t(a, A)`, a subquery or CTE's
+`SELECT 1 AS x, 2 AS X`, or two relations of a join) are distinct columns with `true` and `AMBIGUOUS_REFERENCE` with
+`false`, but not a table's or a view's); further
 `timestampType` (`TIMESTAMP_NTZ`: the `TIMESTAMP` type keyword, a `TIMESTAMP '...'` literal without a zone, schema
 strings, `to_timestamp` / `try_to_timestamp` / `make_timestamp`, read when the statement is parsed, so a view keeps
 it), `legacy.keepPartitionSpecAsStringLiteral` and `legacy.parseNullPartitionSpecAsStringLiteral` (parser switches of
@@ -350,6 +355,10 @@ intends:
 - a window function inside `explode` / `posexplode`'s argument, `to_timestamp(<number>, <format>)`, and `range()`
   with `nvl`, `ifnull`, `nvl2`, `nullif` or a scalar subquery as a bound (`INTERNAL_ERROR`);
 - an `IN` / `EXISTS` subquery over grouping columns in an aggregate's select list (SPARK-47070, fixed in 4.0).
+- `format_number` with a malformed literal pattern: Spark swallows the first such error in a query while it builds the
+  plan description and formats with what the failed pattern left behind; the dialect does the same, except for a
+  pattern that sets exponent notation before failing (`'#,E0'`): it raises `Malformed pattern` where Spark prints
+  `1234567.891E0` (accepted residual).
 
 Not reproduced, because Spark's failure depends on its plan (closed by: none): a correlated `EXISTS` / `IN` in a
 join's `ON` clause, which the dialect runs with standard semantics.
@@ -384,18 +393,19 @@ join's `ON` clause, which the dialect runs with standard semantics.
 
 **Name resolution and error classes.**
 
-- Columns that differ only in case: a single relation's column list (`t(a, A)`) follows `spark.sql.caseSensitive`
-  (distinct columns with `true`, `AMBIGUOUS_REFERENCE` in `spark_strict` with `false`). Such columns from a join, a
-  table, a view or `*` are not (DuckDB names the second `A_1`), and `CREATE VIEW / TABLE` with them does not raise
-  Spark's `COLUMN_ALREADY_EXISTS` under `false` (upstream U2).
+- Columns that differ only in case follow `spark.sql.caseSensitive` (distinct columns with `true`,
+  `AMBIGUOUS_REFERENCE` with `false`) in a relation's column list (`t(a, A)`), a subquery's or CTE's select list and
+  across the relations of a join, but not in a table or a view (a stored view's columns are known only by binding),
+  and `CREATE VIEW / TABLE` with them does not raise Spark's `COLUMN_ALREADY_EXISTS` under `false` (upstream U2).
 - An unknown function in a subquery of a query over a missing table: `spark_strict` reports
   `UNRESOLVED_ROUTINE`, Spark `TABLE_OR_VIEW_NOT_FOUND` (planned).
 - `SELECT ?` / `SELECT :p` run without parameters: DuckDB's own missing-parameter error, not
   `UNBOUND_SQL_PARAMETER`. `:p` is not parsed (planned).
 - A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs; Spark raises
   `UNRESOLVED_COLUMN`. No test covers it yet.
-- `arr.f` of an array of structs (the array of each element's field) works for the columns of tables and views. Of
-  a subquery, CTE or `VALUES` column it is still DuckDB's binder error (planned).
+- `arr.f` of an array of structs (the array of each element's field) works for the columns of tables, views,
+  subqueries, CTEs and `VALUES`. Of a correlated or `LATERAL` subquery's column it is still DuckDB's binder error
+  (planned).
 - `spark_strict` error classes still differ from Spark's in 0.4% of the tested errors (in progress).
 
 **Syntax and settings.**

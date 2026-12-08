@@ -6,6 +6,8 @@
 #include "spark_dialect.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_config.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/client_context.hpp"
 
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -792,6 +794,31 @@ bool JavaOnlyRegex(const string &pattern) {
 	return java_only;
 }
 
+} // namespace
+
+//! The std::regex fallback recurses for every subject character one match attempt consumes (about 0.3-2 KB per
+//! character, more for nested groups; a 100 KB subject crashed an 8 MB stack). A short subject is matched in place,
+//! a longer one on a thread whose stack (mapped lazily: only the depth reached is committed) allows 4 KB per
+//! character of the subject, at least 64 MB and at most 4 GB.
+constexpr idx_t INLINE_FALLBACK_SUBJECT_LENGTH = 256;
+
+void SparkRunRegexFallback(idx_t subject_size, const std::function<void()> &fn) {
+	if (subject_size <= INLINE_FALLBACK_SUBJECT_LENGTH) {
+		fn();
+		return;
+	}
+	constexpr idx_t MIN_STACK = idx_t(64) << 20, MAX_STACK = idx_t(4) << 30;
+	auto stack = MinValue(MaxValue(subject_size * 4096, MIN_STACK), MAX_STACK);
+	if (!SparkRunOnLargeStack(fn, stack)) {
+		throw InvalidInputException("the Spark dialect's backtracking regex engine (std::regex: a pattern with "
+		                            "lookaround or a backreference, a SHOW ... LIKE pattern) could not get a stack "
+		                            "for a match over %llu characters",
+		                            (unsigned long long)subject_size);
+	}
+}
+
+namespace {
+
 CachedRegex &CompileRegex(const string &pattern) {
 	static thread_local CachedRegex cached;
 	if (cached.pattern != pattern || (!cached.re2 && !cached.fallback)) {
@@ -913,11 +940,13 @@ void FindRegexMatches(const string &pattern, const char *data, size_t size, ON_M
 		}
 		return;
 	}
-	for (auto it = std::cregex_iterator(data, data + size, *regex.fallback); it != std::cregex_iterator(); ++it) {
-		if (!on_match(idx_t(it->position()), idx_t(it->length()))) {
-			return;
+	SparkRunRegexFallback(size, [&]() {
+		for (auto it = std::cregex_iterator(data, data + size, *regex.fallback); it != std::cregex_iterator(); ++it) {
+			if (!on_match(idx_t(it->position()), idx_t(it->length()))) {
+				return;
+			}
 		}
-	}
+	});
 }
 
 //! A java.util.regex replacement string read once for a pattern with `groups` groups (Matcher.appendReplacement):
@@ -2022,12 +2051,15 @@ bool UrlQueryValue(const string &query, const string &key, string &out) {
 		out = string(groups[2].data(), groups[2].size());
 		return true;
 	}
-	std::smatch match;
-	if (!std::regex_search(query, match, *regex.fallback) || !match[2].matched) {
-		return false;
-	}
-	out = match[2];
-	return true;
+	bool found = false;
+	SparkRunRegexFallback(query.size(), [&]() {
+		std::smatch match;
+		found = std::regex_search(query, match, *regex.fallback) && match[2].matched;
+		if (found) {
+			out = match[2];
+		}
+	});
+	return found;
 }
 
 bool UrlPart(const string &url, const string &part, const string *key, string &out) {
@@ -2195,8 +2227,9 @@ string FormatNumberString(const string &value, int32_t d, idx_t grouping = 3, id
 }
 
 void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, int32_t, string_t>(
-	    args.data[0], args.data[1], result, args.size(), [&](string_t value, int32_t d) -> optional<string_t> {
+	TernaryExecutor::Execute<string_t, int32_t, bool, string_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t value, int32_t d, bool) -> optional<string_t> {
 		    if (d < 0) {
 			    return optional<string_t>();
 		    }
@@ -2767,13 +2800,325 @@ void RegexColumnMatchKernel(DataChunk &args, ExpressionState &, Vector &result) 
 
 } // namespace
 
-void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, string_t>(
-	    args.data[0], args.data[1], result, args.size(), [&](string_t value_p, string_t pattern_p) {
+//! The outcome of java.text.DecimalFormat.applyPattern (JDK 17, Locale.US symbols) for a pattern: whether it throws,
+//! in which pass (the positive subpattern, or the negative one after ';', when the positive digit / grouping /
+//! multiplier state is already committed), and that committed positive state
+struct JavaDecimalPattern {
+	string error;                 //! the IllegalArgumentException message, "" when the pattern applies
+	bool failed_negative = false; //! thrown in the negative pass: the positive state below is committed
+	bool use_exponent = false;    //! useExponentialNotation was committed (an 'E' in the number part)
+	int64_t min_int = 0, min_frac = 0, max_frac = 0;
+	idx_t grouping = 0; //! groupingSize when groupingUsed, else 0
+	int multiplier = 1;
+	bool decimal_always = false;
+};
+
+JavaDecimalPattern ParseJavaDecimalPattern(const string &p) {
+	JavaDecimalPattern out;
+	auto fail = [&](const string &message) {
+		out.error = message + " \"" + p + "\"";
+		return out;
+	};
+	static const string CURRENCY = "\xC2\xA4", PER_MILLE = "\xE2\x80\xB0";
+	auto at = [&](idx_t pos, const string &s) { return p.compare(pos, s.size(), s) == 0; };
+	idx_t start = 0, len = p.size();
+	for (int j = 1; j >= 0 && start < len; --j) {
+		out.failed_negative = j == 0;
+		bool in_quote = false;
+		int phase = 0, multiplier = 1;
+		int64_t dp = -1, left = 0, zero = 0, right = 0;
+		int grouping_count = -1; // a Java byte: past 127 it wraps negative and stops counting
+		for (idx_t pos = start; pos < len; ++pos) {
+			char ch = p[pos];
+			if (phase == 0 || phase == 2) {
+				if (in_quote) {
+					if (ch == '\'') {
+						if (pos + 1 < len && p[pos + 1] == '\'') {
+							pos++;
+						} else {
+							in_quote = false;
+						}
+					}
+					continue;
+				}
+				if (ch == '#' || ch == '0' || ch == ',' || ch == '.') {
+					phase = 1;
+					pos--;
+					continue;
+				}
+				if (at(pos, CURRENCY)) {
+					pos += CURRENCY.size() - 1;
+					if (at(pos + 1, CURRENCY)) {
+						pos += CURRENCY.size();
+					}
+					continue;
+				}
+				if (ch == '\'') {
+					if (pos + 1 < len && p[pos + 1] == '\'') {
+						pos++;
+					} else {
+						in_quote = true;
+					}
+					continue;
+				}
+				if (ch == ';') {
+					if (phase == 0 || j == 0) {
+						return fail("Unquoted special character ';' in pattern");
+					}
+					start = pos + 1;
+					pos = len; // ends this pass
+					break;
+				}
+				bool per_mille = at(pos, PER_MILLE);
+				if (ch == '%' || per_mille) {
+					if (multiplier != 1) {
+						return fail("Too many percent/per mille characters in pattern");
+					}
+					multiplier = per_mille ? 1000 : 100;
+					if (per_mille) {
+						pos += PER_MILLE.size() - 1;
+					}
+				}
+				continue; // any other character is affix text
+			}
+			// phase 1: the number part
+			if (j == 0) {
+				// the negative subpattern's number part is skipped, not counted
+				if (ch == '#' || ch == '0' || ch == ',' || ch == '.' || ch == 'E') {
+					continue;
+				}
+				phase = 2;
+				pos--;
+				continue;
+			}
+			if (ch == '#') {
+				(zero > 0 ? right : left)++;
+				if (grouping_count >= 0 && dp < 0) {
+					grouping_count = grouping_count == 127 ? -128 : grouping_count + 1;
+				}
+			} else if (ch == '0') {
+				if (right > 0) {
+					return fail("Unexpected '0' in pattern");
+				}
+				zero++;
+				if (grouping_count >= 0 && dp < 0) {
+					grouping_count = grouping_count == 127 ? -128 : grouping_count + 1;
+				}
+			} else if (ch == ',') {
+				grouping_count = 0;
+			} else if (ch == '.') {
+				if (dp >= 0) {
+					return fail("Multiple decimal separators in pattern");
+				}
+				dp = left + zero + right;
+			} else if (ch == 'E') {
+				if (out.use_exponent) {
+					return fail("Multiple exponential symbols in pattern");
+				}
+				out.use_exponent = true;
+				int64_t exponent_digits = 0;
+				pos++;
+				while (pos < len && p[pos] == '0') {
+					exponent_digits++;
+					pos++;
+				}
+				if (left + zero < 1 || exponent_digits < 1) {
+					return fail("Malformed exponential pattern");
+				}
+				phase = 2;
+				pos--;
+			} else {
+				phase = 2;
+				pos--;
+			}
+		}
+		if (zero == 0 && left > 0 && dp >= 0) {
+			// '##.##' -> '#0.##', '.##' -> '.0#'
+			int64_t n = dp == 0 ? 1 : dp;
+			right = left - n;
+			left = n - 1;
+			zero = 1;
+		}
+		if ((dp < 0 && right > 0) || (dp >= 0 && (dp < left || dp > left + zero)) || grouping_count == 0 ||
+		    in_quote) {
+			return fail("Malformed pattern");
+		}
+		if (j == 1) {
+			int64_t total = left + zero + right;
+			out.min_int = (dp >= 0 ? dp : total) - left;
+			out.max_frac = dp >= 0 ? total - dp : 0;
+			out.min_frac = dp >= 0 ? left + zero - dp : 0;
+			out.grouping = grouping_count > 0 ? idx_t(grouping_count) : 0;
+			out.multiplier = multiplier;
+			out.decimal_always = dp == 0 || dp == total;
+		}
+	}
+	return out;
+}
+
+//! move the decimal point of an exact decimal string `places` digits to the right (times 100 / 1000)
+string ShiftDecimalPoint(const string &value, idx_t places) {
+	if (value == "nan" || value == "-nan" || value == "inf" || value == "-inf") {
+		return value;
+	}
+	bool negative = !value.empty() && value[0] == '-';
+	string v = negative ? value.substr(1) : value;
+	auto dot = v.find('.');
+	string digits = dot == string::npos ? v : v.substr(0, dot) + v.substr(dot + 1);
+	idx_t int_len = (dot == string::npos ? v.size() : dot) + places;
+	while (digits.size() < int_len) {
+		digits += '0';
+	}
+	return (negative ? "-" : "") + digits.substr(0, int_len) +
+	       (int_len < digits.size() ? "." + digits.substr(int_len) : "");
+}
+
+//! the digits of Java's Double.toString as plain decimal text ("1.0E-7" -> "0.0000001")
+string JavaDoubleDigitsAsDecimal(double value) {
+	auto text = SparkJavaDoubleString(value, false);
+	bool negative = !text.empty() && text[0] == '-';
+	if (negative) {
+		text = text.substr(1);
+	}
+	int64_t exponent = 0;
+	auto e = text.find('E');
+	if (e != string::npos) {
+		exponent = std::stoll(text.substr(e + 1));
+		text = text.substr(0, e);
+	}
+	auto dot = text.find('.');
+	string digits = dot == string::npos ? text : text.substr(0, dot) + text.substr(dot + 1);
+	int64_t point = int64_t(dot == string::npos ? text.size() : dot) + exponent;
+	if (point <= 0) {
+		digits = string(idx_t(-point), '0') + digits;
+		point = 0;
+	}
+	while (int64_t(digits.size()) < point) {
+		digits += '0';
+	}
+	string out = (point == 0 ? "0" : digits.substr(0, idx_t(point)));
+	if (idx_t(point) < digits.size()) {
+		out += "." + digits.substr(idx_t(point));
+	}
+	return (negative ? "-" : "") + out;
+}
+
+//! DecimalFormat.format with no affixes ("" / "-") and the given digit state
+string FormatDecimalState(const string &value_p, int64_t min_int, int64_t min_frac, int64_t max_frac, idx_t grouping,
+                          int multiplier, bool decimal_always) {
+	auto value = multiplier == 1 ? value_p : ShiftDecimalPoint(value_p, multiplier == 100 ? 2 : 3);
+	if (max_frac < 0) {
+		// unbounded (the fresh DecimalFormat("") state): every fraction digit of the exact value
+		auto dot = value.find('.');
+		max_frac = dot == string::npos ? 0 : int64_t(value.size() - dot - 1);
+	}
+	auto out = FormatNumberString(value, int32_t(max_frac), grouping, idx_t(min_int));
+	if (out == "NaN" || out.find("\xE2\x88\x9E") != string::npos) {
+		return out;
+	}
+	if (max_frac > min_frac && out.find('.') != string::npos) {
+		idx_t keep = out.find('.') + 1 + idx_t(min_frac);
+		while (out.size() > keep && out.back() == '0') {
+			out.pop_back();
+		}
+		if (out.back() == '.') {
+			out.pop_back();
+		}
+	}
+	if (min_int == 0 && out.size() > 2 && (StringUtil::StartsWith(out, "0.") || StringUtil::StartsWith(out, "-0."))) {
+		out.erase(out.find('0'), 1);
+	}
+	if (decimal_always && out.find('.') == string::npos) {
+		out += '.';
+	}
+	return out;
+}
+
+struct FormatNumberPatternData : public FunctionData {
+	explicit FormatNumberPatternData(bool rescued) : rescued(rescued) {
+	}
+	//! a malformed pattern formats with the state its swallowed throw left instead of raising
+	bool rescued;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<FormatNumberPatternData>(rescued);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return rescued == other.Cast<FormatNumberPatternData>().rescued;
+	}
+};
+
+//! the foldable format_number calls with a malformed pattern bound in the current query
+struct FormatNumberMalformedState : public ClientContextState {
+	unordered_set<string> calls;
+	void QueryBegin(ClientContext &) override {
+		calls.clear();
+	}
+};
+
+//! Spark swallows the IllegalArgumentException of a malformed pattern once per query: ConstantFolding throws while the
+//! plan description is built (spark.sql.ui.explainMode=formatted, QueryExecution.simpleString), and the planner's
+//! second pass folds the call that recorded its pattern (FormatNumber.lastDStringValue) with the state the throw
+//! left; the next malformed call then throws for good. So the first foldable call with a malformed pattern, in
+//! binding order, is rescued; a non-foldable call, or a later one, raises the error.
+unique_ptr<FunctionData> FormatNumberPatternBind(BindScalarFunctionInput &input) {
+	auto &args = input.GetArguments();
+	auto &context = input.GetClientContext();
+	for (auto &arg : args) {
+		if (!arg->IsFoldable() || arg->HasParameter()) {
+			return make_uniq<FormatNumberPatternData>(false);
+		}
+	}
+	Value pattern;
+	if (!ExpressionExecutor::TryEvaluateScalar(context, *args[1], pattern) || pattern.IsNull()) {
+		return make_uniq<FormatNumberPatternData>(false);
+	}
+	auto text = StringValue::Get(pattern);
+	if (ParseJavaDecimalPattern(text.empty() ? "#" : text).error.empty()) {
+		return make_uniq<FormatNumberPatternData>(false);
+	}
+	auto state = context.registered_state->GetOrCreate<FormatNumberMalformedState>("spark_format_number_malformed");
+	// keyed by the call, so binding the same statement again keeps its answer
+	auto key = args[0]->ToString() + '\0' + text;
+	state->calls.insert(key);
+	return make_uniq<FormatNumberPatternData>(state->calls.size() == 1);
+}
+
+void FormatNumberPatternKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &bind_info = state.expr.Cast<BoundFunctionExpression>().BindInfo();
+	bool rescued = bind_info && bind_info->Cast<FormatNumberPatternData>().rescued;
+	TernaryExecutor::Execute<string_t, string_t, bool, string_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t value_p, string_t pattern_p, bool is_double) {
 		    auto pattern = pattern_p.GetString();
 		    if (pattern.empty()) {
 			    // FormatNumber: an empty pattern is the default one (no fraction digits)
 			    pattern = "#,###,###,###,###,###,##0";
+		    }
+		    auto java = ParseJavaDecimalPattern(pattern);
+		    if (!java.error.empty()) {
+			    // FormatNumber.nullSafeEval records the pattern before applyLocalizedPattern throws. A foldable call is
+			    // evaluated by ConstantFolding while the plan description is built (spark.sql.ui.explainMode=formatted),
+			    // which swallows the IllegalArgumentException; the planner's second evaluation then skips the
+			    // recorded pattern and formats with what the throw left in the DecimalFormat: the fresh
+			    // DecimalFormat("") state (no affixes, grouping 3, no minimum digits) after a failure in the
+			    // positive subpattern, the committed positive digit state after one in the negative subpattern.
+			    // Not emulated: a partly applied exponent ('#,E0'). See FormatNumberPatternBind for which calls
+			    if (!rescued || java.use_exponent) {
+				    throw InvalidInputException("java.lang.IllegalArgumentException: %s", java.error);
+			    }
+			    auto value = value_p.GetString();
+			    if (is_double && value != "nan" && value != "-nan" && value != "inf" && value != "-inf") {
+				    // DecimalFormat.format(double) takes the digits of Double.toString (a float widened to double)
+				    value = JavaDoubleDigitsAsDecimal(std::strtod(value.c_str(), nullptr));
+			    }
+			    string formatted;
+			    if (java.failed_negative) {
+				    formatted = FormatDecimalState(value, java.min_int, java.min_frac, java.max_frac, java.grouping,
+				                                   java.multiplier, java.decimal_always);
+			    } else {
+				    formatted = FormatDecimalState(value, 0, 0, -1, 3, 1, false);
+			    }
+			    return StringVector::AddString(result, formatted);
 		    }
 		    string prefix, number, suffix;
 		    bool quoted = false, percent = false;
@@ -2817,6 +3162,15 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &resul
 		    for (auto c : int_pattern) {
 			    min_int += c == '0';
 		    }
+		    if (point != string::npos && number.find('0') == string::npos && number.find('#') != string::npos) {
+			    // DecimalFormat.applyPattern without a '0' ('#.#', '.#'): the digit just before the point is required,
+			    // or the first after it when the point comes first ('.#' formats like '.0')
+			    if (int_pattern.find('#') != string::npos) {
+				    min_int = 1;
+			    } else {
+				    min_frac = MinValue<int32_t>(1, max_frac);
+			    }
+		    }
 		    auto comma = int_pattern.rfind(',');
 		    if (comma != string::npos) {
 			    for (idx_t i = comma + 1; i < int_pattern.size(); i++) {
@@ -2849,6 +3203,18 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &resul
 			    if (out.back() == '.') {
 				    out.pop_back();
 			    }
+		    }
+		    if (min_int == 0 && out.size() > 2 && (StringUtil::StartsWith(out, "0.") || StringUtil::StartsWith(out, "-0."))) {
+			    // no minimum integer digits: a zero integer part before printed fraction digits is not written ('.2')
+			    out.erase(out.find('0'), 1);
+		    }
+		    // DecimalFormat.applyPattern: a '.' with no digit before or after it in the pattern ('#.', '0.', '-1.5' whose
+		    // number part is '.') sets decimalSeparatorAlwaysShown: the separator is written without fraction digits
+		    auto has_digit = [](const string &part) { return part.find_first_of("#0") != string::npos; };
+		    if (point != string::npos && (!has_digit(int_pattern) || !has_digit(frac_pattern)) &&
+		        out.find('.') == string::npos && out != "Infinity" && out != "-Infinity" && out != "\xE2\x88\x9E" &&
+		        out != "-\xE2\x88\x9E") {
+			    out += '.';
 		    }
 		    bool negative = !out.empty() && out[0] == '-';
 		    if (negative) {
@@ -3114,8 +3480,14 @@ void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			    return true;
 		    }
 		    auto text = subject.GetString();
-		    bool found = cached.re2 ? duckdb_re2::RE2::PartialMatch(text, *cached.re2)
-		                            : std::regex_search(text, *cached.fallback);
+		    bool found = false;
+		    if (cached.re2) {
+			    found = duckdb_re2::RE2::PartialMatch(text, *cached.re2);
+		    } else {
+			    // not `cached` inside the lambda: the helper thread has its own thread_local instance
+			    auto &fallback = *cached.fallback;
+			    SparkRunRegexFallback(text.size(), [&]() { found = std::regex_search(text, fallback); });
+		    }
 		    if (found) {
 			    throw InvalidInputException("[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` "
 			                                "in `%s` is invalid: Expects group index between 0 and %d, but got %lld.",
@@ -3416,10 +3788,12 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		parse_url_key.SetFallible();
 		reg(parse_url_key);
 	}
-	reg(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER},
+	// (value as exact decimal text, digits or pattern, whether the value is a FLOAT / DOUBLE)
+	reg(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BOOLEAN},
 	                   LogicalType::VARCHAR, FormatNumberKernel));
-	reg(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                   LogicalType::VARCHAR, FormatNumberPatternKernel));
+	reg_fallible(ScalarFunction(Identifier("format_number_impl"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN}, LogicalType::VARCHAR,
+	                            FormatNumberPatternKernel, FormatNumberPatternBind));
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
 	reg_fallible(ScalarFunction(Identifier("regex_pattern_value"), {LogicalType::VARCHAR, LogicalType::VARCHAR},

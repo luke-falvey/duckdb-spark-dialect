@@ -2102,6 +2102,24 @@ public:
 	bool CanRequestRebind() override {
 		return strict.load();
 	}
+	//! A statement run without values for its parameter markers (SELECT ?, SELECT :p): DuckDB checks them before the
+	//! statement binds (PreparedStatement::VerifyParameters); Spark's analyzer raises UNBOUND_SQL_PARAMETER for the
+	//! first one. The query's error is rewritten when the query ends.
+	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		static const string MISSING = "Values were not provided for the following parameters: ";
+		// (the session's dialect: statements are parsed one at a time, so it is the failing statement's)
+		if (!error || !error->HasError() || error->Type() != ExceptionType::INVALID_INPUT ||
+		    !StringUtil::StartsWith(error->RawMessage(), MISSING) || !InStrictDialect(context)) {
+			return;
+		}
+		auto names = error->RawMessage().substr(MISSING.size());
+		auto first = names.substr(0, names.find(','));
+		StringUtil::Trim(first);
+		*error = ErrorData(ExceptionType::BINDER,
+		                   "[UNBOUND_SQL_PARAMETER] Found the unbound parameter: " + first +
+		                       ". Please, fix `args` and provide a mapping of the parameter to either a SQL literal or "
+		                       "collection constructor functions such as `map()`, `array()`, `struct()`.");
+	}
 	//! The query of `statement` whose errors are classified: the statement itself, or the query of CREATE VIEW,
 	//! CREATE TABLE AS and INSERT ... SELECT (`query_only`: only the errors of that query are classified, an inline table
 	//! Spark rejects and a relation no catalog has; `target`: the table INSERT writes to, whose absence is not the
@@ -2904,10 +2922,18 @@ void TemporalSequenceKernel(DataChunk &args, ExpressionState &, Vector &result) 
 //! element_at(array, index) in ANSI mode: the index must be within -length..-1 or 1..length
 //! element_at(array, index) index check, at run time like Spark (also for a constant index): 0 is INVALID_INDEX_OF_ZERO
 //! (element_at and try_element_at, ANSI or not); under ANSI an index out of range is INVALID_ARRAY_INDEX_IN_ELEMENT_AT
-template <bool ANSI>
+//! STRICT (spark_strict, decision D7): Spark 3.5.10's bounds check is numElements < abs(index), and abs(Int.MinValue)
+//! is negative, so -2147483648 skips it and reads at numElements + index: an unclassified
+//! ArrayIndexOutOfBoundsException (collectionOperations.scala:2401-2424; Spark expert, live 3.5.10)
+template <bool ANSI, bool STRICT>
 void ElementAtIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<int64_t, int64_t, int64_t>(
 	    args.data[0], args.data[1], result, args.size(), [](int64_t index, int64_t length) -> int64_t {
+		    if (STRICT && index == NumericLimits<int32_t>::Minimum()) {
+			    throw InvalidInputException("java.lang.ArrayIndexOutOfBoundsException: Index %lld out of bounds for "
+			                                "length %lld",
+			                                (long long)(length + index), (long long)length);
+		    }
 		    if (index == 0) {
 			    throw InvalidInputException("[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be "
 			                                "either < 0 or > 0 (the first element has index 1).");
@@ -7314,6 +7340,18 @@ ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, i
 	if (IsKnownNtz(*input.children[0])) {
 		type = NtzType();
 	}
+	if (arity == 2 && position == 1 && (function == "ceil" || function == "ceiling" || function == "floor") &&
+	    InStrictDialect(input.context)) {
+		// CeilFloorExpressionBuilderBase.build, before RoundCeil / RoundFloor's implicit cast of the scale: it must be
+		// an INT as written (not a TINYINT, SMALLINT, BIGINT, string or NULL); its foldability and value are checked
+		// when ceil_scale_value binds
+		auto id = type.id() == LogicalTypeId::INTEGER_LITERAL ? IntegerLiteral::GetType(type).id() : type.id();
+		if (id != LogicalTypeId::INTEGER) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1100] The 'scale' parameter of function '%s' needs to be a int "
+			                      "literal.",
+			                      function);
+		}
+	}
 	LogicalType target;
 	ArgCoercion coercion;
 	const char *error = *row.error ? row.error : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE";
@@ -7526,6 +7564,18 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		arity = input.children.size() > 3
 		            ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
 		            : 0;
+	}
+	if (function == "is_unknown") {
+		// x IS [NOT] UNKNOWN of a literal operand (the grammar's NonBooleanLiteralOperand): IsUnknown's
+		// ExpectsInputTypes(BOOLEAN), no implicit cast; spark_strict only (not on the owner's D11 list)
+		auto &type = input.children[0]->GetReturnType();
+		if (InStrictDialect(input.context) && type.id() != LogicalTypeId::BOOLEAN && !IsNull(Normalize(type))) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"IS UNKNOWN\" due to data "
+			                      "type mismatch: Parameter 1 requires the \"BOOLEAN\" type, however the operand has the "
+			                      "type \"%s\".",
+			                      StringUtil::Upper(SparkTypeName(type)));
+		}
+		return std::move(input.children[0]);
 	}
 	if (!InStrictDialect(input.context)) {
 		// the lenient dialect applies Spark's implicit casts and rejects nothing Spark accepts; of what Spark rejects it
@@ -17074,6 +17124,12 @@ ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 			                      "long or string literal.");
 		}
 	}
+	auto id = Normalize(value->GetReturnType()).id();
+	if (id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT || id == LogicalTypeId::INTEGER ||
+	    id == LogicalTypeId::BIGINT) {
+		// an INT or LONG duration is a number of microseconds (TimeWindow.parseExpression)
+		return b.Call("to_microseconds", b.Cast(std::move(value), LogicalType::BIGINT));
+	}
 	return b.Cast(std::move(value), LogicalType::INTERVAL);
 }
 
@@ -18538,7 +18594,10 @@ LogicalType SparkWiderCommonType(ClientContext &context, const vector<LogicalTyp
 }
 
 //! The operands cast to their common type (Spark's findWiderCommonType)
-void CastToCommonType(Builder &b, vector<ExprP> &args) {
+//! in_list: args are an IN's value and list. ApplyCharTypePadding pads the literals of `<CHAR column> IN (<foldable
+//! values>)` (and the column, to the longest literal) and nothing else: a CHAR common type casts with DuckDB's padding
+//! CHAR cast there, Spark's Cast (no padding) elsewhere
+void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
 	vector<LogicalType> types;
 	for (auto &arg : args) {
 		types.push_back(arg->GetReturnType());
@@ -18546,6 +18605,12 @@ void CastToCommonType(Builder &b, vector<ExprP> &args) {
 	LogicalType common = SparkWiderCommonType(b.context, types);
 	if (IsNull(common)) {
 		return;
+	}
+	bool pad_chars = in_list && CharLength(common) >= 0 && !args.empty() &&
+	                 args[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	                 CharLength(args[0]->GetReturnType()) >= 0;
+	for (idx_t i = 1; pad_chars && i < args.size(); i++) {
+		pad_chars = args[i]->IsFoldable();
 	}
 	for (auto &arg : args) {
 		if (arg->GetReturnType() != common) {
@@ -18557,7 +18622,14 @@ void CastToCommonType(Builder &b, vector<ExprP> &args) {
 				arg = ToSparkString(b, std::move(arg));
 				continue;
 			}
-			arg = AnsiEnabled(b.context) ? SparkImplicitCast(b, std::move(arg), common) : b.Cast(std::move(arg), common);
+			// Spark's Cast in the common type (non-ANSI: a double as a Java double, 1.0E10; an invalid string NULL).
+			if (AnsiEnabled(b.context)) {
+				arg = SparkImplicitCast(b, std::move(arg), common);
+			} else if (pad_chars) {
+				arg = b.Cast(std::move(arg), common);
+			} else {
+				arg = SparkCast(b, std::move(arg), common);
+			}
 		}
 	}
 }
@@ -18673,7 +18745,7 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 		}
 	}
 	if (!nested) {
-		CastToCommonType(b, args);
+		CastToCommonType(b, args, true);
 	} else {
 		// operands of the same field types compare as they are (field names do not matter); once a cast is needed,
 		// Spark's common struct type requires the same field names (case-insensitive)
@@ -19054,6 +19126,34 @@ void MapDuplicateCheckKernel(DataChunk &args, ExpressionState &, Vector &result)
 void MapConcatCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	CheckDistinctMapKeys<false>(args.data[1], args.size());
 	result.Reference(args.data[0]);
+}
+
+//! window_duration_check(d): a duration of window(ts, ...) that is no string, INT or LONG literal (the tokenizer's
+//! RewriteGroupingWindow wraps it): TimeWindow.parseExpression's _LEGACY_ERROR_TEMP_1207 in spark_strict
+ExprP BindWindowDurationCheck(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window", 1, 1);
+	if (InStrictDialect(input.context)) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1207] The duration and time inputs to window must be an integer, long "
+		                      "or string literal.");
+	}
+	return Arg(input, 0);
+}
+
+//! flatten_input(a): flatten's argument (spark_macros.cpp), checked as Flatten.checkInputDataTypes does in
+//! spark_strict: an array of arrays (not ARRAY<VOID>, array() / array(NULL), nor an untyped NULL: Flatten does not cast
+//! its input)
+ExprP BindFlattenInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "flatten", 1, 1);
+	auto value = Arg(input, 0);
+	auto &type = value->GetReturnType();
+	if (InStrictDialect(input.context) &&
+	    !(type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).id() == LogicalTypeId::LIST)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"flatten\" due to data type "
+		                      "mismatch: Parameter 1 requires the \"ARRAY\" of \"ARRAY\" type, however the argument has "
+		                      "the type \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(type)));
+	}
+	return value;
 }
 
 // map_from_entries(entries) and the other builders of a map from a list of {key, value} structs
@@ -21136,13 +21236,30 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s: array index requires INT, not %s.",
 			                      name, SparkTypeName(index_type));
 		}
+		bool strict = InStrictDialect(input.context);
+		Value constant_index, constant_array;
+		if (strict && index->IsFoldable() && base->IsFoldable() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *index, constant_index) && !constant_index.IsNull() &&
+		    constant_index.GetValue<int64_t>() == NumericLimits<int32_t>::Minimum() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *base, constant_array) && !constant_array.IsNull()) {
+			// (D7, see ElementAtIndexKernel) a literal array: ElementAt.nullable reads the CreateArray children when
+			// the query is analyzed; the length is their ArrayBuffer's capacity (16, doubled as needed)
+			int64_t n = int64_t(ListValue::GetChildren(constant_array).size());
+			int64_t capacity = 16;
+			while (capacity < n) {
+				capacity *= 2;
+			}
+			throw BinderException("java.lang.ArrayIndexOutOfBoundsException: Index %lld out of bounds for length %lld",
+			                      (long long)(n + NumericLimits<int32_t>::Minimum()), (long long)capacity);
+		}
 		auto idx = b.Cast(std::move(index), LogicalType::BIGINT);
 		// the index 0 is checked when the query runs (Spark's ElementAt raises at run time); a NULL array or index is
 		// NULL without a check
 		bool ansi = !TRY && AnsiEnabled(input.context);
+		scalar_function_t kernel = ansi ? (strict ? ElementAtIndexKernel<true, true> : ElementAtIndexKernel<true, false>)
+		                                : (strict ? ElementAtIndexKernel<false, true> : ElementAtIndexKernel<false, false>);
 		ScalarFunction check(Identifier(ansi ? "spark_ansi_element_at" : "spark_element_at_index"),
-		                     {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT,
-		                     ansi ? ElementAtIndexKernel<true> : ElementAtIndexKernel<false>);
+		                     {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT, kernel);
 		check.SetFallible();
 		idx = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
 		return guarded(b.Call("list_extract", std::move(base), std::move(idx)));
@@ -24624,6 +24741,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"elt_index", BindEltIndex},
 	    {"map_from_entries_value", BindMapFromEntries},
 	    {"map_from_entries", BindMapFromEntries},
+	    {"flatten_input", BindFlattenInput},
+	    {"window_duration_check", BindWindowDurationCheck},
 	    {"inline_rows", BindInlineRows},
 	    {"__stack_list", BindStackList},
 	    {"stack_rows", BindStackRows},

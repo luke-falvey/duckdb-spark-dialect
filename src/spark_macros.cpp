@@ -39,7 +39,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"rlike", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'rlike')"},
     {"regexp", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
     {"regexp_like", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
-    {"json_tuple_field", "(j, k) AS json_extract_string(TRY(CAST(" S "strict_no_interval(j, 'json_tuple', 0, 'NON_STRING_TYPE') AS JSON)), " S "json_tuple_path('' || " S "strict_no_interval(k, 'json_tuple', 1, 'NON_STRING_TYPE')))"},
+    {"json_tuple_field", "(j, k) AS " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(" S "strict_no_interval(j, 'json_tuple', 0, 'NON_STRING_TYPE')) AS JSON)), " S "json_tuple_path('' || " S "strict_no_interval(k, 'json_tuple', 1, 'NON_STRING_TYPE'))))"},
 
     // ---- conditional / null handling ----
     {"nvl", "(a, b) AS " S "coalesce_value(a, b)"},
@@ -52,7 +52,7 @@ const SparkMacro SPARK_MACROS[] = {
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN 1 END)"},
     {"isnan", "(a) AS coalesce(isnan(" S "as_double(a)), false)"},
-    {"flatten", "(a) AS CASE WHEN list_bool_or(list_transform(a, lambda x: x IS NULL)) THEN NULL ELSE flatten(a) END"},
+    {"flatten", "(a) AS CASE WHEN list_bool_or(list_transform(" S "flatten_input(a), lambda x: x IS NULL)) THEN NULL ELSE flatten(a) END"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
     {"isnotnull", "(a) AS a IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
@@ -89,7 +89,7 @@ const SparkMacro SPARK_MACROS[] = {
                    "WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) "
                    "ELSE split_part(" S "as_string(s), d, i) END"},
     {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
-    {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d)"},
+    {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d, typeof(x) IN ('FLOAT', 'DOUBLE'))"},
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     // a NULL string is NULL also for n <= 0
@@ -353,9 +353,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
     // ---- json ----
-    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(p, '$') THEN NULL ELSE json_extract_string(TRY(CAST(j AS JSON)), p) END"},
-    {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(j AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(j AS JSON))) AS INTEGER) END"},
-    {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(j AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(j AS JSON))) END"},
+    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(p, '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END"},
+    {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(" S "spark_json_controls(j) AS JSON))) AS INTEGER) END"},
+    {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(" S "spark_json_controls(j) AS JSON))) END"},
 
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
@@ -363,8 +363,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"try_avg", "(x) AS " S "spark_try_avg(" S "as_sum_operand(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
-    {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), "
-                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), lambda w: " S "window_from_utc(w)))"},
+    {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), " S "window_duration(d), " S "window_duration(s)), "
+                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), " S "window_duration(d), " S "window_duration(s)), lambda w: " S "window_from_utc(w)))"},
     {"bool_and", "(x) AS bool_and(x)"},
     {"bool_or", "(x) AS bool_or(x)"},
     {"first", "(x) AS first(x), (x, n) AS CASE WHEN n THEN first(x) FILTER (WHERE x IS NOT NULL) ELSE first(x) END"},
@@ -399,9 +399,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"xpath_double", "(x, p) AS " S "xpath_number_impl(x, p)"},
     {"xpath_number", "(x, p) AS " S "xpath_number_impl(x, p)"},
     {"xpath_float", "(x, p) AS CAST(" S "xpath_number_impl(x, p) AS FLOAT)"},
-    {"xpath_int", "(x, p) AS CAST(CASE WHEN isnan(" S "xpath_number_impl(x, p)) THEN 0 ELSE trunc(" S "xpath_number_impl(x, p)) END AS INTEGER)"},
-    {"xpath_long", "(x, p) AS CAST(CASE WHEN isnan(" S "xpath_number_impl(x, p)) THEN 0 ELSE trunc(" S "xpath_number_impl(x, p)) END AS BIGINT)"},
-    {"xpath_short", "(x, p) AS CAST(CASE WHEN isnan(" S "xpath_number_impl(x, p)) THEN 0 ELSE trunc(" S "xpath_number_impl(x, p)) END AS SMALLINT)"},
+    {"xpath_int", "(x, p) AS " S "xpath_int_impl(x, p)"},
+    {"xpath_long", "(x, p) AS " S "xpath_long_impl(x, p)"},
+    {"xpath_short", "(x, p) AS " S "xpath_short_impl(x, p)"},
     {"to_json", "(x) AS " S "to_json_impl(" S "json_zoned(x, 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX'), 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX', CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN 'yyyy-MM-dd' ELSE chr(1) || 'yyyy-MM-dd' END), "
                 "(x, o) AS " S "to_json_impl(" S "json_zoned(x, coalesce(" S "options_map(o)['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX')), coalesce(" S "options_map(o)['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX'), CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN coalesce(" S "options_map(o)['dateFormat'], 'yyyy-MM-dd') ELSE chr(1) || coalesce(" S "options_map(o)['dateFormat'], 'yyyy-MM-dd') END)"},
     {"schema_of_json", "(j) AS " S "schema_of_json_impl(j), (j, o) AS " S "schema_of_json_impl(j, o)"},

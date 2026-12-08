@@ -4353,32 +4353,204 @@ private:
 	//! A FROM relation whose column list names columns that differ only in case (t(a, A)). DuckDB's binder makes the
 	//! names unique case-insensitively (A becomes A_1). caseSensitive=true: each name is its own column, so a reference
 	//! in the case of a renamed column is rewritten to the bound name and keeps its own name as the output name.
-	//! caseSensitive=false (spark_strict): a reference to either is AMBIGUOUS_REFERENCE (Spark's AttributeSeq.resolve).
-	//! Only the column list of a single FROM relation; checked before anything is bound, and nothing is probed unless
-	//! the list has such names.
+	//! caseSensitive=false: a reference to either is AMBIGUOUS_REFERENCE (Spark's AttributeSeq.resolve), in both dialects.
+	//! A single FROM relation whose names are known as written (its column list, or the select list of a subquery or
+	//! CTE: SELECT 1 AS x, 2 AS X); a join under caseSensitive=true is JoinCaseVariantColumns. Checked before anything is
+	//! bound, and nothing is probed unless the written names have such variants.
+	//! The output names of a query node's select list as written (an alias, or a column reference's last name); false
+	//! when one cannot be read without binding (a star, an expression without an alias)
+	static bool SelectListNames(QueryNode &node, vector<string> &names) {
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		for (auto &item : node.Cast<SelectNode>().select_list) {
+			if (!item->GetAlias().empty()) {
+				names.push_back(item->GetAlias().GetIdentifierName());
+			} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				names.push_back(item->Cast<ColumnRefExpression>().ColumnNames().back().GetIdentifierName());
+			} else {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	//! A FROM relation's column names as written, before DuckDB makes them unique: its column list (t(a, A)), or the
+	//! select list of a subquery or of the CTE it names (with the CTE's own column list); false when not known
+	//! without binding (a table, a star)
+	bool WrittenColumns(TableRef &ref, vector<string> &names) {
+		for (auto &column : ref.column_name_alias) {
+			names.push_back(column.GetIdentifierName());
+		}
+		if (!names.empty()) {
+			return true;
+		}
+		if (ref.type == TableReferenceType::SUBQUERY) {
+			auto &subquery = ref.Cast<SubqueryRef>();
+			return subquery.subquery && subquery.subquery->node && SelectListNames(*subquery.subquery->node, names);
+		}
+		if (ref.type == TableReferenceType::BASE_TABLE) {
+			auto &base = ref.Cast<BaseTableRef>();
+			auto table = base.Table().GetIdentifierName();
+			for (idx_t s = cte_scopes.size(); s-- > 0;) {
+				for (auto &entry : cte_scopes[s].get().map) {
+					if (!StringUtil::CIEquals(entry.first.GetIdentifierName(), table) || !entry.second) {
+						continue;
+					}
+					for (auto &alias : entry.second->aliases) {
+						names.push_back(alias.GetIdentifierName());
+					}
+					if (!names.empty()) {
+						return true;
+					}
+					return entry.second->query_node && SelectListNames(*entry.second->query_node, names);
+				}
+			}
+		}
+		return false;
+	}
+
+	static bool HasCaseVariants(const vector<string> &columns) {
+		for (idx_t i = 0; i < columns.size(); i++) {
+			for (idx_t j = i + 1; j < columns.size(); j++) {
+				if (columns[i] != columns[j] && StringUtil::CIEquals(columns[i], columns[j])) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	//! The relation name a column of a FROM relation is qualified with (its alias, or a table / CTE's name)
+	static string RelationName(TableRef &ref) {
+		if (!ref.alias.empty()) {
+			return ref.alias.GetIdentifierName();
+		}
+		if (ref.type == TableReferenceType::BASE_TABLE) {
+			return ref.Cast<BaseTableRef>().Table().GetIdentifierName();
+		}
+		return string();
+	}
+
+	//! caseSensitive=true over a join whose relations have columns that differ only in case (t(a) JOIN u(A)): DuckDB's
+	//! binder reads an unqualified `a` as ambiguous; Spark resolves it to the one column spelled the same. Such a
+	//! reference is qualified with its relation (with caseSensitive=false both are ambiguous, as DuckDB says too)
+	void JoinCaseVariantColumns(SelectNode &select) {
+		vector<pair<string, string>> columns; // (relation, column)
+		bool known = true;
+		std::function<void(TableRef &)> walk = [&](TableRef &ref) {
+			if (!known) {
+				return;
+			}
+			if (ref.type == TableReferenceType::JOIN) {
+				auto &join = ref.Cast<JoinRef>();
+				if (!ref.alias.empty() || join.ref_type == JoinRefType::NATURAL || !join.using_columns.empty() ||
+				    !join.left || !join.right) {
+					known = false; // (an aliased join, or one that merges columns: not this rewrite's shape)
+					return;
+				}
+				walk(*join.left);
+				walk(*join.right);
+				return;
+			}
+			auto relation = RelationName(ref);
+			vector<string> names;
+			if (relation.empty() || (!WrittenColumns(ref, names) && !RefColumns(ref, names))) {
+				known = false;
+				return;
+			}
+			for (auto &name : names) {
+				columns.emplace_back(relation, name);
+			}
+		};
+		walk(*select.from_table);
+		if (!known) {
+			return;
+		}
+		vector<string> names;
+		for (auto &column : columns) {
+			names.push_back(column.second);
+		}
+		if (!HasCaseVariants(names)) {
+			return;
+		}
+		std::function<bool(ParsedExpression &)> visit = [&](ParsedExpression &expr) -> bool {
+			auto expression_class = expr.GetExpressionClass();
+			if (expression_class == ExpressionClass::SUBQUERY || expression_class == ExpressionClass::LAMBDA) {
+				return false;
+			}
+			if (expression_class != ExpressionClass::COLUMN_REF) {
+				ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { visit(child); });
+				return false;
+			}
+			auto &colref = expr.Cast<ColumnRefExpression>();
+			if (colref.ColumnNames().size() != 1) {
+				return false;
+			}
+			auto name = colref.ColumnNames()[0].GetIdentifierName();
+			idx_t matches = 0, exact = 0;
+			string relation;
+			for (auto &column : columns) {
+				if (StringUtil::CIEquals(column.second, name)) {
+					matches++;
+					if (column.second == name) {
+						exact++;
+						relation = column.first;
+					}
+				}
+			}
+			if (matches < 2 || exact != 1) {
+				return false;
+			}
+			auto &parts = colref.ColumnNamesMutable();
+			parts.insert(parts.begin(), Identifier(relation));
+			return true;
+		};
+		for (auto &item : select.select_list) {
+			auto name = item->GetExpressionClass() == ExpressionClass::COLUMN_REF
+			                ? item->Cast<ColumnRefExpression>().ColumnNames().back().GetIdentifierName()
+			                : string();
+			if (visit(*item) && item->GetAlias().empty()) {
+				item->SetAlias(Identifier(name));
+			}
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				visit(**clause);
+			}
+		}
+		for (auto &group : select.groups.group_expressions) {
+			visit(*group);
+		}
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					visit(*order.expression);
+				}
+			}
+		}
+	}
+
 	void CaseVariantColumns(SelectNode &select) {
-		if (!select.from_table || select.from_table->type == TableReferenceType::JOIN) {
+		if (!select.from_table) {
+			return;
+		}
+		if (select.from_table->type == TableReferenceType::JOIN) {
+			if (settings.case_sensitive) {
+				JoinCaseVariantColumns(select);
+			}
 			return;
 		}
 		auto &ref = *select.from_table;
 		vector<string> columns;
-		for (auto &column : ref.column_name_alias) {
-			columns.push_back(column.GetIdentifierName());
-		}
-		bool variants = false;
-		for (idx_t i = 0; i < columns.size() && !variants; i++) {
-			for (idx_t j = i + 1; j < columns.size() && !variants; j++) {
-				variants = columns[i] != columns[j] && StringUtil::CIEquals(columns[i], columns[j]);
-			}
-		}
-		if (!variants) {
+		if (!WrittenColumns(ref, columns) || !HasCaseVariants(columns)) {
 			return;
 		}
 		vector<string> bound;
 		if (!FromColumns(select, bound) || bound.size() < columns.size()) {
 			return;
 		}
-		auto relation = ref.alias.GetIdentifierName();
+		auto relation = RelationName(ref);
 		const bool sensitive = settings.case_sensitive;
 		// the reference's new name when it was rewritten, empty otherwise
 		std::function<string(ParsedExpression &)> visit = [&](ParsedExpression &expr) -> string {
@@ -7096,13 +7268,85 @@ void StrictValuesSubquery(QueryNode &node, idx_t depth = 0) {
 //===----------------------------------------------------------------------===//
 namespace {
 
+//! The CTEs in scope of a query block: their names, and their definitions (outermost first) for binding a derived
+//! relation on its own
+struct ArrayFieldCtes {
+	case_insensitive_set_t names;
+	vector<CommonTableExpressionMap *> maps;
+};
+
 struct ArrayFieldScope {
 	//! the columns of each relation name (a table's name and its alias)
 	case_insensitive_map_t<case_insensitive_map_t<LogicalType>> relations;
 	//! the columns an unqualified name can reach: those of one relation only (a name two have is ambiguous)
 	case_insensitive_map_t<LogicalType> columns;
 	case_insensitive_set_t ambiguous;
+	//! relations whose columns come from a query (a subquery, VALUES, a CTE): bound on demand (LoadDerived), only
+	//! when a reference is not resolved by the tables
+	vector<pair<string, TableRef *>> derived;
+	vector<CommonTableExpressionMap *> cte_maps; // outermost first
+	ClientContext *context = nullptr;
+	bool derived_loaded = false;
+	bool derived_failed = false;
+
+	void AddRelation(const string &name, case_insensitive_map_t<LogicalType> relation_columns) {
+		for (auto &column : relation_columns) {
+			if (columns.count(column.first) || ambiguous.count(column.first)) {
+				columns.erase(column.first);
+				ambiguous.insert(column.first);
+			} else {
+				columns[column.first] = column.second;
+			}
+		}
+		if (!name.empty()) {
+			relations[name] = std::move(relation_columns);
+		}
+	}
+
+	//! The derived relations' columns, from binding SELECT * FROM <relation> on its own (with the CTEs in scope); a
+	//! relation that does not bind alone (a correlated or LATERAL subquery) leaves the whole scope unresolved
+	bool LoadDerived();
 };
+
+bool ArrayFieldScope::LoadDerived() {
+	if (derived_loaded) {
+		return !derived_failed;
+	}
+	derived_loaded = true;
+	for (auto &entry : derived) {
+		auto probe = make_uniq<SelectStatement>();
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(make_uniq<StarExpression>());
+		node->from_table = entry.second->Copy();
+		for (auto map : cte_maps) {
+			for (auto &cte : map->map) {
+				node->cte_map.map[cte.first] = cte.second->Copy();
+			}
+		}
+		probe->node = std::move(node);
+		try {
+			auto bound = ProbeBind(*context, *probe);
+			case_insensitive_map_t<LogicalType> relation_columns;
+			for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
+				if (relation_columns.count(bound.names[i].GetIdentifierName())) {
+					derived_failed = true; // a duplicate name: left to DuckDB
+					return false;
+				}
+				relation_columns[bound.names[i].GetIdentifierName()] = bound.types[i];
+			}
+			if (!entry.first.empty() && relations.count(entry.first)) {
+				derived_failed = true;
+				return false;
+			}
+			AddRelation(entry.first, std::move(relation_columns));
+		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
+			derived_failed = true;
+			return false;
+		}
+	}
+	return true;
+}
 
 //! the child of a STRUCT type named `name` (case-insensitively), or nullptr
 const pair<Identifier, LogicalType> *StructChildNamed(const LogicalType &type, const string &name) {
@@ -7157,6 +7401,15 @@ unique_ptr<ParsedExpression> ArrayFieldReference(const ColumnRefExpression &ref,
 		auto column = found->second.find(parts[at].GetIdentifierName());
 		return column == found->second.end() ? nullptr : &column->second;
 	};
+	auto known = [&](idx_t i) {
+		auto &name = parts[i].GetIdentifierName();
+		return scope.relations.count(name) || scope.columns.count(name) || scope.ambiguous.count(name);
+	};
+	if (!scope.derived.empty() && !known(0) &&
+	    !(parts.size() >= 3 && scope.relations.count(parts[1].GetIdentifierName())) &&
+	    !const_cast<ArrayFieldScope &>(scope).LoadDerived()) {
+		return nullptr;
+	}
 	idx_t column = 0;
 	const LogicalType *found = nullptr;
 	if ((found = column_of(0, 1))) {
@@ -7192,10 +7445,10 @@ unique_ptr<ParsedExpression> ArrayFieldReference(const ColumnRefExpression &ref,
 	return nullptr; // no array on the way: DuckDB's own resolution
 }
 
-void ArrayStructFields(ClientContext &context, QueryNode &node, case_insensitive_set_t ctes, idx_t depth);
+void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes ctes, idx_t depth);
 
 void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpression> &expr,
-                                   const ArrayFieldScope *scope, const case_insensitive_set_t &ctes, idx_t depth,
+                                   const ArrayFieldScope *scope, const ArrayFieldCtes &ctes, idx_t depth,
                                    bool select_item) {
 	if (!expr || depth > 256) {
 		return;
@@ -7236,42 +7489,46 @@ void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpr
 }
 
 //! The relations and columns of a FROM clause of tables and views only (no CTE name among them)
-bool ArrayFieldFromScope(ClientContext &context, TableRef &ref, const case_insensitive_set_t &ctes,
+bool ArrayFieldFromScope(ClientContext &context, TableRef &ref, const ArrayFieldCtes &ctes,
                          ArrayFieldScope &scope) {
 	if (ref.type == TableReferenceType::JOIN) {
 		auto &join = ref.Cast<JoinRef>();
+		if (join.ref_type == JoinRefType::DEPENDENT) {
+			return false;
+		}
 		return join.left && join.right && ArrayFieldFromScope(context, *join.left, ctes, scope) &&
 		       ArrayFieldFromScope(context, *join.right, ctes, scope);
+	}
+	if (ref.type == TableReferenceType::SUBQUERY || ref.type == TableReferenceType::EXPRESSION_LIST ||
+	    (ref.type == TableReferenceType::BASE_TABLE &&
+	     ctes.names.count(ref.Cast<BaseTableRef>().Table().GetIdentifierName()))) {
+		// a relation whose columns come from a query: bound when a reference needs it
+		auto name = ref.alias.GetIdentifierName();
+		if (name.empty() && ref.type == TableReferenceType::BASE_TABLE) {
+			name = ref.Cast<BaseTableRef>().Table().GetIdentifierName();
+		}
+		scope.derived.emplace_back(name, &ref);
+		return true;
 	}
 	if (ref.type != TableReferenceType::BASE_TABLE) {
 		return false;
 	}
 	auto &table = ref.Cast<BaseTableRef>();
-	if (ctes.count(table.Table().GetIdentifierName())) {
-		return false;
-	}
 	case_insensitive_map_t<LogicalType> columns;
 	if (!FromColumnTypes(context, ref, columns)) {
 		return false;
-	}
-	for (auto &column : columns) {
-		if (scope.columns.count(column.first) || scope.ambiguous.count(column.first)) {
-			scope.columns.erase(column.first); // a name two relations have: unqualified, it is left to DuckDB
-			scope.ambiguous.insert(column.first);
-		} else {
-			scope.columns[column.first] = column.second;
-		}
 	}
 	// a relation is named by its alias if it has one, else by its table name
 	auto name = ref.alias.GetIdentifierName().empty() ? table.Table().GetIdentifierName() : ref.alias.GetIdentifierName();
 	if (scope.relations.count(name)) {
 		return false; // two relations of one name: left to DuckDB
 	}
-	scope.relations[name] = std::move(columns);
+	// (a name two relations have is ambiguous unqualified: left to DuckDB)
+	scope.AddRelation(name, std::move(columns));
 	return true;
 }
 
-void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const case_insensitive_set_t &ctes, idx_t depth) {
+void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const ArrayFieldCtes &ctes, idx_t depth) {
 	if (ref.type == TableReferenceType::SUBQUERY) {
 		auto &subquery = ref.Cast<SubqueryRef>();
 		if (subquery.subquery && subquery.subquery->node) {
@@ -7288,12 +7545,15 @@ void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const case_in
 	}
 }
 
-void ArrayStructFields(ClientContext &context, QueryNode &node, case_insensitive_set_t ctes, idx_t depth) {
+void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes ctes, idx_t depth) {
 	if (depth > 64) {
 		return;
 	}
 	for (auto &cte : node.cte_map.map) {
-		ctes.insert(cte.first.GetIdentifierName());
+		ctes.names.insert(cte.first.GetIdentifierName());
+	}
+	if (!node.cte_map.map.empty()) {
+		ctes.maps.push_back(&node.cte_map);
 	}
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second && cte.second->query_node) {
@@ -7316,6 +7576,8 @@ void ArrayStructFields(ClientContext &context, QueryNode &node, case_insensitive
 		ArrayStructFieldsInRef(context, *select.from_table, ctes, depth);
 	}
 	ArrayFieldScope scope;
+	scope.context = &context;
+	scope.cte_maps = ctes.maps;
 	bool known = select.from_table && ArrayFieldFromScope(context, *select.from_table, ctes, scope);
 	auto *active = known ? &scope : nullptr;
 	for (auto &item : select.select_list) {

@@ -567,9 +567,15 @@ static void MetaPropsFunction(DataChunk &args, ExpressionState &, Vector &result
 }
 
 //! spark.redaction.regex (default): a key or value that matches is shown as `*********(redacted)`
+//! (?i)secret|password|token|access[.]?key, searched by hand (std::regex recursed per character of a long value)
 bool SparkRedacted(const string &key, const string &value) {
-	static const std::regex pattern("secret|password|token|access[.]?key", std::regex::icase);
-	return std::regex_search(key, pattern) || std::regex_search(value, pattern);
+	auto contains = [](const string &text) {
+		auto lower = StringUtil::Lower(text);
+		return lower.find("secret") != string::npos || lower.find("password") != string::npos ||
+		       lower.find("token") != string::npos || lower.find("accesskey") != string::npos ||
+		       lower.find("access.key") != string::npos;
+	};
+	return contains(key) || contains(value);
 }
 
 string SparkPropsText(vector<pair<string, string>> props, bool sort) {
@@ -899,12 +905,37 @@ bool SparkNameMatches(const string &name, const string &pattern) {
 	StringUtil::Trim(trimmed);
 	for (auto &part : StringUtil::Split(trimmed, '|')) {
 		auto regex = StringUtil::Replace(part, "*", ".*");
-		try {
-			if (std::regex_match(name, std::regex(regex, std::regex::icase))) {
-				return true;
+		// std::regex compiles and matches by recursion: both run on a stack sized for the longer text. The pattern
+		// is compiled once per thread while it stays the same (SHOW FUNCTIONS matches it against every name)
+		struct CompiledNamePattern {
+			string text;
+			shared_ptr<std::regex> regex; // nullptr: does not compile
+		};
+		static thread_local CompiledNamePattern cached;
+		if (!cached.regex && cached.text == regex && !regex.empty()) {
+			continue; // known not to compile: Spark ignores it
+		}
+		if (cached.text != regex || !cached.regex) {
+			cached.text = regex;
+			cached.regex.reset();
+			// (the helper thread has its own thread_local `cached`: the result comes back through a local)
+			shared_ptr<std::regex> compiled;
+			try {
+				SparkRunRegexFallback(regex.size(), [&]() {
+					compiled = make_shared_ptr<std::regex>(regex, std::regex::icase);
+				});
+				cached.regex = std::move(compiled);
+			} catch (std::regex_error &) {
+				// Spark ignores a pattern that does not compile
+				continue;
 			}
-		} catch (std::regex_error &) {
-			// Spark ignores a pattern that does not compile
+		}
+		bool matched = false;
+		auto compiled = cached.regex;
+		SparkRunRegexFallback(MaxValue(name.size(), regex.size()),
+		                      [&]() { matched = std::regex_match(name, *compiled); });
+		if (matched) {
+			return true;
 		}
 	}
 	return false;
@@ -1746,7 +1777,16 @@ static vector<string> PartitionColumnsOf(SparkRelation &relation, const string &
 //! `p=v/q=w` of a registered partition (its key: JSON pairs) in the table's partition column order
 static void PartitionStringFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
-		auto spec = SparkMetaPairs(args.data[0].GetValue(row).ToString());
+		auto key = args.data[0].GetValue(row).ToString();
+		auto start = key.find_first_not_of(" \t\n\r");
+		if (start == string::npos || key[start] != '[') {
+			// not a partition's key: another kind of side-table row (a table property's key), which the query's filter
+			// drops, but DuckDB's statistics propagation can fold this call on it first (when it is the side table's
+			// only key)
+			result.SetValue(row, Value(LogicalType::VARCHAR));
+			continue;
+		}
+		auto spec = SparkMetaPairs(key);
 		auto columns = SparkMetaList(args.data[1].GetValue(row).ToString());
 		vector<string> parts;
 		for (auto &column : columns) {
@@ -2004,6 +2044,13 @@ static unique_ptr<Expression> CheckChangeColumnBind(FunctionBindExpressionInput 
 // travel): TABLE_OR_VIEW_NOT_FOUND for a table that does not exist, else the message, in which {table} is
 // `spark_catalog`.`db`.`t` and {db.table} db.t
 //===----------------------------------------------------------------------===//
+
+//! spark_bind_error(message): raises `message` when the query block it is the FROM of is bound (spark_strict: an
+//! unknown function inside a subquery, reported when Spark analyzes that subquery: after the enclosing relations
+//! resolve, before the subquery's own)
+static unique_ptr<TableRef> BindErrorBind(ClientContext &, TableFunctionBindInput &input) {
+	throw BinderException(input.inputs[0].ToString());
+}
 
 static unique_ptr<TableRef> TableCommandErrorBind(ClientContext &context, TableFunctionBindInput &input) {
 	// (raised here: the statement may be run through an API without the planning-error hook that classifies a
@@ -2431,6 +2478,7 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	               ShowTableExtendedBind);
 	table_function("spark_show_partitions", {{"relation", varchar}, {"spec", varchar}}, ShowPartitionsBind);
 	table_function("spark_table_command_error", {{"relation", varchar}, {"message", varchar}}, TableCommandErrorBind);
+	table_function("spark_bind_error", {{"message", varchar}}, BindErrorBind);
 	table_function("spark_repair_table", {{"relation", varchar}}, RepairTableBind);
 	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}}, ShowFunctionsBind);
 }

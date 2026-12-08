@@ -14,8 +14,8 @@ Two mechanisms run around DuckDB's binder:
 run through every entry point.
 
 Measured with duckdb 2.0.1: the pre-bind settings DO apply through the relation API (all setting cases pass); the
-rebind hook does NOT run there, so a strict type error reaches the user as DuckDB's raw message without Spark's
-class. That case is an expected failure (KNOWN_GAPS) until DuckDB runs OnPlanningError on the relation bind path.
+rebind hook does NOT run there, so a strict type error that only the rebind hook classifies reaches the user as DuckDB's
+raw message without Spark's class (plan U7; no case of this file needs it any more, KNOWN_GAPS is empty).
 
 The expected result of every case was taken from a live pyspark 3.5.10 run (Java 17):
 
@@ -32,9 +32,10 @@ The expected result of every case was taken from a live pyspark 3.5.10 run (Java
 
 Only the outcome (rows, or an error) is compared for the setting cases: the error text of those is the business of
 the differential suite. sum(array(1)) is rejected when check_arg binds (Spark's declared input type of sum,
-src/spark_arg_specs.inc), on every entry point, with Spark's class. flatten(array(1)) is DuckDB's own type error inside
-the dialect's flatten, which only the rebind hook classifies: there the message must carry `[DATATYPE_MISMATCH`, which
-is what `con.execute()` gives in `spark_strict` (the generic class; KNOWN_GAPS on the relation API).
+src/spark_arg_specs.inc), on every entry point, with Spark's class. flatten(array(1)) is rejected when flatten_input
+binds (Flatten.checkInputDataTypes: an array of arrays), also on every entry point; the message must carry
+`[DATATYPE_MISMATCH`. (It was DuckDB's own type error inside the dialect's flatten, which only the rebind hook
+classified: an expected failure on the relation API until flatten_input.)
 
 A case listed in KNOWN_GAPS is an expected failure: it must still fail (a pass is XPASS and fails the check, so the
 entry is removed when the gap is closed). Exit status 1 on a failure or an XPASS.
@@ -84,7 +85,7 @@ REBIND_GAP = ("plan U7: the relation API binds without ClientContextState::OnPla
               "cannot classify the type error and DuckDB's raw 'No function matches' message is raised")
 
 # (entry point, sql) -> reason
-KNOWN_GAPS = {(entry, "SELECT flatten(array(1))"): REBIND_GAP for entry in ("sql", "query", "duckdb.sql")}
+KNOWN_GAPS = {}  # (flatten(array(1)) was REBIND_GAP until flatten_input checked its input when binding)
 
 
 def connect(dialect):
