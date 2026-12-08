@@ -1396,6 +1396,7 @@ private:
 			TableRefs(*select.from_table, scope);
 			RelationAsColumn(select);
 			AliasedJoinDuplicates(select);
+			UsingHiddenKeyReferences(select);
 			JoinKeysFirst(select);
 		}
 		IdentifierFieldsAsColumns(select);
@@ -2266,6 +2267,108 @@ private:
 		};
 		for (auto &item : select.select_list) {
 			visit(*item);
+		}
+	}
+
+	//! FROM a JOIN b USING (k): the join's output has one k, a's for an inner or left join (b's for a right join, a
+	//! coalesce of both for a full join); the other side's k is a hidden column. Spark resolves b.k against the output
+	//! first (AttributeSeq.resolve), and there it is the field k of a column named b when the output has one: with two
+	//! (a.b and b.b) it is AMBIGUOUS_REFERENCE, before the hidden b.k is considered. In both dialects.
+	void UsingHiddenKeyReferences(SelectNode &select) {
+		if (select.from_table->type != TableReferenceType::JOIN) {
+			return;
+		}
+		auto &join = select.from_table->Cast<JoinRef>();
+		if (join.using_columns.empty() || !join.left || !join.right || join.left->type == TableReferenceType::JOIN ||
+		    join.right->type == TableReferenceType::JOIN) {
+			return;
+		}
+		auto side_name = [](TableRef &side) {
+			if (!side.alias.empty()) {
+				return side.alias.GetIdentifierName();
+			}
+			if (side.type == TableReferenceType::BASE_TABLE) {
+				return side.Cast<BaseTableRef>().Table().GetIdentifierName();
+			}
+			return string();
+		};
+		auto left_name = side_name(*join.left), right_name = side_name(*join.right);
+		if (left_name.empty() || right_name.empty()) {
+			return;
+		}
+		vector<string> left_columns, right_columns;
+		if (!RefColumns(*join.left, left_columns) || !RefColumns(*join.right, right_columns)) {
+			return;
+		}
+		case_insensitive_set_t keys;
+		for (auto &key : join.using_columns) {
+			keys.insert(key.GetIdentifierName());
+		}
+		case_insensitive_set_t hidden;
+		if (join.type == JoinType::INNER || join.type == JoinType::LEFT || join.type == JoinType::OUTER) {
+			hidden.insert(right_name);
+		}
+		if (join.type == JoinType::RIGHT || join.type == JoinType::OUTER) {
+			hidden.insert(left_name);
+		}
+		// the output's columns named `name` (not a key: those are written once, without a side) and their sides
+		auto output_columns = [&](const string &name) {
+			vector<string> sides;
+			for (auto &column : left_columns) {
+				if (StringUtil::CIEquals(column, name) && !keys.count(column)) {
+					sides.push_back(left_name);
+				}
+			}
+			for (auto &column : right_columns) {
+				if (StringUtil::CIEquals(column, name) && !keys.count(column)) {
+					sides.push_back(right_name);
+				}
+			}
+			return sides;
+		};
+		std::function<void(ExprPtr &)> visit = [&](ExprPtr &expr) {
+			if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY ||
+			    expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+				return;
+			}
+			if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &parts = expr->Cast<ColumnRefExpression>().ColumnNames();
+				if (parts.size() == 2 && hidden.count(parts[0].GetIdentifierName()) &&
+				    keys.count(parts[1].GetIdentifierName())) {
+					auto qualifier = parts[0].GetIdentifierName();
+					auto field = parts[1].GetIdentifierName();
+					auto sides = output_columns(qualifier);
+					if (sides.size() >= 2) {
+						string list;
+						for (auto &side : sides) {
+							list += (list.empty() ? "" : ", ") + string("`") + side + "`.`" + qualifier + "`";
+						}
+						throw BinderException("[AMBIGUOUS_REFERENCE] Reference `%s`.`%s` is ambiguous, could be: [%s].",
+						                      qualifier, field, list);
+					}
+					if (sides.size() == 1) {
+						// the field `field` of that side's column `qualifier` (ExtractValue)
+						vector<ExprPtr> args;
+						args.push_back(make_uniq<ColumnRefExpression>(Identifier(qualifier), Identifier(sides[0])));
+						args.push_back(ConstantExpression::String(field));
+						auto alias = expr->GetAlias();
+						expr = make_uniq<FunctionExpression>(
+						    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("get_field")),
+						    std::move(args));
+						expr->SetAlias(alias.empty() ? Identifier(field) : alias);
+					}
+				}
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child); });
+		};
+		for (auto &item : select.select_list) {
+			visit(item);
+		}
+		visit(select.where_clause);
+		visit(select.having);
+		for (auto &group : select.groups.group_expressions) {
+			visit(group);
 		}
 	}
 
