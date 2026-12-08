@@ -137,6 +137,18 @@ VALUES table (Spark expert, live 3.5.10)."""
 example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) WHERE k IN (SELECT 1 UNION ALL SELECT 2)"
 
 [[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?i)\bWHERE\b.*\bmap_contains_key\s*\(\s*map\s*\('
+reason = """Plan-dependent in Spark 3.5.10: InferFiltersFromConstraints adds isnotnull(a) for every attribute a filter
+conjunct reaches through NullIntolerant expressions (ArrayContains, which map_contains_key is), and puts those inferred
+predicates first: `Filter (isnotnull(vc) AND array_contains(map_keys(map(concat(0, ch), b)), vc))`. A row whose lookup
+column is NULL is dropped before its map is built, so a NULL key in that row raises nothing; the same map_contains_key
+in a projection, or map_keys(map(...)), raises NULL_MAP_KEY (live 3.5.10, ConvertToLocalRelation excluded). The dialect
+does not infer Spark's isnotnull constraints and builds the map for every row the filter sees (differential seeds
+9019 / 9020)."""
+example = "SELECT id FROM VALUES (1, 'a', 'x'), (2, NULL, NULL) AS v(id, ch, vc) CROSS JOIN (SELECT 1) WHERE map_contains_key(map(0 || ch, true), vc)"
+
+[[difference]]
 signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
 sql = '(?i)DISTINCT'
 reason = """A DISTINCT aggregate over a map: Spark 3.5.10 fails to plan it (IllegalStateException, NormalizeFloatingNumbers)
