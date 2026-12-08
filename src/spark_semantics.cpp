@@ -5544,6 +5544,83 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 	}
 }
 
+//! spark_strict: each aggregate's FILTER condition goes through spark.aggregate_filter, whose bind checks it as Spark's
+//! ResolveFunctions does when it builds the AggregateExpression: before DuckDB binds the arguments and their checks
+//! (DuckDB binds an aggregate's FILTER first). Only statements whose text has the word are walked.
+void StrictAggregateFilters(SQLStatement &statement) {
+	if (!StringUtil::Contains(StringUtil::Lower(statement.query), "filter")) {
+		return;
+	}
+	QueryNode *node = nullptr;
+	if (statement.type == StatementType::SELECT_STATEMENT) {
+		node = statement.Cast<SelectStatement>().node.get();
+	} else if (statement.type == StatementType::INSERT_STATEMENT && statement.Cast<InsertStatement>().node &&
+	           statement.Cast<InsertStatement>().node->select_statement) {
+		node = statement.Cast<InsertStatement>().node->select_statement->node.get();
+	} else if (statement.type == StatementType::CREATE_STATEMENT) {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
+			node = info.Cast<CreateTableInfo>().query->node.get();
+		} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query) {
+			node = info.Cast<CreateViewInfo>().query->node.get();
+		}
+	}
+	if (!node) {
+		return;
+	}
+	std::function<void(QueryNode &)> visit_node;
+	std::function<void(unique_ptr<ParsedExpression> &)> on_expr = [&](unique_ptr<ParsedExpression> &child) {
+		if (child->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &filter = child->Cast<FunctionExpression>().FilterMutable();
+			bool wrapped = filter && filter->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			               filter->Cast<FunctionExpression>().FunctionName().GetIdentifierName() == "aggregate_filter";
+			if (filter && !wrapped) {
+				vector<unique_ptr<ParsedExpression>> args;
+				args.push_back(std::move(filter));
+				filter = make_uniq<FunctionExpression>(
+				    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("aggregate_filter")),
+				    std::move(args));
+			}
+		}
+		if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = child->Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				visit_node(*subquery.SubqueryMutable()->node);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*child, on_expr);
+	};
+	visit_node = [&](QueryNode &current) {
+		for (auto &entry : current.cte_map.map) {
+			if (entry.second->query_node) {
+				visit_node(*entry.second->query_node);
+			}
+		}
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(current, on_expr);
+	};
+	visit_node(*node);
+}
+
+//! INSERT INTO t of a relation no catalog has: CheckAnalysis's first, top-down check (before anything in the query,
+//! which DuckDB binds after the table) is TABLE_OR_VIEW_NOT_FOUND; a CTE of the statement is no target
+void StrictInsertTarget(ClientContext &context, SQLStatement &statement) {
+	if (statement.type != StatementType::INSERT_STATEMENT || !statement.Cast<InsertStatement>().node) {
+		return;
+	}
+	auto &name = statement.Cast<InsertStatement>().node->qualified_name;
+	optional_ptr<CatalogEntry> entry;
+	try {
+		entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &) {
+		return; // (a catalog or schema that does not exist: DuckDB's own error)
+	}
+	if (!entry) {
+		throw CatalogException("[TABLE_OR_VIEW_NOT_FOUND] The table or view `%s` cannot be found. Verify the spelling "
+		                       "and correctness of the schema and catalog.",
+		                       name.Name().GetIdentifierName());
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -5575,6 +5652,8 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	}
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
+		StrictInsertTarget(input.context, statement);
+		StrictAggregateFilters(statement);
 	}
 	SubqueryOuterReferenceNames(input, statement);
 	if (SparkAnsiEnabled(input.context)) {

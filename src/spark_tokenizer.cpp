@@ -2117,6 +2117,11 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				}
 			}
 		}
+		// X'hex' (one token): an odd number of digits gets a leading 0, as Spark's parser pads it (DuckDB rejects it)
+		if (ts[i].type == TokenType::STRING_LITERAL && ts[i].text.size() >= 3 && (ts[i].text[0] | 0x20) == 'x' &&
+		    ts[i].text[1] == '\'' && ts[i].text.size() % 2 == 0) {
+			ts[i].text.insert(2, "0");
+		}
 		// X 'hex' with a space: a binary literal (an odd number of digits gets a leading 0)
 		if (i + 1 < ts.size() && IsWord(ts[i], "X") && ts[i + 1].type == TokenType::STRING_LITERAL &&
 		    ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'') {
@@ -4883,6 +4888,9 @@ void StrictSparkSyntax(Tokens &ts) {
 		return false;
 	};
 	// (no typed literal in commands, whose patterns and names precede strings: SHOW TABLES IN db 'pattern')
+	auto IsName = [](const MatcherToken &t) {
+		return t.type == TokenType::IDENTIFIER || t.type == TokenType::KEYWORD;
+	};
 	bool command = WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "USE") ||
 	               WordAt(ts, 0, "ADD") || WordAt(ts, 0, "LIST");
 	for (idx_t i = 0; i < ts.size(); i++) {
@@ -4893,7 +4901,7 @@ void StrictSparkSyntax(Tokens &ts) {
 		if (type == TokenType::KEYWORD || type == TokenType::IDENTIFIER) {
 			letter = ts[i].text.empty() ? 0 : char(toupper((unsigned char)ts[i].text[0]));
 			bool before_string = i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL;
-			if (!before_string && (letter == 0 || !strchr("GRCTIPFJ`", letter))) {
+			if (!before_string && (letter == 0 || !strchr("GRCTIPFJ`WOL", letter))) {
 				continue;
 			}
 			// `IDENTIFIER`('abs')(c1): backquoted, IDENTIFIER is an ordinary function name and Spark reports it
@@ -4907,6 +4915,86 @@ void StrictSparkSyntax(Tokens &ts) {
 			}
 		} else if (type != TokenType::STRING_LITERAL && type != TokenType::OPERATOR) {
 			continue;
+		}
+		// WINDOW w AS (...), w AS (...): AstBuilder.withWindowClause rejects a name defined twice
+		if (letter == 'W' && WordAt(ts, i, "WINDOW") && !OpAt(ts, i + 1, "(")) {
+			vector<string> names;
+			for (idx_t k = i + 1; k + 2 < ts.size() && IsName(ts[k]) && WordAt(ts, k + 1, "AS");) {
+				auto name = LiteralText(ts[k]);
+				for (auto &defined : names) {
+					if (StringUtil::CIEquals(defined, name)) {
+						throw ParserException(QueryLocation(ts[k].offset, ts[k].text.size()),
+						                      "[INVALID_SQL_SYNTAX.REPETITIVE_WINDOW_DEFINITION] Invalid SQL syntax: The "
+						                      "definition of window `%s` is repetitive.",
+						                      name);
+					}
+				}
+				names.push_back(name);
+				k = OpAt(ts, k + 2, "(") ? SkipParens(ts, k + 2) : k + 3;
+				if (!OpAt(ts, k, ",")) {
+					break;
+				}
+				k++;
+			}
+		}
+		// OVER w that no WINDOW clause of the statement defines: Spark's analyzer (WindowsSubstitution, CheckAnalysis)
+		// reports _LEGACY_ERROR_TEMP_1004 (DuckDB's parser: "window w does not exist"). Raised here, before analysis
+		// errors Spark would find first without a WINDOW clause (a missing relation, an unknown column).
+		if (letter == 'O' && WordAt(ts, i, "OVER") && i + 1 < ts.size() && IsName(ts[i + 1]) && !OpAt(ts, i + 2, "(")) {
+			auto name = LiteralText(ts[i + 1]);
+			bool defined = false;
+			for (idx_t w = 0; !defined && w < ts.size(); w++) {
+				if (!WordAt(ts, w, "WINDOW") || OpAt(ts, w + 1, "(")) {
+					continue;
+				}
+				for (idx_t k = w + 1; k + 2 < ts.size() && IsName(ts[k]) && WordAt(ts, k + 1, "AS");) {
+					defined = defined || StringUtil::CIEquals(LiteralText(ts[k]), name);
+					k = OpAt(ts, k + 2, "(") ? SkipParens(ts, k + 2) : k + 3;
+					if (!OpAt(ts, k, ",")) {
+						break;
+					}
+					k++;
+				}
+			}
+			if (!defined) {
+				throw ParserException(QueryLocation(ts[i + 1].offset, ts[i + 1].text.size()),
+				                      "[_LEGACY_ERROR_TEMP_1004] Window specification %s is not defined in the WINDOW "
+				                      "clause.",
+				                      name);
+			}
+		}
+		// JOIN LATERAL: AstBuilder.withJoinRelation rejects USING (checked first) and NATURAL with it
+		if (letter == 'L' && WordAt(ts, i, "LATERAL") && i > 0 && WordAt(ts, i - 1, "JOIN")) {
+			idx_t k = i + 1;
+			if (!OpAt(ts, k, "(") && k < ts.size() && IsName(ts[k])) {
+				k++; // a table-valued function
+			}
+			k = SkipParens(ts, k);
+			if (WordAt(ts, k, "AS")) {
+				k++;
+			}
+			if (k < ts.size() && IsName(ts[k]) && !WordAt(ts, k, "USING") && !WordAt(ts, k, "ON")) {
+				k = SkipParens(ts, k + 1);
+			}
+			if (WordAt(ts, k, "USING")) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "[UNSUPPORTED_FEATURE.LATERAL_JOIN_USING] The feature is not supported: JOIN USING "
+				                      "with LATERAL correlation.");
+			}
+			for (idx_t m = i - 1; m-- > 0 && IsWord(ts[m]);) {
+				if (WordAt(ts, m, "NATURAL")) {
+					throw ParserException(QueryLocation(ts[m].offset, ts[m].text.size()),
+					                      "[INCOMPATIBLE_JOIN_TYPES] The join types NATURAL and LATERAL are incompatible.");
+				}
+				static const char *JOIN_TYPES[] = {"LEFT", "RIGHT", "FULL", "OUTER", "INNER", "CROSS", "SEMI", "ANTI"};
+				bool join_type = false;
+				for (auto word : JOIN_TYPES) {
+					join_type = join_type || WordAt(ts, m, word);
+				}
+				if (!join_type) {
+					break;
+				}
+			}
 		}
 		// a double-quoted string (spark.sql.ansi.doubleQuotedIdentifiers off) where Spark wants a name
 		if (double_quoted(i) && i > 0) {

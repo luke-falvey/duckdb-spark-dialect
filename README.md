@@ -56,6 +56,17 @@ dialect's grammar once.
   of the dialect): the statement is bound again to report `[DATATYPE_MISMATCH] <DuckDB's message>`. That uses DuckDB's
   rebind hook, which the CLI and `execute()` honour; the Python relation API (`con.sql()`) binds without it and shows
   DuckDB's message.
+  The same hook gives other analysis errors DuckDB raises without a class Spark's: a column neither grouped nor
+  aggregated is `MISSING_AGGREGATION` in the select list but `UNRESOLVED_COLUMN` when only `ORDER BY` / `HAVING` read
+  it (`UNSUPPORTED_IN_EXISTS_SUBQUERY` when an `IN` / `EXISTS` subquery of that `HAVING` comes first), an aggregate of
+  outer columns in a subquery is `CORRELATED_REFERENCE`, a subquery in `HAVING` reading an ungrouped column
+  `MISSING_ATTRIBUTES`, `RANGE` frames without / with several `ORDER BY` keys, a window in `GROUP BY` or in an
+  aggregate, nested aggregates, a lateral alias in `GROUP BY`, a star of a missing struct column, scalar / `IN`
+  subqueries of several columns, a name among `PIVOT` values (bound against the pivot's input: `NON_LITERAL_PIVOT_VALUES`
+  or `UNRESOLVED_COLUMN`), `range` / `json_tuple` argument counts. An aggregate's `FILTER` is checked (1024 / 1025)
+  before the aggregate's own inputs, `INSERT` into a relation no catalog has is `TABLE_OR_VIEW_NOT_FOUND` before
+  anything in its query, and `WINDOW` / `OVER` names and `NATURAL` / `USING` with `JOIN LATERAL` are checked when the
+  statement is parsed, as Spark's parser does. `X'1'` (an odd number of digits) is `0x01` in both dialects.
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
 - **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
