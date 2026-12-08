@@ -31,3 +31,11 @@ SELECT g, k, count(mod(nullif(dl0, 0), CASE WHEN b THEN -2.25 WHEN b THEN dl ELS
 SELECT atan2(12345678901234567890.123456789012345678BD, -2.5D) AS a, atan2(-1.0, 0.1D) AS b, atan2(-1.000000000000000001BD, 10000000.0D) AS c, atan2(-0.001BD, 2.5D) AS d, atan(1.0E19D) AS e, atan(0.6D) AS f, atan2(0, -0.0D) AS g, atan2(-0.0D, -1.0D) AS h;
 
 SELECT xxhash64('x') % atan2(12345678901234567890.123456789012345678BD, -2.5D) AS a, 6959616394252558107L % atan2(-1.0, 0.1D) AS b;
+
+-- P6: Double.toString / Float.toString on the JDKs Spark 3.5 runs on (FloatingDecimal, JDK-4511638: at times a
+-- digit more than the shortest decimal)
+SELECT CAST(expm1(log1p(9223372036854775807L)) AS STRING) AS a, CAST(2e23D AS STRING) AS b, CAST(1e23D AS STRING) AS c, CAST(4.9E-324D AS STRING) AS d, CAST(CAST(1.4E-45 AS FLOAT) AS STRING) AS e, CAST(CAST(3.4028235E38 AS FLOAT) AS STRING) AS f, format_number(1e23D, 0) AS g, round(2.675D, 2) AS h;
+
+SELECT 2e23D, CAST(2e23D AS STRING) || '' AS r;
+
+SELECT try_cast(expm1(log1p(bi)) AS STRING) AS r FROM VALUES (9223372036854775807L), (123456789012L), (NULL) AS t(bi) EXCEPT SELECT 'x';
