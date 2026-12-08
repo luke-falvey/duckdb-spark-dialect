@@ -21180,6 +21180,14 @@ ExprP BindAtan2(FunctionBindExpressionInput &input) {
 	                b.Cast(Arg(input, 0), LogicalType::DOUBLE), b.Cast(Arg(input, 1), LogicalType::DOUBLE));
 }
 
+//! ====================================================
+//! Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//!
+//! Developed at SunSoft, a Sun Microsystems, Inc. business.
+//! Permission to use, copy, modify, and distribute this
+//! software is freely granted, provided that this notice
+//! is preserved.
+//! ====================================================
 //! Java's Math.cbrt (StrictMath.cbrt, a port of fdlibm's s_cbrt.c): bit for bit, where DuckDB's cbrt is off by an ulp
 //! for exact cubes (cbrt(27.0) = 3.0000000000000004)
 double FdlibmCbrt(double x) {
