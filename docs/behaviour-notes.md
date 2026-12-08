@@ -477,7 +477,7 @@ keep their plain `INTERVAL` columns: they accept any interval as before, but the
 
 ## Behaviour changes
 
-Changes to what a dialect accepts that rest on a decision the owner has not confirmed yet.
+Changes to what a dialect accepts, made under owner decision D11: the lenient dialect rejects what Spark rejects (confirmed by the owner; the earlier lenient rejections stay).
 
 - **The lenient dialect rejects `SET key = 'a;b'`** (a `;` in the value outside backquotes, also `'a'';'`,
   `concat('a', ';')`, `E'a;b'`) with `INVALID_SET_SYNTAX`, and with `INVALID_PROPERTY_VALUE` when the key is
@@ -485,7 +485,6 @@ Changes to what a dialect accepts that rest on a decision the owner has not conf
   - Spark 3.5.10 (live) parses the whole input as one SET, whose value may hold a `;` only in backquotes
     (`SparkSqlAstBuilder.visitSetConfiguration`).
   - `spark_strict` raises the same errors.
-  - The change rests on decision D11, that the lenient dialect rejects what Spark rejects, which the coordinator
-    applied pending the owner's confirmation.
+  - Decision D11 (confirmed).
   - No corpus case depends on the old behaviour. The backquoted form (``SET key = `a;b` ``) stores `a;b` in both
     dialects.
