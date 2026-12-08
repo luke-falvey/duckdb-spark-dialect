@@ -115,3 +115,12 @@ SELECT aes_decrypt(unbase64('AAAAAAAAAAAAAAAAQiYi+sTLm7KD9UcZ2nlRdYDe/PX4'), 'ab
 
 -- 4b sweep: an untyped NULL next to a TINYINT / SMALLINT bitwise operand takes that type
 SELECT NULL & 32767S AS a, NULL | 32767S AS b, 1Y ^ NULL AS c, NULL & 1L AS d, NULL & NULL AS e;
+
+-- 4b sweep: a typed NULL keys array keeps its element type as the map key type
+SELECT map_from_arrays(CAST(NULL AS ARRAY<INT>), array('2', '4')) AS a, map_from_arrays(CAST(NULL AS ARRAY<INT>), array(2, 4)) AS b, map_from_arrays(CAST(NULL AS ARRAY<INT>), CAST(NULL AS ARRAY<STRING>)) AS c;
+
+SELECT transform_values(map_from_arrays(CAST(NULL AS ARRAY<INT>), array(2, 4)), (k, v) -> v) AS r;
+
+SELECT map_from_arrays(CAST(NULL AS ARRAY<INT>), NULL) AS r;
+
+SELECT map_from_arrays(NULL, array(2, 4)) AS r;

@@ -19424,6 +19424,12 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 	Value constant_keys;
 	if (keys->GetReturnType().id() == LogicalTypeId::LIST && keys->IsFoldable() &&
 	    ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_keys) && constant_keys.IsNull()) {
+		auto key_type = ListType::GetChildType(keys->GetReturnType());
+		if (key_type.id() != LogicalTypeId::SQLNULL && values->GetReturnType().id() == LogicalTypeId::LIST) {
+			// a typed NULL array (CAST(NULL AS ARRAY<INT>)): a NULL map of its key type (the values are not evaluated)
+			return make_uniq<BoundConstantExpression>(
+			    Value(LogicalType::MAP(key_type, ListType::GetChildType(values->GetReturnType()))));
+		}
 		// a NULL array (NULL, typed array<void> by the argument's implicit cast): a NULL map
 		keys = make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL));
 	}
