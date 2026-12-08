@@ -15,3 +15,9 @@ select make_timestamp(2019, 6, 30, 23, 59, 2147483647) as a;
 select make_timestamp(2019, 6, 30, 23, 59, 9999999999.999999) as a;
 
 select make_timestamp(2019, 6, 30, 23, 59, -4294.967296) as a, make_timestamp(2019, 6, 30, 23, 59, -1) as b;
+
+select make_timestamp_ntz(2019, 6, 30, 23, 59, cast(-9934070377.086975 as decimal(16, 6))) as a, make_timestamp_ntz(2019, 6, 30, 23, 59, cast(8607887615.297280 as decimal(16, 6))) as b;
+
+select make_timestamp(2019, 6, 30, 23, 59, 1e10d) as a, make_timestamp(2019, 6, 30, 23, 59, cast('NaN' as double)) as b;
+
+select make_timestamp(2019, 6, 30, 23, 59, 30.0000005d) as a, make_timestamp(2019, 6, 30, 23, 59, 59.9999995d) as b;
