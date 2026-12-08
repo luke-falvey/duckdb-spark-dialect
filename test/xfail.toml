@@ -188,14 +188,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = ["965-966", "1027-1028", 1072, 8169]
 
 [[xfail]]
-id = "spark-defect-range-runtime-replaceable"
-reason = "Spark 3.5.10 defect (not a target): Range's constructors eval() their arguments during ResolveTableValuedFunctions (basicLogicalOperators.scala:949-1017) before RuntimeReplaceable expressions are replaced; nvl / ifnull / nvl2 / nullif throw in eval (Expression.scala:408), a scalar subquery is Unevaluable, so Spark raises INTERNAL_ERROR where coalesce(1, 1) or 1 + 1 work. Spark 4.x evaluates the replacement and rejects non-foldable bounds (NON_FOLDABLE_ARGUMENT, SPARK-46818). The dialect evaluates the constant bound."
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["5110-5112", 5115, 5117]
-
-[[xfail]]
 id = "spark-jvm-identity-hash"
 reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY value given to %s as java.lang.Object.toString() of its byte[]: '[B@' and the JVM's identity hash in hex, different in every run, even twice in one session (format_string / printf through java.util.Formatter, stringExpressions.scala:1694; to_csv through UnivocityGenerator.scala:90-92); only the shape [B@<1-8 hex digits> is stable"
 file = "types__c2_string_rendering.sql"

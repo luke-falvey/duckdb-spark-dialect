@@ -6735,6 +6735,110 @@ void LoneAllGroupsInStatement(ClientContext &context, SQLStatement &statement, i
 	}
 }
 
+//! spark_strict (decision D7): range(...) whose argument, when evaluated, reaches a RuntimeReplaceable expression or a
+//! scalar subquery fails analysis with INTERNAL_ERROR in Spark 3.5.10: Range.castAndEval evaluates the arguments while
+//! the table function is built (basicLogicalOperators.scala:948-956), before ReplaceExpressions, and
+//! RuntimeReplaceable.eval raises "Cannot evaluate expression" (Expression.scala:408-409; Spark expert, live 3.5.10).
+//! Evaluation short-circuits, so an argument under a conditional (coalesce, if, CASE) is left alone here.
+void StrictRangeRuntimeReplaceable(QueryNode &node, idx_t depth = 0);
+
+void StrictRangeRuntimeReplaceableRef(TableRef &ref, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	switch (ref.type) {
+	case TableReferenceType::JOIN:
+		StrictRangeRuntimeReplaceableRef(*ref.Cast<JoinRef>().left, depth + 1);
+		StrictRangeRuntimeReplaceableRef(*ref.Cast<JoinRef>().right, depth + 1);
+		return;
+	case TableReferenceType::SUBQUERY:
+		if (ref.Cast<SubqueryRef>().subquery && ref.Cast<SubqueryRef>().subquery->node) {
+			StrictRangeRuntimeReplaceable(*ref.Cast<SubqueryRef>().subquery->node, depth + 1);
+		}
+		return;
+	case TableReferenceType::TABLE_FUNCTION:
+		break;
+	default:
+		return;
+	}
+	auto &function = ref.Cast<TableFunctionRef>().function;
+	if (!function || function->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &call = function->Cast<FunctionExpression>();
+	if (!StringUtil::StartsWith(call.FunctionName().GetIdentifierName(), "spark_range_")) {
+		return;
+	}
+	// Spark 3.5.10's RuntimeReplaceable functions whose value casts to BIGINT (a BOOLEAN or a non-numeric string is
+	// rejected by the parameter's type check first)
+	static const unordered_set<string> REPLACEABLE = {
+	    "nvl",          "ifnull",       "ifnull_value",  "nvl2",          "nullif",         "try_add",   "try_subtract",
+	    "try_multiply", "try_divide",   "try_element_at", "get",           "array_size", "date_part",
+	    "datepart",     "extract",      "regexp_count",  "left",           "right",     "bitmap_count",
+	    "bitmap_bucket_number", "bitmap_bit_position"};
+	// (the parser's forms: coalesce_value, if_value, case_when)
+	static const unordered_set<string> CONDITIONAL = {"coalesce", "coalesce_value", "if", "if_value", "iff",
+	                                                  "case_when", "when"};
+	std::function<int(const ParsedExpression &)> reaches = [&](const ParsedExpression &expr) -> int {
+		// 1: reaches one, 0: does not, -1: under a conditional (not told)
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::SUBQUERY:
+			return expr.Cast<SubqueryExpression>().GetSubqueryType() == SubqueryType::SCALAR ? 1 : 0;
+		case ExpressionClass::CASE:
+			return -1;
+		case ExpressionClass::FUNCTION: {
+			auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+			if (REPLACEABLE.count(name)) {
+				return 1;
+			}
+			if (CONDITIONAL.count(name)) {
+				return -1;
+			}
+			break;
+		}
+		default:
+			break;
+		}
+		int result = 0;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			if (result == 0) {
+				result = reaches(child);
+			}
+		});
+		return result;
+	};
+	for (auto &argument : call.GetArguments()) {
+		auto outcome = reaches(argument.GetExpression());
+		if (outcome < 0) {
+			return; // an earlier argument is not told: its own error or value decides first
+		}
+		if (outcome > 0) {
+			throw BinderException("[INTERNAL_ERROR] Cannot evaluate expression: %s",
+			                      argument.GetExpression().ToString());
+		}
+	}
+}
+
+void StrictRangeRuntimeReplaceable(QueryNode &node, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	for (auto &cte : node.cte_map.map) {
+		if (cte.second && cte.second->query_node) {
+			StrictRangeRuntimeReplaceable(*cte.second->query_node, depth + 1);
+		}
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			StrictRangeRuntimeReplaceable(*child, depth + 1);
+		}
+		return;
+	}
+	if (node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().from_table) {
+		StrictRangeRuntimeReplaceableRef(*node.Cast<SelectNode>().from_table, depth + 1);
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -6797,6 +6901,9 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	LoneAllGroupsInStatement(input.context, statement);
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
+		if (statement.type == StatementType::SELECT_STATEMENT && statement.Cast<SelectStatement>().node) {
+			StrictRangeRuntimeReplaceable(*statement.Cast<SelectStatement>().node);
+		}
 		StrictInsertTarget(input, statement);
 		StrictAggregateFilters(statement);
 	}
