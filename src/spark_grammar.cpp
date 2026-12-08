@@ -1134,6 +1134,9 @@ bool IsIdentifierRef(const ParsedExpression &expr) {
 }
 
 //! SpPrimary <- SpAtom SpIndirection*
+void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr,
+                   bool literals = false);
+
 ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	auto result = Expr(t, list.GetChild(0));
@@ -1155,7 +1158,23 @@ ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 			args.push_back(ConstantExpression::String(field));
 			result = SparkCall(identifier ? "identifier_field" : "get_field", std::move(args));
 		} else {
-			// '::' Type
+			// '::' Type; an interval type is Spark's cast, as CAST(x AS INTERVAL [<range>]) (CastPost)
+			vector<string> type_tokens;
+			CollectTokens(item.Cast<ListParseResult>().GetChild(1), type_tokens);
+			if (!type_tokens.empty() && StringUtil::CIEquals(type_tokens[0], "INTERVAL") &&
+			    (type_tokens.size() == 1 || type_tokens.size() == 2 || type_tokens.size() == 4)) {
+				vector<ExprPtr> args;
+				args.push_back(std::move(result));
+				if (type_tokens.size() == 1) {
+					result = SparkCall("calendar_interval_cast", std::move(args));
+					continue;
+				}
+				args.push_back(ConstantExpression::String(StringUtil::Upper(
+				    type_tokens.size() == 2 ? type_tokens[1] : type_tokens[1] + " TO " + type_tokens[3])));
+				args.push_back(ConstantExpression::Boolean(false));
+				result = SparkCall("interval_range_cast", std::move(args));
+				continue;
+			}
 			auto type = t.Transform<LogicalType>(item.Cast<ListParseResult>().GetChild(1));
 			result = make_uniq<CastExpression>(type, std::move(result));
 		}
@@ -1318,8 +1337,7 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
 ExprPtr RewritePercentileContWindow(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
-void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr,
-                   bool literals = false) {
+void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations, bool literals) {
 	auto append = [&](const string &text) {
 		out.push_back(text);
 		if (locations) {
@@ -3290,8 +3308,29 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	    {"aggregate", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}},
 	    {"reduce", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}}};
 	if (name == "assert_true" && parts.size() == 1) {
-		// the default message: '<condition>' is not true!
-		parts.push_back("'" + parts[0] + "' is not true!");
+		// the default message: '<condition>' is not true!, with the condition's toString: a cast of a literal is
+		// cast(v as type) in lower case (a column's toString carries its expression id: not told here)
+		auto message = parts[0];
+		auto condition = &func.GetArguments()[0].GetExpression();
+		if (auto check = NamedCall(*condition, "check_arg", 2)) {
+			condition = &check->GetArguments()[0].GetExpression();
+		}
+		if (auto cast = NamedCall(*condition, "cast_value", 2)) {
+			auto &source = cast->GetArguments()[0].GetExpression();
+			auto &target = cast->GetArguments()[1].GetExpression();
+			string literal;
+			if (source.GetExpressionClass() == ExpressionClass::CONSTANT && target.GetExpressionClass() == ExpressionClass::CAST &&
+			    SparkNameText(source, literal)) {
+				static const unordered_map<string, string> TYPES = {
+				    {"BOOLEAN", "boolean"}, {"INTEGER", "int"},   {"BIGINT", "bigint"}, {"SMALLINT", "smallint"},
+				    {"TINYINT", "tinyint"}, {"DOUBLE", "double"}, {"FLOAT", "float"},   {"VARCHAR", "string"}};
+				auto type = TYPES.find(StringUtil::Upper(target.Cast<CastExpression>().TargetType().ToString()));
+				if (type != TYPES.end()) {
+					message = "cast(" + literal + " as " + type->second + ")";
+				}
+			}
+		}
+		parts.push_back("'" + message + "' is not true!");
 	}
 	if ((name == "lpad" || name == "rpad") && parts.size() == 2 && IsBinaryValueExpr(args[0].GetExpression()) &&
 	    !(NamingContext() && SparkConfBool(*NamingContext(), "spark.sql.legacy.lpadRpadAlwaysReturnString"))) {
@@ -3859,6 +3898,20 @@ struct OuterColumnResolver {
 	vector<ColumnSet> own;
 	//! the CTE definitions in scope, innermost last
 	vector<const CommonTableExpressionMap *> ctes;
+	//! the aliases of earlier items of the block's select list (lower case): a bare name among them that is no
+	//! column of the block is Spark's lateral column alias reference, printed lateralAliasReference(name)
+	unordered_set<string> lateral_aliases;
+	//! a LATERAL subquery's outer relations, in FROM order: the name a qualified reference uses (lower case), the
+	//! qualifier Spark prints for an outer attribute (outer(qualifier.column)) and the relation's columns
+	struct LateralRelation {
+		string name;
+		string printed;
+		ColumnSet columns;
+	};
+	vector<LateralRelation> lateral_outer;
+	//! the subquery's own FROM: its relations' names and columns (a reference to them is no outer reference)
+	unordered_set<string> lateral_own_names;
+	ColumnSet lateral_own_columns;
 	bool failed = false;
 };
 
@@ -3948,6 +4001,10 @@ ColumnSet ResolverColumns(OuterColumnResolver &resolver, const TableRef &ref, id
 		auto result = make_shared_ptr<unordered_set<string>>(*left);
 		result->insert(right->begin(), right->end());
 		return result;
+	}
+	if (!resolver.columns) {
+		resolver.failed = true; // no binder here: a subquery's columns cannot be told
+		return nullptr;
 	}
 	return resolver.columns(ref);
 }
@@ -4181,14 +4238,43 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 		}
 	}
 	vector<string> args;
+	bool counted_row = false;
+	if (name == "count" && window.GetArguments().size() == 1 &&
+	    window.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CASE) {
+		// count(a, b) OVER (...) is count(CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE row(a, b) END) OVER (...)
+		auto &otherwise = window.GetArguments()[0].GetExpression().Cast<CaseExpression>().Else();
+		if (otherwise.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    (StringUtil::CIEquals(otherwise.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "row") ||
+		     StringUtil::CIEquals(otherwise.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "struct_pack"))) {
+			args.clear();
+			counted_row = true;
+			for (auto &arg : otherwise.Cast<FunctionExpression>().GetArguments()) {
+				string part;
+				if (!SparkNameText(arg.GetExpression(), part)) {
+					return false;
+				}
+				args.push_back(part);
+			}
+		}
+	}
 	for (auto &arg : window.GetArguments()) {
 		string part;
+		if (counted_row) {
+			break;
+		}
 		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
 			return false;
 		}
 		args.push_back(part);
 	}
-	if ((name == "count_star" || name == "count") && args.empty()) {
+	bool parameterless = name == "count" && window.GetArguments().size() == 1 &&
+	                     window.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+	                     window.GetArguments()[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+	                     !window.GetArguments()[0].GetExpression().HasQueryLocation();
+	if (parameterless) {
+		// count() (spark.sql.legacy.allowParameterlessCount): the NULL the parser adds is no argument of Spark's
+		args.clear();
+	} else if ((name == "count_star" || name == "count") && args.empty()) {
 		args.push_back("1");
 	}
 	if (args.size() == 2 && (function == "percentile" || function == "percentile_approx" || function == "approx_percentile")) {
@@ -4389,6 +4475,27 @@ string JavaDecimalText(const string &text) {
 	}
 	auto mantissa = unscaled.substr(0, 1) + (unscaled.size() > 1 ? "." + unscaled.substr(1) : "");
 	return sign + mantissa + "E" + (adjusted > 0 ? "+" : "") + to_string(adjusted);
+}
+
+//! A BigDecimal literal written with an exponent (0E5BD, 1e-2BD): the tokenizer expands its digits, so its type is
+//! not the natural one of the text; Spark names it by its value
+bool WrittenExponentDecimalLiteral(const ParsedExpression &expr) {
+	auto tokens = NamingTokens();
+	if (!tokens || !tokens->Source() || !expr.HasQueryLocation()) {
+		return false;
+	}
+	auto &source = *tokens->Source();
+	idx_t start = expr.GetQueryLocation().offset, end = start;
+	bool exponent = false;
+	while (end < source.size() && (StringUtil::CharacterIsDigit(source[end]) || source[end] == '.' ||
+	                               ((source[end] == 'e' || source[end] == 'E') && end > start) ||
+	                               ((source[end] == '-' || source[end] == '+') && end > start &&
+	                                (source[end - 1] == 'e' || source[end - 1] == 'E')))) {
+		exponent = exponent || source[end] == 'e' || source[end] == 'E';
+		end++;
+	}
+	return exponent && end > start && end + 2 <= source.size() && StringUtil::CIEquals(source.substr(end, 2), "BD") &&
+	       (end + 2 == source.size() || !StringUtil::CharacterIsAlphaNumeric(source[end + 2]));
 }
 
 bool IsNaturalDecimalLiteral(const ParsedExpression &literal, const ParsedExpression &target) {
@@ -4958,6 +5065,39 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (column.IsQualified() && column.GetColumnName().GetIdentifierName() == "*") {
 			return false;
 		}
+		{
+			// an outer reference of a LATERAL subquery: outer(qualifier.column) (pre-bind only, from the side-bound
+			// relations to its left)
+			auto resolver = ActiveOuterColumnResolver();
+			if (resolver && resolver->own.empty() && !resolver->lateral_outer.empty() && LambdaNameScope().empty()) {
+				auto &names = column.ColumnNames();
+				auto name = column.GetColumnName().GetIdentifierName();
+				if (names.size() == 2) {
+					auto qualifier = StringUtil::Lower(names[0].GetIdentifierName());
+					if (!resolver->lateral_own_names.count(qualifier)) {
+						for (auto &relation : resolver->lateral_outer) {
+							if (relation.name == qualifier) {
+								if (relation.printed.empty()) {
+									resolver->failed = true;
+								}
+								out = "outer(" + relation.printed + "." + name + ")";
+								return true;
+							}
+						}
+					}
+				} else if (names.size() == 1 && !HasColumn(resolver->lateral_own_columns, name)) {
+					for (auto &relation : resolver->lateral_outer) {
+						if (HasColumn(relation.columns, name)) {
+							if (relation.printed.empty()) {
+								resolver->failed = true;
+							}
+							out = "outer(" + relation.printed + "." + name + ")";
+							return true;
+						}
+					}
+				}
+			}
+		}
 		if (!column.IsQualified()) {
 			for (auto &param : LambdaNameScope()) {
 				if (StringUtil::CIEquals(param, column.GetColumnName().GetIdentifierName())) {
@@ -4987,6 +5127,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// where the block's FROM columns are given (the item's own block; a subquery's is left as it was)
 			auto lower = StringUtil::Lower(out);
 			auto resolver = ActiveOuterColumnResolver();
+			if (resolver && resolver->own.empty() && resolver->lateral_aliases.count(lower) &&
+			    !HasColumn(resolver->enclosing, lower)) {
+				out = "lateralAliasReference(" + out + ")";
+				return true;
+			}
 			bool shadowed = resolver && resolver->own.empty() && HasColumn(resolver->enclosing, lower);
 			if (!shadowed &&
 			    (lower == "current_date" || lower == "current_timestamp" || lower == "current_user" || lower == "user")) {
@@ -5582,7 +5727,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
 			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL" &&
-			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) &&
+			    (IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) ||
+			     WrittenExponentDecimalLiteral(expr)) &&
 			    !WrittenSourceStartsWith(expr, "CAST")) {
 				// (CAST('23.45' AS DECIMAL(4,2)) builds the same tree: the user's cast keeps its CAST)
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
@@ -5912,8 +6058,19 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return true;
 				}
 			}
-			if (name == "multiply" && StringUtil::StartsWith(right, "INTERVAL '") &&
-			    !StringUtil::StartsWith(left, "INTERVAL '")) {
+			// a difference of datetime literals is a day-time interval: (TIMESTAMP '...' - DATE '...')
+			auto datetime_difference = [](const string &text) {
+				auto datetime = [](const string &part, idx_t at) {
+					return part.compare(at, 6, "DATE '") == 0 || part.compare(at, 11, "TIMESTAMP '") == 0 ||
+					       part.compare(at, 15, "TIMESTAMP_NTZ '") == 0;
+				};
+				return text.size() > 2 && text.front() == '(' && text.back() == ')' && datetime(text, 1) &&
+				       (text.find("' - DATE '") != string::npos || text.find("' - TIMESTAMP '") != string::npos ||
+				        text.find("' - TIMESTAMP_NTZ '") != string::npos) &&
+				       text.find(" + ") == string::npos && text.find("(", 1) == string::npos;
+			};
+			if (name == "multiply" && (StringUtil::StartsWith(right, "INTERVAL '") || datetime_difference(right)) &&
+			    !StringUtil::StartsWith(left, "INTERVAL '") && !datetime_difference(left)) {
 				// number * interval: Spark's MultiplyYMInterval / MultiplyDTInterval take the interval first
 				std::swap(left, right);
 			}
@@ -8114,6 +8271,19 @@ bool PivotValueText(const ParsedExpression &value, string &text) {
 	}
 	auto &func = value.Cast<FunctionExpression>();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name == "array" || name == "list_value") {
+		// an array of literals, as its cast to a string prints it: [v1, v2]
+		vector<string> elements;
+		for (auto &arg : func.GetArguments()) {
+			string element;
+			if (!PivotValueText(arg.GetExpression(), element)) {
+				return false;
+			}
+			elements.push_back(element);
+		}
+		text = "[" + StringUtil::Join(elements, ", ") + "]";
+		return true;
+	}
 	if (name != "struct" && name != "struct_pack" && name != "row") {
 		return false;
 	}
@@ -10462,61 +10632,46 @@ unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, u
 //! CalendarInterval (`INTERVAL` without a range) in every file format, VOID in all but JSON. Spark raises
 //! UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE when the table is created. Read from the written tokens: the parsed column
 //! types are not bound yet, and a bound INTERVAL no longer tells the calendar interval from a range.
-void CheckDataSourceColumnTypes(ParseResult &pr, const string &provider) {
+void CheckDataSourceColumnTypes(CreateTableInfo &table, const string &provider) {
 	static const unordered_map<string, string> FORMATS = {
 	    {"parquet", "Parquet"}, {"orc", "ORC"}, {"csv", "CSV"}, {"json", "JSON"}};
 	auto format = FORMATS.find(provider);
 	if (format == FORMATS.end()) {
 		return;
 	}
-	vector<string> tokens;
-	CollectTokens(pr, tokens);
-	idx_t i = 0;
-	while (i < tokens.size() && tokens[i] != "(") {
-		i++;
-	}
-	static const unordered_set<string> FIELDS = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
-	static const unordered_set<string> TYPE_END = {"NOT", "NULL", "DEFAULT", "COMMENT", "GENERATED", "CHECK",
-	                                               "PRIMARY", "UNIQUE", "REFERENCES", "COLLATE", "CONSTRAINT"};
-	int depth = 0;
-	string column;
-	bool in_type = false;
-	for (; i < tokens.size(); i++) {
-		auto &token = tokens[i];
-		auto upper = StringUtil::Upper(token);
-		if (token == "(") {
-			depth++;
-			if (depth == 1 && i + 1 < tokens.size()) {
-				column = tokens[++i];
-				in_type = true;
+	// the parsed types: a calendar interval is DuckDB's unqualified INTERVAL (a range is system.spark.spark_interval_*,
+	// decision D6), VOID is NULL (SpTypeAlias); at any depth (ARRAY<INTERVAL>)
+	std::function<string(const ParsedExpression &)> unsupported = [&](const ParsedExpression &expr) -> string {
+		if (expr.GetExpressionClass() == ExpressionClass::TYPE) {
+			auto &type = expr.Cast<TypeExpression>();
+			auto name = StringUtil::Upper(type.GetTypeName().GetIdentifierName());
+			if (type.GetQualifiedName().Schema().empty()) {
+				if (name == "INTERVAL") {
+					return "INTERVAL";
+				}
+				if (name == "NULL" && provider != "json") {
+					return "VOID";
+				}
 			}
-			continue;
 		}
-		if (token == ")") {
-			if (--depth == 0) {
-				return;
+		string found;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			if (found.empty()) {
+				found = unsupported(child);
 			}
+		});
+		return found;
+	};
+	for (auto &column : table.columns.Logical()) {
+		auto &type = column.Type();
+		if (type.id() != LogicalTypeId::UNBOUND) {
 			continue;
 		}
-		if (depth == 1 && token == ",") {
-			if (i + 1 < tokens.size()) {
-				column = tokens[++i];
-				in_type = true;
-			}
-			continue;
-		}
-		if (depth == 1 && TYPE_END.count(upper)) {
-			in_type = false;
-		}
-		if (!in_type) {
-			continue;
-		}
-		bool calendar = upper == "INTERVAL" && !(i + 1 < tokens.size() && FIELDS.count(StringUtil::Upper(tokens[i + 1])));
-		bool void_type = upper == "VOID" && provider != "json";
-		if (calendar || void_type) {
+		auto found = unsupported(*UnboundType::GetTypeExpression(type));
+		if (!found.empty()) {
 			throw ParserException("[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The %s datasource doesn't support the "
 			                      "column `%s` of the type \"%s\".",
-			                      format->second, column, calendar ? "INTERVAL" : "VOID");
+			                      format->second, column.Name().GetIdentifierName(), found);
 		}
 	}
 }
@@ -10568,7 +10723,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 			if (!HasUsingClause(pr, &provider)) {
 				info.tags["spark_hive_table"] = "1";
 			} else if (!table.query) {
-				CheckDataSourceColumnTypes(pr, provider);
+				CheckDataSourceColumnTypes(table, provider);
 			}
 		}
 		query = table.query.get();
@@ -11993,6 +12148,11 @@ ExprPtr TypeLiteralPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
 		return result;
 	}
 	auto &type = target.Cast<TypeExpression>();
+	if (StringUtil::StartsWith(type.GetTypeName().GetIdentifierName(), "spark_interval_")) {
+		// `INTERVAL DAY '1'`: Spark has no typed literal of an interval range type (its literal is INTERVAL '1' DAY)
+		throw ParserException(expr->GetQueryLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
+		                      cast.Child().ToString());
+	}
 	if (!type.GetChildren().empty() || !type.GetQualifiedName().Schema().empty() ||
 	    !StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "TIMESTAMP")) {
 		return expr;
@@ -12135,32 +12295,55 @@ ExprPtr TypeNamed(const string &name, vector<ExprPtr> children = {}) {
 }
 
 //! A type inside ARRAY / MAP / STRUCT. DuckDB's IntervalType rule drops the range of INTERVAL DAY TO SECOND; written
-//! there, it is Spark's interval range type (system.spark.spark_interval_day_to_second; the top level is CastPost's
-//! interval_range_cast and stays a plain INTERVAL in a column definition, like a table's nested columns, which
-//! StoredIntervalPlan stores as INTERVAL)
-ExprPtr NestedTypeExpr(PEGTransformer &t, ParseResult &pr) {
+//! there, it is Spark's interval range type (system.spark.spark_interval_day_to_second), as at the top level of a column
+//! definition (SpIntervalRangeType; a CAST to it is CastPost's interval_range_cast)
+//! The interval range type of the written tokens `INTERVAL <field> [TO <field>]` (system.spark.spark_interval_<range>),
+//! or null when the tokens are no interval range. An end field that is not after the start is Spark's AstBuilder error
+//! (_LEGACY_ERROR_TEMP_0028), as for a literal.
+ExprPtr IntervalRangeTypeExpr(ParseResult &pr) {
 	vector<string> tokens;
 	CollectTokens(pr, tokens);
-	if ((tokens.size() == 2 || tokens.size() == 4) && StringUtil::CIEquals(tokens[0], "INTERVAL") &&
-	    (tokens.size() == 2 || StringUtil::CIEquals(tokens[2], "TO"))) {
-		static const char *FIELDS[] = {"year", "month", "day", "hour", "minute", "second"};
-		auto field = [&](const string &word) {
-			for (int f = 0; f < 6; f++) {
-				if (StringUtil::CIEquals(word, FIELDS[f])) {
-					return f;
-				}
+	if ((tokens.size() != 2 && tokens.size() != 4) || !StringUtil::CIEquals(tokens[0], "INTERVAL") ||
+	    (tokens.size() == 4 && !StringUtil::CIEquals(tokens[2], "TO"))) {
+		return nullptr;
+	}
+	static const char *FIELDS[] = {"year", "month", "day", "hour", "minute", "second"};
+	auto field = [&](const string &word) {
+		for (int f = 0; f < 6; f++) {
+			if (StringUtil::CIEquals(word, FIELDS[f])) {
+				return f;
 			}
-			return -1;
-		};
-		int start = field(tokens[1]), end = tokens.size() == 4 ? field(tokens[3]) : start;
-		if (start >= 0 && end >= start && (start < 2) == (end < 2)) {
-			string name = string("spark_interval_") + FIELDS[start] + (end != start ? string("_to_") + FIELDS[end] : "");
-			return make_uniq<TypeExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
-			                                               Identifier(name)),
-			                                 vector<ExprPtr>());
 		}
+		return -1;
+	};
+	int start = field(tokens[1]), end = tokens.size() == 4 ? field(tokens[3]) : start;
+	if (start < 0 || end < 0 || (start < 2) != (end < 2)) {
+		return nullptr;
+	}
+	if (tokens.size() == 4 && end <= start) {
+		throw ParserException(pr.GetLocation(), "[_LEGACY_ERROR_TEMP_0028] Intervals FROM %s TO %s are not supported.",
+		                      FIELDS[start], FIELDS[end]);
+	}
+	string name = string("spark_interval_") + FIELDS[start] + (end != start ? string("_to_") + FIELDS[end] : "");
+	return make_uniq<TypeExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(name)),
+	                                 vector<ExprPtr>());
+}
+
+ExprPtr NestedTypeExpr(PEGTransformer &t, ParseResult &pr) {
+	if (auto range = IntervalRangeTypeExpr(pr)) {
+		return range;
 	}
 	return Expr(t, pr);
+}
+
+//! SpIntervalRangeType: a column's INTERVAL <range> is Spark's interval range type (decision D6: a table stores it), as
+//! inside ARRAY / MAP / STRUCT (NestedTypeExpr); a CAST to it is CastPost's interval_range_cast, read from the tokens
+ExprPtr TransformIntervalRangeType(PEGTransformer &, ParseResult &pr) {
+	auto range = IntervalRangeTypeExpr(pr);
+	if (!range) {
+		throw InternalException("SpIntervalRangeType matched no interval range");
+	}
+	return range;
 }
 
 //! SpArrayType <- 'ARRAY' '<' NestedType '>'
@@ -12694,6 +12877,67 @@ bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unord
 	return named && !resolver.failed;
 }
 
+//! The generated name of a select item that references earlier items' aliases (`lateral`, lower case) of a block
+//! whose FROM clause exposes `columns`: a bare name that is an earlier alias and no column is
+//! lateralAliasReference(name). False when there is no Spark spelling.
+bool SparkLateralAliasName(const ParsedExpression &expr, shared_ptr<unordered_set<string>> columns,
+                           const unordered_set<string> &lateral, const TableRef *enclosing_from, string &out) {
+	OuterColumnResolver resolver;
+	resolver.enclosing = std::move(columns);
+	resolver.lateral_aliases = lateral;
+	unordered_set<string> qualifiers;
+	if (enclosing_from) {
+		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
+}
+
+//! The names a FROM clause's relations are referenced by (lower case)
+void SparkFromQualifiers(const TableRef &ref, unordered_set<string> &names) {
+	FromQualifiers(ref, names);
+}
+
+//! The generated name of a LATERAL subquery's select item with its outer references: `outer` lists the relations to
+//! the subquery's left as (name a qualified reference uses, printed qualifier, columns); `own_names` / `own_columns`
+//! describe the subquery's own FROM. False when a relation's qualifier is not known or there is no Spark spelling.
+bool SparkLateralOuterName(const ParsedExpression &expr, const vector<std::tuple<string, string, shared_ptr<unordered_set<string>>>> &outer,
+                           const unordered_set<string> &own_names, shared_ptr<unordered_set<string>> own_columns,
+                           const TableRef *own_from, string &out) {
+	OuterColumnResolver resolver;
+	for (auto &relation : outer) {
+		resolver.lateral_outer.push_back({std::get<0>(relation), std::get<1>(relation), std::get<2>(relation)});
+	}
+	resolver.lateral_own_names = own_names;
+	resolver.lateral_own_columns = std::move(own_columns);
+	unordered_set<string> qualifiers;
+	if (own_from) {
+		FromQualifiers(*own_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
+}
+
 //! A statement Spark's grammar does not accept is Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without
 //! a class and offers a dialect no hook for its text (PEGTransformerFactory::TransformTopLevelStatement); this matcher
 //! is the last alternative of TopLevelStatement's terminator, tried only where both terminators failed, i.e. where
@@ -12849,6 +13093,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpStructArg <- SpExpression SpAsAlias?", nullptr},
 	    {"SpAsAlias <- 'AS' ColLabel", nullptr},
 	    // types
+	    // Spark's interval types: INTERVAL (YEAR | MONTH) (TO MONTH)?, INTERVAL (DAY | ... | SECOND) (TO (HOUR | MINUTE |
+	    // SECOND))?; an end that is not after the start is _LEGACY_ERROR_TEMP_0028 (IntervalRangeTypeExpr)
+	    {"SpIntervalRangeType <- 'INTERVAL' (SpYearMonthRange / SpDayTimeRange)", ExprProcess<TransformIntervalRangeType>},
+	    {"SpYearMonthRange <- ('YEAR' / 'MONTH') ('TO' 'MONTH')?", nullptr},
+	    {"SpDayTimeRange <- ('DAY' / 'HOUR' / 'MINUTE' / 'SECOND') ('TO' ('HOUR' / 'MINUTE' / 'SECOND'))?", nullptr},
 	    {"SpArrayType <- 'ARRAY' '<' NestedType '>'", ExprProcess<TransformArrayType>},
 	    {"SpMapType <- 'MAP' '<' NestedType ',' NestedType '>'", ExprProcess<TransformMapType>},
 	    {"SpStructType <- 'STRUCT' '<' List(SpStructTypeField)? '>'", ExprProcess<TransformStructType>},
@@ -12926,6 +13175,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("TypeVariations", "SpStructType");
 	g.PrependChoice("TypeVariations", "SpMapType");
 	g.PrependChoice("TypeVariations", "SpArrayType");
+	g.PrependChoice("TypeVariations", "SpIntervalRangeType");
+	// DuckDB's interval type specifiers that SpIntervalRangeType leaves (plural units: INTERVAL DAYS, INTERVAL YEARS TO
+	// MONTH) would be a calendar INTERVAL: Spark's interval types take singular units only
+	RejectRule(g, "IntervalWithSpecifier <- IntervalWithRangeSpecifier / IntervalWithSimpleSpecifier",
+	           "Spark SQL interval types use singular units (DAY, not DAYS)");
 
 	// Expression is the entry point used everywhere (select list, WHERE, function arguments, ...)
 	g.ReplaceRule("Expression <- SpExpression", ExprProcess<TransformForward>);

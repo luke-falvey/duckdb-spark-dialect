@@ -46,13 +46,7 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   `UNION`, `CASE`, `coalesce`, `array`, and kept inside nested type strings (`ARRAY<INTERVAL DAY>`, `from_json` / `from_csv` schemas); they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
   known calendar sources (`make_interval`, a string cast to `INTERVAL` without a range, mixed-unit legacy literals)
   have a separate `spark_calendar_interval` alias. They cannot be ordered or passed to `sum` / `avg`, even when
-  their value contains only months or only days. Tables store plain DuckDB `INTERVAL` so database files work without
-  the extension (`test/interval_storage_check.py`). After storage the original range is unknown
-  (`interval-range-table-column`): comparisons, ordering and aggregates accept the column, but cannot distinguish
-  year-month from day-time or reproduce the original Spark result type. Spark 3.5.9 keeps the range in a parquet
-  table's schema. A column comment or table tag alone cannot restore this behaviour: DuckDB 2.0's
-  `Binder::Bind(BaseTableRef &)` takes the types for both the scan and column binding directly from
-  `ColumnDefinition::Type()`, and there is no dialect callback at that point.
+  their value contains only months or only days. Tables keep the range (decision D6; see *Interval ranges in tables*).
   An implicit conversion Spark's analyzer refuses between an interval range or TIMESTAMP_NTZ and another type (a UNION,
   `IN`, a comparison or a boolean context with a boolean, a number, a date, ...) is a `DATATYPE_MISMATCH` when the
   statement is bound, not a run-time error. A remap of Spark's `TIMESTAMP` to DuckDB's `TIMESTAMPTZ` was measured and not
@@ -449,6 +443,36 @@ TPC-H at scale factor 0.1 in the lenient dialect (bench/ab.py, the two builds in
 after/before ratios over the 22 queries is 1.013. The two queries outside noise on the first pass did not reproduce:
 Q02 (1.18) measured 1.006 over 25 runs and Q01 (1.06) measured 1.000 [0.980, 1.025] over 41 runs. PREPARE of Q01 and
 Q02 takes the same time in both builds (2.5 ms and 5.0–5.3 ms), so the bind-time checks add no visible cost.
+
+## Interval ranges in tables (decision D6)
+
+In the Spark dialects a table column keeps Spark's interval range, as Spark does (`CREATE TABLE t (x INTERVAL DAY)`, a
+CTAS of `INTERVAL '2' HOUR`, `ARRAY<INTERVAL DAY>`, struct fields, `ALTER TABLE ADD COLUMNS`): the column is stored with
+the extension's alias type (`spark_interval_day`, `spark_interval_hour_to_second`, ...), as `TIMESTAMP_NTZ` columns
+keep `spark_timestamp_ntz`. Its type, `CAST` to a string, `extract`, store assignment (`spark.sql.storeAssignmentPolicy`:
+ANSI accepts the exact range only, STRICT any range of the family, LEGACY Spark's cast, which truncates to the target's
+end field) and result types follow the range. The stored value is never truncated by the range (a day-time interval
+is DuckDB's days and microseconds, a year-month one its months).
+
+**File compatibility.** A database file with such a column needs the extension for most uses of that column:
+
+- with the extension loaded (any dialect) everything works, and a write of the other interval family (a month into a
+  day-time column, by `INSERT`, `UPDATE` or `COPY FROM`) is a conversion error;
+- without it the file still opens: `information_schema` shows the alias names, and `SELECT`, `CAST(x AS VARCHAR)`,
+  `max`, `COPY ... TO`, `INSERT ... SELECT` of the same column and `CHECKPOINT` work, but arithmetic, comparisons,
+  `UNION`, `IN`, `CAST(x AS INTERVAL)` and inserting a plain `INTERVAL` are binder or conversion errors. DuckDB v2.0.1
+  has no hook to refuse such a file when it is opened, so these errors come per query;
+- `ALTER TABLE ... ALTER COLUMN ... TYPE <interval range>` (DuckDB's dialect; Spark 3.5 has no type change for these
+  tables) left in the write-ahead log cannot be replayed without the extension, and Python's `duckdb.connect` replays
+  the log before any `LOAD`: such a file does not open until it is attached from a connection that loaded the extension
+  (`ATTACH` after `LOAD`), or checkpointed first. This is not new with D6;
+- `COPY ... TO` Parquet writes Parquet's `INTERVAL` (milliseconds; DuckDB's own limit) and reads back as plain
+  `INTERVAL`; CSV writes DuckDB's interval text.
+
+DuckDB's own dialect stores `INTERVAL` for the ranges it infers, so its files stay portable. Tables created before D6
+keep their plain `INTERVAL` columns: they accept any interval as before, but their columns read as calendar intervals
+(recreate the table to get the range). The alias names are a storage format and are never renamed.
+`test/interval_storage_check.py` checks this contract.
 
 ## Statements the lenient dialect rejects (D11)
 

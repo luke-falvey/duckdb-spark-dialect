@@ -349,8 +349,12 @@ bool CombineIntervalRanges(LogicalTypeResolver &resolver, const LogicalType &lef
 	int left_start, left_end, right_start, right_end;
 	bool left_range = SparkIntervalRange(left, left_start, left_end);
 	if (!InSparkDialect(resolver.context)) {
-		// DuckDB prefers the aliased type
-		result = left_range ? left : right;
+		// DuckDB's dialect: two intervals have INTERVAL as their common type (a range converts to it unchanged; into a
+		// range a value of the other family would be a conversion error, decision D6); with another type DuckDB prefers
+		// the aliased type
+		result = left.id() == LogicalTypeId::INTERVAL && right.id() == LogicalTypeId::INTERVAL ? LogicalType::INTERVAL
+		         : left_range                                                                  ? left
+		                                                                                       : right;
 		return true;
 	}
 	if (left.id() != LogicalTypeId::INTERVAL || right.id() != LogicalTypeId::INTERVAL) {

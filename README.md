@@ -111,6 +111,24 @@ with a from-to unit (`_LEGACY_ERROR_TEMP_0024`), typed literals of other types (
 resolves (`INSERT ... REPLACE WHERE`, `ALTER TABLE ... REPLACE COLUMNS` / `SET SERDE`, `LOAD DATA`, `CREATE` /
 `DROP INDEX`, time travel). Names in statements DuckDB's clients generate (`"unnamed_relation_..."`) stay names.
 
+## Database files with interval columns (decision D6)
+
+In the Spark dialects a table column of an interval range type (`INTERVAL DAY`, `INTERVAL HOUR TO SECOND`,
+`INTERVAL YEAR TO MONTH`, ..., also inside `ARRAY` / `MAP` / `STRUCT`) is stored with the extension's alias type
+(`spark_interval_day`, ...), so the column keeps its Spark type. **Such a database file needs the extension to use
+that column.** Without the extension the file still opens, and DuckDB cannot refuse it up front: the failures come
+per query, as binder or conversion errors (never a crash).
+
+| without the extension | |
+|---|---|
+| works | opening the file (also replaying its write-ahead log), `information_schema` / `DESCRIBE` (the alias names), `SELECT` of the column, `CAST(x AS VARCHAR)`, `max` / `min`, `COPY ... TO` (Parquet `INTERVAL`, CSV text), `INSERT ... SELECT` of the same column, `CHECKPOINT`, everything on the other columns |
+| fails (binder / conversion error) | arithmetic (`x + INTERVAL 1 HOUR`), comparisons, `ORDER BY` / `GROUP BY` / `UNION` / `IN` / joins on the column, `CAST(x AS INTERVAL)`, `INSERT` of a plain `INTERVAL` value |
+
+With the extension loaded (any dialect) everything works, and a value of the other interval family (a month into a
+day-time column) is rejected. DuckDB's own dialect keeps storing plain `INTERVAL`, and tables created before D6 keep
+their plain `INTERVAL` columns. Details: *Interval ranges in tables* in `docs/behaviour-notes.md`; the contract is
+checked by `test/interval_storage_check.py`.
+
 ## How it works
 
 | Layer | File | What it does |
@@ -127,7 +145,9 @@ an object is created is in its catalog entry's tags (`spark.id`, `spark.provider
 stored with the entry, kept by every `ALTER` and `RENAME`, also DuckDB's own, and gone with `DROP`); what changes
 later (`SET` / `UNSET TBLPROPERTIES`, registered partitions, `ALTER DATABASE ... SET DBPROPERTIES`, `COMMENT ON
 DATABASE`) is a row of a hidden table `<database>.__spark.meta`, keyed by the entry's `spark.id` and written in the same
-statement as the change (one `MultiStatement`, one transaction). A database file stays readable without the extension.
+statement as the change (one `MultiStatement`, one transaction). A database file stays readable without the extension,
+except for what decision D6 stores: a table column of a Spark interval range type (see *Interval ranges in tables* in
+`docs/behaviour-notes.md`).
 The catalog commands are table functions of `system.spark` that read this: `DESCRIBE [EXTENDED | FORMATTED]` table /
 column / `PARTITION (...)` / `QUERY`, `DESC FUNCTION [EXTENDED]` (rows recorded from Spark 3.5.10), `DESCRIBE
 DATABASE [EXTENDED]`, `SHOW TABLES / VIEWS / DATABASES / COLUMNS / TBLPROPERTIES / PARTITIONS / CREATE TABLE /
@@ -336,9 +356,6 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 
 **Types DuckDB cannot represent.** Closed by: upstream, except where noted.
 
-- Interval ranges are kept in expressions, but a table column stores plain `INTERVAL`, so after storage
-  year-month and day-time intervals behave alike (owner: D6). Some operations Spark accepts or rejects per range
-  differ (`interval-typing`).
 - `spark.sql.legacy.allowNegativeScaleOfDecimal=true` is rejected: DuckDB's DECIMAL has no negative scale (U15).
 - A `TIMESTAMP` at Spark's saturated extremes: INT64 microseconds is DuckDB's `infinity` (U14), and in a session zone
   west of UTC the minimum has no wall clock. Two cases in a western zone are planned.
@@ -351,8 +368,9 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 
 **Column names.** Spark's generated names are reproduced (99.8% of the tested statements), except:
 
-- A column with the empty name: `SELECT ''`, `int('')`, ``` IDENTIFIER('``') ``` (planned).
-- Duplicate output names of a derived table or CTE (`x`, `x_1` instead of `x`, `x`) (planned).
+- Duplicate output names of a derived table are kept (`x`, `x`) except in one shape: a `LATERAL` join of subqueries
+  that repeat a name through `*` (`join-lateral.sql` 40, planned). A struct field with the empty name keeps a
+  placeholder name in the result type (`struct(1 AS ``)`; upstream U4).
 - Names Spark derives from resolution: `outer(...)`, `lateralColumnAlias(...)`, implicit casts of columns (in
   progress).
 - The remaining forms of `names-open` (in progress).
@@ -363,8 +381,6 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
   (distinct columns with `true`, `AMBIGUOUS_REFERENCE` in `spark_strict` with `false`). Such columns from a join, a
   table, a view or `*` are not (DuckDB names the second `A_1`), and `CREATE VIEW / TABLE` with them does not raise
   Spark's `COLUMN_ALREADY_EXISTS` under `false` (upstream U2).
-- In a `LATERAL` subquery, a select item that refers to its own alias's name (`c1 + 1 AS c1`) is an error; Spark
-  reads the outer column (planned).
 - An unknown function in a subquery of a query over a missing table: `spark_strict` reports
   `UNRESOLVED_ROUTINE`, Spark `TABLE_OR_VIEW_NOT_FOUND` (planned).
 - `SELECT ?` / `SELECT :p` run without parameters: DuckDB's own missing-parameter error, not
@@ -385,8 +401,6 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 - `TABLE(t)` as a function argument is a syntax error; Spark raises a type error (planned).
 - Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2 (owner: D4, a second
   regex engine).
-- `RANGE` frames whose bound overflows the key type, or casts to NULL: Spark's frame is empty, the dialect raises
-  (planned).
 - Every semantic setting the dialect does not emulate is rejected by `SET` with `SPARK_DIALECT_UNSUPPORTED_CONF`
   (SQLSTATE `0A000`). After the phase 4 work, only `legacy.allowNegativeScaleOfDecimal` is left (see types above).
 

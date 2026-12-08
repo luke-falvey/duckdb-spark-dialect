@@ -4106,7 +4106,8 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 		out += two(leading);
 		break;
 	default:
-		out += seconds(rest);
+		// -2^63 microseconds: a magnitude past a positive int64
+		out += magnitude > uint64_t(NumericLimits<int64_t>::Maximum()) ? string("9223372036854.775808") : seconds(rest);
 		break;
 	}
 	if (start < 3 && 3 <= end) {
@@ -5605,7 +5606,8 @@ ExprP ExistingWall(Builder &b, ExprP wall, ExprP text = nullptr, bool ansi = fal
 		                        ExpressionExecutor executor(state.GetContext(), *expression);
 		                        DataChunk wall_only;
 		                        wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
-		                        wall_only.data[0].Reference(args.data[0]);
+		                        // a TIMESTAMP_NTZ (an alias of TIMESTAMP) read as its wall clock
+		                        wall_only.data[0].Reinterpret(args.data[0]);
 		                        wall_only.SetCardinality(args.size());
 		                        executor.ExecuteExpression(wall_only, out);
 		                        if (!raise) {
@@ -5702,7 +5704,8 @@ void ShiftGapWalls(ClientContext &context, const string &zone, const Expression 
 	}
 	DataChunk wall_only;
 	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
-	wall_only.data[0].Reference(source);
+	// a TIMESTAMP_NTZ (an alias of TIMESTAMP) read as its wall clock
+	wall_only.data[0].Reinterpret(source);
 	wall_only.SetCardinality(count);
 	EvaluateFallbackRows(wall_only, fallback, result, [&](DataChunk &rows, Vector &part) {
 		ExpressionExecutor executor(context, normalize);
@@ -5817,6 +5820,26 @@ using LeafConvert = std::function<ExprP(Builder &, ExprP, const LogicalType &, c
 //! `e` converted to `target` with `leaf` for every non-nested value: structs field by field (by position), lists and
 //! maps element by element (DuckDB's own nested cast would convert the leaves with DuckDB's rules). `path` is the
 //! column path of `e`, extended with the target field names, `element`, `key` and `value`.
+//! A leaf of a nested CAST into Spark's interval range type (array<interval day>, struct<a:interval hour>): the rules
+//! of the top-level CAST (interval_range_cast), not DuckDB's: a number counts units of the range's last field, a string
+//! is read in the range's format, an interval of another range is truncated. Null when the leaf is not such a cast.
+ExprP NestedIntervalRangeCast(Builder &b, ExprP &leaf, const LogicalType &type, bool is_try) {
+	int start, end, source_start, source_end;
+	if (!SparkIntervalRange(type, start, end)) {
+		return nullptr;
+	}
+	auto source = Normalize(leaf->GetReturnType());
+	bool number = IsIntegral(source) || IsDecimal(source);
+	if (!number && !IsString(source) && !SparkIntervalRange(leaf->GetReturnType(), source_start, source_end)) {
+		return nullptr;
+	}
+	vector<ExprP> args;
+	args.push_back(std::move(leaf));
+	args.push_back(b.Constant(Value(SparkIntervalRangeName(start, end))));
+	args.push_back(b.Constant(Value::BOOLEAN(is_try)));
+	return b.Spark("interval_range_cast", std::move(args));
+}
+
 ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafConvert &leaf, const string &path = "") {
 	auto source = Normalize(e->GetReturnType());
 	if (source == target && IsNtzType(e->GetReturnType()) == IsNtzType(target)) {
@@ -5843,6 +5866,20 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 		shared_ptr<Expression> element =
 		    ConvertNested(b, make_uniq<BoundReferenceExpression>(source_child, 0), target_child, leaf,
 		                  sid == LogicalTypeId::LIST ? path + ".`element`" : path);
+		if (element->GetReturnType() != target_child) {
+			// the kernel executes the element into a vector of the target's element type, and the executor checks the
+			// two agree exactly: a leaf that returns the storage type of an alias (TIMESTAMP for TIMESTAMP_NTZ) is
+			// reinterpreted, anything else cast
+			auto storage = [](const LogicalType &type) {
+				return TypeVisitor::VisitReplace(type, [](const LogicalType &t) { return Normalize(t); });
+			};
+			auto owned = element->Copy();
+			// (a nested value is cast: a reinterpret would leave its children with the source types)
+			element = !target_child.IsNested() && storage(owned->GetReturnType()) == storage(target_child)
+			              ? BoundCastExpression::Create(std::move(owned), target_child,
+			                                            BoundCastInfo(DefaultCasts::ReinterpretCast))
+			              : b.Cast(std::move(owned), target_child);
+		}
 		// the element conversion is part of the name (with the keys of its kernels, which print alike):
 		// kernels with the same name and arguments are deduplicated
 		auto name = "spark_nested_convert@@" + ExpressionFingerprint(*element);
@@ -6206,6 +6243,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
 		// Spark casts structs by position and every leaf with its own CAST rules
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, false)) {
+				return range;
+			}
 			return SparkCast(b, std::move(leaf), type, IsNtzType(type));
 		});
 	}
@@ -7609,6 +7649,9 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 	     (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	     (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP))) {
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, false)) {
+				return range;
+			}
 			return AnsiCastValue(b, std::move(leaf), type, IsNtzType(type));
 		});
 	}
@@ -8054,10 +8097,29 @@ ExprP BindInsertByName(FunctionBindExpressionInput &input) {
 //! (VOID) at the top is a NULL row of a VALUES list whose other rows decide the column type.
 void CheckStoreAssign(const LogicalType &source_p, const LogicalType &target_p, bool strict_policy, bool check_leaves,
                       const string &table, const string &path, bool void_ok) {
-	auto source = Normalize(source_p), target = Normalize(target_p);
-	if (source == target) {
+	int source_start, source_end, target_start, target_end;
+	if (check_leaves && SparkIntervalRange(target_p, target_start, target_end) &&
+	    (SparkIntervalRange(source_p, source_start, source_end) || IsCalendarInterval(source_p))) {
+		// Spark's interval ranges (decision D6: a table column keeps its range): Cast.canANSIStoreAssign has no
+		// interval-to-interval case (the exact type only); STRICT's UpCastRule takes any range of the same family
+		bool range = !IsCalendarInterval(source_p);
+		bool same_family = range && (source_end < 2) == (target_end < 2);
+		bool same_range = range && source_start == target_start && source_end == target_end;
+		if (!(strict_policy ? same_family : same_range)) {
+			ThrowIncompatibleData(table, "CANNOT_SAFELY_CAST",
+			                      StringUtil::Format("Cannot safely cast %s \"%s\" to \"%s\"", path,
+			                                         StringUtil::Upper(range ? SparkTypeName(source_p) : "interval"),
+			                                         StringUtil::Upper(SparkTypeName(target_p))));
+		}
 		return;
 	}
+	auto source = Normalize(source_p), target = Normalize(target_p);
+	if (source == target && !source_p.IsNested() && !target_p.IsNested()) {
+		return;
+	}
+	// the children keep their interval range aliases (Normalize erases them); the shapes are Normalize's
+	auto raw_source = source_p.id() == source.id() ? source_p : source;
+	auto raw_target = target_p.id() == target.id() ? target_p : target;
 	auto sid = source.id(), tid = target.id();
 	auto is_list = [](LogicalTypeId id) {
 		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY;
@@ -8066,13 +8128,13 @@ void CheckStoreAssign(const LogicalType &source_p, const LogicalType &target_p, 
 		return t.id() == LogicalTypeId::LIST ? ListType::GetChildType(t) : ArrayType::GetChildType(t);
 	};
 	if (is_list(sid) && is_list(tid)) {
-		CheckStoreAssign(child(source), child(target), strict_policy, check_leaves, table, path + ".`element`", false);
+		CheckStoreAssign(child(raw_source), child(raw_target), strict_policy, check_leaves, table, path + ".`element`", false);
 		return;
 	}
 	if (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP) {
-		CheckStoreAssign(MapType::KeyType(source), MapType::KeyType(target), strict_policy, check_leaves, table,
+		CheckStoreAssign(MapType::KeyType(raw_source), MapType::KeyType(raw_target), strict_policy, check_leaves, table,
 		                 path + ".`key`", false);
-		CheckStoreAssign(MapType::ValueType(source), MapType::ValueType(target), strict_policy, check_leaves, table,
+		CheckStoreAssign(MapType::ValueType(raw_source), MapType::ValueType(raw_target), strict_policy, check_leaves, table,
 		                 path + ".`value`", false);
 		return;
 	}
@@ -8097,20 +8159,60 @@ void CheckStoreAssign(const LogicalType &source_p, const LogicalType &target_p, 
 			                                         names(source, target_count, source_count), path));
 		}
 		for (idx_t i = 0; i < source_count; i++) {
-			CheckStoreAssign(StructType::GetChildType(source, i), StructType::GetChildType(target, i), strict_policy,
+			CheckStoreAssign(StructType::GetChildType(raw_source, i), StructType::GetChildType(raw_target, i), strict_policy,
 			                 check_leaves, table, path + ".`" + StructType::GetChildName(target, i).GetIdentifierName() + "`",
 			                 false);
 		}
 		return;
 	}
-	if (!check_leaves || (void_ok && IsNull(source))) {
+	if (source == target || !check_leaves || (void_ok && IsNull(source))) {
 		return;
 	}
 	if (!(strict_policy ? SparkCanUpCast(source, target) : SparkCanStoreAssign(source, target))) {
+		// (the written types: an interval range prints as Spark's, INTERVAL DAY)
 		ThrowIncompatibleData(table, "CANNOT_SAFELY_CAST",
 		                      StringUtil::Format("Cannot safely cast %s \"%s\" to \"%s\"", path,
-		                                         StringUtil::Upper(SparkTypeName(source)),
-		                                         StringUtil::Upper(SparkTypeName(target))));
+		                                         StringUtil::Upper(SparkTypeName(source_p)),
+		                                         StringUtil::Upper(SparkTypeName(target_p))));
+	}
+}
+
+//! LEGACY store assignment (Cast.canCast) into an interval range, at any depth: no cast between a year-month and a
+//! day-time interval, or from the calendar interval. `whole_source` / `whole_target` name the types in the error.
+void CheckLegacyIntervalLeaves(const LogicalType &source, const LogicalType &target, const LogicalType &whole_source,
+                               const LogicalType &whole_target) {
+	auto sid = source.id(), tid = target.id();
+	auto is_list = [](LogicalTypeId id) {
+		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY;
+	};
+	auto child = [](const LogicalType &t) {
+		return t.id() == LogicalTypeId::LIST ? ListType::GetChildType(t) : ArrayType::GetChildType(t);
+	};
+	if (is_list(sid) && is_list(tid)) {
+		CheckLegacyIntervalLeaves(child(source), child(target), whole_source, whole_target);
+		return;
+	}
+	if (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP) {
+		CheckLegacyIntervalLeaves(MapType::KeyType(source), MapType::KeyType(target), whole_source, whole_target);
+		CheckLegacyIntervalLeaves(MapType::ValueType(source), MapType::ValueType(target), whole_source, whole_target);
+		return;
+	}
+	if (StructType::IsStruct(sid) && StructType::IsStruct(tid) &&
+	    StructType::GetChildCount(source) == StructType::GetChildCount(target)) {
+		for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
+			CheckLegacyIntervalLeaves(StructType::GetChildType(source, i), StructType::GetChildType(target, i),
+			                          whole_source, whole_target);
+		}
+		return;
+	}
+	int source_start, source_end, target_start, target_end;
+	if (SparkIntervalRange(target, target_start, target_end) &&
+	    ((SparkIntervalRange(source, source_start, source_end) && (source_end < 2) != (target_end < 2)) ||
+	     IsCalendarInterval(source))) {
+		throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
+		                      "mismatch: cannot cast \"%s\" to \"%s\".",
+		                      StringUtil::Upper(IsCalendarInterval(whole_source) ? "interval" : SparkTypeName(whole_source)),
+		                      StringUtil::Upper(SparkTypeName(whole_target)));
 	}
 }
 
@@ -8132,7 +8234,10 @@ void SparkStoreAssignCheck(Builder &b, const Expression &e, const LogicalType &s
 	}
 	// Spark's analysis error for a value it cannot safely store, in both dialects (the lenient dialect wrote rows that
 	// Spark's INSERT never writes, and the table's later reads differed)
-	CheckStoreAssign(source, target, strict_policy, !legacy, table, path, void_ok);
+	CheckStoreAssign(e.GetReturnType(), target, strict_policy, !legacy, table, path, void_ok);
+	if (legacy) {
+		CheckLegacyIntervalLeaves(e.GetReturnType(), target, e.GetReturnType(), target);
+	}
 	if (legacy) {
 		// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST. What it refuses is an
 		// analysis error in both dialects (the lenient dialect would store NULL)
@@ -8205,6 +8310,27 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	}
 	if (!checked) {
 		SparkStoreAssignCheck(b, *e, source, target, table, path, void_ok);
+	}
+	int target_start, target_end;
+	if (!IsNull(source) && SparkIntervalRange(target, target_start, target_end) && e->GetReturnType() != target) {
+		// into an interval range (STRICT: another range of the family; LEGACY: also a string or a number): Spark's
+		// CAST, which truncates to the target's end field
+		vector<ExprP> args;
+		args.push_back(std::move(e));
+		args.push_back(b.Constant(Value(StringUtil::Upper(SparkIntervalRangeName(target_start, target_end)))));
+		args.push_back(b.Constant(Value::BOOLEAN(false)));
+		auto cast = b.Spark("interval_range_cast", std::move(args));
+		if ((local || driver) && cast->IsFoldable()) {
+			// a constant cast is evaluated by Spark's optimizer (ConstantFolding, a VALUES list): its error is raised
+			// when the statement is planned
+			try {
+				ExpressionExecutor::EvaluateScalar(b.context, *cast);
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				throw BinderException(error.RawMessage());
+			}
+		}
+		return cast;
 	}
 	if (IsNull(source) || source == Normalize(target)) {
 		return nullptr;
@@ -8291,6 +8417,24 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	return RaiseWhereNull(b, std::move(value), std::move(inputs), message);
 }
 
+//! The expression a column reference of `op`'s expressions reads from a projection below (through projections that only
+//! pass columns on), or null
+const Expression *ProjectedExpression(LogicalOperator &op, const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return &expr;
+	}
+	auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
+	for (auto &child : op.children) {
+		if (child->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &projection = child->Cast<LogicalProjection>();
+			if (projection.table_index == binding.table_index && binding.column_index < projection.expressions.size()) {
+				return ProjectedExpression(projection, *projection.expressions[binding.column_index]);
+			}
+		}
+	}
+	return nullptr;
+}
+
 struct StoreAssignRewriter {
 	Builder &b;
 	const string &table;
@@ -8312,6 +8456,17 @@ struct StoreAssignRewriter {
 				return;
 			}
 			auto target = cast.GetReturnType();
+			int target_start, target_end;
+			if (driver && SparkIntervalRange(target, target_start, target_end)) {
+				// INSERT ... SELECT <constant> into an interval range: Spark folds the cast through the projection on
+				// the driver, so a value it cannot convert is an error when the statement is planned
+				if (auto *projected = ProjectedExpression(op, BoundCastExpression::Child(cast))) {
+					if (projected->IsFoldable()) {
+						auto copy = projected->Copy();
+						SparkStoreAssign(b, copy, target, table, "`" + column + "`", void_ok, false, false, true);
+					}
+				}
+			}
 			auto replacement = SparkStoreAssign(b, BoundCastExpression::ChildMutable(cast), target, table,
 			                                    "`" + column + "`", void_ok, false, in_values, driver);
 			if (replacement) {
@@ -9839,8 +9994,9 @@ void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { visit(**expr); });
 }
 
-//! A cast between two interval types (Spark's ranges are aliases of INTERVAL) keeps the value. DuckDB binds some casts
-//! with its built-in cast set only (the column of an IN subquery), which has no cast between the aliases.
+//! A cast between two interval types (Spark's ranges are aliases of INTERVAL) keeps the value (into a range: if it is of
+//! the range's family, SparkIntervalAliasCastInfo). DuckDB binds some casts with its built-in cast set only (the column
+//! of an IN subquery), which has no cast between the aliases.
 void IntervalAliasCast(ExprP &expr) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { IntervalAliasCast(child); });
 	if (!BoundCastExpression::IsCast(*expr) || expr->GetReturnType().id() != LogicalTypeId::INTERVAL) {
@@ -9853,7 +10009,9 @@ void IntervalAliasCast(ExprP &expr) {
 	}
 	auto target = expr->GetReturnType();
 	auto alias = expr->GetAlias();
-	expr = BoundCastExpression::Create(std::move(child), target, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	bool try_cast = BoundCastExpression::IsTryCast(function);
+	auto info = SparkIntervalAliasCastInfo(child->GetReturnType(), target);
+	expr = BoundCastExpression::Create(std::move(child), target, std::move(info), try_cast);
 	expr->SetAlias(alias);
 }
 
@@ -10043,19 +10201,21 @@ void NtzAliasCastPlan(ClientContext &context, LogicalOperator &op, bool spark) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { NtzAliasCast(context, *expr, false); });
 }
 
-LogicalType StoredIntervalType(const LogicalType &type) {
-	return TypeVisitor::VisitReplace(type, [](const LogicalType &t) {
+LogicalType StoredIntervalType(const LogicalType &type, bool keep_ranges) {
+	return TypeVisitor::VisitReplace(type, [&](const LogicalType &t) {
 		int start, end;
-		return IsCalendarInterval(t) || SparkIntervalRange(t, start, end) ? LogicalType::INTERVAL : t;
+		return IsCalendarInterval(t) || (!keep_ranges && SparkIntervalRange(t, start, end)) ? LogicalType::INTERVAL : t;
 	});
 }
 
-//! A table stores DuckDB's INTERVAL for Spark's interval ranges (like CREATE TABLE t (x INTERVAL DAY)): the alias types
-//! only exist while the extension is loaded, and DuckDB's own functions (+, comparisons, casts) do not take them, so a
-//! CTAS column of a range type would make the database file barely usable without the extension.
-void StoredIntervalPlan(Binder &binder, LogicalOperator &op) {
+//! The column types a table stores (decision D6). In the Spark dialects a column keeps Spark's interval range (the alias
+//! type spark_interval_<range>, as TIMESTAMP_NTZ keeps spark_timestamp_ntz): its type, casts, extract and store
+//! assignment follow the range, and the database file then needs the extension for arithmetic, comparisons and inserts on
+//! that column (reading and casting to VARCHAR work without it). DuckDB's own dialect stores INTERVAL for the ranges it
+//! infers, so its files stay portable. The calendar interval is stored as INTERVAL everywhere.
+void StoredIntervalPlan(Binder &binder, LogicalOperator &op, bool keep_ranges) {
 	for (auto &child : op.children) {
-		StoredIntervalPlan(binder, *child);
+		StoredIntervalPlan(binder, *child, keep_ranges);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_CREATE_TABLE) {
 		return;
@@ -10065,7 +10225,7 @@ void StoredIntervalPlan(Binder &binder, LogicalOperator &op) {
 		// CREATE TABLE t (a ARRAY<INTERVAL DAY>): the declared nested range types are stored as INTERVAL too
 		for (idx_t i = 0; i < columns.PhysicalColumnCount(); i++) {
 			auto &column = columns.GetColumnMutable(PhysicalIndex(i));
-			column.SetType(StoredIntervalType(column.Type()));
+			column.SetType(StoredIntervalType(column.Type(), keep_ranges));
 		}
 		return;
 	}
@@ -10075,7 +10235,7 @@ void StoredIntervalPlan(Binder &binder, LogicalOperator &op) {
 	bool changed = false;
 	for (idx_t i = 0; i < columns.PhysicalColumnCount(); i++) {
 		auto &column = columns.GetColumnMutable(PhysicalIndex(i));
-		auto stored = StoredIntervalType(column.Type());
+		auto stored = StoredIntervalType(column.Type(), keep_ranges);
 		if (stored != column.Type()) {
 			column.SetType(stored);
 			changed = true;
@@ -10091,7 +10251,7 @@ void StoredIntervalPlan(Binder &binder, LogicalOperator &op) {
 	for (idx_t i = 0; i < bindings.size(); i++) {
 		auto &type = child->types[i];
 		ExprP ref = make_uniq<BoundColumnRefExpression>(type, bindings[i]);
-		auto stored = StoredIntervalType(type);
+		auto stored = StoredIntervalType(type, keep_ranges);
 		if (stored != type) {
 			ref = BoundCastExpression::Create(std::move(ref), stored, BoundCastInfo(DefaultCasts::ReinterpretCast));
 		}
@@ -12695,6 +12855,41 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					operators++;
 				}
 			}
+			if (interval_operand && result_type == LogicalTypeId::DATE && func.GetChildren().size() == 2 &&
+			    operators == 1 && depth == 0) {
+				// a DATE and a day interval (DayTimeIntervalType(DAY, DAY)): DateAdd(date, ExtractANSIIntervalDays(i)),
+				// the date first, a subtracted interval negated
+				auto &first = WithoutCasts(*func.GetChildren()[0]).GetReturnType();
+				auto &second = WithoutCasts(*func.GetChildren()[1]).GetReturnType();
+				int start = 0, end = 0;
+				bool date_first = first.id() == LogicalTypeId::DATE && SparkIntervalRange(second, start, end);
+				bool interval_first = !date_first && second.id() == LogicalTypeId::DATE && SparkIntervalRange(first, start, end);
+				idx_t at = string::npos;
+				for (idx_t k = 0, level = 0; k + 3 <= inner.size(); k++) {
+					level += inner[k] == '(';
+					level -= inner[k] == ')' && level > 0;
+					if (level == 0 && (inner.compare(k, 3, " + ") == 0 || inner.compare(k, 3, " - ") == 0)) {
+						at = k;
+						break;
+					}
+				}
+				if ((date_first || interval_first) && start == 2 && end == 2 && at != string::npos) {
+					auto left = inner.substr(0, at), right = inner.substr(at + 3);
+					bool minus = inner.compare(at, 3, " - ") == 0;
+					auto date = date_first ? left : right, interval = date_first ? right : left;
+					// the binder may put the date first (i + d): the written order is the name's
+					auto &date_child = WithoutCasts(*func.GetChildren()[date_first ? 0 : 1]);
+					if (date_child.ToString() == interval && date_child.ToString() != date) {
+						std::swap(date, interval);
+						interval_first = !interval_first;
+					}
+					if (!(minus && interval_first)) {
+						auto days = "extractansiintervaldays(" + interval + ")";
+						statement.names[i] = Identifier("date_add(" + date + ", " + (minus ? "(- " + days + ")" : days) + ")");
+						continue;
+					}
+				}
+			}
 			if (interval_operand && (func.GetChildren().size() == 2 || result_type == LogicalTypeId::VARCHAR) &&
 			    operators == 1 && depth == 0) {
 				statement.names[i] = Identifier(inner);
@@ -13307,7 +13502,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		// the interval range types also reach DuckDB's dialect (views, the Spark functions)
 		IntervalAliasCastPlan(*plan);
 		NtzAliasCastPlan(input.context, *plan, false);
-		StoredIntervalPlan(input.optimizer.binder, *plan);
+		StoredIntervalPlan(input.optimizer.binder, *plan, false);
 		return;
 	}
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
@@ -13378,7 +13573,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 			}
 		}
 	}
-	StoredIntervalPlan(input.optimizer.binder, *plan);
+	StoredIntervalPlan(input.optimizer.binder, *plan, true);
 	PropagateInstants(b, *plan);
 }
 
@@ -14265,7 +14460,7 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 			    }
 		    }
 		    hugeint_t value;
-		    if (!Hugeint::TryMultiply(a, b, value)) {
+		    if (drop > 38 || !Hugeint::TryMultiply(a, b, value)) {
 			    hugeint_t rounded;
 			    if (!WideProductRound(a, b, drop, limit, rounded)) {
 				    return optional<OUT>();
@@ -14292,7 +14487,9 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 
 ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target) {
 	int drop = s1 + s2 - DecimalType::GetScale(target);
-	auto divisor = Hugeint::POWERS_OF_TEN[drop];
+	// past 10^38 (DECIMAL(38,38) * DECIMAL(38,38) drops 39 digits) the divisor is no hugeint: every product goes
+	// through the 256-bit rounding of WideProductRound
+	auto divisor = drop <= 38 ? Hugeint::POWERS_OF_TEN[drop] : NumericLimits<hugeint_t>::Maximum();
 	auto limit = Hugeint::POWERS_OF_TEN[DecimalType::GetWidth(target)];
 	scalar_function_t fn;
 	switch (target.InternalType()) {
@@ -15199,16 +15396,40 @@ Value NumberToIntervalRange(const Value &value, const LogicalType &type, const I
 		auto hugeint = value.GetValue<hugeint_t>();
 		unscaled = __int128((static_cast<unsigned __int128>(uint64_t(hugeint.upper)) << 64) | hugeint.lower);
 	}
-	__int128 divisor = 1;
+	// round(|unscaled| * unit / 10^scale, HALF_UP) without overflow: |unscaled| and 10^scale reach 10^38, so the
+	// product is taken apart as (whole * unit) + (fraction * unit / divisor), the second by shift-and-subtract with
+	// every partial value below 2^128
+	using u128 = unsigned __int128;
+	const u128 unit = u128(IntervalRangeUnit(range));
+	u128 divisor = 1;
 	for (int i = 0; i < scale; i++) {
 		divisor *= 10;
 	}
-	__int128 product = unscaled * IntervalRangeUnit(range);
-	__int128 quotient = product / divisor, remainder = product % divisor;
-	if ((remainder < 0 ? -remainder : remainder) * 2 >= divisor) {
-		quotient += product < 0 ? -1 : 1; // HALF_UP
+	const bool negative = unscaled < 0;
+	const u128 magnitude = negative ? u128(0) - u128(unscaled) : u128(unscaled);
+	const u128 whole = magnitude / divisor, fraction = magnitude % divisor;
+	// anything at or past 2^64 overflows the widest interval field, and keeps the sums below in range
+	const u128 LIMIT = u128(1) << 64;
+	u128 quotient = whole > LIMIT / unit ? LIMIT : whole * unit;
+	u128 part = 0, remainder = 0; // fraction * unit = part * divisor + remainder
+	for (int bit = fraction == 0 ? -1 : 63; bit >= 0; bit--) {
+		part <<= 1;
+		remainder <<= 1; // remainder < divisor < 2^127
+		if (remainder >= divisor) {
+			remainder -= divisor;
+			part++;
+		}
+		if ((uint64_t(unit) >> bit) & 1) {
+			remainder += fraction; // both below 2^127
+			if (remainder >= divisor) {
+				remainder -= divisor;
+				part++;
+			}
+		}
 	}
-	return IntervalFromRangeValue(quotient, range, value.ToString(), SparkTypeName(type));
+	quotient = quotient >= LIMIT ? LIMIT : quotient + part + (remainder * 2 >= divisor ? 1 : 0); // HALF_UP
+	__int128 amount = quotient >= LIMIT ? __int128(LIMIT) : __int128(quotient);
+	return IntervalFromRangeValue(negative ? -amount : amount, range, value.ToString(), SparkTypeName(type));
 }
 
 //! IntervalUtils.castStringToYMInterval / castStringToDTInterval also read the ANSI literal of exactly the target
@@ -15361,6 +15582,24 @@ Value StringToIntervalRange(const string &raw, const IntervalRange &range, bool 
 	}
 	valid = true;
 	return IntervalFromRangeValue(negative ? -total : total, range, raw, "STRING");
+}
+
+bool ParseIntervalRangeStringImpl(const string &text, int start, int end, interval_t &out) {
+	IntervalRange range;
+	if (!ParseIntervalRange(StringUtil::Upper(SparkIntervalRangeName(start, end)), range)) {
+		return false;
+	}
+	try {
+		bool valid = false;
+		auto value = StringToIntervalRange(text, range, valid);
+		if (!valid || value.IsNull()) {
+			return false;
+		}
+		out = value.GetValue<interval_t>();
+		return true;
+	} catch (std::exception &) {
+		return false; // out of the range's bounds: DuckDB's parser is tried next
+	}
 }
 
 Value IntervalToIntervalRange(const interval_t &value, const IntervalRange &range) {
@@ -15613,7 +15852,12 @@ void OrderKeyElement(Vector &in, const LogicalType &type, idx_t count, Vector &o
 void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out) {
 	auto type = Normalize(type_in);
 	if (!NeedsOrderKey(type)) {
-		out.Reference(in);
+		if (out.GetType() != in.GetType() && !in.GetType().IsNested()) {
+			// the key type is normalized (TIMESTAMP for TIMESTAMP_NTZ, INTERVAL for an interval range)
+			out.Reinterpret(in);
+		} else {
+			out.Reference(in);
+		}
 		return;
 	}
 	in.Flatten(count);
@@ -20740,6 +20984,16 @@ ExprP BindSign(FunctionBindExpressionInput &input) {
 	                b.Cast(std::move(e), LogicalType::DOUBLE));
 }
 
+//! A day-time interval as Spark's count of microseconds: whole days, and the rest (of the same sign) as microseconds
+void DayTimeNormalizedKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<interval_t, interval_t>(args.data[0], result, args.size(), [](interval_t value) {
+		hugeint_t total = hugeint_t(value.days) * hugeint_t(Interval::MICROS_PER_DAY) + hugeint_t(value.micros);
+		auto days = total / hugeint_t(Interval::MICROS_PER_DAY);
+		auto rest = total - days * hugeint_t(Interval::MICROS_PER_DAY);
+		return interval_t {value.months, Hugeint::Cast<int32_t>(days), Hugeint::Cast<int64_t>(rest)};
+	});
+}
+
 //! floor / ceil with one argument: BIGINT for integral and floating input (Java's (long) of Math.floor, so NaN
 //! is 0 and huge values saturate), DECIMAL(p - s + 1, 0) for decimals
 //! date_part / datepart / extract(field FROM source): the field must be a foldable string (like in Spark), which makes
@@ -20798,13 +21052,24 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 			}
 		}
 	}
+	bool ansi_interval = false;
+	{
+		// a day-time interval is one count of microseconds in Spark (IntervalUtils.getDays / getHours / ...: day =
+		// micros / MICROS_PER_DAY, hour = micros % MICROS_PER_DAY / MICROS_PER_HOUR, truncated toward zero): DuckDB's
+		// value may hold more than a day of microseconds (INTERVAL 40 HOUR), so it is renormalized first
+		int start, end;
+		ansi_interval = SparkIntervalRange(source->GetReturnType(), start, end);
+		if (ansi_interval && start >= 2) {
+			source = b.Kernel(ScalarFunction(Identifier("spark_day_time_normalized"), {LogicalType::INTERVAL},
+			                                 LogicalType::INTERVAL, DayTimeNormalizedKernel),
+			                  b.Cast(std::move(source), LogicalType::INTERVAL));
+		}
+	}
 	auto found = CALENDAR.find(field);
 	if (found != CALENDAR.end()) {
 		// Spark's ExtractANSIInterval{Months,Hours,Minutes} of a year-month / day-time interval are BYTE
-		int start, end;
 		bool byte_field = found->second == "month" || found->second == "hour" || found->second == "minute";
-		auto type = SparkIntervalRange(source->GetReturnType(), start, end) && byte_field ? LogicalType::TINYINT
-		                                                                                    : LogicalType::INTEGER;
+		auto type = ansi_interval && byte_field ? LogicalType::TINYINT : LogicalType::INTEGER;
 		return b.Cast(b.Call(found->second, std::move(source)), type);
 	}
 	if (field == "DAYOFWEEK" || field == "DOW") {
@@ -22045,6 +22310,9 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 	    (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, true)) {
+				return range;
+			}
 			return SparkTryCast(b, std::move(leaf), type);
 		});
 	}
@@ -23839,6 +24107,10 @@ bool SparkIsZonedTimestampLiteral(ClientContext &context, const string &text) {
 bool SparkHasZonedTimestampLiterals(ClientContext &context) {
 	auto state = context.registered_state->Get<SparkLiteralNamesState>("spark_literal_names");
 	return state && !state->zoned_timestamps.empty();
+}
+
+bool SparkParseIntervalRangeString(const string &text, int start, int end, interval_t &out) {
+	return ParseIntervalRangeStringImpl(text, start, end, out);
 }
 
 } // namespace duckdb
