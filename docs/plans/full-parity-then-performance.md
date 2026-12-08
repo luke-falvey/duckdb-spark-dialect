@@ -472,6 +472,24 @@ Added by the phase 8 audit ([spark-parity/signoff.md](spark-parity/signoff.md)):
   user. Options: keep the leniency, reject tier 1, reject tiers 1 and 2, or full parity; each may add the misleading
   shortlist. No lenient rejection is added until this is decided (phase 2c, `spark-parity/lenient_gaps.md`).
 
+**Decided by the owner (2026-12-08, relayed by the coordinator):**
+
+| # | decision | follow-up |
+|---|---|---|
+| D1 | scope as this plan assumes: file-based tables raise a named error; the lenient dialect keeps DuckDB's `UPDATE` / `MERGE` / `DELETE` | `grammar-out-of-scope`, `grammar-lenient-dml` are accepted residuals |
+| D2 | stock DuckDB only | engine limits stay residuals until upstream |
+| D3 | stay on v2.0.1 until sign-off, then port | |
+| D4 | no second regex engine | the regex ids are accepted residuals |
+| D5 | "within the documented error" is enough | |
+| D6 | yes: store interval ranges as alias types | phase 6 session |
+| D7 | yes: `spark_strict` reproduces deterministic Spark defects (not the plan-dependent join-condition one) | phase 7 session |
+| D8 | mask the plan-dependent values in the harness | phase 2c |
+| D9 | a known difference, with upstream U22 | |
+| D10 | parked (reference PR #56) | |
+| D11 | the lenient dialect rejects only the misleading shortlist; rejections already landed stay | phase 2c |
+
+The README's Limitations section follows as each assigned item lands.
+
 ## 8. Review record
 
 This plan was reviewed on 2026-12-06 by the two expert agents of section 3, each against source (Spark
