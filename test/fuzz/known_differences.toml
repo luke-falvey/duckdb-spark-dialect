@@ -45,6 +45,35 @@ raises (phase 8 ruling)."""
 example = "SELECT max(map('ABC' || x, x)['x']) FROM VALUES (CAST(NULL AS STRING)), ('a') AS t(x)"
 
 [[difference]]
+signature = "mismatch|levenshtein|null_vs_value"
+reason = """Spark 3.5.10 defect (plan-dependent, not a target): levenshtein(a, b, threshold) with a NULL threshold is NULL
+when Spark folds a literal NULL (Levenshtein is NullIntolerant, NullPropagation) and in generated code
+(genCodeWithThreshold null-checks it), but the interpreted eval (stringExpressions.scala:2201-2214) unboxes the NULL
+with asInstanceOf[Int] as 0, so where Spark evaluates rows without codegen (a VALUES inline table, ConvertToLocalRelation)
+the result is -1 (or 0 for equal strings). The dialect follows the codegen and literal answer, NULL (Spark expert,
+live 3.5.10)."""
+example = "SELECT levenshtein('kitten', 'sitting', x) FROM VALUES (CAST(NULL AS INT)), (2) AS t(x)"
+
+[[difference]]
+signature = "mismatch|regexp_*|*"
+sql = '[\U00010000-\U0010FFFF]'
+reason = """java.util.regex runs over UTF-16 chars: a character outside the BMP (an emoji) is two chars, and a pattern that
+matches the empty string matches between its surrogates too (regexp_count('😀', '(a|b)*') is 3 in Spark 3.5.10: before,
+between and after the two surrogates). The dialect's regex engine (RE2) works on code points and finds 2. Matching
+Java would need UTF-16 positions in the engine (owner decision D4: no second regex engine)."""
+example = "SELECT regexp_count('😀', '(a|b)*')"
+
+[[difference]]
+signature = "mismatch|*"
+sql = 'CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)'
+reason = """A BINARY cast to STRING whose bytes are not valid UTF-8: Spark's UTF8String keeps the bytes, DuckDB's VARCHAR must
+be valid UTF-8, so the dialect replaces each malformed byte with U+FFFD and different malformed values become equal
+strings (comparisons, DISTINCT, GROUP BY, EXCEPT / INTERSECT, and string functions of the text). hex, length,
+octet_length, bit_length and a cast back to BINARY of the cast read the original bytes and match Spark. Upstream U25
+(docs/plans/spark-parity/upstream_drafts.md); README limitation."""
+example = "SELECT count(DISTINCT CAST(bin AS STRING)) FROM VALUES (X'FF'), (X'FE') AS t(bin)"
+
+[[difference]]
 signature = "mismatch|histogram_numeric|*"
 reason = """histogram_numeric depends on Spark's partition layout (plan decision D5, xfail id histogram-numeric-partitions):
 NumericHistogram.add merges an equal value into its bin within a partition, but merge() of partial histograms only trims

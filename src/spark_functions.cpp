@@ -6,6 +6,7 @@
 // kernels that implement Spark's semantics for those types.
 //===----------------------------------------------------------------------===//
 
+#include "duckdb/common/operator/add.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "spark_dialect.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -104,6 +105,7 @@
 
 #include "spark_function_names.hpp"
 #include "utf8proc.hpp"
+#include "re2/re2.h"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include <functional>
 
@@ -2756,47 +2758,147 @@ SequenceStepKind SequenceStepKindOf(const LogicalType &type) {
 //! months (a year-month step). The estimated step (months as 28 days) must reach stop from start, and the estimated
 //! length must stay within the array size limit: a huge range is Spark's error, never an attempt to allocate it.
 template <bool DATE, SequenceStepKind KIND>
-void TemporalSequenceStepKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	TernaryExecutor::Execute<timestamp_t, timestamp_t, interval_t, interval_t>(
-	    args.data[0], args.data[1], args.data[2], result, args.size(),
-	    [](timestamp_t start_ts, timestamp_t stop_ts, interval_t step) {
-		    const hugeint_t day(Interval::MICROS_PER_DAY);
-		    hugeint_t micros = hugeint_t(step.micros) + hugeint_t(step.days) * day;
-		    if (DATE && KIND == SequenceStepKind::DAY_TIME && (micros < day && micros > -day)) {
-			    throw InvalidInputException("sequence step must be an interval day to second of day granularity if "
-			                                "start and end values are dates");
-		    }
-		    if (DATE && KIND == SequenceStepKind::YEAR_MONTH && step.months == 0) {
-			    throw InvalidInputException("sequence step must be an interval year to month of day granularity if "
-			                                "start and end values are dates");
-		    }
-		    hugeint_t estimated = micros + hugeint_t(step.months) * hugeint_t(28) * day;
-		    hugeint_t start(start_ts.value), stop(stop_ts.value);
-		    if ((estimated > 0 && start > stop) || (estimated < 0 && start < stop) || (estimated == 0 && start != stop)) {
-			    // the boundaries as Spark prints them: days for dates with a day-time step, microseconds otherwise;
-			    // the step as months (year-month), days (dates, day-time) or microseconds
-			    bool in_days = DATE && KIND == SequenceStepKind::DAY_TIME;
-			    auto shown = [&](hugeint_t v) { return (in_days ? v / day : v).ToString(); };
-			    string by = KIND == SequenceStepKind::YEAR_MONTH ? to_string(step.months)
-			                : in_days                            ? (micros / day).ToString()
-			                                                     : estimated.ToString();
-			    throw InvalidInputException("requirement failed: Illegal sequence boundaries: %s to %s by %s",
-			                                shown(start), shown(stop), by);
-		    }
-		    if (estimated == 0) {
-			    // start == stop: Spark's one-element array; DuckDB's generate_series takes no zero step
-			    return interval_t {0, 1, 0};
-		    }
-		    {
-			    auto count = (stop - start) / estimated + hugeint_t(1);
-			    if (count > hugeint_t(2147483632)) {
-				    throw InvalidInputException("[_LEGACY_ERROR_TEMP_2161] Unsuccessful try to create array with "
-				                                "%s elements due to exceeding the array size limit 2147483632.",
-				                                count.ToString());
-			    }
-		    }
-		    return step;
-	    });
+int64_t CheckTemporalSequence(timestamp_t start_ts, timestamp_t stop_ts, interval_t step) {
+	const hugeint_t day(Interval::MICROS_PER_DAY);
+	hugeint_t micros = hugeint_t(step.micros) + hugeint_t(step.days) * day;
+	if (DATE && KIND == SequenceStepKind::DAY_TIME && (micros < day && micros > -day)) {
+		throw InvalidInputException("sequence step must be an interval day to second of day granularity if "
+		                            "start and end values are dates");
+	}
+	if (DATE && KIND == SequenceStepKind::YEAR_MONTH && step.months == 0) {
+		throw InvalidInputException("sequence step must be an interval year to month of day granularity if "
+		                            "start and end values are dates");
+	}
+	hugeint_t estimated = micros + hugeint_t(step.months) * hugeint_t(28) * day;
+	hugeint_t start(start_ts.value), stop(stop_ts.value);
+	if ((estimated > 0 && start > stop) || (estimated < 0 && start < stop) || (estimated == 0 && start != stop)) {
+		// the boundaries as Spark prints them: days for dates with a day-time step, microseconds otherwise;
+		// the step as months (year-month), days (dates, day-time) or microseconds
+		bool in_days = DATE && KIND == SequenceStepKind::DAY_TIME;
+		auto shown = [&](hugeint_t v) { return (in_days ? v / day : v).ToString(); };
+		string by = KIND == SequenceStepKind::YEAR_MONTH ? to_string(step.months)
+		            : in_days                            ? (micros / day).ToString()
+		                                                 : estimated.ToString();
+		throw InvalidInputException("requirement failed: Illegal sequence boundaries: %s to %s by %s", shown(start),
+		                            shown(stop), by);
+	}
+	if (estimated == 0) {
+		return 1; // start == stop
+	}
+	if ((step.months > 0 && estimated < 0) || (step.months < 0 && estimated > 0)) {
+		// months one way and days / microseconds outweighing them the other: such a step can move against its
+		// estimated direction, and Spark 3.5's loop then never ends (checked live). Neither engine has an answer.
+		throw InvalidInputException("sequence step %s moves months and days in opposite directions with the days "
+		                            "outweighing the months: the sequence has no defined end",
+		                            Interval::ToString(step));
+	}
+	auto count = (stop - start) / estimated + hugeint_t(1);
+	if (count > hugeint_t(2147483632)) {
+		throw InvalidInputException("[_LEGACY_ERROR_TEMP_2161] Unsuccessful try to create array with %s elements "
+		                            "due to exceeding the array size limit 2147483632.",
+		                            count.ToString());
+	}
+	return Hugeint::Cast<int64_t>(count);
+}
+
+//! sequence(start, stop, step) over dates or timestamps (as TIMESTAMP), as Spark's TemporalSequenceImpl: after the
+//! checks of CheckTemporalSequence, element i is start + i * step (the months, then the days, then the microseconds),
+//! never the previous element + step, so a day clamped at a short month comes back (Jan 31, Feb 29, Mar 31). The
+//! elements run while they have not passed stop, at most the estimated length.
+template <bool DATE, SequenceStepKind KIND>
+void TemporalSequenceKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat starts, stops, steps;
+	args.data[0].ToUnifiedFormat(count, starts);
+	args.data[1].ToUnifiedFormat(count, stops);
+	args.data[2].ToUnifiedFormat(count, steps);
+	auto start_data = UnifiedVectorFormat::GetData<timestamp_t>(starts);
+	auto stop_data = UnifiedVectorFormat::GetData<timestamp_t>(stops);
+	auto step_data = UnifiedVectorFormat::GetData<interval_t>(steps);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	idx_t total = 0;
+	for (idx_t i = 0; i < count; i++) {
+		auto a = starts.sel->get_index(i), z = stops.sel->get_index(i), s = steps.sel->get_index(i);
+		if (!starts.validity.RowIsValid(a) || !stops.validity.RowIsValid(z) || !steps.validity.RowIsValid(s)) {
+			validity.SetInvalid(i);
+			entries[i] = list_entry_t(total, 0);
+			continue;
+		}
+		auto start = start_data[a], stop = stop_data[z];
+		auto step = step_data[s];
+		auto limit = CheckTemporalSequence<DATE, KIND>(start, stop, step);
+		bool descending = hugeint_t(step.micros) + hugeint_t(step.days) * hugeint_t(Interval::MICROS_PER_DAY) +
+		                      hugeint_t(step.months) * hugeint_t(28 * Interval::MICROS_PER_DAY) <
+		                  hugeint_t(0);
+		idx_t length = 0;
+		// room for the estimated length up front (it is never below the real one; a huge one grows as it goes)
+		ListVector::Reserve(result, total + idx_t(MinValue<int64_t>(limit, 1 << 20)));
+		auto child = FlatVector::GetDataMutable<timestamp_t>(ListVector::GetChildMutable(result));
+		if (step.months == 0) {
+			// no months: a fixed number of microseconds per step (the TIMESTAMP is a wall clock without gaps)
+			int64_t fixed;
+			if (TryMultiplyOperator::Operation(int64_t(step.days), Interval::MICROS_PER_DAY, fixed) &&
+			    TryAddOperator::Operation(fixed, step.micros, fixed)) {
+				for (int64_t k = 0; k < limit; k++) {
+					// in hugeint: an offset past int64 can still land before stop; an element within stop lies
+					// between two finite timestamps and so is one
+					hugeint_t exact = hugeint_t(start.value) + hugeint_t(fixed) * hugeint_t(k);
+					if (descending ? exact < hugeint_t(stop.value) : exact > hugeint_t(stop.value)) {
+						break;
+					}
+					int64_t value = Hugeint::Cast<int64_t>(exact);
+					if (total + length >= ListVector::GetListCapacity(result)) {
+						ListVector::Reserve(result, total + length + 1);
+						child = FlatVector::GetDataMutable<timestamp_t>(ListVector::GetChildMutable(result));
+					}
+					child[total + length] = timestamp_t(value);
+					length++;
+				}
+				entries[i] = list_entry_t(total, length);
+				total += length;
+				ListVector::SetListSize(result, total);
+				continue;
+			}
+		}
+		for (int64_t k = 0; k < limit; k++) {
+			timestamp_t value;
+			if (k == 0) {
+				value = start;
+			} else {
+				int64_t months, days, micros;
+				if (!TryMultiplyOperator::Operation(int64_t(step.months), k, months) ||
+				    !TryMultiplyOperator::Operation(int64_t(step.days), k, days) ||
+				    !TryMultiplyOperator::Operation(step.micros, k, micros) ||
+				    months > NumericLimits<int32_t>::Maximum() || months < NumericLimits<int32_t>::Minimum() ||
+				    days > NumericLimits<int32_t>::Maximum() || days < NumericLimits<int32_t>::Minimum()) {
+					break;
+				}
+				try {
+					value = Interval::Add(start, interval_t {int32_t(months), int32_t(days), micros});
+				} catch (std::exception &) {
+					// outside TIMESTAMP's range in the step's direction: past stop, which is inside it
+					break;
+				}
+			}
+			if (descending ? value < stop : value > stop) {
+				break;
+			}
+			if (total + length >= ListVector::GetListCapacity(result)) {
+				ListVector::Reserve(result, total + length + 1);
+				child = FlatVector::GetDataMutable<timestamp_t>(ListVector::GetChildMutable(result));
+			}
+			child[total + length] = value;
+			length++;
+		}
+		entries[i] = list_entry_t(total, length);
+		total += length;
+		ListVector::SetListSize(result, total);
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 //! element_at(array, index) in ANSI mode: the index must be within -length..-1 or 1..length
@@ -6070,6 +6172,24 @@ void MicrosAsSecondsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
 
+//! The BINARY a STRING value was cast from (CAST(bin AS STRING), string(bin)), or null. A VARCHAR is valid UTF-8, so
+//! the cast replaced malformed bytes with U+FFFD; Spark's UTF8String keeps the bytes. Functions of the bytes (hex,
+//! octet_length, bit_length, length, a cast back to BINARY) read them from the BINARY instead.
+ExprP BinaryOfCastString(const ExprP &e) {
+	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &func = e->Cast<BoundFunctionExpression>();
+	auto &children = func.GetChildren();
+	// a kernel is bound as spark_kernel, its own name the start of its registry key
+	if (children.size() != 1 || func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo() ||
+	    !StringUtil::StartsWith(func.BindInfo()->Cast<SparkKernelData>().key, "spark_to_string@@") ||
+	    children[0]->GetReturnType().id() != LogicalTypeId::BLOB) {
+		return nullptr;
+	}
+	return children[0]->Copy();
+}
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -6297,6 +6417,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		return b.Kernel(IntegralToBlobFunction(source), std::move(e));
 	}
 	if (target.id() == LogicalTypeId::BLOB && IsString(source)) {
+		if (auto bytes = BinaryOfCastString(e)) {
+			return bytes; // CAST(CAST(bin AS STRING) AS BINARY): the bytes as they were
+		}
 		return b.Kernel(
 		    ScalarFunction(Identifier("spark_string_to_binary"), {LogicalType::VARCHAR}, LogicalType::BLOB, StringToBlobKernel),
 		    std::move(e));
@@ -12764,6 +12887,58 @@ void UndoDuplicateNameSuffixes(ClientContext &context, BoundStatement &statement
 	}
 }
 
+//! `name` with the field and key accesses of `expr` spelled as Spark prints them: a constant key of a map column
+//! written m.k is m[k], a field of a struct column written s['f'] is s.f. Only accesses whose operand is a column
+//! (named by the column in the parser's text) are rewritten, and only where the text has them as a whole.
+string FieldAccessNames(ClientContext &context, const Expression &expr, string name) {
+	idx_t visited = 0;
+	auto replace_all = [&](const string &from, const string &to) {
+		auto word = [](char c) {
+			return StringUtil::CharacterIsAlphaNumeric(c) || c == '_' || static_cast<unsigned char>(c) >= 0x80;
+		};
+		size_t pos = 0;
+		while ((pos = name.find(from, pos)) != string::npos) {
+			bool starts = pos == 0 || (!word(name[pos - 1]) && name[pos - 1] != '.');
+			bool ends = pos + from.size() >= name.size() || !word(name[pos + from.size()]);
+			if (starts && ends) {
+				name.replace(pos, from.size(), to);
+				pos += to.size();
+			} else {
+				pos++;
+			}
+		}
+	};
+	std::function<void(const Expression &)> walk = [&](const Expression &node) {
+		if (++visited > 4096) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &args = node.Cast<BoundFunctionExpression>().GetChildren();
+			if (args.size() == 2 && args[1]->IsFoldable() && !args[1]->HasParameter()) {
+				auto &operand = WithoutCasts(*args[0]);
+				auto type = operand.GetReturnType().id();
+				if (operand.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+				    (type == LogicalTypeId::MAP || type == LogicalTypeId::STRUCT)) {
+					Value key;
+					if (ExpressionExecutor::TryEvaluateScalar(context, *args[1], key) && !key.IsNull() &&
+					    key.type().id() == LogicalTypeId::VARCHAR) {
+						auto column = operand.GetAlias().empty() ? operand.GetName() : operand.GetAlias();
+						auto text = key.ToString();
+						if (type == LogicalTypeId::MAP) {
+							replace_all(column + "." + text, column + "[" + text + "]");
+						} else {
+							replace_all(column + "[" + text + "]", column + "." + text);
+						}
+					}
+				}
+			}
+		}
+		ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { walk(child); });
+	};
+	walk(expr);
+	return name;
+}
+
 //! Generated column names that depend on what binding finds (the parser names the statement before any types are
 //! known): a RANGE frame's offset against the ORDER BY key's type; a bare CURRENT_DATE / CURRENT_TIMESTAMP /
 //! CURRENT_USER / USER that resolved to the function, not a column. Only the result's names change, not the plan.
@@ -12853,6 +13028,15 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					statement.names[i] = Identifier(name.substr(0, dot) + "[" + key.ToString() + "]");
 					continue;
 				}
+			}
+		}
+		// field and key access the parser cannot type: Spark prints a map's key m.k as m[k] (GetMapValue) and a
+		// struct's field s['f'] as s.f (GetStructField), also inside the item (CAST(m.k AS STRING))
+		{
+			auto fixed = FieldAccessNames(context, *projection->expressions[i], name);
+			if (fixed != name) {
+				statement.names[i] = Identifier(fixed);
+				name = fixed;
 			}
 		}
 		// a DATE plus or minus a day interval is DateAdd(date, ExtractANSIIntervalDays(i)) (the parser knows the type
@@ -14047,6 +14231,43 @@ void DateCalendarIntervalAnsiKernel(DataChunk &args, ExpressionState &, Vector &
 	});
 }
 
+//! date_plus_interval / date_minus_interval(date, interval): Spark's date arithmetic with the months and days of an
+//! interval (DateAddYMInterval, DateAdd, DateAddInterval: LocalDate.plusMonths, the day clamped to the month's length,
+//! then the days). It stays in days, so dates beyond TIMESTAMP's range work as in Spark; a result outside DuckDB's
+//! dates is "Date out of range".
+template <bool SUBTRACT>
+void DatePlusIntervalKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, interval_t, date_t>(
+	    args.data[0], args.data[1], result, args.size(), [](date_t date, interval_t iv) {
+		    int64_t months = SUBTRACT ? -int64_t(iv.months) : int64_t(iv.months);
+		    int64_t days = SUBTRACT ? -int64_t(iv.days) : int64_t(iv.days);
+		    if (!date.IsFinite()) {
+			    throw OutOfRangeException("Date out of range");
+		    }
+		    date_t shifted = date;
+		    if (months != 0) {
+			    int32_t year, month, day;
+			    Date::Convert(date, year, month, day);
+			    int64_t total = int64_t(year) * 12 + (month - 1) + months;
+			    int64_t new_year = total >= 0 ? total / 12 : -((-total + 11) / 12);
+			    int32_t new_month = int32_t(total - new_year * 12) + 1;
+			    if (new_year < Date::DATE_MIN_YEAR || new_year > Date::DATE_MAX_YEAR) {
+				    throw OutOfRangeException("Date out of range");
+			    }
+			    day = MinValue(day, Date::MonthDays(int32_t(new_year), new_month));
+			    if (!Date::TryFromDate(int32_t(new_year), new_month, day, shifted)) {
+				    throw OutOfRangeException("Date out of range");
+			    }
+		    }
+		    int64_t out = int64_t(shifted.days) + days;
+		    const int64_t limit = int64_t(NumericLimits<int32_t>::Maximum()) - 1;
+		    if (out > limit || out < -limit) {
+			    throw OutOfRangeException("Date out of range");
+		    }
+		    return date_t(int32_t(out));
+	    });
+}
+
 //! DATE +/- INTERVAL (ResolveBinaryArithmetic). A day or year-month interval gives a DATE (DateAdd /
 //! DateAddYMInterval); a day-time interval with a time part gives TimeAdd(CAST(date AS TIMESTAMP), interval), a
 //! TIMESTAMP: Spark adds its whole days to the local date-time and the rest to the instant
@@ -14063,7 +14284,8 @@ ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract
 			check.SetFallible();
 			interval = b.Kernel(check, std::move(interval));
 		}
-		return b.Cast(b.Op(subtract ? "-" : "+", std::move(date), std::move(interval)), LogicalType::DATE);
+		return b.Spark(subtract ? "date_minus_interval" : "date_plus_interval", b.Cast(std::move(date), LogicalType::DATE),
+		               b.Cast(std::move(interval), LogicalType::INTERVAL));
 	}
 	if (interval->IsFoldable()) {
 		auto value = ExpressionExecutor::EvaluateScalar(b.context, *interval);
@@ -14105,7 +14327,8 @@ ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract
 		check.SetFallible();
 		interval = b.Kernel(check, std::move(interval));
 	}
-	return b.Cast(b.Op(subtract ? "-" : "+", std::move(date), std::move(interval)), LogicalType::DATE);
+	return b.Spark(subtract ? "date_minus_interval" : "date_plus_interval", b.Cast(std::move(date), LogicalType::DATE),
+	               b.Cast(std::move(interval), LogicalType::INTERVAL));
 }
 
 void CaptureGuardedInputs(ExprP &expr, vector<ExprP> &sources);
@@ -16831,6 +17054,29 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 }
 
 //! days_arg(n, name): the number of days of date_add / date_sub as an INTEGER; a constant string must be an integer
+//! window_duration(d): the window duration as an INTERVAL. Spark's TimeWindow takes only a literal integer, long or
+//! string (an AnalysisException otherwise: a NULL literal, a column, an interval literal); spark_strict raises it, spark keeps
+//! the lenient NULL window
+ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window_duration", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	if (InStrictDialect(input.context)) {
+		auto type = Normalize(value->GetReturnType());
+		bool literal = value->IsFoldable() && !value->HasSubquery() &&
+		               (IsString(type) || type.id() == LogicalTypeId::INTEGER || type.id() == LogicalTypeId::BIGINT);
+		if (literal) {
+			Value constant;
+			literal = ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && !constant.IsNull();
+		}
+		if (!literal) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1207] The duration and time inputs to window must be an integer, "
+			                      "long or string literal.");
+		}
+	}
+	return b.Cast(std::move(value), LogicalType::INTERVAL);
+}
+
 //! when the query is analyzed (Spark's SECOND_FUNCTION_ARGUMENT_NOT_INTEGER; not under ANSI), other values are cast
 ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "days_arg", 2, 2);
@@ -20566,6 +20812,9 @@ ExprP BindHex(FunctionBindExpressionInput &input) {
 		return b.Call("hex", std::move(as_long));
 	}
 	if (type.id() == LogicalTypeId::BLOB || IsString(type)) {
+		if (auto bytes = BinaryOfCastString(e)) {
+			e = std::move(bytes);
+		}
 		return b.Call("hex", std::move(e));
 	}
 	if (type.id() == LogicalTypeId::BOOLEAN || type.id() == LogicalTypeId::DATE ||
@@ -20641,6 +20890,20 @@ ExprP BindReverse(FunctionBindExpressionInput &input) {
 	return b.Call("reverse", ToSparkString(b, std::move(e)));
 }
 
+//! UTF8String.numChars: numBytesForFirstByte of each first byte (2 for C2-DF, 3 for E0-EF, 4 for F0-F4, else 1)
+void Utf8NumCharsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, int32_t>(args.data[0], result, args.size(), [](string_t bytes) {
+		auto data = reinterpret_cast<const uint8_t *>(bytes.GetData());
+		idx_t size = bytes.GetSize();
+		int32_t count = 0;
+		for (idx_t i = 0; i < size; count++) {
+			auto first = data[i];
+			i += first >= 0xC2 && first <= 0xDF ? 2 : first >= 0xE0 && first <= 0xEF ? 3 : first >= 0xF0 && first <= 0xF4 ? 4 : 1;
+		}
+		return count;
+	});
+}
+
 //! length / char_length: characters for strings, bytes for binary
 ExprP BindLength(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "length", 1, 1);
@@ -20649,6 +20912,12 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 	auto type = Normalize(e->GetReturnType());
 	if (type.id() == LogicalTypeId::BLOB) {
 		return b.Cast(b.Call("octet_length", std::move(e)), LogicalType::INTEGER);
+	}
+	if (auto bytes = BinaryOfCastString(e)) {
+		// UTF8String.numChars of the bytes: each first byte counts one character and skips its sequence length
+		return b.Kernel(ScalarFunction(Identifier("spark_utf8_num_chars"), {LogicalType::BLOB}, LogicalType::INTEGER,
+		                               Utf8NumCharsKernel),
+		                std::move(bytes));
 	}
 	return b.Cast(b.Call("length", ToSparkString(b, std::move(e))), LogicalType::INTEGER);
 }
@@ -20712,6 +20981,10 @@ ExprP BindByteLength(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
+	if (auto bytes = BinaryOfCastString(e)) {
+		e = std::move(bytes);
+		type = LogicalType::BLOB;
+	}
 	if (type.id() == LogicalTypeId::BLOB) {
 		return b.Cast(b.Call("octet_length", std::move(e)), LogicalType::INTEGER);
 	}
@@ -20994,29 +21267,24 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 		bool date = type.id() == LogicalTypeId::DATE;
 		scalar_function_t kernel;
 		if (kind == SequenceStepKind::YEAR_MONTH) {
-			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::YEAR_MONTH>
-			              : TemporalSequenceStepKernel<false, SequenceStepKind::YEAR_MONTH>;
+			kernel = date ? TemporalSequenceKernel<true, SequenceStepKind::YEAR_MONTH>
+			              : TemporalSequenceKernel<false, SequenceStepKind::YEAR_MONTH>;
 		} else if (kind == SequenceStepKind::DAY_TIME) {
-			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::DAY_TIME>
-			              : TemporalSequenceStepKernel<false, SequenceStepKind::DAY_TIME>;
+			kernel = date ? TemporalSequenceKernel<true, SequenceStepKind::DAY_TIME>
+			              : TemporalSequenceKernel<false, SequenceStepKind::DAY_TIME>;
 		} else {
-			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::CALENDAR>
-			              : TemporalSequenceStepKernel<false, SequenceStepKind::CALENDAR>;
+			kernel = date ? TemporalSequenceKernel<true, SequenceStepKind::CALENDAR>
+			              : TemporalSequenceKernel<false, SequenceStepKind::CALENDAR>;
 		}
-		ScalarFunction check(Identifier("spark_temporal_sequence_step@@" + to_string(int(date)) + to_string(int(kind))),
-		                     {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::INTERVAL}, LogicalType::INTERVAL,
-		                     kernel);
-		check.SetFallible();
-		vector<ExprP> check_args;
-		check_args.push_back(start_ts->Copy());
-		check_args.push_back(stop_ts->Copy());
-		check_args.push_back(std::move(step));
+		ScalarFunction sequence(Identifier("spark_temporal_sequence@@" + to_string(int(date)) + to_string(int(kind))),
+		                        {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::INTERVAL},
+		                        LogicalType::LIST(LogicalType::TIMESTAMP), kernel);
+		sequence.SetFallible();
 		vector<ExprP> args;
 		args.push_back(std::move(start_ts));
 		args.push_back(std::move(stop_ts));
-		args.push_back(b.Kernel(check, std::move(check_args)));
-		auto series = b.Call("generate_series", std::move(args));
-		return b.Cast(std::move(series), LogicalType::LIST(type));
+		args.push_back(std::move(step));
+		return b.Cast(b.Kernel(sequence, std::move(args)), LogicalType::LIST(type));
 	}
 	// the common type of start and stop (a NULL takes the other's type: sequence(NULL, 5) is ARRAY<INT>)
 	auto stop_type = Normalize(stop->GetReturnType());
@@ -22501,6 +22769,48 @@ ExprP BindOverlayReplace(FunctionBindExpressionInput &input) {
 	return b.Spark("as_text_or_binary", Arg(input, 0));
 }
 
+//! regex_pattern_arg(subject, pattern, name): the pattern of a regexp function. A constant one RE2 rejects is not
+//! compiled while binding (DuckDB's regexp functions would raise there): Spark compiles it inside eval, after the NULL
+//! checks, so a NULL subject is NULL and a row with a subject raises INVALID_PARAMETER_VALUE.PATTERN when the query
+//! runs (regex_checked_pattern). Any other pattern is returned as it is (a valid constant stays one).
+ExprP BindRegexPatternArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "regex_pattern_arg", 3, 3);
+	Builder b(input.context);
+	auto pattern = Arg(input, 1);
+	if (!pattern->IsFoldable() || pattern->HasParameter() || !IsString(Normalize(pattern->GetReturnType()))) {
+		return pattern;
+	}
+	Value value;
+	if (!ExpressionExecutor::TryEvaluateScalar(input.context, *pattern, value) || value.IsNull()) {
+		return pattern;
+	}
+	auto text = StringValue::Get(value);
+	duckdb_re2::RE2::Options options;
+	options.set_log_errors(false);
+	duckdb_re2::RE2 re(text, options);
+	if (re.ok() || SparkJavaOnlyRegex(text)) {
+		return pattern;
+	}
+	vector<ExprP> args;
+	args.push_back(b.Spark("as_string", Arg(input, 0)));
+	args.push_back(std::move(pattern));
+	args.push_back(Arg(input, 2));
+	return b.Spark("regex_checked_pattern", std::move(args));
+}
+
+//! overlay_length(replace, input): the replacement's length, overlay()'s default FOR: Overlay.calculate counts the
+//! characters of a string and the bytes of a binary (replace.length)
+ExprP BindOverlayLength(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "overlay_length", 2, 2);
+	Builder b(input.context);
+	auto source = Normalize(input.children[1]->GetReturnType());
+	auto replace = b.Spark("as_text_or_binary", Arg(input, 0));
+	if (source.id() == LogicalTypeId::BLOB) {
+		return b.Cast(b.Call("octet_length", b.Cast(std::move(replace), LogicalType::BLOB)), LogicalType::BIGINT);
+	}
+	return b.Cast(b.Call("length", b.Spark("as_string", std::move(replace))), LogicalType::BIGINT);
+}
+
 //! regexp_extract_index(s, p, i): DuckDB's regexp_extract for a constant group index, the per-row kernel otherwise
 //! (Spark's idx can be a column)
 ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
@@ -23779,6 +24089,12 @@ static ExprP BindAggregateFilter(FunctionBindExpressionInput &input) {
 	return std::move(child);
 }
 
+//! window_filter_error(aggregate_filter(...)): an aggregate with FILTER in a window, once its condition passed
+//! aggregate_filter's checks: _LEGACY_ERROR_TEMP_1030
+static ExprP BindWindowFilterError(FunctionBindExpressionInput &) {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");
+}
+
 static BoundCastInfo RejectByFilterCast(BindCastInput &, const LogicalType &, const LogicalType &) {
 	RaiseByFilterType();
 }
@@ -24051,6 +24367,13 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	lead.SetBindCallback(BindOffsetWindow<LeadFun>);
 	loader.RegisterFunction(std::move(lag));
 	for (auto sub : {false, true}) {
+		ScalarFunction plus(Identifier(sub ? "date_minus_interval" : "date_plus_interval"),
+		                    {LogicalType::DATE, LogicalType::INTERVAL}, LogicalType::DATE,
+		                    sub ? DatePlusIntervalKernel<true> : DatePlusIntervalKernel<false>);
+		plus.SetFallible();
+		loader.RegisterFunction(plus);
+	}
+	for (auto sub : {false, true}) {
 		ScalarFunction days(Identifier(sub ? "date_sub_days" : "date_add_days"), {LogicalType::DATE, LogicalType::INTEGER},
 		                    LogicalType::DATE, sub ? DateAddDaysKernel<true> : DateAddDaysKernel<false>);
 		days.SetFallible();
@@ -24127,6 +24450,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"days_arg", BindDaysArg},
 	    {"invalid_literal_days", BindInvalidLiteralDays},
 	    {"seconds_exact", BindSecondsExact},
+	    {"window_duration", BindWindowDuration},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},
 	    {"cmp_ne", BindComparison<ExpressionType::COMPARE_NOTEQUAL>},
@@ -24183,6 +24507,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"percentile_accuracy", BindPercentileAccuracy},
 	    {"non_foldable_error", BindNonFoldableError},
 	    {"overlay_replace", BindOverlayReplace},
+	    {"overlay_length", BindOverlayLength},
+	    {"regex_pattern_arg", BindRegexPatternArg},
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},
 	    {"ignore_args", BindIgnoreArgs},
@@ -24194,6 +24520,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"timestamp_literal", BindTimestampLiteral},
 	    {"by_filter", BindByFilter},
 	    {"aggregate_filter", BindAggregateFilter},
+	    {"window_filter_error", BindWindowFilterError},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
 	    {"as_sum_operand", BindAsSumOperand},
