@@ -8017,14 +8017,21 @@ ExprP MakeOrderKey(Builder &b, ExprP value);
 //! resolved keys, so names, ordinals, aliases, ORDER BY ALL and DISTINCT / UNION keep DuckDB's resolution
 bool NeedsOrderKey(const LogicalType &type);
 
-//! max / min of an array / struct: arg_max / arg_min of the value by its order key (a NULL element sorts first)
+//! max / min of an array / struct: arg_max / arg_min of the value by its order key (a NULL element sorts first); of a
+//! float, by the value with -0.0 as 0.0
 unique_ptr<BoundAggregateExpression> NestedMaxMin(Builder &b, const string &name, const Expression &argument,
                                                   unique_ptr<Expression> *filter, AggregateType aggregate_type) {
-	if ((name != "max" && name != "min") || !NeedsOrderKey(Normalize(argument.GetReturnType()))) {
+	auto type = Normalize(argument.GetReturnType());
+	bool floating = type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE;
+	if ((name != "max" && name != "min") || (!NeedsOrderKey(type) && !floating)) {
 		return nullptr;
 	}
 	auto value = argument.Copy();
-	auto key = MakeOrderKey(b, value->Copy());
+	// a float: Spark's max / min keep the first of equal values (0.0 and -0.0 are equal in its ordering; DuckDB's
+	// keep the last): arg_max / arg_min, which replace the value only on a greater / smaller key, by v + 0.0
+	// (-0.0 + 0.0 is 0.0)
+	auto key = floating ? b.Call("+", value->Copy(), b.Constant(Value::DOUBLE(0.0).DefaultCastAs(type)))
+	                    : MakeOrderKey(b, value->Copy());
 	vector<LogicalType> types {value->GetReturnType(), key->GetReturnType()};
 	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
 	    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
