@@ -10730,7 +10730,7 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 	(*children)[0] = std::move(constant);
 }
 
-//! count(...) / count_if(...) / count(*) are never NULL: Spark's NullPropagation folds `count(...) IS [NOT] NULL` to
+//! count(...) and the other aggregates Spark declares not nullable are never NULL: NullPropagation folds `count(...) IS [NOT] NULL` to
 //! false / true (expressions.scala:828-829) before the aggregate is computed, so its argument is never evaluated
 //! (HAVING count_if(exists(slice(ai, 3, -1), ...)) IS NOT NULL returns the groups instead of slice's error,
 //! differential seed 9002). Folded here, in a filter / projection right above the aggregate; DuckDB then drops it.
@@ -10750,40 +10750,120 @@ void CollectDirectAggregates(LogicalOperator &op, unordered_map<idx_t, LogicalAg
 	}
 }
 
-bool IsCountReference(const Expression &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+//! The aggregate a column reference reads, or nullptr
+const BoundAggregateExpression *ReferencedAggregate(const Expression &expr,
+                                                    const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return false;
+		return nullptr;
 	}
 	auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
 	auto entry = aggregates.find(binding.table_index.index);
 	if (entry == aggregates.end() || binding.column_index >= entry->second->expressions.size()) {
-		return false;
+		return nullptr;
 	}
 	auto &aggregate = *entry->second->expressions[binding.column_index];
 	if (aggregate.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-		return false;
+		return nullptr;
 	}
-	auto &name = aggregate.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
-	return name == "count" || name == "count_star";
+	return &aggregate.Cast<BoundAggregateExpression>();
 }
 
-void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { FoldCountNullTests(child, aggregates); });
+void CollectAggregateReferences(const Expression &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates,
+                                vector<std::pair<idx_t, idx_t>> &references) {
+	if (ReferencedAggregate(expr, aggregates)) {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		references.emplace_back(binding.table_index.index, idx_t(binding.column_index));
+	}
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { CollectAggregateReferences(child, aggregates, references); });
+}
+
+//! Is `expr` the value of an aggregate Spark 3.5.10 declares not nullable (`nullable = false`): count / count_if /
+//! count(*), approx_count_distinct (HyperLogLogPlusPlus), collect_list / array_agg / collect_set (Collect),
+//! count_min_sketch, hll_sketch_agg / hll_union_agg, bitmap_construct_agg / bitmap_or_agg, as the dialect binds them
+//! (collect_list is COALESCE(list(...), []); the sketches and bitmaps finish a list(...) aggregate)
+bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+	if (auto aggregate = ReferencedAggregate(expr, aggregates)) {
+		auto &name = aggregate->Function().GetName().GetIdentifierName();
+		return name == "count" || name == "count_star" || name == "collect_set" || name == "approx_count_distinct";
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		bool from_aggregate = false;
+		for (auto &child : children) {
+			from_aggregate = from_aggregate || ReferencedAggregate(*child, aggregates);
+		}
+		if (!from_aggregate || children.empty()) {
+			return false;
+		}
+		// the fallback: a non-NULL constant, possibly under its cast to the list type ([] for collect_list)
+		const Expression *fallback = children.back().get();
+		while (BoundCastExpression::IsCast(*fallback)) {
+			fallback = &BoundCastExpression::Child(fallback->Cast<BoundFunctionExpression>());
+		}
+		if (fallback->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			// an empty list_value() (collect_list's []), a struct / map constructor: never NULL
+			auto &fallback_name = fallback->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+			return fallback_name == "list_value" || fallback_name == "struct_pack" || fallback_name == "map";
+		}
+		return fallback->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		       !fallback->Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		auto &name = func.Function().GetName().GetIdentifierName();
+		if (name != "count_min_sketch_impl" && name != "hll_from_list" && name != "bitmap_from_positions" &&
+		    name != "bitmap_or_list" && name != "hll_union_list") {
+			return false;
+		}
+		return !func.GetChildren().empty() && ReferencedAggregate(*func.GetChildren()[0], aggregates);
+	}
+	return false;
+}
+
+//! (aggregate index, expression index) of the count aggregates whose IS [NOT] NULL tests were folded
+using FoldedCounts = vector<std::pair<idx_t, idx_t>>;
+
+void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates, FoldedCounts &folded) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](ExprP &child) { FoldCountNullTests(child, aggregates, folded); });
 	auto type = expr->GetExpressionType();
 	if ((type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL) ||
 	    expr->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
 		return;
 	}
 	auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
-	if (children.size() != 1 || !IsCountReference(*children[0], aggregates)) {
+	if (children.size() != 1 || !IsNonNullableAggregateValue(*children[0], aggregates)) {
 		return;
 	}
+	CollectAggregateReferences(*children[0], aggregates, folded);
 	expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(type == ExpressionType::OPERATOR_IS_NOT_NULL));
 }
 
-void FoldCountNullTestsPlan(LogicalOperator &op) {
+void CountColumnReferences(const Expression &expr, unordered_map<string, idx_t> &counts) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		counts[to_string(binding.table_index.index) + "." + to_string(idx_t(binding.column_index))]++;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CountColumnReferences(child, counts); });
+}
+
+void CountColumnReferencesPlan(LogicalOperator &op, unordered_map<string, idx_t> &counts) {
 	for (auto &child : op.children) {
-		FoldCountNullTestsPlan(*child);
+		CountColumnReferencesPlan(*child, counts);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountColumnReferences(**expr, counts); });
+}
+
+void FoldCountNullTestsPlan(LogicalOperator &op, FoldedCounts &folded,
+                            unordered_map<idx_t, LogicalAggregate *> &all_aggregates) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		all_aggregates[aggregate.aggregate_index.index] = &aggregate;
+	}
+	for (auto &child : op.children) {
+		FoldCountNullTestsPlan(*child, folded, all_aggregates);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_FILTER && op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
 		return;
@@ -10793,7 +10873,41 @@ void FoldCountNullTestsPlan(LogicalOperator &op) {
 	if (aggregates.empty()) {
 		return;
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates); });
+	LogicalOperatorVisitor::EnumerateExpressions(op,
+	                                             [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates, folded); });
+}
+
+//! A folded count that nothing else reads is not computed by Spark (the aggregate is dropped): its argument becomes a
+//! NULL constant, so that a DISTINCT count's grouping (DuckDB plans it before dropping unused aggregates) does not
+//! evaluate it either (HAVING count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL, differential seed 9012)
+void FoldCountNullTestsPlan(LogicalOperator &plan) {
+	FoldedCounts folded;
+	unordered_map<idx_t, LogicalAggregate *> aggregates;
+	FoldCountNullTestsPlan(plan, folded, aggregates);
+	if (folded.empty()) {
+		return;
+	}
+	unordered_map<string, idx_t> counts;
+	CountColumnReferencesPlan(plan, counts);
+	for (auto &entry : folded) {
+		if (counts[to_string(entry.first) + "." + to_string(entry.second)] > 0) {
+			continue;
+		}
+		auto found = aggregates.find(entry.first);
+		if (found == aggregates.end() || entry.second >= found->second->expressions.size()) {
+			continue;
+		}
+		auto &expr = found->second->expressions[entry.second];
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		for (auto &child : aggregate.GetChildrenMutable()) {
+			child = make_uniq<BoundConstantExpression>(Value(child->GetReturnType()));
+		}
+		// its FILTER (collect_list's x IS NOT NULL) reads the argument too
+		aggregate.GetFilterMutable().reset();
+	}
 }
 
 void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
@@ -14458,12 +14572,30 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child);
 	});
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
-		// SimplifyConditionals: CASE (and IF) whose every branch value is semantically the ELSE value, with
-		// deterministic conditions, is that value; its conditions are never evaluated
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable()) {
+		// (a foldable CASE is ConstantFolding's: Spark evaluates it whole first, and raises what it raises)
+		// SimplifyConditionals: a branch whose condition folds to false or NULL is dropped, one that folds to true is
+		// the ELSE value (the branches after it are dropped); a CASE (or IF) whose every branch value is semantically
+		// the ELSE value, with deterministic conditions, is that value: its conditions are never evaluated
 		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		auto &checks = case_expr.CaseChecksMutable();
+		vector<BoundCaseCheck> kept;
+		for (auto &check : checks) {
+			auto &when = *check.when_expr;
+			Value value;
+			if (when.IsFoldable() && !when.IsVolatile() && !ContainsSubquery(when) &&
+			    !ContainsHigherOrderFunction(when) && ExpressionExecutor::TryEvaluateScalar(context, when, value)) {
+				if (value.IsNull() || !BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN))) {
+					continue;
+				}
+				case_expr.ElseMutable() = std::move(check.then_expr);
+				break;
+			}
+			kept.push_back(std::move(check));
+		}
+		checks = std::move(kept);
 		auto &else_expr = case_expr.ElseExpression();
-		bool same = else_expr && !else_expr->IsVolatile() && !ContainsSubquery(*else_expr);
+		bool same = checks.empty() || (else_expr && !else_expr->IsVolatile() && !ContainsSubquery(*else_expr));
 		for (auto &check : case_expr.CaseChecks()) {
 			same = same && !check.when_expr->IsVolatile() && !ContainsSubquery(*check.when_expr) &&
 			       check.then_expr->Equals(*else_expr);
@@ -14627,10 +14759,17 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		// left to right up to the first NULL (nullSafeEval, nullSafeCodeGen); not division and remainder, which
 		// evaluate their right side first (DivModLike), nor the arithmetic kernel that stands for them
 		static const unordered_set<string> RIGHT_FIRST = {"/", "//", "%", "divide", "div", "mod", "fmod", "remainder",
-		                                                  "pmod", "spark_kernel"};
+		                                                  "pmod"};
+		auto name = func.Function().GetName().GetIdentifierName();
+		if (name == "spark_kernel" && func.BindInfo()) {
+			// a kernel's key starts with the name of the function it runs (spark_divide(...)->...)
+			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
+			name = key.substr(0, key.find('('));
+		}
+		bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
+		                   StringUtil::StartsWith(name, "spark_remainder") || name == "spark_kernel";
 		bool null_intolerant = func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
-		                       !func.Function().HasBindLambdaCallback() &&
-		                       !RIGHT_FIRST.count(func.Function().GetName().GetIdentifierName());
+		                       !func.Function().HasBindLambdaCallback() && !right_first;
 		if (comparison || null_intolerant) {
 			children = &func.GetChildrenMutable();
 		}

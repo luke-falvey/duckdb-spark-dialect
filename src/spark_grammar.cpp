@@ -2655,6 +2655,23 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			}
 		}
 	}
+	if ((name == "and" || name == "or" || name == "not") && !func.Distinct() && qname.Schema().empty()) {
+		// `and`(a, b), `or`(a, b), `not`(x): FunctionRegistry's And / Or / Not, the operators' expressions
+		auto arity = func.GetArguments().size();
+		idx_t expected = name == "not" ? 1 : 2;
+		if (arity != expected) {
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires %llu parameters but the actual "
+			                      "number is %llu.",
+			                      name, (unsigned long long)expected, (unsigned long long)arity);
+		}
+		auto args = TakeArguments(func);
+		if (name == "not") {
+			return Not(std::move(args[0]));
+		}
+		return make_uniq<ConjunctionExpression>(name == "and" ? ExpressionType::CONJUNCTION_AND
+		                                                      : ExpressionType::CONJUNCTION_OR,
+		                                        std::move(args[0]), std::move(args[1]));
+	}
 	if (name == "struct") {
 		auto args = TakeArguments(func);
 		vector<pair<string, ExprPtr>> fields;
@@ -12635,6 +12652,43 @@ idx_t StrictStatementPre(PEGTransformer &, ParseResult &) {
 
 //! FunctionExpression in spark_strict: the name the user wrote must be a Spark function (checked before the
 //! arguments are transformed and before DuckDB's own rewrites such as count() -> count_star)
+//! TrimExpression <- 'TRIM' Parens(TrimArguments), TrimArguments <- TrimDirection? TrimSource? List(Expression): 1 when
+//! neither the direction nor `... FROM` is written (trim(a, b), a function call), else 0
+idx_t TrimCallPre(PEGTransformer &, ParseResult &pr) {
+	auto &parens = AsList(AsList(pr).GetChild(1));
+	auto &arguments = AsList(parens.GetChild(1));
+	return !HasOptional(arguments.GetChild(0)) && !HasOptional(arguments.GetChild(1)) ? 1 : 0;
+}
+
+//! trim(trimStr, str) called as a function (TrimCallPre): DuckDB's TrimExpression made it trim(trimStr, str) in
+//! DuckDB's order (string, characters); Spark's characters come first, so the arguments trade places
+ExprPtr TrimCallPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t call) {
+	if (call && expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &args = expr->Cast<FunctionExpression>().GetArgumentsMutable();
+		if (args.size() == 2) {
+			std::swap(args[0], args[1]);
+		}
+	}
+	return expr;
+}
+
+//! A function call trim(trimStr, str), ltrim(trimStr, str) or rtrim(trimStr, str): Spark's StringTrim* builders take
+//! the characters first (trim('a', 'aba') = 'b'); the call becomes trim(str, trimStr), the order DuckDB's trim and the
+//! TRIM(BOTH c FROM s) form use, before the function hook (only on FunctionExpression: the FROM forms are already so)
+template <hook_post_t<ExprPtr> POST>
+ExprPtr TrimCallArguments(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t state) {
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr->Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArgumentsMutable();
+		if (func.GetQualifiedName().Schema().empty() && (name == "trim" || name == "ltrim" || name == "rtrim") &&
+		    args.size() == 2 && args[0].GetName().empty() && args[1].GetName().empty()) {
+			std::swap(args[0], args[1]);
+		}
+	}
+	return POST(t, pr, std::move(expr), state);
+}
+
 idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 	// FunctionExpression <- FunctionIdentifier ...
 	vector<string> tokens;
@@ -13873,13 +13927,16 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	// hooks on DuckDB's rules (HookRule keeps each rule's recipe and transform and post-processes the result).
 	// Function calls - including SUBSTRING(... FROM ...), OVERLAY(... PLACING ...), EXTRACT(... FROM ...),
 	// POSITION(... IN ...), TRIM(...), which SpecialFunctionExpression parses - go through the Spark function hook
+	// trim(trimStr, str) / ltrim / rtrim called as functions: Spark's characters come first; TRIM(BOTH c FROM s), which
+	// SpecialFunctionExpression parses, and DuckDB's trim(s, c) put the string first (see TrimCallArguments)
 	if (strict) {
 		g.ReplaceRule("SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'",
 		              ExprProcess<TransformExistsFunction<true>>);
-		HookRule<ExprPtr, StrictFunctionCallPost, StrictFunctionCallPre>(g, "FunctionExpression");
+		HookRule<ExprPtr, TrimCallArguments<StrictFunctionCallPost>, StrictFunctionCallPre>(g, "FunctionExpression");
 	} else {
-		HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "FunctionExpression");
+		HookRule<ExprPtr, TrimCallArguments<FunctionCallPost>, FunctionCallPre>(g, "FunctionExpression");
 	}
+	HookRule<ExprPtr, TrimCallPost, TrimCallPre>(g, "TrimExpression");
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<WindowBoundaryExpression, FrameExpressionPost>(g, "FrameExpression");

@@ -81,3 +81,19 @@ SELECT id, k IN (element_at(ai, 1), element_at(ai, 1) + 1, element_at(ai, 1) + 2
 
 -- a comparison of two relations' group keys in HAVING
 SELECT a.id, b.id FROM ne_t a, ne_t b GROUP BY a.id, b.id HAVING a.id = b.id + 1 ORDER BY a.id;
+
+-- ===== children in Spark's own order =====
+-- locate / position evaluate the substring before the string
+SELECT id, locate(vc, regexp_extract(g, '', 5)), position(vc, regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+-- trim(trimStr, str) evaluates the string first (distinct subexpressions: Spark's subexpression elimination evaluates
+-- a repeated one eagerly, on every row)
+SELECT id, trim(regexp_extract(g, '', 5), vc), ltrim(regexp_extract(g, '', 6), vc), rtrim(regexp_extract(g, '', 7), vc),
+  trim(BOTH regexp_extract(g, '', 8) FROM vc) FROM ne_t WHERE vc IS NULL;
+
+-- ===== SimplifyConditionals drops the branches whose condition folds to false, then the equal branches =====
+SELECT id, CASE WHEN contains(regexp_extract('a', '([a-z]+)', -1), g) THEN X'00' WHEN isnan(1e10D) THEN bin
+  WHEN false THEN bin ELSE X'00' END FROM ne_t ORDER BY id;
+
+SELECT id, CASE WHEN true THEN 1 WHEN element_at(ai, 0) > 0 THEN 2 END, CASE WHEN 1 = 2 THEN element_at(ai, 0) ELSE id END
+FROM ne_t ORDER BY id;
