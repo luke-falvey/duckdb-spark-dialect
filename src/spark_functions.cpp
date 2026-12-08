@@ -12491,6 +12491,74 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		}
 		// a datetime plus or minus an interval column: TimeAdd / DateAddInterval print `d + i` without parentheses
 		// (the parser parenthesizes an arithmetic of columns it cannot type)
+		if (computed && (name.find(" + ") != string::npos || name.find(" - ") != string::npos)) {
+			// a datetime or string plus or minus an interval column inside the item (day(c - j), CAST(x + i AS
+			// STRING)): TimeAdd / DatetimeSub print `x - i` without parentheses, which the parser could not tell
+			unordered_set<string> interval_columns;
+			idx_t visited = 0;
+			std::function<void(const Expression &)> find = [&](const Expression &node) {
+				if (++visited > 4096) {
+					return;
+				}
+				if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+					auto &children = node.Cast<BoundFunctionExpression>().GetChildren();
+					if (children.size() == 2) {
+						for (idx_t c = 0; c < 2; c++) {
+							auto &interval = WithoutCasts(*children[c]);
+							auto &other = WithoutCasts(*children[1 - c]);
+							auto other_type = other.GetReturnType().id();
+							if (interval.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+							    interval.GetReturnType().id() == LogicalTypeId::INTERVAL &&
+							    (other_type == LogicalTypeId::TIMESTAMP || other_type == LogicalTypeId::TIMESTAMP_TZ ||
+							     other_type == LogicalTypeId::VARCHAR)) {
+								interval_columns.insert(interval.GetAlias().GetIdentifierName());
+							}
+						}
+					}
+				}
+				ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
+			};
+			find(*projection->expressions[i]);
+			auto renamed = name;
+			for (auto &column : interval_columns) {
+				if (column.empty()) {
+					continue;
+				}
+				for (auto op : {string(" + "), string(" - ")}) {
+					auto suffix = op + column + ")";
+					for (auto at = renamed.find(suffix); at != string::npos; at = renamed.find(suffix, at + 1)) {
+						idx_t close = at + suffix.size() - 1;
+						// the group's open parenthesis, and only one operator at the group's own level
+						idx_t level = 0, operators = 0, open = string::npos;
+						for (idx_t k = close; k-- > 0;) {
+							if (renamed[k] == ')') {
+								level++;
+							} else if (renamed[k] == '(') {
+								if (level == 0) {
+									open = k;
+									break;
+								}
+								level--;
+							} else if (level == 0 && k + 3 <= close &&
+							           (renamed.compare(k, 3, " + ") == 0 || renamed.compare(k, 3, " - ") == 0)) {
+								operators++;
+							}
+						}
+						// not a call's own parenthesis (the operand group of day((c - j)) is the inner one)
+						if (open == string::npos || operators != 1 ||
+						    (open > 0 && (StringUtil::CharacterIsAlphaNumeric(renamed[open - 1]) || renamed[open - 1] == '_'))) {
+							continue;
+						}
+						renamed = renamed.substr(0, open) + renamed.substr(open + 1, close - open - 1) + renamed.substr(close + 1);
+						at = open;
+					}
+				}
+			}
+			if (renamed != name && renamed.front() != '(' ) {
+				statement.names[i] = Identifier(renamed);
+				name = renamed;
+			}
+		}
 		auto result_type = projection->expressions[i]->GetReturnType().id();
 		// (a string next to a day-time interval gives the string of TimeAdd / DatetimeSub, printed the same)
 		if (computed && (result_type == LogicalTypeId::TIMESTAMP || result_type == LogicalTypeId::DATE ||
