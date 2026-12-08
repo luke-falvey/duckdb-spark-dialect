@@ -31,3 +31,15 @@ SELECT map(concat(s, CAST(NULL AS STRING)), k) FROM VALUES (1, 'a', 5) AS t(id, 
 SELECT map(CAST(NULL AS STRING), k) FROM VALUES (1, 5), (2, 6) AS t(id, k) WHERE id = 1;
 
 SELECT map('a', k, 'a', 2) FROM VALUES (1, 5), (2, 6) AS t(id, k) WHERE id > 100;
+
+-- a column concatenated with a NULL is NULL for every row but not a constant (Spark's Concat is not NullIntolerant):
+-- the map is built per row, so over no rows nothing is raised (differential seed 9021)
+SELECT map(s || NULL, 1) FROM VALUES (1, 'a', 5) AS t(id, s, k) CROSS JOIN (SELECT 1) WHERE id > 100;
+
+SELECT map((s || NULL) || k, -2147483648) FROM VALUES (1, 'a', 5) AS t(id, s, k) CROSS JOIN (SELECT 1) WHERE id > 100;
+
+SELECT map(upper(concat(s, NULL)), k) FROM VALUES (1, 'a', 5) AS t(id, s, k) CROSS JOIN (SELECT 1) WHERE id > 100;
+
+SELECT map(s || NULL, 1) FROM VALUES (1, 'a', 5) AS t(id, s, k) CROSS JOIN (SELECT 1) WHERE id = 1;
+
+SELECT id, s || NULL, NULL || k || s, typeof(s || NULL) FROM VALUES (1, 'a', 5), (2, NULL, 6) AS t(id, s, k) CROSS JOIN (SELECT 1);

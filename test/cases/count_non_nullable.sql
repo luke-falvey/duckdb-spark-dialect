@@ -43,3 +43,25 @@ SELECT count(DISTINCT map(s, 1)), count(DISTINCT x) FROM VALUES (CAST(NULL AS ST
 SELECT count(DISTINCT map(s, 1)) FILTER (WHERE x > 0) FROM VALUES (CAST(NULL AS STRING), 1) AS v(s, x);
 
 SELECT sum(DISTINCT size(map(s, 1))), count(DISTINCT array(s)) FROM VALUES ('a'), ('b') AS v(s);
+
+-- element_at over a literal array with the constant index 0 (fewer than its elements) is not nullable in Spark
+-- (ElementAt.nullable, computeNullabilityFromArray): NullPropagation makes the count count(1) and the index is never
+-- checked, also in a window whose argument is foldable (it stays in the window function); count(DISTINCT ...) and an
+-- array of columns indexed by a column still evaluate it (differential seed 9018)
+SELECT count(element_at(array(1, 7), 0)) FROM VALUES (1), (2), (NULL) AS v(x) CROSS JOIN (SELECT 1);
+
+SELECT count(element_at(array(1, x), 0)), count(try_element_at(array('a', 'b'), 0)) FROM VALUES (1), (2), (NULL) AS v(x) CROSS JOIN (SELECT 1);
+
+SELECT count(element_at(array(1, 7), 0)) FILTER (WHERE x > 1) FROM VALUES (1), (2), (3) AS v(x) CROSS JOIN (SELECT 1);
+
+SELECT x, count(element_at(array(1, 7), 0)) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM VALUES (1), (2), (3) AS v(x) CROSS JOIN (SELECT 1);
+
+SELECT count(element_at(array(1, 7), 0)) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1) WHERE x > 100;
+
+SELECT count(DISTINCT element_at(array(1, 7), 0)) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
+
+SELECT count(element_at(array(1, 7), x - x)) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
+
+SELECT element_at(array(1, 7), 0) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
+
+SELECT count(element_at(array(1, 7), 5)), count(element_at(array(1, NULL), 2)), count(element_at(array(1, 7), -1)) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
