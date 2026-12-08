@@ -4037,8 +4037,12 @@ string SubqueryOuterReferences(const SubqueryExpression &subquery) {
 //! the frame a ranking or offset function requires, else the user's, else the default (RANGE BETWEEN UNBOUNDED
 //! PRECEDING AND CURRENT ROW with an ORDER BY, ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING without)
 bool SparkWindowNameText(const WindowExpression &window, string &out) {
-	if (window.Filter() || window.Distinct() || window.IgnoreNulls() || !window.ArgOrders().empty() ||
-	    window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
+	auto lower_name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	// lag / lead IGNORE NULLS: Spark's Lag / Lead print without it (ignoreNulls is no child)
+	bool offset_function = lower_name == "lag" || lower_name == "lead" || lower_name == "postfix_lag" ||
+	                       lower_name == "postfix_lead";
+	if (window.Filter() || window.Distinct() || (window.IgnoreNulls() && !offset_function) ||
+	    !window.ArgOrders().empty() || window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
 		return false;
 	}
 	auto &schema = window.GetQualifiedName().Schema();
@@ -4088,6 +4092,25 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 			args.push_back("NULL");
 		}
 		auto offset = (lag ? (StringUtil::StartsWith(args[1], "-") ? args[1].substr(1) : "-" + args[1]) : args[1]);
+		if (lag && window.GetArguments().size() >= 2) {
+			// Lag's frame offset is UnaryMinus(offset), folded to a literal when foldable: a cast of a constant is
+			// its value (NULL when it does not cast)
+			if (auto cast = NamedCall(window.GetArguments()[1].GetExpression(), "cast_value", 2)) {
+				auto &source = cast->GetArguments()[0].GetExpression();
+				auto &target = cast->GetArguments()[1].GetExpression();
+				if (source.GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    target.GetExpressionClass() == ExpressionClass::CAST) {
+					auto value = source.Cast<ConstantExpression>().GetLiteral().ToValue();
+					string error;
+					auto number = value.IsNull() ? optional<Value>() : value.DefaultTryCastAs(LogicalType::INTEGER, &error);
+					if (!number || number->IsNull()) {
+						offset = "NULL";
+					} else {
+						offset = std::to_string(-int64_t(number->GetValue<int32_t>()));
+					}
+				}
+			}
+		}
 		frame = "ROWS BETWEEN " + offset + " FOLLOWING AND " + offset + " FOLLOWING";
 	} else if (function == "RANK" || function == "DENSE_RANK" || function == "PERCENT_RANK" || function == "row_number" ||
 	           function == "ntile") {
@@ -4469,6 +4492,23 @@ bool HigherOrderRewriteName(const FunctionExpression &func, const string &name, 
 	if ((name == "struct_extract" || name == "struct_extract_at") && args.size() == 2 &&
 	    InLambdaScope(args[0].GetExpression())) {
 		out = "namedlambdavariable()";
+		// a field of the user's own lambda variable (l.col1) is GetStructField of it, printed .col1 (the dialect's
+		// rewrites name their variables __spark_*, whose fields are no field of Spark's)
+		auto &variable = args[0].GetExpression();
+		auto &field = args[1].GetExpression();
+		// (array_sort's comparator runs the user's two variables as __spark_left / __spark_right)
+		auto variable_name = variable.GetExpressionClass() == ExpressionClass::COLUMN_REF
+		                         ? variable.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()
+		                         : string();
+		if (name == "struct_extract" && variable.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    (!StringUtil::StartsWith(variable_name, "__spark") || variable_name == "__spark_left" ||
+		     variable_name == "__spark_right") &&
+		    field.GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto value = field.Cast<ConstantExpression>().GetLiteral().ToValue();
+			if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
+				out += "." + value.ToString();
+			}
+		}
 		return true;
 	}
 	if (name == "map_extract_value" && args.size() == 2 && InLambdaScope(args[1].GetExpression())) {
@@ -4806,6 +4846,14 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			for (auto &param : LambdaNameScope()) {
 				if (StringUtil::CIEquals(param, column.GetColumnName().GetIdentifierName())) {
 					out = "namedlambdavariable()";
+					return true;
+				}
+			}
+		} else if (column.ColumnNames().size() == 2) {
+			// l.col1 of a lambda variable l: GetStructField of it, printed namedlambdavariable().col1
+			for (auto &param : LambdaNameScope()) {
+				if (StringUtil::CIEquals(param, column.ColumnNames()[0].GetIdentifierName())) {
+					out = "namedlambdavariable()." + column.ColumnNames()[1].GetIdentifierName();
 					return true;
 				}
 			}
@@ -5189,8 +5237,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					text += " WHEN " + when + " THEN " + then;
 				}
 				auto &otherwise = args.back().GetExpression();
+				// a written ELSE NULL is CaseWhen's elseValue (printed); the NULL CasePost adds has no location
 				if (!(otherwise.GetExpressionClass() == ExpressionClass::CONSTANT &&
-				      otherwise.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull())) {
+				      otherwise.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+				      !(otherwise.HasQueryLocation() && WrittenToken(otherwise) != "" &&
+				        StringUtil::CIEquals(WrittenToken(otherwise), "NULL")))) {
 					string part;
 					if (!SparkNameText(otherwise, part)) {
 						return false;
@@ -5875,7 +5926,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (name == "struct_pack" && !args.empty()) {
 			// struct(a, b) packs fields col1, col2, ... (or the names of column arguments); named_struct('x', v) its
 			// own names
-			string plain, named, aliased;
+			string plain, named, aliased, tuple_named;
 			bool generated = true;
 			for (idx_t i = 0; i < args.size(); i++) {
 				string part;
@@ -5893,17 +5944,29 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				plain += (i ? ", " : "") + part;
 				aliased += (i ? ", " : "") + part + (own ? "" : " AS " + field);
 				named += (i ? ", " : "") + field + ", " + part;
+				// a row constructor's aliased value keeps its Alias in the sql: (1 AS x) is named_struct(x, 1 AS x)
+				tuple_named += (i ? ", " : "") + field + ", " + part +
+				               (column || field == DefaultFieldName(value, i) ? "" : " AS " + field);
 			}
 			// a row constructor (a, 2) written as such (its token is the parenthesis) is CreateStruct without the
 			// `struct` alias: named_struct(a, a, col2, 2) like the top-level row
 			auto written = WrittenToken(expr);
-			bool tuple = written == "(";
+			// a row constructor with an alias, (1 AS x, k), is named_struct('x', 1, 'k', k) from the tokenizer, whose
+			// head token stands where the source has the parenthesis
+			bool tuple = written == "(" || (StringUtil::CIEquals(written, "named_struct") &&
+			                                !WrittenSourceStartsWith(expr, "named_struct"));
 			if (StringUtil::CIEquals(written, "struct")) {
 				// struct(v AS x, w): CreateStruct keeps the written aliases in its sql
 				out = "struct(" + aliased + ")";
 				return true;
 			}
-			out = generated && !tuple ? "struct(" + plain + ")" : "named_struct(" + named + ")";
+			if (tuple) {
+				out = "named_struct(" + tuple_named + ")";
+				return true;
+			}
+			// named_struct('s', s, ...) written as such keeps its form, even when each name is its column's
+			out = generated && !StringUtil::CIEquals(written, "named_struct") ? "struct(" + plain + ")"
+			                                                                  : "named_struct(" + named + ")";
 			return true;
 		}
 		if (name == "list_transform" || name == "list_filter") {
@@ -5969,6 +6032,33 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			if (!subquery.GetChild() || subquery.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
 			    !SparkNameText(*subquery.GetChild(), child)) {
 				return false;
+			}
+			// x IN ((SELECT ...)): a parenthesized query alone in the list is In(x, [ScalarSubquery]) in Spark's
+			// grammar (IN '(' query ')' takes the query without its own parentheses)
+			auto start = WrittenTokenIndex(expr);
+			auto tokens = NamingTokens();
+			if (start.IsValid() && tokens) {
+				idx_t i = start.GetIndex();
+				idx_t limit = MinValue<idx_t>(tokens->Size(), i + 8);
+				while (i < limit && !StringUtil::CIEquals(tokens->GetToken(i).text, "IN")) {
+					i++;
+				}
+				if (i + 3 < tokens->Size() && tokens->GetToken(i + 1).text == "(" && tokens->GetToken(i + 2).text == "(" &&
+				    (StringUtil::CIEquals(tokens->GetToken(i + 3).text, "SELECT") ||
+				     StringUtil::CIEquals(tokens->GetToken(i + 3).text, "WITH"))) {
+					idx_t depth = 0, k = i + 2;
+					for (; k < tokens->Size(); k++) {
+						auto &text = tokens->GetToken(k).text;
+						depth += text == "(";
+						if (text == ")" && --depth == 0) {
+							break;
+						}
+					}
+					if (k + 1 < tokens->Size() && tokens->GetToken(k + 1).text == ")") {
+						out = "(" + child + " IN (scalarsubquery(" + SubqueryOuterReferences(subquery) + ")))";
+						return true;
+					}
+				}
 			}
 			out = "(" + child + " IN (listquery(" + SubqueryOuterReferences(subquery) + ")))";
 			return true;
