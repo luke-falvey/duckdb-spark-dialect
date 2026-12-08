@@ -6,6 +6,7 @@
 // kernels that implement Spark's semantics for those types.
 //===----------------------------------------------------------------------===//
 
+#include "duckdb/common/operator/add.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "spark_dialect.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -2756,47 +2757,137 @@ SequenceStepKind SequenceStepKindOf(const LogicalType &type) {
 //! months (a year-month step). The estimated step (months as 28 days) must reach stop from start, and the estimated
 //! length must stay within the array size limit: a huge range is Spark's error, never an attempt to allocate it.
 template <bool DATE, SequenceStepKind KIND>
-void TemporalSequenceStepKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	TernaryExecutor::Execute<timestamp_t, timestamp_t, interval_t, interval_t>(
-	    args.data[0], args.data[1], args.data[2], result, args.size(),
-	    [](timestamp_t start_ts, timestamp_t stop_ts, interval_t step) {
-		    const hugeint_t day(Interval::MICROS_PER_DAY);
-		    hugeint_t micros = hugeint_t(step.micros) + hugeint_t(step.days) * day;
-		    if (DATE && KIND == SequenceStepKind::DAY_TIME && (micros < day && micros > -day)) {
-			    throw InvalidInputException("sequence step must be an interval day to second of day granularity if "
-			                                "start and end values are dates");
-		    }
-		    if (DATE && KIND == SequenceStepKind::YEAR_MONTH && step.months == 0) {
-			    throw InvalidInputException("sequence step must be an interval year to month of day granularity if "
-			                                "start and end values are dates");
-		    }
-		    hugeint_t estimated = micros + hugeint_t(step.months) * hugeint_t(28) * day;
-		    hugeint_t start(start_ts.value), stop(stop_ts.value);
-		    if ((estimated > 0 && start > stop) || (estimated < 0 && start < stop) || (estimated == 0 && start != stop)) {
-			    // the boundaries as Spark prints them: days for dates with a day-time step, microseconds otherwise;
-			    // the step as months (year-month), days (dates, day-time) or microseconds
-			    bool in_days = DATE && KIND == SequenceStepKind::DAY_TIME;
-			    auto shown = [&](hugeint_t v) { return (in_days ? v / day : v).ToString(); };
-			    string by = KIND == SequenceStepKind::YEAR_MONTH ? to_string(step.months)
-			                : in_days                            ? (micros / day).ToString()
-			                                                     : estimated.ToString();
-			    throw InvalidInputException("requirement failed: Illegal sequence boundaries: %s to %s by %s",
-			                                shown(start), shown(stop), by);
-		    }
-		    if (estimated == 0) {
-			    // start == stop: Spark's one-element array; DuckDB's generate_series takes no zero step
-			    return interval_t {0, 1, 0};
-		    }
-		    {
-			    auto count = (stop - start) / estimated + hugeint_t(1);
-			    if (count > hugeint_t(2147483632)) {
-				    throw InvalidInputException("[_LEGACY_ERROR_TEMP_2161] Unsuccessful try to create array with "
-				                                "%s elements due to exceeding the array size limit 2147483632.",
-				                                count.ToString());
-			    }
-		    }
-		    return step;
-	    });
+int64_t CheckTemporalSequence(timestamp_t start_ts, timestamp_t stop_ts, interval_t step) {
+	const hugeint_t day(Interval::MICROS_PER_DAY);
+	hugeint_t micros = hugeint_t(step.micros) + hugeint_t(step.days) * day;
+	if (DATE && KIND == SequenceStepKind::DAY_TIME && (micros < day && micros > -day)) {
+		throw InvalidInputException("sequence step must be an interval day to second of day granularity if "
+		                            "start and end values are dates");
+	}
+	if (DATE && KIND == SequenceStepKind::YEAR_MONTH && step.months == 0) {
+		throw InvalidInputException("sequence step must be an interval year to month of day granularity if "
+		                            "start and end values are dates");
+	}
+	hugeint_t estimated = micros + hugeint_t(step.months) * hugeint_t(28) * day;
+	hugeint_t start(start_ts.value), stop(stop_ts.value);
+	if ((estimated > 0 && start > stop) || (estimated < 0 && start < stop) || (estimated == 0 && start != stop)) {
+		// the boundaries as Spark prints them: days for dates with a day-time step, microseconds otherwise;
+		// the step as months (year-month), days (dates, day-time) or microseconds
+		bool in_days = DATE && KIND == SequenceStepKind::DAY_TIME;
+		auto shown = [&](hugeint_t v) { return (in_days ? v / day : v).ToString(); };
+		string by = KIND == SequenceStepKind::YEAR_MONTH ? to_string(step.months)
+		            : in_days                            ? (micros / day).ToString()
+		                                                 : estimated.ToString();
+		throw InvalidInputException("requirement failed: Illegal sequence boundaries: %s to %s by %s", shown(start),
+		                            shown(stop), by);
+	}
+	if (estimated == 0) {
+		return 1; // start == stop
+	}
+	auto count = (stop - start) / estimated + hugeint_t(1);
+	if (count > hugeint_t(2147483632)) {
+		throw InvalidInputException("[_LEGACY_ERROR_TEMP_2161] Unsuccessful try to create array with %s elements "
+		                            "due to exceeding the array size limit 2147483632.",
+		                            count.ToString());
+	}
+	return Hugeint::Cast<int64_t>(count);
+}
+
+//! sequence(start, stop, step) over dates or timestamps (as TIMESTAMP), as Spark's TemporalSequenceImpl: after the
+//! checks of CheckTemporalSequence, element i is start + i * step (the months, then the days, then the microseconds),
+//! never the previous element + step, so a day clamped at a short month comes back (Jan 31, Feb 29, Mar 31). The
+//! elements run while they have not passed stop, at most the estimated length.
+template <bool DATE, SequenceStepKind KIND>
+void TemporalSequenceKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat starts, stops, steps;
+	args.data[0].ToUnifiedFormat(count, starts);
+	args.data[1].ToUnifiedFormat(count, stops);
+	args.data[2].ToUnifiedFormat(count, steps);
+	auto start_data = UnifiedVectorFormat::GetData<timestamp_t>(starts);
+	auto stop_data = UnifiedVectorFormat::GetData<timestamp_t>(stops);
+	auto step_data = UnifiedVectorFormat::GetData<interval_t>(steps);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	idx_t total = 0;
+	for (idx_t i = 0; i < count; i++) {
+		auto a = starts.sel->get_index(i), z = stops.sel->get_index(i), s = steps.sel->get_index(i);
+		if (!starts.validity.RowIsValid(a) || !stops.validity.RowIsValid(z) || !steps.validity.RowIsValid(s)) {
+			validity.SetInvalid(i);
+			entries[i] = list_entry_t(total, 0);
+			continue;
+		}
+		auto start = start_data[a], stop = stop_data[z];
+		auto step = step_data[s];
+		auto limit = CheckTemporalSequence<DATE, KIND>(start, stop, step);
+		bool descending = hugeint_t(step.micros) + hugeint_t(step.days) * hugeint_t(Interval::MICROS_PER_DAY) +
+		                      hugeint_t(step.months) * hugeint_t(28 * Interval::MICROS_PER_DAY) <
+		                  hugeint_t(0);
+		idx_t length = 0;
+		// room for the estimated length up front (it is never below the real one; a huge one grows as it goes)
+		ListVector::Reserve(result, total + idx_t(MinValue<int64_t>(limit, 1 << 20)));
+		auto child = FlatVector::GetDataMutable<timestamp_t>(ListVector::GetChildMutable(result));
+		if (step.months == 0) {
+			// no months: a fixed number of microseconds per step (the TIMESTAMP is a wall clock without gaps)
+			int64_t fixed;
+			if (TryMultiplyOperator::Operation(int64_t(step.days), Interval::MICROS_PER_DAY, fixed) &&
+			    TryAddOperator::Operation(fixed, step.micros, fixed)) {
+				for (int64_t k = 0; k < limit; k++) {
+					int64_t offset, value;
+					if (!TryMultiplyOperator::Operation(fixed, k, offset) ||
+					    !TryAddOperator::Operation(start.value, offset, value) ||
+					    !timestamp_t(value).IsFinite()) {
+						break;
+					}
+					if (descending ? value < stop.value : value > stop.value) {
+						break;
+					}
+					if (total + length >= ListVector::GetListCapacity(result)) {
+						ListVector::Reserve(result, total + length + 1);
+						child = FlatVector::GetDataMutable<timestamp_t>(ListVector::GetChildMutable(result));
+					}
+					child[total + length] = timestamp_t(value);
+					length++;
+				}
+				entries[i] = list_entry_t(total, length);
+				total += length;
+				ListVector::SetListSize(result, total);
+				continue;
+			}
+		}
+		for (int64_t k = 0; k < limit; k++) {
+			timestamp_t value;
+			if (k == 0) {
+				value = start;
+			} else {
+				int64_t months, days, micros;
+				if (!TryMultiplyOperator::Operation(int64_t(step.months), k, months) ||
+				    !TryMultiplyOperator::Operation(int64_t(step.days), k, days) ||
+				    !TryMultiplyOperator::Operation(step.micros, k, micros) ||
+				    months > NumericLimits<int32_t>::Maximum() || months < NumericLimits<int32_t>::Minimum() ||
+				    days > NumericLimits<int32_t>::Maximum() || days < NumericLimits<int32_t>::Minimum()) {
+					break;
+				}
+				value = Interval::Add(start, interval_t {int32_t(months), int32_t(days), micros});
+			}
+			if (descending ? value < stop : value > stop) {
+				break;
+			}
+			if (total + length >= ListVector::GetListCapacity(result)) {
+				ListVector::Reserve(result, total + length + 1);
+				child = FlatVector::GetDataMutable<timestamp_t>(ListVector::GetChildMutable(result));
+			}
+			child[total + length] = value;
+			length++;
+		}
+		entries[i] = list_entry_t(total, length);
+		total += length;
+		ListVector::SetListSize(result, total);
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 //! element_at(array, index) in ANSI mode: the index must be within -length..-1 or 1..length
@@ -21006,29 +21097,24 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 		bool date = type.id() == LogicalTypeId::DATE;
 		scalar_function_t kernel;
 		if (kind == SequenceStepKind::YEAR_MONTH) {
-			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::YEAR_MONTH>
-			              : TemporalSequenceStepKernel<false, SequenceStepKind::YEAR_MONTH>;
+			kernel = date ? TemporalSequenceKernel<true, SequenceStepKind::YEAR_MONTH>
+			              : TemporalSequenceKernel<false, SequenceStepKind::YEAR_MONTH>;
 		} else if (kind == SequenceStepKind::DAY_TIME) {
-			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::DAY_TIME>
-			              : TemporalSequenceStepKernel<false, SequenceStepKind::DAY_TIME>;
+			kernel = date ? TemporalSequenceKernel<true, SequenceStepKind::DAY_TIME>
+			              : TemporalSequenceKernel<false, SequenceStepKind::DAY_TIME>;
 		} else {
-			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::CALENDAR>
-			              : TemporalSequenceStepKernel<false, SequenceStepKind::CALENDAR>;
+			kernel = date ? TemporalSequenceKernel<true, SequenceStepKind::CALENDAR>
+			              : TemporalSequenceKernel<false, SequenceStepKind::CALENDAR>;
 		}
-		ScalarFunction check(Identifier("spark_temporal_sequence_step@@" + to_string(int(date)) + to_string(int(kind))),
-		                     {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::INTERVAL}, LogicalType::INTERVAL,
-		                     kernel);
-		check.SetFallible();
-		vector<ExprP> check_args;
-		check_args.push_back(start_ts->Copy());
-		check_args.push_back(stop_ts->Copy());
-		check_args.push_back(std::move(step));
+		ScalarFunction sequence(Identifier("spark_temporal_sequence@@" + to_string(int(date)) + to_string(int(kind))),
+		                        {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::INTERVAL},
+		                        LogicalType::LIST(LogicalType::TIMESTAMP), kernel);
+		sequence.SetFallible();
 		vector<ExprP> args;
 		args.push_back(std::move(start_ts));
 		args.push_back(std::move(stop_ts));
-		args.push_back(b.Kernel(check, std::move(check_args)));
-		auto series = b.Call("generate_series", std::move(args));
-		return b.Cast(std::move(series), LogicalType::LIST(type));
+		args.push_back(std::move(step));
+		return b.Cast(b.Kernel(sequence, std::move(args)), LogicalType::LIST(type));
 	}
 	// the common type of start and stop (a NULL takes the other's type: sequence(NULL, 5) is ARRAY<INT>)
 	auto stop_type = Normalize(stop->GetReturnType());
