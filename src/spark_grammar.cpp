@@ -2455,7 +2455,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		if (args.size() < 2) {
 			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `json_tuple` requires > 1 parameters but the "
-			                      "actual number is " + std::to_string(args.size()) + ".");
+			                      "actual number is %d. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' "
+			                      "for a fix.",
+			                      NumericCast<int32_t>(args.size()));
 		}
 		vector<pair<string, ExprPtr>> fields;
 		bool has_subquery = ContainsSubquery(*args[0]);
@@ -2603,7 +2605,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		if (args.size() < 2) {
 			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `elt` requires > 1 parameters but the "
-			                      "actual number is " + std::to_string(args.size()) + ".");
+			                      "actual number is %d. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' "
+			                      "for a fix.",
+			                      NumericCast<int32_t>(args.size()));
 		}
 		return SparkCall("elt_value", std::move(args));
 	}

@@ -1328,17 +1328,20 @@ bool GroupsByOrdinal(QueryNode &node) {
 	if (node.type != QueryNodeType::SELECT_NODE) {
 		return false;
 	}
-	// (also a block in FROM: the class follows the block whose GROUP BY it is)
-	bool nested = false;
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [](unique_ptr<ParsedExpression> &) {},
-	    [&](TableRef &ref) {
-		    if (ref.type == TableReferenceType::SUBQUERY && ref.Cast<SubqueryRef>().subquery &&
-		        ref.Cast<SubqueryRef>().subquery->node) {
-			    nested = nested || GroupsByOrdinal(*ref.Cast<SubqueryRef>().subquery->node);
-		    }
-	    });
-	if (nested) {
+	// (also a block of FROM, the block's own subqueries and joins: the class follows the block whose GROUP BY it is)
+	std::function<bool(TableRef &)> in_from = [&](TableRef &ref) {
+		if (ref.type == TableReferenceType::SUBQUERY && ref.Cast<SubqueryRef>().subquery &&
+		    ref.Cast<SubqueryRef>().subquery->node) {
+			return GroupsByOrdinal(*ref.Cast<SubqueryRef>().subquery->node);
+		}
+		if (ref.type == TableReferenceType::JOIN) {
+			auto &join = ref.Cast<JoinRef>();
+			return (join.left && in_from(*join.left)) || (join.right && in_from(*join.right));
+		}
+		return false;
+	};
+	auto &from = node.Cast<SelectNode>().from_table;
+	if (from && in_from(*from)) {
 		return true;
 	}
 	for (auto &group : node.Cast<SelectNode>().groups.group_expressions) {
@@ -1362,11 +1365,7 @@ void ForEachQueryExpression(QueryNode &node, const std::function<void(ParsedExpr
 		}
 		ParsedExpressionIterator::EnumerateChildren(*child, on_expr);
 	};
-	for (auto &entry : node.cte_map.map) {
-		if (entry.second->query_node) {
-			ForEachQueryExpression(*entry.second->query_node, callback);
-		}
-	}
+	// (EnumerateQueryNodeChildren walks the node's CTEs, FROM and set operation children itself)
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, on_expr);
 }
 
@@ -1621,15 +1620,22 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 			return prefix;
 		}
 		if (StringUtil::StartsWith(message, "Subquery returns ") && StringUtil::EndsWith(message, " expected 1")) {
-			// a scalar subquery of several columns, or x IN (subquery of several columns)
+			// a scalar subquery of several columns, or x IN (subquery of several columns): the subquery of the number of
+			// columns the message gives (a tuple (a, b) IN of that many is not the one)
 			string prefix;
+			auto count = idx_t(std::strtoull(message.c_str() + strlen("Subquery returns "), nullptr, 10));
 			ForEachQueryExpression(node, [&](ParsedExpression &expr) {
 				if (!prefix.empty() || expr.GetExpressionClass() != ExpressionClass::SUBQUERY) {
 					return;
 				}
 				auto &subquery = expr.Cast<SubqueryExpression>();
 				if (!subquery.Subquery() || !subquery.Subquery()->node ||
-				    SubqueryColumnCount(*subquery.SubqueryMutable()->node) < 2) {
+				    SubqueryColumnCount(*subquery.SubqueryMutable()->node) != count || count < 2) {
+					return;
+				}
+				if (subquery.GetSubqueryType() == SubqueryType::ANY && subquery.GetChild() &&
+				    subquery.GetChild()->GetExpressionClass() == ExpressionClass::FUNCTION &&
+				    subquery.GetChild()->Cast<FunctionExpression>().FunctionName().GetIdentifierName() == "row") {
 					return;
 				}
 				if (subquery.GetSubqueryType() == SubqueryType::SCALAR) {
@@ -1800,14 +1806,10 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 	if (error.Type() == ExceptionType::CATALOG && not_aggregate != string::npos && not_aggregate > 0 &&
 	    message.find(' ') == not_aggregate) {
 		// f(...) OVER (...) of a function that is no aggregate or window function: CheckAnalysis's
-		// UNSUPPORTED_EXPR_FOR_WINDOW for a scalar builtin, a generator nested in an expression, UNRESOLVED_ROUTINE for a
-		// name the FunctionRegistry does not have (range is only a table-valued function)
+		// UNSUPPORTED_EXPR_FOR_WINDOW for a scalar builtin, UNRESOLVED_ROUTINE for a name the FunctionRegistry does not
+		// have (range is only a table-valued function)
+		// (a generator, explode(...) OVER, is not in DuckDB's catalog as a function: it is another error)
 		auto name = StringUtil::Lower(message.substr(0, not_aggregate));
-		static const unordered_set<string> GENERATORS {"explode", "explode_outer", "posexplode", "posexplode_outer",
-		                                               "inline",  "inline_outer",  "stack",      "json_tuple"};
-		if (GENERATORS.count(name)) {
-			return "[UNSUPPORTED_GENERATOR.NESTED_IN_EXPRESSIONS] ";
-		}
 		bool known = false;
 		for (auto function : SPARK_FUNCTION_NAMES) {
 			known = known || name == function;
@@ -1821,29 +1823,57 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 	return string();
 }
 
-//! Whether the column `name` (unqualified) resolves against `from` on its own (a probe bind)
-bool BindsName(ClientContext &context, TableRef &from, const CommonTableExpressionMap &ctes, const string &name) {
+enum class ProbeResult { BINDS, MISSING, UNKNOWN };
+
+//! Every CTE of the query (of nested blocks too), for probes of a part of it (a name is taken once, the outermost)
+CommonTableExpressionMap AllCtes(QueryNode &node) {
+	CommonTableExpressionMap result;
+	std::function<void(QueryNode &)> collect = [&](QueryNode &current) {
+		for (auto &entry : current.cte_map.map) {
+			if (result.map.find(entry.first) == result.map.end()) {
+				result.map[entry.first] = entry.second->Copy();
+			}
+		}
+	};
+	collect(node);
+	ForEachSelectNode(node, [&](SelectNode &select) {
+		collect(select);
+		return false;
+	});
+	return result;
+}
+
+//! Whether the column `name` (unqualified) resolves against `from` on its own (a probe bind): MISSING only for
+//! DuckDB's "Referenced column ... not found", UNKNOWN for any other failure. Not for a statement with prepared
+//! parameters (their types are unknown to the probe); a view's settings the probe pushed are cleared after it.
+ProbeResult BindsName(ClientContext &context, TableRef &from, const CommonTableExpressionMap &ctes, const string &name) {
 	SelectStatement probe;
 	auto probe_node = make_uniq<SelectNode>();
 	probe_node->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(name)));
 	probe_node->from_table = from.Copy();
 	probe_node->cte_map = ctes.Copy();
 	probe.node = std::move(probe_node);
+	ProbeResult result = ProbeResult::BINDS;
 	try {
 		identifier_map_t<BoundParameterData> data;
 		BoundParameterMap parameters(data);
 		auto binder = Binder::CreateBinder(context);
 		binder->SetParameters(parameters);
 		binder->Bind(probe.Cast<SQLStatement>());
-		return true;
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::FATAL ||
 		    error.Type() == ExceptionType::INTERNAL || error.Type() == ExceptionType::OUT_OF_MEMORY) {
 			throw;
 		}
-		return false;
+		auto &raw = error.RawMessage();
+		result = error.Type() == ExceptionType::BINDER && StringUtil::StartsWith(raw, "Referenced column \"") &&
+		                 StringUtil::Contains(raw, "not found")
+		             ? ProbeResult::MISSING
+		             : ProbeResult::UNKNOWN;
 	}
+	SparkConfClearViewSettings(context, false);
+	return result;
 }
 
 //! Whether `expr` calls an aggregate outside subqueries
@@ -1907,7 +1937,7 @@ bool ReadsName(ParsedExpression &expr, const string &name) {
 //! - a subquery in HAVING reading a column of the aggregate query that is not grouped: it resolves against the
 //!   Aggregate's input, which the HAVING filter does not have: MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT
 //! - an outer column two relations of the enclosing query have: resolveOuterRef leaves it unresolved
-string CorrelationClass(ClientContext &context, const ErrorData &error, QueryNode &node) {
+string CorrelationClass(ClientContext &context, const ErrorData &error, QueryNode &node, bool probes) {
 	auto &message = error.RawMessage();
 	if (error.Type() != ExceptionType::BINDER) {
 		return string();
@@ -1915,6 +1945,15 @@ string CorrelationClass(ClientContext &context, const ErrorData &error, QueryNod
 	auto quote = message.find('"');
 	auto end = quote == string::npos ? string::npos : message.find('"', quote + 1);
 	auto name = end == string::npos ? string() : message.substr(quote + 1, end - quote - 1);
+	CommonTableExpressionMap ctes;
+	bool ctes_built = false;
+	auto all_ctes = [&]() -> const CommonTableExpressionMap & {
+		if (!ctes_built) {
+			ctes = AllCtes(node);
+			ctes_built = true;
+		}
+		return ctes;
+	};
 	auto has_subquery_aggregate = [&]() {
 		bool found = false;
 		ForEachQueryExpression(node, [&](ParsedExpression &expr) {
@@ -1952,7 +1991,7 @@ string CorrelationClass(ClientContext &context, const ErrorData &error, QueryNod
 		return string();
 	}
 	if (StringUtil::StartsWith(message, "Referenced column \"") && StringUtil::Contains(message, "not found") &&
-	    !name.empty()) {
+	    !name.empty() && probes) {
 		auto block = ForEachSelectNode(node, [&](SelectNode &select) {
 			if (!select.having || !select.from_table || select.groups.group_expressions.empty()) {
 				return false;
@@ -1961,11 +2000,11 @@ string CorrelationClass(ClientContext &context, const ErrorData &error, QueryNod
 			ParsedExpressionIterator::VisitExpressionClass(
 			    *select.having, ExpressionClass::SUBQUERY,
 			    [&](const ParsedExpression &e) { in_subquery = in_subquery || ReadsName(const_cast<ParsedExpression &>(e), name); });
-			return in_subquery && BindsName(context, *select.from_table, node.cte_map, name);
+			return in_subquery && BindsName(context, *select.from_table, all_ctes(), name) == ProbeResult::BINDS;
 		});
 		return block ? "[MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT] " : string();
 	}
-	if (StringUtil::StartsWith(message, "Ambiguous reference to column name \"") && !name.empty()) {
+	if (StringUtil::StartsWith(message, "Ambiguous reference to column name \"") && !name.empty() && probes) {
 		// a subquery reading the name that its own FROM does not have (an outer reference)
 		auto block = ForEachSelectNode(node, [&](SelectNode &select) {
 			if (&select == &node) {
@@ -1980,7 +2019,7 @@ string CorrelationClass(ClientContext &context, const ErrorData &error, QueryNod
 				}
 			}
 			return reads && select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM &&
-			       !BindsName(context, *select.from_table, node.cte_map, name);
+			       BindsName(context, *select.from_table, all_ctes(), name) == ProbeResult::MISSING;
 		});
 		return block ? "[UNRESOLVED_COLUMN.WITH_SUGGESTION] " : string();
 	}
@@ -2012,12 +2051,20 @@ string PivotValueNameClass(ClientContext &context, QueryNode &node) {
 		if (names.empty()) {
 			return false;
 		}
+		// an unresolved name first (CheckAnalysis), else a column (ResolvePivot)
+		auto ctes = AllCtes(node);
+		bool unknown = false;
 		result = "[NON_LITERAL_PIVOT_VALUES] ";
 		for (auto &name : names) {
-			if (!BindsName(context, *pivot.source, node.cte_map, name)) {
+			auto probe = BindsName(context, *pivot.source, ctes, name);
+			if (probe == ProbeResult::MISSING) {
 				result = "[UNRESOLVED_COLUMN.WITH_SUGGESTION] ";
-				break;
+				return true;
 			}
+			unknown = unknown || probe == ProbeResult::UNKNOWN;
+		}
+		if (unknown) {
+			result.clear();
 		}
 		return true;
 	});
@@ -2094,7 +2141,9 @@ public:
 		} else if (query_only && !missing_relation) {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		} else if (!StringUtil::StartsWith(error.RawMessage(), "[") &&
-		           !(prefix = CorrelationClass(context, error, *statement.Cast<SelectStatement>().node)).empty()) {
+		           !(prefix = CorrelationClass(context, error, *statement.Cast<SelectStatement>().node,
+		                                       outer.named_param_map.empty()))
+		                .empty()) {
 			// a reference to an enclosing query (CorrelationClass)
 		} else if (IsUnclassifiedTypeError(error) ||
 		           (error.Type() == ExceptionType::CONVERSION && !StringUtil::StartsWith(error.RawMessage(), "[") &&
@@ -2190,6 +2239,7 @@ public:
 			               "change and column " + column + " cannot be resolved.";
 		} else if (error.Type() == ExceptionType::BINDER &&
 		           StringUtil::StartsWith(error.RawMessage(), "PIVOT IN list cannot contain column names") &&
+		           outer.named_param_map.empty() &&
 		           !(prefix = PivotValueNameClass(context, *statement.Cast<SelectStatement>().node)).empty()) {
 			// a name among the values of a PIVOT (PivotValueNameClass)
 		} else if (!StringUtil::StartsWith(error.RawMessage(), "[") &&
@@ -10520,7 +10570,8 @@ SetOpWiden SetOpWiderType(const LogicalType &a, const LogicalType &b, bool ansi,
 			}
 			// findTypeForComplex keeps a key type only if neither key's cast to it can make a NULL
 			// (Cast.forceNullable): ANSI's promotion of a string key to an atomic type can
-			if (SetOpKindOf(key) != SetOpKind::STRING &&
+			// (a string to BINARY is not: Cast.forceNullable(StringType, BinaryType) is false)
+			if (SetOpKindOf(key) != SetOpKind::STRING && SetOpKindOf(key) != SetOpKind::BINARY &&
 			    (SetOpKindOf(MapType::KeyType(Normalize(a))) == SetOpKind::STRING ||
 			     SetOpKindOf(MapType::KeyType(Normalize(b))) == SetOpKind::STRING)) {
 				return SetOpWiden::NONE;
@@ -17411,7 +17462,9 @@ void EltIndexErrorKernel(DataChunk &args, ExpressionState &, Vector &result) {
 ExprP BindElt(FunctionBindExpressionInput &input) {
 	if (input.children.size() < 2) {
 		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `elt` requires > 1 parameters but the "
-			                      "actual number is " + std::to_string(input.children.size()) + ".");
+			                      "actual number is %d. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' "
+			                      "for a fix.",
+			                      NumericCast<int32_t>(input.children.size()));
 	}
 	Builder b(input.context);
 	const bool strict = InStrictDialect(input.context);

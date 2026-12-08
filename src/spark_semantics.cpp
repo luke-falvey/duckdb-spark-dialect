@@ -5548,7 +5548,12 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 //! ResolveFunctions does when it builds the AggregateExpression: before DuckDB binds the arguments and their checks
 //! (DuckDB binds an aggregate's FILTER first). Only statements whose text has the word are walked.
 void StrictAggregateFilters(SQLStatement &statement) {
-	if (!StringUtil::Contains(StringUtil::Lower(statement.query), "filter")) {
+	auto &text = statement.query;
+	bool has_filter = false;
+	for (idx_t i = 0; !has_filter && i + 6 <= text.size(); i++) {
+		has_filter = (text[i] | 0x20) == 'f' && StringUtil::CIEquals(text.substr(i, 6), "filter");
+	}
+	if (!has_filter) {
 		return;
 	}
 	QueryNode *node = nullptr;
@@ -5573,7 +5578,8 @@ void StrictAggregateFilters(SQLStatement &statement) {
 		if (child->GetExpressionClass() == ExpressionClass::FUNCTION) {
 			auto &filter = child->Cast<FunctionExpression>().FilterMutable();
 			bool wrapped = filter && filter->GetExpressionClass() == ExpressionClass::FUNCTION &&
-			               filter->Cast<FunctionExpression>().FunctionName().GetIdentifierName() == "aggregate_filter";
+			               filter->Cast<FunctionExpression>().FunctionName().GetIdentifierName() == "aggregate_filter" &&
+			               filter->Cast<FunctionExpression>().GetQualifiedName().Schema().GetIdentifierName() == SPARK_SCHEMA;
 			if (filter && !wrapped) {
 				vector<unique_ptr<ParsedExpression>> args;
 				args.push_back(std::move(filter));
@@ -5590,29 +5596,30 @@ void StrictAggregateFilters(SQLStatement &statement) {
 		}
 		ParsedExpressionIterator::EnumerateChildren(*child, on_expr);
 	};
+	// (EnumerateQueryNodeChildren walks the node's CTEs, FROM and set operation children itself)
 	visit_node = [&](QueryNode &current) {
-		for (auto &entry : current.cte_map.map) {
-			if (entry.second->query_node) {
-				visit_node(*entry.second->query_node);
-			}
-		}
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(current, on_expr);
 	};
 	visit_node(*node);
 }
 
 //! INSERT INTO t of a relation no catalog has: CheckAnalysis's first, top-down check (before anything in the query,
-//! which DuckDB binds after the table) is TABLE_OR_VIEW_NOT_FOUND; a CTE of the statement is no target
-void StrictInsertTarget(ClientContext &context, SQLStatement &statement) {
+//! which DuckDB binds after the table) is TABLE_OR_VIEW_NOT_FOUND; a CTE of the statement is no target. The name is
+//! resolved as DuckDB's INSERT binder resolves it (BindTableName: a qualifier naming an attached database is its
+//! catalog); a schema that does not exist is a relation that does not exist too.
+void StrictInsertTarget(PlannerExtensionInput &input, SQLStatement &statement) {
 	if (statement.type != StatementType::INSERT_STATEMENT || !statement.Cast<InsertStatement>().node) {
 		return;
 	}
 	auto &name = statement.Cast<InsertStatement>().node->qualified_name;
 	optional_ptr<CatalogEntry> entry;
 	try {
-		entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name), OnEntryNotFound::RETURN_NULL);
-	} catch (std::exception &) {
-		return; // (a catalog or schema that does not exist: DuckDB's own error)
+		auto &retriever = input.binder.EntryRetriever();
+		auto bound = Binder::BindTableName(retriever, name);
+		entry = retriever.GetEntry(EntryLookupInfo(CatalogType::TABLE_ENTRY, bound), OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &ex) {
+		RethrowFatalProbeError(ex);
+		return; // (DuckDB's own error when it binds the statement)
 	}
 	if (!entry) {
 		throw CatalogException("[TABLE_OR_VIEW_NOT_FOUND] The table or view `%s` cannot be found. Verify the spelling "
@@ -5652,7 +5659,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	}
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
-		StrictInsertTarget(input.context, statement);
+		StrictInsertTarget(input, statement);
 		StrictAggregateFilters(statement);
 	}
 	SubqueryOuterReferenceNames(input, statement);
