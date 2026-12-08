@@ -241,13 +241,4 @@ reason = """Spark folds contains(CASE WHEN c THEN 'false' END, 'a,b0') to false 
 PushFoldableIntoBranches, NullPropagation / ConstantFolding, ReplaceNullWithFalseInPredicate, SimplifyConditionals and
 PruneFilters (an empty relation: slice(array(1, 2, 3), 0, 2) never runs); the dialect evaluates the condition (Spark
 expert, live 3.5.10; seed 9022; coordinator ruling: not emulated)."""
-example = "SELECT id FROM VALUES (1, array(1)) AS t(id, ai) WHERE contains(CASE WHEN arrays_overlap(slice(array(1, 2, 3), 0, 2), ai) THEN try_cast((100 IS NULL) AS STRING) END, ('a,b' || 0))"
-
-[[difference]]
-signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(if\(map_contains_key\(map\(|isnull\(CAST\(map\()'
-reason = """Spark never builds these maps (Spark expert rules, seeds 9011 / 9012): if(c, b, b) with identical branches is
-b (SimplifyConditionals; the dialect binds if() as a function its CASE simplification does not see), and
-isnull(CAST(map(...) AS STRING)) is false because the cast of a CreateMap is non-nullable (NullPropagation; the
-dialect knows the non-nullability of hash / xxhash64 only). Round-8 known difference."""
-example = "SELECT if(map_contains_key(map(if(id < 5, NULL, 'k'), id), 'x'), id > 0, id > 0), isnull(CAST(map(if(id < 5, NULL, 'k'), id) AS STRING)) FROM range(3)"
+example = "SELECT id FROM range(3) WHERE contains(CASE WHEN arrays_overlap(slice(array(1, 2, 3), 0, 2), array(id)) THEN try_cast((100 IS NULL) AS STRING) END, ('a,b' || 0))"
