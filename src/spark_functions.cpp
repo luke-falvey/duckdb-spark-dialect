@@ -17521,10 +17521,48 @@ ExprP BindSubscript(FunctionBindExpressionInput &input) {
 	return BindSubscriptImpl(input, true);
 }
 
+//! schema_of_input(value, 'json' | 'csv'): the value of schema_of_json / schema_of_csv. In spark_strict a value that is
+//! not a string follows Spark 3.5.10: a column is NON_FOLDABLE_INPUT, a foldable NULL UNEXPECTED_NULL, and any other
+//! foldable value the unclassified ClassCastException of checkInputDataTypes, which evaluates the child as a UTF8String
+//! (csvExpressions.scala:183-198, jsonExpressions.scala:794-809; decision D7, Spark expert, live 3.5.10). A string
+//! goes through as it is.
+ExprP BindSchemaOfInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "schema_of_input", 2, 2);
+	auto type = Normalize(input.children[0]->GetReturnType());
+	if (!InStrictDialect(input.context) || type.id() == LogicalTypeId::VARCHAR || IsNull(type)) {
+		return Arg(input, 0);
+	}
+	auto kind = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	if (!input.children[0]->IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"schema_of_%s\" due to data "
+		                      "type mismatch: the input %s should be a foldable \"%s\" expression.",
+		                      kind, kind, StringUtil::Upper(SparkTypeName(type)));
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+	if (value.IsNull()) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"schema_of_%s\" due to data type "
+		                      "mismatch: The %s must not be null.",
+		                      kind, kind);
+	}
+	throw BinderException("java.lang.ClassCastException: a %s value cannot be cast to "
+	                      "org.apache.spark.unsafe.types.UTF8String (schema_of_%s of a value that is no string)",
+	                      SparkTypeName(type), kind);
+}
+
 //! get(array, index): like [] on an array; Spark's get takes only an array (spark_strict rejects a map or a struct)
 ExprP BindGet(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "get", 2, 2);
 	auto type = Normalize(input.children[0]->GetReturnType());
+	auto index_type = Normalize(input.children[1]->GetReturnType());
+	if (InStrictDialect(input.context) && type.id() != LogicalTypeId::LIST && type.id() != LogicalTypeId::ARRAY &&
+	    (index_type.IsIntegral() || IsNull(index_type))) {
+		// Spark 3.5.10 (decision D7): Get becomes GetArrayItem, whose inputTypes take any first argument
+		// (complexTypeExtractors.scala:247) and whose dataType casts it to ArrayType (:255): an unclassified
+		// ClassCastException at analysis for a value that is no array, NULL included (Spark expert, live 3.5.10)
+		throw BinderException("java.lang.ClassCastException: class %s cannot be cast to class "
+		                      "org.apache.spark.sql.types.ArrayType (get of a value that is no array)",
+		                      SparkTypeName(type));
+	}
 	if (InStrictDialect(input.context) && !(IsNull(type) || type.id() == LogicalTypeId::LIST ||
 	                                        type.id() == LogicalTypeId::ARRAY)) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"get\" due to data type "
@@ -23368,6 +23406,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"concat", BindConcat},
 	    {"subscript", BindSubscript},
 	    {"get_value", BindGet},
+	    {"schema_of_input", BindSchemaOfInput},
 	    {"get_field", BindGetField},
 	    {"identifier_field", BindGetField},
 	    {"cast_value", BindCastValue},

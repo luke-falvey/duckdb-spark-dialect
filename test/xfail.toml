@@ -455,22 +455,6 @@ dialects = ["spark_strict"]
 cases = ["211-212"]
 
 [[xfail]]
-id = "error-class-spark-classcast-defect"
-reason = "Spark 3.5.10 defect (fixed in branch-4.1): an internal ClassCastException at analysis with no error class, with ANSI on or off. get(x, i) of a non-array x with an integral or NULL i: Get is replaced by GetArrayItem, whose inputTypes take AnyDataType (complexTypeExtractors.scala:247) and whose dataType casts the child to ArrayType (:255). schema_of_csv / schema_of_json of a foldable non-null non-string: checkInputDataTypes evaluates the child as UTF8String (csvExpressions.scala:183/186, jsonExpressions.scala:794/797). The dialect raises the DATATYPE_MISMATCH Spark intends; whether spark_strict should reproduce the unclassified error is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7574", "16109-16112", "16114-16117", 16119, "16125-16126", "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, "16154-16155", "16157-16161", "16163-16165"]
-
-[[xfail]]
-id = "error-class-spark-classcast-defect"
-reason = "Spark 3.5.10 defect (fixed in branch-4.1): an internal ClassCastException at analysis with no error class, with ANSI on or off. get(x, i) of a non-array x with an integral or NULL i: Get is replaced by GetArrayItem, whose inputTypes take AnyDataType (complexTypeExtractors.scala:247) and whose dataType casts the child to ArrayType (:255). schema_of_csv / schema_of_json of a foldable non-null non-string: checkInputDataTypes evaluates the child as UTF8String (csvExpressions.scala:183/186, jsonExpressions.scala:794/797). The dialect raises the DATATYPE_MISMATCH Spark intends; whether spark_strict should reproduce the unclassified error is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7574", "16109-16112", "16114-16117", 16119, "16125-16126", "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, "16154-16155", "16157-16161", "16163-16165"]
-
-[[xfail]]
 id = "error-class-spark-internal-error"
 reason = "plan-dependent Spark 3.5.10 defect (Spark expert, live 3.5.10): ArraySort's null-result check calls comparatorReturnsNull(o1.toString, o1.toString) (higherOrderFunctions.scala:456), which throws a NullPointerException for a NULL element; it is INTERNAL_ERROR only because ConvertToLocalRelation evaluates the VALUES plan in the optimizer (QueryExecution.toInternalError), a range() input gives an unclassified job abort, and TimSort's operand order decides whether COMPARATOR_RETURNS_NULL comes first. Not a target (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "settings__legacy_allowNullComparisonResultInArraySort.sql"

@@ -2852,6 +2852,12 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		return NullIfAnyNull(inputs, SparkCall("map_from_entries_value", DuckCall("list_transform", std::move(keys),
 		                                                                   MakeLambda({"__spark_key"}, StructPack(std::move(fields))))));
 	}
+	if ((name == "schema_of_json" || name == "schema_of_csv") && !func.GetArguments().empty() &&
+	    !func.GetArguments()[0].HasName()) {
+		// the value's checks once its type is known (schema_of_input: Spark's foldable / null / string rules)
+		auto &value = func.GetArgumentsMutable()[0].GetExpressionMutable();
+		value = SparkCall("schema_of_input", std::move(value), ConstantExpression::String(name.substr(10)));
+	}
 	if (name == "arrays_zip") {
 		auto args = TakeArguments(func);
 		vector<string> field_names;
@@ -5540,7 +5546,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate",
+			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate",
 			                                               "json_tuple_arg"};
 			if (name == "as_string" && WrittenReflectName(func, out)) {
 				return true;
