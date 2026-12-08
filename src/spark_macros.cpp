@@ -387,10 +387,11 @@ const SparkMacro SPARK_MACROS[] = {
                     "(i, k, m) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, 'DEFAULT', ''::BLOB), "
                     "(i, k, m, p) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, ''::BLOB), "
                     "(i, k, m, p, a) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, " S "as_binary(a))"},
-    {"try_aes_decrypt", "(i, k) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB), "
-                        "(i, k, m) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), 'DEFAULT', ''::BLOB), "
-                        "(i, k, m, p) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), ''::BLOB), "
-                        "(i, k, m, p, a) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), " S "as_binary(a))"},
+    // TryAesDecrypt's replacement is TryEval(AesDecrypt(...)): an error anywhere in its arguments is NULL too
+    {"try_aes_decrypt", "(i, k) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB)), "
+                        "(i, k, m) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), 'DEFAULT', ''::BLOB)), "
+                        "(i, k, m, p) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), ''::BLOB)), "
+                        "(i, k, m, p, a) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), " S "as_binary(a)))"},
     {"count_min_sketch", "(x, e, c, s) AS " S "count_min_sketch_impl(list(x), CAST(e AS DOUBLE), CAST(c AS DOUBLE), CAST(s AS INTEGER))"},
     {"to_char", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
     {"to_varchar", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
