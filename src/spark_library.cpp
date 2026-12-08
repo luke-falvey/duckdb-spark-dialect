@@ -4007,7 +4007,9 @@ void CheckLikePatternKernel(DataChunk &args, ExpressionState &, Vector &result) 
 			    return StringVector::AddString(result, p); // not one character: like_escape's own error
 		    }
 		    auto checked = check(p, cp);
-		    if (size == 1) {
+		    if (size == 1 || size > 3) {
+			    // (4 bytes: a character outside the BMP, two UTF-16 units, which Spark's parser rejects as an escape;
+			    // like_escape rejects it too)
 			    return checked;
 		    }
 		    // a character of more than one byte (ESCAPE 'é'), which Spark takes and DuckDB's like_escape does not: the
