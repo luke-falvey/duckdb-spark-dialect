@@ -458,6 +458,38 @@ Added by the phase 8 audit ([spark-parity/signoff.md](spark-parity/signoff.md)):
   `set_alias`, `join` and `from_df` fail in `spark_strict`. Document it, special-case the relation layer's
   statement shapes, or file it against duckdb-python (U18)?
 
+- **D10. A decimal sum beside one DISTINCT.** A decimal `sum` / `avg` beside one DISTINCT column set of an ungrouped
+  aggregate: Spark sums per distinct key first, checked on every row (ARITHMETIC_OVERFLOW / NULL), then adds the
+  partials exactly (NUMERIC_VALUE_OUT_OF_RANGE), which is deterministic for each input. Emulating it with a keyed
+  aggregate (reference `c59daa5`) is 6 to 38 times slower and holds every key in memory; Spark's two-stage plan is a
+  large rewrite. Emulate it, or keep the residual `decimal-sum-distinct-one-distinct-plan`? (From phase 6; details in
+  [spark-parity/signoff.md](spark-parity/signoff.md).)
+
+- **D11. Leniency of the `spark` dialect.** Should the lenient dialect reject what Spark's analyzer rejects? The
+  README promises leniency (implicit casts, DuckDB functions and syntax). An unconfirmed coordinator ruling says it
+  should reject what Spark rejects. 8,144 statements of the differential run are affected, in tiers: semantic 395,
+  function argument types 3,082, casts / DuckDB syntax 4,511, other 156; a short list of them actively mislead a Spark
+  user. Options: keep the leniency, reject tier 1, reject tiers 1 and 2, or full parity; each may add the misleading
+  shortlist. No lenient rejection is added until this is decided (phase 2c, `spark-parity/lenient_gaps.md`).
+
+**Decided by the owner (2026-12-08, relayed by the coordinator):**
+
+| # | decision | follow-up |
+|---|---|---|
+| D1 | scope as this plan assumes: file-based tables raise a named error; the lenient dialect keeps DuckDB's `UPDATE` / `MERGE` / `DELETE` | `grammar-out-of-scope`, `grammar-lenient-dml` are accepted residuals |
+| D2 | stock DuckDB only | engine limits stay residuals until upstream |
+| D3 | stay on v2.0.1 until sign-off, then port | |
+| D4 | no second regex engine | the regex ids are accepted residuals |
+| D5 | "within the documented error" is enough | |
+| D6 | yes: store interval ranges as alias types | phase 6 session |
+| D7 | yes: `spark_strict` reproduces deterministic Spark defects (not the plan-dependent join-condition one) | phase 7 session |
+| D8 | accepted residual (11 cases): Spark's own suite does not mask them; the harness applies only Spark's two masks | phase 2c (`float-signed-zero-ties`, `parquet-file-statistics`) |
+| D9 | a known difference, with upstream U22 | |
+| D10 | parked (reference PR #56) | |
+| D11 | the boundary approved by the owner: the lenient dialect raises Spark's class for: ambiguous names; case-insensitive duplicate CTAS / view columns; LATERAL with NATURAL / USING; non-constant `ntile` / `nth_value` arguments; a non-integer or NULL LIMIT / OFFSET; BOOLEAN for a numeric parameter (an IN subquery included); ARRAY / MAP / STRUCT / INTERVAL where text, binary or a number is required (shape rule); mixed-type `greatest` / `least` / `if` / CASE / `coalesce`; non-boolean WHERE / ON / FILTER / AND-OR / CASE WHEN / NOT / `if` / lambda conditions; non-date arguments to DATE / TIMESTAMP-only parameters (shape rule). About 1,930 corpus statements; everything else stays lenient by design. Phase 2c implements it (`spark-parity/lenient_gaps.md`); rejections already landed stay | phase 2c |
+
+The README's Limitations section follows as each assigned item lands.
+
 ## 8. Review record
 
 This plan was reviewed on 2026-12-06 by the two expert agents of section 3, each against source (Spark

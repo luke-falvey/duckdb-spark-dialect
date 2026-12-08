@@ -3325,8 +3325,29 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	    {"aggregate", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}},
 	    {"reduce", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}}};
 	if (name == "assert_true" && parts.size() == 1) {
-		// the default message: '<condition>' is not true!
-		parts.push_back("'" + parts[0] + "' is not true!");
+		// the default message: '<condition>' is not true!, with the condition's toString: a cast of a literal is
+		// cast(v as type) in lower case (a column's toString carries its expression id: not told here)
+		auto message = parts[0];
+		auto condition = &func.GetArguments()[0].GetExpression();
+		if (auto check = NamedCall(*condition, "check_arg", 2)) {
+			condition = &check->GetArguments()[0].GetExpression();
+		}
+		if (auto cast = NamedCall(*condition, "cast_value", 2)) {
+			auto &source = cast->GetArguments()[0].GetExpression();
+			auto &target = cast->GetArguments()[1].GetExpression();
+			string literal;
+			if (source.GetExpressionClass() == ExpressionClass::CONSTANT && target.GetExpressionClass() == ExpressionClass::CAST &&
+			    SparkNameText(source, literal)) {
+				static const unordered_map<string, string> TYPES = {
+				    {"BOOLEAN", "boolean"}, {"INTEGER", "int"},   {"BIGINT", "bigint"}, {"SMALLINT", "smallint"},
+				    {"TINYINT", "tinyint"}, {"DOUBLE", "double"}, {"FLOAT", "float"},   {"VARCHAR", "string"}};
+				auto type = TYPES.find(StringUtil::Upper(target.Cast<CastExpression>().TargetType().ToString()));
+				if (type != TYPES.end()) {
+					message = "cast(" + literal + " as " + type->second + ")";
+				}
+			}
+		}
+		parts.push_back("'" + message + "' is not true!");
 	}
 	if ((name == "lpad" || name == "rpad") && parts.size() == 2 && IsBinaryValueExpr(args[0].GetExpression()) &&
 	    !(NamingContext() && SparkConfBool(*NamingContext(), "spark.sql.legacy.lpadRpadAlwaysReturnString"))) {
@@ -3894,6 +3915,20 @@ struct OuterColumnResolver {
 	vector<ColumnSet> own;
 	//! the CTE definitions in scope, innermost last
 	vector<const CommonTableExpressionMap *> ctes;
+	//! the aliases of earlier items of the block's select list (lower case): a bare name among them that is no
+	//! column of the block is Spark's lateral column alias reference, printed lateralAliasReference(name)
+	unordered_set<string> lateral_aliases;
+	//! a LATERAL subquery's outer relations, in FROM order: the name a qualified reference uses (lower case), the
+	//! qualifier Spark prints for an outer attribute (outer(qualifier.column)) and the relation's columns
+	struct LateralRelation {
+		string name;
+		string printed;
+		ColumnSet columns;
+	};
+	vector<LateralRelation> lateral_outer;
+	//! the subquery's own FROM: its relations' names and columns (a reference to them is no outer reference)
+	unordered_set<string> lateral_own_names;
+	ColumnSet lateral_own_columns;
 	bool failed = false;
 };
 
@@ -3983,6 +4018,10 @@ ColumnSet ResolverColumns(OuterColumnResolver &resolver, const TableRef &ref, id
 		auto result = make_shared_ptr<unordered_set<string>>(*left);
 		result->insert(right->begin(), right->end());
 		return result;
+	}
+	if (!resolver.columns) {
+		resolver.failed = true; // no binder here: a subquery's columns cannot be told
+		return nullptr;
 	}
 	return resolver.columns(ref);
 }
@@ -4216,14 +4255,43 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 		}
 	}
 	vector<string> args;
+	bool counted_row = false;
+	if (name == "count" && window.GetArguments().size() == 1 &&
+	    window.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CASE) {
+		// count(a, b) OVER (...) is count(CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE row(a, b) END) OVER (...)
+		auto &otherwise = window.GetArguments()[0].GetExpression().Cast<CaseExpression>().Else();
+		if (otherwise.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    (StringUtil::CIEquals(otherwise.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "row") ||
+		     StringUtil::CIEquals(otherwise.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "struct_pack"))) {
+			args.clear();
+			counted_row = true;
+			for (auto &arg : otherwise.Cast<FunctionExpression>().GetArguments()) {
+				string part;
+				if (!SparkNameText(arg.GetExpression(), part)) {
+					return false;
+				}
+				args.push_back(part);
+			}
+		}
+	}
 	for (auto &arg : window.GetArguments()) {
 		string part;
+		if (counted_row) {
+			break;
+		}
 		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
 			return false;
 		}
 		args.push_back(part);
 	}
-	if ((name == "count_star" || name == "count") && args.empty()) {
+	bool parameterless = name == "count" && window.GetArguments().size() == 1 &&
+	                     window.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+	                     window.GetArguments()[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+	                     !window.GetArguments()[0].GetExpression().HasQueryLocation();
+	if (parameterless) {
+		// count() (spark.sql.legacy.allowParameterlessCount): the NULL the parser adds is no argument of Spark's
+		args.clear();
+	} else if ((name == "count_star" || name == "count") && args.empty()) {
 		args.push_back("1");
 	}
 	if (args.size() == 2 && (function == "percentile" || function == "percentile_approx" || function == "approx_percentile")) {
@@ -4424,6 +4492,27 @@ string JavaDecimalText(const string &text) {
 	}
 	auto mantissa = unscaled.substr(0, 1) + (unscaled.size() > 1 ? "." + unscaled.substr(1) : "");
 	return sign + mantissa + "E" + (adjusted > 0 ? "+" : "") + to_string(adjusted);
+}
+
+//! A BigDecimal literal written with an exponent (0E5BD, 1e-2BD): the tokenizer expands its digits, so its type is
+//! not the natural one of the text; Spark names it by its value
+bool WrittenExponentDecimalLiteral(const ParsedExpression &expr) {
+	auto tokens = NamingTokens();
+	if (!tokens || !tokens->Source() || !expr.HasQueryLocation()) {
+		return false;
+	}
+	auto &source = *tokens->Source();
+	idx_t start = expr.GetQueryLocation().offset, end = start;
+	bool exponent = false;
+	while (end < source.size() && (StringUtil::CharacterIsDigit(source[end]) || source[end] == '.' ||
+	                               ((source[end] == 'e' || source[end] == 'E') && end > start) ||
+	                               ((source[end] == '-' || source[end] == '+') && end > start &&
+	                                (source[end - 1] == 'e' || source[end - 1] == 'E')))) {
+		exponent = exponent || source[end] == 'e' || source[end] == 'E';
+		end++;
+	}
+	return exponent && end > start && end + 2 <= source.size() && StringUtil::CIEquals(source.substr(end, 2), "BD") &&
+	       (end + 2 == source.size() || !StringUtil::CharacterIsAlphaNumeric(source[end + 2]));
 }
 
 bool IsNaturalDecimalLiteral(const ParsedExpression &literal, const ParsedExpression &target) {
@@ -4993,6 +5082,39 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (column.IsQualified() && column.GetColumnName().GetIdentifierName() == "*") {
 			return false;
 		}
+		{
+			// an outer reference of a LATERAL subquery: outer(qualifier.column) (pre-bind only, from the side-bound
+			// relations to its left)
+			auto resolver = ActiveOuterColumnResolver();
+			if (resolver && resolver->own.empty() && !resolver->lateral_outer.empty() && LambdaNameScope().empty()) {
+				auto &names = column.ColumnNames();
+				auto name = column.GetColumnName().GetIdentifierName();
+				if (names.size() == 2) {
+					auto qualifier = StringUtil::Lower(names[0].GetIdentifierName());
+					if (!resolver->lateral_own_names.count(qualifier)) {
+						for (auto &relation : resolver->lateral_outer) {
+							if (relation.name == qualifier) {
+								if (relation.printed.empty()) {
+									resolver->failed = true;
+								}
+								out = "outer(" + relation.printed + "." + name + ")";
+								return true;
+							}
+						}
+					}
+				} else if (names.size() == 1 && !HasColumn(resolver->lateral_own_columns, name)) {
+					for (auto &relation : resolver->lateral_outer) {
+						if (HasColumn(relation.columns, name)) {
+							if (relation.printed.empty()) {
+								resolver->failed = true;
+							}
+							out = "outer(" + relation.printed + "." + name + ")";
+							return true;
+						}
+					}
+				}
+			}
+		}
 		if (!column.IsQualified()) {
 			for (auto &param : LambdaNameScope()) {
 				if (StringUtil::CIEquals(param, column.GetColumnName().GetIdentifierName())) {
@@ -5022,6 +5144,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// where the block's FROM columns are given (the item's own block; a subquery's is left as it was)
 			auto lower = StringUtil::Lower(out);
 			auto resolver = ActiveOuterColumnResolver();
+			if (resolver && resolver->own.empty() && resolver->lateral_aliases.count(lower) &&
+			    !HasColumn(resolver->enclosing, lower)) {
+				out = "lateralAliasReference(" + out + ")";
+				return true;
+			}
 			bool shadowed = resolver && resolver->own.empty() && HasColumn(resolver->enclosing, lower);
 			if (!shadowed &&
 			    (lower == "current_date" || lower == "current_timestamp" || lower == "current_user" || lower == "user")) {
@@ -5617,7 +5744,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
 			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL" &&
-			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) &&
+			    (IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) ||
+			     WrittenExponentDecimalLiteral(expr)) &&
 			    !WrittenSourceStartsWith(expr, "CAST")) {
 				// (CAST('23.45' AS DECIMAL(4,2)) builds the same tree: the user's cast keeps its CAST)
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
@@ -5947,8 +6075,19 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return true;
 				}
 			}
-			if (name == "multiply" && StringUtil::StartsWith(right, "INTERVAL '") &&
-			    !StringUtil::StartsWith(left, "INTERVAL '")) {
+			// a difference of datetime literals is a day-time interval: (TIMESTAMP '...' - DATE '...')
+			auto datetime_difference = [](const string &text) {
+				auto datetime = [](const string &part, idx_t at) {
+					return part.compare(at, 6, "DATE '") == 0 || part.compare(at, 11, "TIMESTAMP '") == 0 ||
+					       part.compare(at, 15, "TIMESTAMP_NTZ '") == 0;
+				};
+				return text.size() > 2 && text.front() == '(' && text.back() == ')' && datetime(text, 1) &&
+				       (text.find("' - DATE '") != string::npos || text.find("' - TIMESTAMP '") != string::npos ||
+				        text.find("' - TIMESTAMP_NTZ '") != string::npos) &&
+				       text.find(" + ") == string::npos && text.find("(", 1) == string::npos;
+			};
+			if (name == "multiply" && (StringUtil::StartsWith(right, "INTERVAL '") || datetime_difference(right)) &&
+			    !StringUtil::StartsWith(left, "INTERVAL '") && !datetime_difference(left)) {
 				// number * interval: Spark's MultiplyYMInterval / MultiplyDTInterval take the interval first
 				std::swap(left, right);
 			}
@@ -8148,6 +8287,19 @@ bool PivotValueText(const ParsedExpression &value, string &text) {
 	}
 	auto &func = value.Cast<FunctionExpression>();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name == "array" || name == "list_value") {
+		// an array of literals, as its cast to a string prints it: [v1, v2]
+		vector<string> elements;
+		for (auto &arg : func.GetArguments()) {
+			string element;
+			if (!PivotValueText(arg.GetExpression(), element)) {
+				return false;
+			}
+			elements.push_back(element);
+		}
+		text = "[" + StringUtil::Join(elements, ", ") + "]";
+		return true;
+	}
 	if (name != "struct" && name != "struct_pack" && name != "row") {
 		return false;
 	}
@@ -12772,6 +12924,67 @@ bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unord
 	unordered_set<string> qualifiers;
 	if (enclosing_from) {
 		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
+}
+
+//! The generated name of a select item that references earlier items' aliases (`lateral`, lower case) of a block
+//! whose FROM clause exposes `columns`: a bare name that is an earlier alias and no column is
+//! lateralAliasReference(name). False when there is no Spark spelling.
+bool SparkLateralAliasName(const ParsedExpression &expr, shared_ptr<unordered_set<string>> columns,
+                           const unordered_set<string> &lateral, const TableRef *enclosing_from, string &out) {
+	OuterColumnResolver resolver;
+	resolver.enclosing = std::move(columns);
+	resolver.lateral_aliases = lateral;
+	unordered_set<string> qualifiers;
+	if (enclosing_from) {
+		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
+}
+
+//! The names a FROM clause's relations are referenced by (lower case)
+void SparkFromQualifiers(const TableRef &ref, unordered_set<string> &names) {
+	FromQualifiers(ref, names);
+}
+
+//! The generated name of a LATERAL subquery's select item with its outer references: `outer` lists the relations to
+//! the subquery's left as (name a qualified reference uses, printed qualifier, columns); `own_names` / `own_columns`
+//! describe the subquery's own FROM. False when a relation's qualifier is not known or there is no Spark spelling.
+bool SparkLateralOuterName(const ParsedExpression &expr, const vector<std::tuple<string, string, shared_ptr<unordered_set<string>>>> &outer,
+                           const unordered_set<string> &own_names, shared_ptr<unordered_set<string>> own_columns,
+                           const TableRef *own_from, string &out) {
+	OuterColumnResolver resolver;
+	for (auto &relation : outer) {
+		resolver.lateral_outer.push_back({std::get<0>(relation), std::get<1>(relation), std::get<2>(relation)});
+	}
+	resolver.lateral_own_names = own_names;
+	resolver.lateral_own_columns = std::move(own_columns);
+	unordered_set<string> qualifiers;
+	if (own_from) {
+		FromQualifiers(*own_from, qualifiers);
 	}
 	EnclosingQualifiersScope qualifier_scope(&qualifiers);
 	auto previous = ActiveOuterColumnResolver();

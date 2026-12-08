@@ -260,6 +260,33 @@ def fuzz_worker(job, args, seeds, setups, out_dir):
     return findings, counts
 
 
+def reduce_batch(shell, statements, status, max_runs=40):
+    """The statements a shell failure needs, when it depends on earlier statements of its batch: chunks of the
+    statements before the last one are dropped while the reduced batch still fails with the same status (a simple
+    delta debugging pass, at most max_runs shell runs). The artifacts that hold the full batch cannot be read from
+    every environment, so the reduced input is what the summary shows."""
+    keep = list(statements)
+    runs = 0
+    chunk = max(1, (len(keep) - 1) // 2)
+    while chunk >= 1 and runs < max_runs and len(keep) > 1:
+        i = 0
+        changed = False
+        while i < len(keep) - 1 and runs < max_runs:
+            trial = keep[:i] + keep[i + chunk:] if i + chunk < len(keep) else keep[:i] + keep[-1:]
+            if len(trial) == len(keep):
+                break
+            runs += 1
+            s2, _, _ = shell.run_batch(trial)
+            if s2 == status:
+                keep = trial
+                changed = True
+            else:
+                i += chunk
+        if not changed:
+            chunk //= 2
+    return keep
+
+
 def shell_pass(args, seeds, out_dir):
     """Run mutated inputs in batches through a sanitizer-built shell."""
     rng = random.Random(args.seed)
@@ -283,12 +310,15 @@ def shell_pass(args, seeds, out_dir):
                 continue
             # confirm on the single statement
             culprit = batch[index] if index is not None and index < len(batch) else None
+            sql = None
             if culprit is not None:
                 s2, _, d2 = shell.run_batch([culprit])
                 if s2 == "ok":
-                    culprit, s2, d2 = None, status, detail  # depends on earlier statements
+                    # depends on earlier statements: reduce the batch up to the culprit
+                    culprit, s2, d2 = None, status, detail
+                    sql = ";\n".join(reduce_batch(shell, batch[: (index or 0) + 1], status))
             rec = {"kind": status if status != "sanitizer" else "crash", "dialect": dialect, "runner": "shell",
-                   "sql": culprit or ";\n".join(batch[: (index or 0) + 1]), "seed": args.seed,
+                   "sql": culprit or sql or ";\n".join(batch[: (index or 0) + 1]), "seed": args.seed,
                    "generator": GENERATOR, "duck": {"status": status, "error": d2 if culprit else detail}}
             rec["signature"] = triage.signature(rec)
             findings.append(rec)

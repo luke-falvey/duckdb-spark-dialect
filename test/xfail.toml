@@ -556,13 +556,6 @@ cases = ["99-102"]
 [[xfail]]
 id = "names-analyzer-type-coercion"
 reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "spark_corpus__misc-functions.sql"
-config = ""
-cases = [8]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
 file = "types__c6_function_args.sql"
 config = ""
 cases = [1075, 14149]
@@ -575,25 +568,11 @@ config = "ansi.enabled=true"
 cases = [1075, 14149]
 
 [[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "values_exact.sql"
-config = ""
-cases = [38]
-
-[[xfail]]
 id = "duckdb-derived-duplicate-names"
 reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [40]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "limitations.sql"
-config = ""
-cases = [163]
 
 [[xfail]]
 id = "names-open"
@@ -619,23 +598,9 @@ cases = [6]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__legacy_allowParameterlessCount.sql"
-config = "legacy.allowParameterlessCount=true"
-cases = [4]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_exponentLiteralAsDecimal_enabled.sql"
 config = "legacy.exponentLiteralAsDecimal.enabled=true"
 cases = [11, 18]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__ansi__interval.sql"
-config = ""
-cases = [1]
 
 [[xfail]]
 id = "names-open"
@@ -647,13 +612,6 @@ cases = [25]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__interval.sql"
-config = ""
-cases = [1]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [51]
@@ -661,72 +619,9 @@ cases = [51]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__pivot.sql"
-config = ""
-cases = [27]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "values_exact.sql"
 config = ""
-cases = [4, 157]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "having_errors.sql"
-config = ""
-cases = [56]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "settings__lateralColumnAlias_enableImplicitResolution.sql"
-config = "lateralColumnAlias.enableImplicitResolution=true"
-cases = [1]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [8, 29, 107, "112-113"]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__postgreSQL__join.sql"
-config = ""
-cases = [181]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__postgreSQL__join.sql"
-config = "ansi.enabled=true"
-cases = [181]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__udf__postgreSQL__udf-join.sql"
-config = ""
-cases = [185]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__udf__postgreSQL__udf-join.sql"
-config = "ansi.enabled=true"
-cases = [185]
-
-[[xfail]]
-id = "names-subquery-outer-references"
-reason = "a correlated subquery inside a nested select list (the select list of a LATERAL or derived table, here a scalar subquery in a LATERAL subquery's projection) is named by the parser's qualified outer references only: the pre-bind pass that resolves bare outer references (SubqueryOuterReferenceNames) revisits the top-level select list, whose enclosing FROM it binds; a nested list's enclosing scopes chain through the LATERAL (phase 7, open)"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [44]
+cases = [157]
 
 [[xfail]]
 id = "duckdb-zero-column-result"
