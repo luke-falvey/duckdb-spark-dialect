@@ -8883,10 +8883,6 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 			auto offset = variables[v].first - location.offset, length = variables[v].second;
 			if (offset + length <= text.size()) {
 				auto value = SparkSubstituteVariables(context, text.substr(offset, length));
-				if (value.find(';') != string::npos) {
-					// Spark parses the substituted text as one statement
-					throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near ';'.");
-				}
 				text.replace(offset, length, value);
 			}
 		}
@@ -8918,6 +8914,10 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 		SparkPendingStateGuard pending;
 		SparkLexFlagsGuard guard(flags | SPARK_LEX_REPARSE);
 		parser.ParseQuery(text);
+		if (substitute && SparkTokenizedStatements() > 1) {
+			// a value with a ';' outside its literals: Spark parses the substituted text as one statement
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near ';'.");
+		}
 	}
 	// a statement the tokenizer splits into several (INSERT OVERWRITE is an INSERT that is only bound, a DELETE and an
 	// INSERT) has the text of the whole: this statement is the one of its kind with the same shape (its text with the

@@ -63,6 +63,7 @@ bool SparkPendingQuotedName(idx_t start, idx_t end, string &text);
 vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end);
 //! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
 //! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
+idx_t SparkTokenizedStatements();
 bool SparkStatementSpan(idx_t start, idx_t &end);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);

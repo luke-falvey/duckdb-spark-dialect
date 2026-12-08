@@ -466,14 +466,22 @@ static thread_local vector<pair<idx_t, idx_t>> pending_variables;
 //! the source spans [start, end) of the statements of the last tokenized SQL
 static thread_local vector<pair<idx_t, idx_t>> statement_spans;
 
+//! the statement whose span starts at start (spans are recorded in source order, only for SQL with a `${`)
 bool SparkStatementSpan(idx_t start, idx_t &end) {
-	for (auto &span : statement_spans) {
-		if (span.first == start) {
-			end = span.second;
-			return true;
-		}
+	auto it = std::lower_bound(statement_spans.begin(), statement_spans.end(), start,
+	                           [](const pair<idx_t, idx_t> &span, idx_t offset) { return span.first < offset; });
+	if (it == statement_spans.end() || it->first != start) {
+		return false;
 	}
-	return false;
+	end = it->second;
+	return true;
+}
+
+//! the number of non-empty statements in the last tokenized SQL
+static thread_local idx_t tokenized_statements = 0;
+
+idx_t SparkTokenizedStatements() {
+	return tokenized_statements;
 }
 
 vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end) {
@@ -661,6 +669,7 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		pending_quoted_names.clear();
 		pending_variables.clear();
 		statement_spans.clear();
+		tokenized_statements = 0;
 		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
 	}
 	if (debug_tokens) {
@@ -4885,6 +4894,24 @@ bool GeneratedRelationStatement(const Tokens &ts) {
 	return false;
 }
 
+//! A generated statement (GeneratedRelationStatement): every double-quoted text becomes the quoted identifier it is
+//! to DuckDB (both dialects; the client writes names with quote(), so the text as written is the identifier's)
+void GeneratedQuotedIdentifiers(Tokens &ts) {
+	if (!GeneratedRelationStatement(ts)) {
+		return;
+	}
+	auto &sql = *current_sql;
+	for (auto &token : ts) {
+		if (token.type != TokenType::STRING_LITERAL || token.length < 2 || token.offset + token.length > sql.size() ||
+		    sql[token.offset] != '"') {
+			continue;
+		}
+		auto length = token.length;
+		token = MatcherToken(sql.substr(token.offset, length), token.offset, TokenType::IDENTIFIER);
+		token.length = length;
+	}
+}
+
 //! ${name} / ${prefix:name} outside a string literal: Spark substitutes the statement's text before parsing it
 //! (spark.sql.variable.substitute), which the tokenizer cannot do (no connection). The reference becomes one placeholder
 //! identifier, so that the statement parses, and is marked pending: the statement's post-step substitutes the text and
@@ -4935,7 +4962,7 @@ void PendingVariables(Tokens &ts) {
 //! and never reach ReparseWithLexSettings: the part becomes a quoted identifier, marked pending, and the statement's
 //! post-step parses it again with the setting or raises the syntax error (both dialects)
 void QuotedNameChains(Tokens &ts) {
-	if (!current_sql || GeneratedRelationStatement(ts)) {
+	if (!current_sql) {
 		return;
 	}
 	auto &sql = *current_sql;
@@ -4964,9 +4991,9 @@ void QuotedNameChains(Tokens &ts) {
 			continue;
 		}
 		pending_quoted_names.emplace_back(token.offset, sql.substr(token.offset, token.length));
-		auto value = sql.substr(token.offset + 1, token.length - 2);
+		// (the text as written: a "" inside is the escaped quote of both Spark's quoted identifier and DuckDB's)
 		auto length = token.length;
-		ts[i] = MatcherToken("\"" + StringUtil::Replace(value, "\"", "\"\"") + "\"", token.offset, TokenType::IDENTIFIER);
+		ts[i] = MatcherToken(sql.substr(token.offset, length), token.offset, TokenType::IDENTIFIER);
 		ts[i].length = length;
 	}
 }
@@ -4984,12 +5011,11 @@ void StrictSparkSyntax(Tokens &ts) {
 		throw ParserException(QueryLocation(ts[i].offset, text.size()), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
 		                      text);
 	};
-	// a statement DuckDB's relation API generated: its double-quoted texts are DuckDB identifiers (AS "x")
-	const bool generated = GeneratedRelationStatement(ts);
+	// (a statement DuckDB's relation API generated has no double-quoted texts left: GeneratedQuotedIdentifiers)
 	auto double_quoted = [&](idx_t i) {
 		// (not the names in statements DuckDB and its clients generate: "__duckdb_source_...", the Python relation
 		// API's "unnamed_relation_..." and "arrow_object_...", which a replacement scan resolves)
-		return !generated && ts[i].type == TokenType::STRING_LITERAL && current_sql && ts[i].offset < current_sql->size() &&
+		return ts[i].type == TokenType::STRING_LITERAL && current_sql && ts[i].offset < current_sql->size() &&
 		       (*current_sql)[ts[i].offset] == '"' &&
 		       current_sql->compare(ts[i].offset + 1, 9, "__duckdb_") != 0 &&
 		       current_sql->compare(ts[i].offset + 1, 8, "__spark_") != 0 &&
@@ -7296,8 +7322,9 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 		Tokens statement(tokens.begin() + NumericCast<int64_t>(start), tokens.begin() + NumericCast<int64_t>(i));
 		// A highlight/completion client needs the original incomplete token, including its span.
 		bool at_eof = i == tokens.size() || tokens[i].type != TokenType::TERMINATOR;
+		tokenized_statements += statement.empty() ? 0 : 1;
 		if (!(incomplete_tail && at_eof) && (statement.empty() || !statement.back().unterminated)) {
-			if (!statement.empty() && current_sql) {
+			if (any_variable && !statement.empty() && current_sql) {
 				statement_spans.emplace_back(statement.front().offset,
 				                             i < tokens.size() ? tokens[i].offset : current_sql->size());
 			}
@@ -7306,8 +7333,11 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 			if (any_variable && !set_statement) {
 				PendingVariables(statement);
 			}
-			if (any_double_quote && !set_statement) {
-				QuotedNameChains(statement);
+			if (any_double_quote) {
+				GeneratedQuotedIdentifiers(statement);
+				if (!set_statement) {
+					QuotedNameChains(statement);
+				}
 			}
 			if (strict) {
 				// once per statement, on the tokens as written (before literals and grammar forms are rewritten)
