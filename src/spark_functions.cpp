@@ -11302,7 +11302,9 @@ bool HasMistypedLogicalOperand(ExprP &e, bool ansi) {
 			return;
 		}
 		auto value = logical ? NonBooleanOperand(operand) : nullptr;
-		found = (value && !(ansi && IsString(Normalize(value->GetReturnType())))) || HasMistypedLogicalOperand(operand, ansi);
+		// (StrictBooleanOperators' test: a string under ANSI is cast, not an error)
+		found = (value && !(ansi && ClassifySparkType(value->GetReturnType()) == SparkTypeClass::STRING)) ||
+		        HasMistypedLogicalOperand(operand, ansi);
 	});
 	return found;
 }
@@ -11330,14 +11332,22 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 					conjunction = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
 					                                                     std::move(conjunction), std::move(op.expressions[i]));
 				}
-				StrictBooleanOperators(b, *conjunction, ansi);
-				// (no error: an ANSI string operand was cast) the left-deep ANDs back into the filter's operands
-				for (idx_t i = count; i-- > 1;) {
-					auto &children = conjunction->Cast<BoundConjunctionExpression>().GetChildrenMutable();
-					op.expressions[i] = std::move(children[1]);
-					conjunction = std::move(children[0]);
+				// the left-deep ANDs back into the filter's operands (also when the check throws: the plan stays whole)
+				auto restore = [&]() {
+					for (idx_t i = count; i-- > 1;) {
+						auto &children = conjunction->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+						op.expressions[i] = std::move(children[1]);
+						conjunction = std::move(children[0]);
+					}
+					op.expressions[0] = std::move(conjunction);
+				};
+				try {
+					StrictBooleanOperators(b, *conjunction, ansi);
+				} catch (...) {
+					restore();
+					throw;
 				}
-				op.expressions[0] = std::move(conjunction);
+				restore(); // (no error: an ANSI string operand was cast)
 			}
 		}
 		for (auto &expr : op.expressions) {
@@ -15783,35 +15793,22 @@ ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 	Value constant;
 	// (under ANSI the string is cast when the row is evaluated: CAST_INVALID_INPUT, or NULL for a NULL date)
 	if (IsString(type) && !AnsiEnabled(input.context) && value->IsFoldable() && !value->HasParameter() &&
-	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && constant.IsNull()) {
-		// StringLiteralCoercion: the cast's NULL unboxed to an Int is 0 days
-		return b.Constant(Value::INTEGER(0));
-	}
-	if (IsString(type) && !AnsiEnabled(input.context) && value->IsFoldable() && !value->HasParameter() &&
-	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && !constant.IsNull()) {
-		// StringLiteralCoercion: Spark's ANSI cast to INT ('+3', '007', ' 3 ' are integers); its failure (a
-		// NumberFormatException) is SECOND_FUNCTION_ARGUMENT_NOT_INTEGER
-		Value days;
-		bool cast = false;
-		try {
-			auto as_int = AnsiCastValue(b, b.Constant(constant), LogicalType::INTEGER);
-			days = ExpressionExecutor::EvaluateScalar(input.context, *as_int);
-			cast = !days.IsNull();
-		} catch (std::exception &ex) {
-			ErrorData error(ex);
-			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::FATAL ||
-			    error.Type() == ExceptionType::INTERNAL) {
-				throw;
-			}
+	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant)) {
+		if (constant.IsNull()) {
+			// StringLiteralCoercion: the cast's NULL unboxed to an Int is 0 days
+			return b.Constant(Value::INTEGER(0));
 		}
-		if (!cast) {
+		// Spark's ANSI cast to INT (UTF8String.toIntExact: '+3', '007', ' 3 ' are integers, the column's name uses the
+		// same rule); its failure (a NumberFormatException) is SECOND_FUNCTION_ARGUMENT_NOT_INTEGER
+		int32_t days;
+		if (!SparkIntStringValue(constant.ToString(), days)) {
 			Value name;
 			ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[1], name);
 			throw BinderException("[SECOND_FUNCTION_ARGUMENT_NOT_INTEGER] The second argument of `%s` function needs "
 			                      "to be an integer.",
 			                      name.IsNull() ? string("date_add") : name.ToString());
 		}
-		return b.Constant(days.DefaultCastAs(LogicalType::INTEGER));
+		return b.Constant(Value::INTEGER(days));
 	}
 	if (IsString(type) && !AnsiEnabled(input.context) && !value->IsFoldable() && !value->HasParameter()) {
 		// DateAdd / DateSub are ImplicitCastInputTypes over (INT | SMALLINT | TINYINT): only a literal string is cast
@@ -19853,6 +19850,10 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 ExprP BindJoinCondition(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "join_condition", 1, 1);
 	auto condition = Arg(input, 0);
+	// the condition's AND / OR / NOT first, while it is whole (DuckDB splits and pushes its operands when it plans the
+	// join): an operand that is no boolean fails the operator's own check, a string under ANSI is cast
+	Builder b(input.context);
+	StrictBooleanOperators(b, *condition, SparkAnsiEnabled(input.context));
 	auto type = Normalize(condition->GetReturnType());
 	if (type.id() != LogicalTypeId::BOOLEAN) {
 		// ON NULL as well: NullType is not a boolean

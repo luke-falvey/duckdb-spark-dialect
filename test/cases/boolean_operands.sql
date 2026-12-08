@@ -33,3 +33,14 @@ SELECT count(*) FILTER (WHERE a > 0 AND b) FROM bo_t;
 SELECT count(*) FILTER (WHERE f AND a > 0) FROM bo_t;
 
 SELECT a, b FROM bo_t WHERE f AND a > 0 ORDER BY a;
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW bo_u AS SELECT * FROM VALUES (1, 'x'), (3, 'y') AS u(a, v);
+
+SELECT count(*) FROM bo_t JOIN bo_u ON bo_t.s AND bo_t.a = bo_u.a;
+
+SELECT count(*) FROM bo_t JOIN bo_u ON bo_t.s AND bo_t.b AND bo_t.a = bo_u.a;
+
+SELECT count(*) FROM bo_t LEFT JOIN bo_u ON bo_t.s AND bo_t.a = bo_u.a;
+
+SELECT count(*) FROM bo_t JOIN bo_u ON bo_t.a = bo_u.a AND bo_t.b;
