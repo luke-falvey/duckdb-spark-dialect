@@ -174,3 +174,21 @@ A map with a NULL key inside such an x is never built. The dialect applies the r
 constructor argument (count_non_nullable.sql) but does not infer Spark's nullability of other expressions, so it
 evaluates them and raises NULL_MAP_KEY (differential seed 9102; Spark expert)."""
 example = "SELECT count(CASE WHEN b THEN map(s, 1) ELSE m END) FROM VALUES (true, CAST(NULL AS STRING), map('a', 1)) AS v(b, s, m)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)\b(var_pop|var_samp|variance|stddev_pop|stddev_samp|stddev|std|skewness|kurtosis|covar_pop|covar_samp|corr|regr_slope|regr_intercept|regr_r2|regr_sxx|regr_syy|regr_sxy)\s*\('
+rel_tol = 1e-7
+reason = """Not reproducible: the last bits of Spark 3.5.10's CentralMomentAgg / Covariance / PearsonCorrelation / regr_*
+depend on its partition layout. Spark applies updateExpressions row by row within each input partition and
+mergeExpressions across the partial buffers; the two round differently. A VALUES table is LocalTableScan =
+parallelize(rows, min(rows, parallelism)), so local[1] and local[2] give different results for the same query
+(var_pop of 2147483664, 2147483664, 2147483672, 2147483672, 2147483656, 2147483664, 2147483664: local[1]
+26.12244902111237, local[2] (the harness) 26.122448771989273, a Python model of the slices reproduces both to the
+bit). The dialect uses Spark's formulas but merges every row as a one-row state, which is Spark whenever no partition
+has more than one row (26.122449021112367 here); a DuckDB aggregate cannot see Spark's row-to-partition layout (it
+follows the global row position, joins and shuffles). Bounded to a relative difference of 1e-7, so a formula bug is
+not covered (moment_partition_layout.sql pins the cases that agree; coordinator decision, round 4). The signature
+is any mismatch: the rel_tol check already requires a numbers-only difference, and the difference label is taken
+from the rows in their returned order (a ROLLUP reads as null_vs_value; differential seed 9002)."""
+example = "SELECT var_pop(x) FROM VALUES (2147483664D), (2147483664D), (2147483672D), (2147483672D), (2147483656D), (2147483664D), (2147483664D) AS v(x)"

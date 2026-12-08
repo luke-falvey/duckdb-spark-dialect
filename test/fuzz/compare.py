@@ -129,14 +129,54 @@ def load_known():
     return tomllib.loads(KNOWN_FILE.read_text()).get("difference", [])
 
 
-def is_known(signature, known, sql=None):
-    """The known difference that covers a finding: its `signature` glob matches, and its optional `sql`
-    regular expression is found in the query."""
+def max_rel_diff(expected, actual):
+    """For two results of the same shape that differ only in numbers (the cells that are not equal are all
+    numbers): the largest relative difference |a - e| / max(|a|, |e|) of those cells. None otherwise (a NULL against a
+    value, another type, a different row count, a non-finite number), so a tolerance never covers those."""
+    import math
+    if expected is None or actual is None or len(expected) != len(actual):
+        return None
+    worst = 0.0
+    for er, ar in zip(expected, actual):
+        if len(er) != len(ar):
+            return None
+        for e, a in zip(er, ar):
+            if values_equal(e, a):
+                continue
+            if e is None or a is None or e[0] not in ("num", "float") or a[0] not in ("num", "float"):
+                return None
+            try:
+                ev, av = float(e[1]), float(a[1])
+            except (TypeError, ValueError):
+                return None
+            if not (math.isfinite(ev) and math.isfinite(av)):
+                return None
+            scale = max(abs(ev), abs(av))
+            worst = max(worst, abs(ev - av) / scale if scale else 0.0)
+    return worst
+
+
+def rel_diff_of(kind, spark, duck, ordered=False):
+    """max_rel_diff of a mismatch finding (rows compared in a canonical order unless the query orders them)."""
+    if kind != "mismatch" or not spark.ok or not duck.ok:
+        return None
+    e, a = spark.rows, duck.rows
+    if not ordered:
+        e, a = sorted(e, key=repr), sorted(a, key=repr)
+    return max_rel_diff(e, a)
+
+
+def is_known(signature, known, sql=None, rel_diff=None):
+    """The known difference that covers a finding: its `signature` glob matches, its optional `sql` regular
+    expression is found in the query, and, for an entry with a `rel_tol`, the finding differs from Spark only in
+    numbers, by at most that relative difference (`rel_diff`, from rel_diff_of)."""
     import re
     for k in known:
         if not fnmatch.fnmatchcase(signature, k["signature"]):
             continue
         if k.get("sql") and not (sql and re.search(k["sql"], sql)):
+            continue
+        if "rel_tol" in k and (rel_diff is None or rel_diff > k["rel_tol"]):
             continue
         return k
     return None

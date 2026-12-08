@@ -199,6 +199,7 @@ of them is an xfail entry, so a regression in them would not fail CI.
 | `stack` evaluates only literal and flat `coalesce` row counts | README |
 | Date arithmetic onto DuckDB's three reserved `DATE` values fails; Spark wraps | README, `known_differences.toml` |
 | Seeded `rand` / `randn` match Spark only for a single partition, read in order | README |
+| **Deferred, Part 2 (owner's choice):** exact moment / covariance aggregates over window frames. Spark's WindowExec applies updateExpressions in frame order (reproducible: `var_pop(x) OVER ()` of the 7-row large-mean VALUES is 26.12244902111237, a running frame's third row 14.222222222222223); the dialect's DuckDB segment tree merges states (26.122449021112367, 14.222222222222221). Needs a custom window callback (O(n) growing frames, O(n·w) sliding as in Spark) and a bench check. Until then covered by the `rel_tol` 1e-7 known difference | round 4, `engine_limits.md` |
 | Under whole-stage codegen, Spark's `rlike` with a bad column pattern (or a computed subject) is a bare exception; the dialect raises PATTERN | plan, phase 6 |
 | A truly volatile map in the NULL-map guard (`rand() >= 0.5`) is looked up eagerly | engine_limits.md |
 | A prepared statement keeps the parser settings of its `PREPARE`; the Python relation API binds without the rebind hook or post-bind names (U7) | README |
