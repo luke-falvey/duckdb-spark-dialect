@@ -12491,6 +12491,44 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		}
 		// a datetime plus or minus an interval column: TimeAdd / DateAddInterval print `d + i` without parentheses
 		// (the parser parenthesizes an arithmetic of columns it cannot type)
+		if (computed && name.find(",  )") != string::npos && name.find("pad(") != string::npos &&
+		    !SparkConfBool(context, "spark.sql.legacy.lpadRpadAlwaysReturnString")) {
+			// lpad / rpad of a BINARY column without a pad: the default pad is X'00' (the parser, not knowing the
+			// column's type, named the string pad ' '); the columns' types come from every item (typeof(...) folds)
+			unordered_set<string> binary_columns;
+			for (auto &item : projection->expressions) {
+				std::function<void(const Expression &)> find = [&](const Expression &node) {
+					if (node.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+					    node.GetReturnType().id() == LogicalTypeId::BLOB) {
+						binary_columns.insert(node.GetAlias().GetIdentifierName());
+					}
+					ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
+				};
+				find(*item);
+			}
+			for (auto &column : binary_columns) {
+				for (auto call : {string("lpad("), string("rpad(")}) {
+					auto head = call + column + ", ";
+					for (auto at = name.find(head); at != string::npos; at = name.find(head, at + 1)) {
+						if (at > 0 && (StringUtil::CharacterIsAlphaNumeric(name[at - 1]) || name[at - 1] == '_')) {
+							continue;
+						}
+						idx_t level = 0, close = string::npos;
+						for (idx_t k = at + call.size() - 1; k < name.size(); k++) {
+							level += name[k] == '(';
+							if (name[k] == ')' && --level == 0) {
+								close = k;
+								break;
+							}
+						}
+						if (close != string::npos && close >= 3 && name.compare(close - 3, 3, ",  ") == 0) {
+							name = name.substr(0, close - 1) + "X'00'" + name.substr(close);
+							statement.names[i] = Identifier(name);
+						}
+					}
+				}
+			}
+		}
 		if (computed && (name.find(" + ") != string::npos || name.find(" - ") != string::npos)) {
 			// a datetime or string plus or minus an interval column inside the item (day(c - j), CAST(x + i AS
 			// STRING)): TimeAdd / DatetimeSub print `x - i` without parentheses, which the parser could not tell

@@ -566,13 +566,6 @@ dialects = ["spark_strict"]
 cases = ["55-56"]
 
 [[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "settings__legacy_lpadRpadAlwaysReturnString.sql"
-config = "legacy.lpadRpadAlwaysReturnString=false"
-cases = [11]
-
-[[xfail]]
 id = "duckdb-derived-duplicate-names"
 reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__join-lateral.sql"
