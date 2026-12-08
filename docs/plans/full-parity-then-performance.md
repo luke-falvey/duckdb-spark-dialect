@@ -465,6 +465,13 @@ Added by the phase 8 audit ([spark-parity/signoff.md](spark-parity/signoff.md)):
   large rewrite. Emulate it, or keep the residual `decimal-sum-distinct-one-distinct-plan`? (From phase 6; details in
   [spark-parity/signoff.md](spark-parity/signoff.md).)
 
+- **D11. Leniency of the `spark` dialect.** Should the lenient dialect reject what Spark's analyzer rejects? The
+  README promises leniency (implicit casts, DuckDB functions and syntax). An unconfirmed coordinator ruling says it
+  should reject what Spark rejects. 8,144 statements of the differential run are affected, in tiers: semantic 395,
+  function argument types 3,082, casts / DuckDB syntax 4,511, other 156; a short list of them actively mislead a Spark
+  user. Options: keep the leniency, reject tier 1, reject tiers 1 and 2, or full parity; each may add the misleading
+  shortlist. No lenient rejection is added until this is decided (phase 2c, `spark-parity/lenient_gaps.md`).
+
 ## 8. Review record
 
 This plan was reviewed on 2026-12-06 by the two expert agents of section 3, each against source (Spark
