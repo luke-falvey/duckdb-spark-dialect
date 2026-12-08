@@ -7426,9 +7426,13 @@ bool RewriteGroupingWindow(Tokens &ts) {
 				               (IsWord(arg[0], "NULL") || IsWord(arg[0], "INTERVAL") || IsWord(arg[0], "CAST") ||
 				                (arg.size() == 1 && arg[0].type == TokenType::NUMBER_LITERAL &&
 				                 arg[0].text.find_first_of(".eE") != string::npos));
+				bool typed = false;
 				for (idx_t k = 0; a > 0 && k < arg.size() && !invalid; k++) {
-					// (an INTERVAL literal or a CAST the earlier rewrites turned into a call)
-					invalid = IsWord(arg[k], "interval_typed") || IsWord(arg[k], "cast_value");
+					// literals the earlier rewrites turned into calls: an INTERVAL literal, 1.5D / 5F, and a SMALLINT or
+					// TINYINT literal (5S, 5Y: IntegerLiteral matches INT only)
+					typed = typed || IsWord(arg[k], "typed_literal");
+					invalid = IsWord(arg[k], "interval_typed") || IsWord(arg[k], "floating_literal") ||
+					          (typed && (IsWord(arg[k], "SMALLINT") || IsWord(arg[k], "TINYINT")));
 				}
 				if (invalid) {
 					Append(fn, Lex("system . spark . window_duration_check (", offset));

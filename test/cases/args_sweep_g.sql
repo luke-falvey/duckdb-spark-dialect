@@ -104,3 +104,9 @@ SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, INTERVA
 SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, CAST('5 minutes' AS STRING));
 
 SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, '5 minutes') ORDER BY 2;
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 300000000S);
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 1.5D);
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, '10 minutes', '5 minutes') ORDER BY 2;
