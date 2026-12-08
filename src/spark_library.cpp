@@ -3089,8 +3089,14 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   Sha2Kernel));
 	reg(ScalarFunction(Identifier("parse_url_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                   ParseUrlKernel));
-	reg(ScalarFunction(Identifier("parse_url_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                   LogicalType::VARCHAR, ParseUrlKeyKernel));
+	{
+		// the key is a Java regex: an invalid one raises PatternSyntaxException when the row is read
+		ScalarFunction parse_url_key(Identifier("parse_url_impl"),
+		                             {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+		                             LogicalType::VARCHAR, ParseUrlKeyKernel);
+		parse_url_key.SetFallible();
+		reg(parse_url_key);
+	}
 	reg(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER},
 	                   LogicalType::VARCHAR, FormatNumberKernel));
 	reg(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
