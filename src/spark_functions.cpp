@@ -18945,6 +18945,59 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 //===----------------------------------------------------------------------===//
 // Access
 //===----------------------------------------------------------------------===//
+//! Spark's SimplifyExtractValueOps: a lookup in a map written in place, map(k1, v1, k2, v2, ...)[key], becomes
+//! CaseKeyWhen(key, k1, v1, k2, v2, ...): CASE WHEN key = k1 THEN v1 WHEN key = k2 THEN v2 ... END, the first equal key
+//! wins, and the map is never built (so a NULL or a repeated key raises nothing). The optimizer applies it to every
+//! plan that reaches it; only a projection ConvertToLocalRelation evaluates first (directly over a VALUES table) still
+//! builds the map, and so does ConstantFolding, which runs earlier in the same batch: a lookup made only of literals
+//! is evaluated whole, so map('x', 1, 'x', 2)['x'] raises DUPLICATED_MAP_KEY. nullptr when `base` is not such a
+//! constructor, the lookup is foldable, or the key cannot be evaluated more than once.
+ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression &key, const LogicalType &value_type) {
+	if (!IsSparkMapConstructor(base) || key.IsVolatile() || ContainsSubquery(key) ||
+	    (base.IsFoldable() && key.IsFoldable())) {
+		return nullptr;
+	}
+	auto &map = base.Cast<BoundFunctionExpression>();
+	auto elements = [](const Expression &list_p) {
+		const Expression *list = &list_p;
+		if (list->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		    list->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "list_value" &&
+		    list->Cast<BoundFunctionExpression>().GetChildren().size() == 1) {
+			list = list->Cast<BoundFunctionExpression>().GetChildren()[0].get(); // the key-check kernel
+		}
+		vector<ExprP> out;
+		if (list->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			for (auto &value : ListValue::GetChildren(list->Cast<BoundConstantExpression>().GetValue())) {
+				out.push_back(make_uniq<BoundConstantExpression>(value));
+			}
+		} else {
+			for (auto &child : list->Cast<BoundFunctionExpression>().GetChildren()) {
+				out.push_back(child->Copy());
+			}
+		}
+		return out;
+	};
+	auto keys = elements(*map.GetChildren()[0]);
+	auto values = elements(*map.GetChildren()[1]);
+	if (keys.size() != values.size()) {
+		return nullptr;
+	}
+	ExprP result = b.NullOf(value_type);
+	for (idx_t i = keys.size(); i-- > 0;) {
+		auto &k = keys[i];
+		if (k->GetReturnType() != key.GetReturnType()) {
+			k = BoundCastExpression::AddCastToType(b.context, std::move(k), key.GetReturnType());
+		}
+		auto v = std::move(values[i]);
+		if (v->GetReturnType() != value_type) {
+			v = BoundCastExpression::AddCastToType(b.context, std::move(v), value_type);
+		}
+		result = b.Case(b.Compare(ExpressionType::COMPARE_EQUAL, key.Copy(), std::move(k)), std::move(v),
+		                std::move(result));
+	}
+	return result;
+}
+
 //! `checked`: under ANSI an index out of bounds is INVALID_ARRAY_INDEX ([]); get() is NULL whatever the setting
 ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 	Builder b(input.context);
@@ -18982,6 +19035,9 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 		if (index_type != key_type) {
 			// the key is cast to the map's key type like Spark's implicit cast (a string that is not a number is NULL)
 			index = SparkCast(b, std::move(index), key_type);
+		}
+		if (auto lookup = MapConstructorLookup(b, *base, *index, MapType::ValueType(type))) {
+			return lookup;
 		}
 		return b.Call("map_extract_value", std::move(base), std::move(index));
 	}

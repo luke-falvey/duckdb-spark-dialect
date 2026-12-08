@@ -375,3 +375,18 @@ a literal fold error under an emptying WHERE now raises in Spark as in the diale
 `CASE ti WHEN element_at(ai, 0) THEN bin ELSE bin END` now shows the table behaviour (SimplifyConditionals), handled in
 round 4.
 
+### A lookup in a map written in place (SimplifyExtractValueOps)
+
+Phase 2c's nightly differential reported 8 `NULL_MAP_KEY` findings (seeds 9011 / 9012), all `map(k, v, ...)['x']`
+where Spark returns a value or NULL. Over a table Spark's `SimplifyExtractValueOps` turns the lookup into
+`CaseKeyWhen(key, k1, v1, k2, v2, ...)`: the first equal key wins and no map is built, so a NULL or repeated key
+raises nothing. The dialect now does the same when it binds a subscript of a map constructor (`MapConstructorLookup`
+in `spark_functions.cpp`), with the value typed as the map's value type and the key cast to the map's key type. Two
+plans still build the map in Spark, and the dialect follows them where it can: a lookup made only of literals is
+constant-folded first (`ConstantFolding` runs earlier in the batch), so `map('x', 1, 'x', 2)['x']` raises
+`DUPLICATED_MAP_KEY` in both; a projection read directly from a `VALUES` table is evaluated by
+`ConvertToLocalRelation` and raises in Spark, while the dialect returns the table answer (a residual of the kind
+above, not a fuzz target). All 8 statements and 8 hand-written shapes (NULL key, repeated keys, a later key, key
+casts, a missing key) match live Spark 3.5.10; four Spark-recorded cases went into `fuzz_regressions.sql`, and the
+`map(...)['x']` known difference is gone.
+
