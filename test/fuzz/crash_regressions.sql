@@ -324,3 +324,9 @@ SELECT percentile_approx(col, array(0.5D, NULL)) FROM VALUES (0), (1) AS tab(col
 
 -- parse_url with a 1 MB plain key (std::regex recursion overflowed the stack: nightly fuzz SIGSEGV)
 SELECT parse_url('http://spark.apache.org/path?query=1', 'QUERY', repeat('a', 1000000));
+
+-- a lookahead pattern too long for std::regex's recursive compiler (the RE2 fallback): a SIGSEGV in split() and
+-- parse_url, now an error
+SELECT split('abc', '(?=b)' || repeat('a', 200000));
+
+SELECT parse_url('http://x/p?a=1', 'QUERY', '(?=a)' || repeat('a', 200000));

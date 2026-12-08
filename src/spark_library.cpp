@@ -729,6 +729,21 @@ struct CachedRegex {
 	unique_ptr<std::regex> fallback;
 };
 
+//! libstdc++'s std::regex compiles and matches by recursion, one stack frame per pattern element, so a long pattern
+//! overflows the thread's stack (a 200 KB lookahead pattern in split() or parse_url's key was a SIGSEGV). RE2 takes
+//! every pattern it can; the std::regex fallback (lookaround, backreferences) is limited to patterns this short.
+constexpr idx_t MAX_FALLBACK_REGEX_LENGTH = 4096;
+
+unique_ptr<std::regex> MakeFallbackRegex(const string &pattern) {
+	if (pattern.size() > MAX_FALLBACK_REGEX_LENGTH) {
+		throw InvalidInputException("java.util.regex.PatternSyntaxException: a pattern with lookaround or a "
+		                            "backreference is limited to %llu characters by the dialect's regex engine (%llu "
+		                            "given)",
+		                            (unsigned long long)MAX_FALLBACK_REGEX_LENGTH, (unsigned long long)pattern.size());
+	}
+	return make_uniq<std::regex>(pattern);
+}
+
 CachedRegex &CompileRegex(const string &pattern) {
 	static thread_local CachedRegex cached;
 	if (cached.pattern != pattern || (!cached.re2 && !cached.fallback)) {
@@ -760,7 +775,7 @@ CachedRegex &CompileRegex(const string &pattern) {
 				                            message, failed, pattern);
 			}
 			cached.pattern = pattern;
-			cached.fallback = make_uniq<std::regex>(pattern);
+			cached.fallback = MakeFallbackRegex(pattern);
 		}
 		// Java rejects a '{' that does not start a quantifier ("Illegal repetition"); RE2 takes it literally
 		if (cached.re2) {
@@ -2782,7 +2797,7 @@ void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				    cached.re2 = std::move(re);
 			    } else {
 				    try {
-					    cached.fallback = make_uniq<std::regex>(cached.pattern);
+					    cached.fallback = MakeFallbackRegex(cached.pattern);
 					    cached.groups = int(cached.fallback->mark_count());
 				    } catch (std::exception &) {
 					    // compiles neither way: Spark's PatternSyntaxException, INVALID_PARAMETER_VALUE.PATTERN

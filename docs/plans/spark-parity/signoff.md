@@ -165,6 +165,7 @@ of them is an xfail entry, so a regression in them would not fail CI.
 |---|---|
 | spark_strict fails `rel.set_alias()`, `rel.join()` and `con.from_df()` of the Python relation API with PARSE_SYNTAX_ERROR (D9) | this audit, checked on the build |
 | A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs in both dialects. Spark 3.5.10 raises UNRESOLVED_COLUMN (checked live) | this audit |
+| A regex that needs the `std::regex` fallback (lookaround, backreferences) and is longer than 4,096 characters raises a PatternSyntaxException-style error; Spark evaluates it. Before this branch, such a pattern overflowed the stack in `split()` and `parse_url` (SIGSEGV; regression in `test/fuzz/crash_regressions.sql`). A long *subject* matched by the fallback is not bounded | this audit |
 | `parse_url` with a key that has regex metacharacters and is too large for RE2 (about 1 MB) raises `pattern too large`; Spark returns NULL. A plain key of any size works | this audit |
 | A map with both `0.0` and `-0.0` as keys: Spark keeps two keys (checked live: `map_keys` is `[-0.0, 0.0]`), the dialect raises `DUPLICATED_MAP_KEY` (U10). `known_differences.toml` said the opposite and is corrected | README, U10 |
 | `SET hivevar:x = v` stores the key `hivevar:x`; Spark stores `x`, so `${x}` substitutes and `SET hivevar:x` then reads `<undefined>` | this audit (live) |
