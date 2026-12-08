@@ -19,3 +19,5 @@ select sequence(timestamp '2020-01-31 00:00:00', timestamp '2020-05-31 00:00:00'
 select sequence(d, date '2020-05-31', interval 1 month) as s from values (date '2020-01-31'), (date '2020-01-30'), (null) as t(d);
 
 select sequence(date '2020-05-31', date '2020-01-31', make_interval(0, -1, 0, -1, 0, 0, 0)) as s;
+
+select size(sequence(date '2020-01-01', date '2021-01-01', make_interval(0, 1, 0, -27, 0, 0, 0))) as n;

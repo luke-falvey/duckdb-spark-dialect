@@ -2784,6 +2784,13 @@ int64_t CheckTemporalSequence(timestamp_t start_ts, timestamp_t stop_ts, interva
 	if (estimated == 0) {
 		return 1; // start == stop
 	}
+	if ((step.months > 0 && estimated < 0) || (step.months < 0 && estimated > 0)) {
+		// months one way and days / microseconds outweighing them the other: such a step can move against its
+		// estimated direction, and Spark 3.5's loop then never ends (checked live). Neither engine has an answer.
+		throw InvalidInputException("sequence step %s moves months and days in opposite directions with the days "
+		                            "outweighing the months: the sequence has no defined end",
+		                            Interval::ToString(step));
+	}
 	auto count = (stop - start) / estimated + hugeint_t(1);
 	if (count > hugeint_t(2147483632)) {
 		throw InvalidInputException("[_LEGACY_ERROR_TEMP_2161] Unsuccessful try to create array with %s elements "
@@ -2834,15 +2841,13 @@ void TemporalSequenceKernel(DataChunk &args, ExpressionState &, Vector &result) 
 			if (TryMultiplyOperator::Operation(int64_t(step.days), Interval::MICROS_PER_DAY, fixed) &&
 			    TryAddOperator::Operation(fixed, step.micros, fixed)) {
 				for (int64_t k = 0; k < limit; k++) {
-					int64_t offset, value;
-					if (!TryMultiplyOperator::Operation(fixed, k, offset) ||
-					    !TryAddOperator::Operation(start.value, offset, value) ||
-					    !timestamp_t(value).IsFinite()) {
+					// in hugeint: an offset past int64 can still land before stop; an element within stop lies
+					// between two finite timestamps and so is one
+					hugeint_t exact = hugeint_t(start.value) + hugeint_t(fixed) * hugeint_t(k);
+					if (descending ? exact < hugeint_t(stop.value) : exact > hugeint_t(stop.value)) {
 						break;
 					}
-					if (descending ? value < stop.value : value > stop.value) {
-						break;
-					}
+					int64_t value = Hugeint::Cast<int64_t>(exact);
 					if (total + length >= ListVector::GetListCapacity(result)) {
 						ListVector::Reserve(result, total + length + 1);
 						child = FlatVector::GetDataMutable<timestamp_t>(ListVector::GetChildMutable(result));
@@ -2869,7 +2874,12 @@ void TemporalSequenceKernel(DataChunk &args, ExpressionState &, Vector &result) 
 				    days > NumericLimits<int32_t>::Maximum() || days < NumericLimits<int32_t>::Minimum()) {
 					break;
 				}
-				value = Interval::Add(start, interval_t {int32_t(months), int32_t(days), micros});
+				try {
+					value = Interval::Add(start, interval_t {int32_t(months), int32_t(days), micros});
+				} catch (std::exception &) {
+					// outside TIMESTAMP's range in the step's direction: past stop, which is inside it
+					break;
+				}
 			}
 			if (descending ? value < stop : value > stop) {
 				break;
