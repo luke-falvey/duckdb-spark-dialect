@@ -124,7 +124,8 @@ cbrt:num:num degrees:num:num radians:num:num hypot:num:num,num signum:num:num mo
 greatest:num:num,num least:num:num,num try_add:num:num,num try_divide:num:num,num try_multiply:num:num,num
 try_subtract:num:num,num rint:num:num expm1:num:num log1p:num:num months_between:num:ts,ts positive:num:num
 negative:num:num div0_dummy:num:num
-upper:str:str lower:str:str initcap:str:str trim:str:str ltrim:str:str rtrim:str:str reverse:str:str
+upper:str:str lower:str:str initcap:str:str trim:str:str ltrim:str:str rtrim:str:str trim:str:str,str ltrim:str:str,str
+rtrim:str:str,str reverse:str:str
 concat:str:str,str concat_ws:str:',',str,str substr:str:str,small,small substring:str:str,small left:str:str,small
 right:str:str,small lpad:str:str,small,str rpad:str:str,small,str repeat:str:str,small replace:str:str,str,str
 translate:str:str,str,str regexp_replace:str:str,'[a-c]',str regexp_extract:str:str,'([a-z]+)',small
