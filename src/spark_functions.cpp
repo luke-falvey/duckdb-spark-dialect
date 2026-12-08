@@ -14687,6 +14687,18 @@ static bool MarkEager(const Expression &expr, const expression_map_t<idx_t> &cou
 	return holds;
 }
 
+unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const Expression *> &roots) {
+	expression_map_t<idx_t> counts;
+	for (auto root : roots) {
+		CseCount(*root, counts);
+	}
+	unordered_set<const Expression *> hoisted;
+	for (auto root : roots) {
+		MarkEager(*root, counts, hoisted);
+	}
+	return hoisted;
+}
+
 static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &groups) {
 	static const unordered_set<idx_t> NONE;
 	bool restricted = op.type == LogicalOperatorType::LOGICAL_FILTER ||

@@ -428,4 +428,10 @@ bool IsSubqueryMacro(const string &lower_name);
 //! invoke(), and the bind sees references to them
 unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input, const function_bind_expression_t &bind);
 
+//! The expressions Spark's codegen subexpression elimination evaluates for every row of one evaluator (a projection's
+//! list; the update expressions of all an aggregate's functions): every node among `roots` (and their subtrees) that
+//! holds a fallible subexpression occurring twice or more, counted as EquivalentExpressions counts (pass a root once per
+//! occurrence, e.g. an average's input twice: Average.updateExpressions uses its child twice)
+unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const Expression *> &roots);
+
 } // namespace duckdb
