@@ -15,6 +15,7 @@ set(EXTENSION_SOURCES
     src/spark_datetime.cpp
     src/spark_formats.cpp
     src/spark_extras.cpp
+    src/spark_xpath.cpp
     src/spark_aggregates.cpp
     src/spark_format_string.cpp
     src/spark_types.cpp

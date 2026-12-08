@@ -2922,10 +2922,18 @@ void TemporalSequenceKernel(DataChunk &args, ExpressionState &, Vector &result) 
 //! element_at(array, index) in ANSI mode: the index must be within -length..-1 or 1..length
 //! element_at(array, index) index check, at run time like Spark (also for a constant index): 0 is INVALID_INDEX_OF_ZERO
 //! (element_at and try_element_at, ANSI or not); under ANSI an index out of range is INVALID_ARRAY_INDEX_IN_ELEMENT_AT
-template <bool ANSI>
+//! STRICT (spark_strict, decision D7): Spark 3.5.10's bounds check is numElements < abs(index), and abs(Int.MinValue)
+//! is negative, so -2147483648 skips it and reads at numElements + index: an unclassified
+//! ArrayIndexOutOfBoundsException (collectionOperations.scala:2401-2424; Spark expert, live 3.5.10)
+template <bool ANSI, bool STRICT>
 void ElementAtIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<int64_t, int64_t, int64_t>(
 	    args.data[0], args.data[1], result, args.size(), [](int64_t index, int64_t length) -> int64_t {
+		    if (STRICT && index == NumericLimits<int32_t>::Minimum()) {
+			    throw InvalidInputException("java.lang.ArrayIndexOutOfBoundsException: Index %lld out of bounds for "
+			                                "length %lld",
+			                                (long long)(length + index), (long long)length);
+		    }
 		    if (index == 0) {
 			    throw InvalidInputException("[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be "
 			                                "either < 0 or > 0 (the first element has index 1).");
@@ -21188,13 +21196,30 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s: array index requires INT, not %s.",
 			                      name, SparkTypeName(index_type));
 		}
+		bool strict = InStrictDialect(input.context);
+		Value constant_index, constant_array;
+		if (strict && index->IsFoldable() && base->IsFoldable() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *index, constant_index) && !constant_index.IsNull() &&
+		    constant_index.GetValue<int64_t>() == NumericLimits<int32_t>::Minimum() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *base, constant_array) && !constant_array.IsNull()) {
+			// (D7, see ElementAtIndexKernel) a literal array: ElementAt.nullable reads the CreateArray children when
+			// the query is analyzed; the length is their ArrayBuffer's capacity (16, doubled as needed)
+			int64_t n = int64_t(ListValue::GetChildren(constant_array).size());
+			int64_t capacity = 16;
+			while (capacity < n) {
+				capacity *= 2;
+			}
+			throw BinderException("java.lang.ArrayIndexOutOfBoundsException: Index %lld out of bounds for length %lld",
+			                      (long long)(n + NumericLimits<int32_t>::Minimum()), (long long)capacity);
+		}
 		auto idx = b.Cast(std::move(index), LogicalType::BIGINT);
 		// the index 0 is checked when the query runs (Spark's ElementAt raises at run time); a NULL array or index is
 		// NULL without a check
 		bool ansi = !TRY && AnsiEnabled(input.context);
+		scalar_function_t kernel = ansi ? (strict ? ElementAtIndexKernel<true, true> : ElementAtIndexKernel<true, false>)
+		                                : (strict ? ElementAtIndexKernel<false, true> : ElementAtIndexKernel<false, false>);
 		ScalarFunction check(Identifier(ansi ? "spark_ansi_element_at" : "spark_element_at_index"),
-		                     {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT,
-		                     ansi ? ElementAtIndexKernel<true> : ElementAtIndexKernel<false>);
+		                     {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT, kernel);
 		check.SetFallible();
 		idx = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
 		return guarded(b.Call("list_extract", std::move(base), std::move(idx)));

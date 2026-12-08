@@ -46,3 +46,18 @@ SELECT to_date(20240305, 'yyyyMMdd');
 SELECT explode(array(row_number() OVER (ORDER BY x))) FROM VALUES (1) AS t(x);
 
 SELECT explode(array(lag(x) OVER (ORDER BY x))) FROM VALUES (1) AS t(x);
+
+-- element_at / try_element_at with the index -2147483648: abs(Int.MinValue) skips the bounds check, an unclassified
+-- ArrayIndexOutOfBoundsException (at analysis for a literal array, when the query runs otherwise); other indexes keep
+-- their outcome
+SELECT element_at(array(1, 2, 3), -2147483648);
+
+SELECT try_element_at(array(1, 2, 3), -2147483648);
+
+SELECT element_at(a, x) FROM VALUES (array(1, 2, 3), -2147483648), (array(4), 1) AS t(a, x);
+
+SELECT try_element_at(array(1, 2, 3), x) FROM VALUES (-2147483648), (2) AS t(x);
+
+SELECT element_at(array(1, 2, 3), -2147483647), try_element_at(array(1, 2, 3), -4);
+
+SELECT element_at(map(1, 'a'), -2147483648);
