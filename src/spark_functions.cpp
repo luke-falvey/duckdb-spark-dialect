@@ -105,6 +105,7 @@
 
 #include "spark_function_names.hpp"
 #include "utf8proc.hpp"
+#include "re2/re2.h"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include <functional>
 
@@ -6171,6 +6172,24 @@ void MicrosAsSecondsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
 
+//! The BINARY a STRING value was cast from (CAST(bin AS STRING), string(bin)), or null. A VARCHAR is valid UTF-8, so
+//! the cast replaced malformed bytes with U+FFFD; Spark's UTF8String keeps the bytes. Functions of the bytes (hex,
+//! octet_length, bit_length, length, a cast back to BINARY) read them from the BINARY instead.
+ExprP BinaryOfCastString(const ExprP &e) {
+	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &func = e->Cast<BoundFunctionExpression>();
+	auto &children = func.GetChildren();
+	// a kernel is bound as spark_kernel, its own name the start of its registry key
+	if (children.size() != 1 || func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo() ||
+	    !StringUtil::StartsWith(func.BindInfo()->Cast<SparkKernelData>().key, "spark_to_string@@") ||
+	    children[0]->GetReturnType().id() != LogicalTypeId::BLOB) {
+		return nullptr;
+	}
+	return children[0]->Copy();
+}
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -6398,6 +6417,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		return b.Kernel(IntegralToBlobFunction(source), std::move(e));
 	}
 	if (target.id() == LogicalTypeId::BLOB && IsString(source)) {
+		if (auto bytes = BinaryOfCastString(e)) {
+			return bytes; // CAST(CAST(bin AS STRING) AS BINARY): the bytes as they were
+		}
 		return b.Kernel(
 		    ScalarFunction(Identifier("spark_string_to_binary"), {LogicalType::VARCHAR}, LogicalType::BLOB, StringToBlobKernel),
 		    std::move(e));
@@ -12865,6 +12887,58 @@ void UndoDuplicateNameSuffixes(ClientContext &context, BoundStatement &statement
 	}
 }
 
+//! `name` with the field and key accesses of `expr` spelled as Spark prints them: a constant key of a map column
+//! written m.k is m[k], a field of a struct column written s['f'] is s.f. Only accesses whose operand is a column
+//! (named by the column in the parser's text) are rewritten, and only where the text has them as a whole.
+string FieldAccessNames(ClientContext &context, const Expression &expr, string name) {
+	idx_t visited = 0;
+	auto replace_all = [&](const string &from, const string &to) {
+		auto word = [](char c) {
+			return StringUtil::CharacterIsAlphaNumeric(c) || c == '_' || static_cast<unsigned char>(c) >= 0x80;
+		};
+		size_t pos = 0;
+		while ((pos = name.find(from, pos)) != string::npos) {
+			bool starts = pos == 0 || (!word(name[pos - 1]) && name[pos - 1] != '.');
+			bool ends = pos + from.size() >= name.size() || !word(name[pos + from.size()]);
+			if (starts && ends) {
+				name.replace(pos, from.size(), to);
+				pos += to.size();
+			} else {
+				pos++;
+			}
+		}
+	};
+	std::function<void(const Expression &)> walk = [&](const Expression &node) {
+		if (++visited > 4096) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &args = node.Cast<BoundFunctionExpression>().GetChildren();
+			if (args.size() == 2 && args[1]->IsFoldable() && !args[1]->HasParameter()) {
+				auto &operand = WithoutCasts(*args[0]);
+				auto type = operand.GetReturnType().id();
+				if (operand.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+				    (type == LogicalTypeId::MAP || type == LogicalTypeId::STRUCT)) {
+					Value key;
+					if (ExpressionExecutor::TryEvaluateScalar(context, *args[1], key) && !key.IsNull() &&
+					    key.type().id() == LogicalTypeId::VARCHAR) {
+						auto column = operand.GetAlias().empty() ? operand.GetName() : operand.GetAlias();
+						auto text = key.ToString();
+						if (type == LogicalTypeId::MAP) {
+							replace_all(column + "." + text, column + "[" + text + "]");
+						} else {
+							replace_all(column + "[" + text + "]", column + "." + text);
+						}
+					}
+				}
+			}
+		}
+		ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { walk(child); });
+	};
+	walk(expr);
+	return name;
+}
+
 //! Generated column names that depend on what binding finds (the parser names the statement before any types are
 //! known): a RANGE frame's offset against the ORDER BY key's type; a bare CURRENT_DATE / CURRENT_TIMESTAMP /
 //! CURRENT_USER / USER that resolved to the function, not a column. Only the result's names change, not the plan.
@@ -12954,6 +13028,15 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					statement.names[i] = Identifier(name.substr(0, dot) + "[" + key.ToString() + "]");
 					continue;
 				}
+			}
+		}
+		// field and key access the parser cannot type: Spark prints a map's key m.k as m[k] (GetMapValue) and a
+		// struct's field s['f'] as s.f (GetStructField), also inside the item (CAST(m.k AS STRING))
+		{
+			auto fixed = FieldAccessNames(context, *projection->expressions[i], name);
+			if (fixed != name) {
+				statement.names[i] = Identifier(fixed);
+				name = fixed;
 			}
 		}
 		// a DATE plus or minus a day interval is DateAdd(date, ExtractANSIIntervalDays(i)) (the parser knows the type
@@ -20688,6 +20771,9 @@ ExprP BindHex(FunctionBindExpressionInput &input) {
 		return b.Call("hex", std::move(as_long));
 	}
 	if (type.id() == LogicalTypeId::BLOB || IsString(type)) {
+		if (auto bytes = BinaryOfCastString(e)) {
+			e = std::move(bytes);
+		}
 		return b.Call("hex", std::move(e));
 	}
 	if (type.id() == LogicalTypeId::BOOLEAN || type.id() == LogicalTypeId::DATE ||
@@ -20763,6 +20849,20 @@ ExprP BindReverse(FunctionBindExpressionInput &input) {
 	return b.Call("reverse", ToSparkString(b, std::move(e)));
 }
 
+//! UTF8String.numChars: numBytesForFirstByte of each first byte (2 for C2-DF, 3 for E0-EF, 4 for F0-F4, else 1)
+void Utf8NumCharsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, int32_t>(args.data[0], result, args.size(), [](string_t bytes) {
+		auto data = reinterpret_cast<const uint8_t *>(bytes.GetData());
+		idx_t size = bytes.GetSize();
+		int32_t count = 0;
+		for (idx_t i = 0; i < size; count++) {
+			auto first = data[i];
+			i += first >= 0xC2 && first <= 0xDF ? 2 : first >= 0xE0 && first <= 0xEF ? 3 : first >= 0xF0 && first <= 0xF4 ? 4 : 1;
+		}
+		return count;
+	});
+}
+
 //! length / char_length: characters for strings, bytes for binary
 ExprP BindLength(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "length", 1, 1);
@@ -20771,6 +20871,12 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 	auto type = Normalize(e->GetReturnType());
 	if (type.id() == LogicalTypeId::BLOB) {
 		return b.Cast(b.Call("octet_length", std::move(e)), LogicalType::INTEGER);
+	}
+	if (auto bytes = BinaryOfCastString(e)) {
+		// UTF8String.numChars of the bytes: each first byte counts one character and skips its sequence length
+		return b.Kernel(ScalarFunction(Identifier("spark_utf8_num_chars"), {LogicalType::BLOB}, LogicalType::INTEGER,
+		                               Utf8NumCharsKernel),
+		                std::move(bytes));
 	}
 	return b.Cast(b.Call("length", ToSparkString(b, std::move(e))), LogicalType::INTEGER);
 }
@@ -20834,6 +20940,10 @@ ExprP BindByteLength(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
+	if (auto bytes = BinaryOfCastString(e)) {
+		e = std::move(bytes);
+		type = LogicalType::BLOB;
+	}
 	if (type.id() == LogicalTypeId::BLOB) {
 		return b.Cast(b.Call("octet_length", std::move(e)), LogicalType::INTEGER);
 	}
@@ -22618,6 +22728,48 @@ ExprP BindOverlayReplace(FunctionBindExpressionInput &input) {
 	return b.Spark("as_text_or_binary", Arg(input, 0));
 }
 
+//! regex_pattern_arg(subject, pattern, name): the pattern of a regexp function. A constant one RE2 rejects is not
+//! compiled while binding (DuckDB's regexp functions would raise there): Spark compiles it inside eval, after the NULL
+//! checks, so a NULL subject is NULL and a row with a subject raises INVALID_PARAMETER_VALUE.PATTERN when the query
+//! runs (regex_checked_pattern). Any other pattern is returned as it is (a valid constant stays one).
+ExprP BindRegexPatternArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "regex_pattern_arg", 3, 3);
+	Builder b(input.context);
+	auto pattern = Arg(input, 1);
+	if (!pattern->IsFoldable() || pattern->HasParameter() || !IsString(Normalize(pattern->GetReturnType()))) {
+		return pattern;
+	}
+	Value value;
+	if (!ExpressionExecutor::TryEvaluateScalar(input.context, *pattern, value) || value.IsNull()) {
+		return pattern;
+	}
+	auto text = StringValue::Get(value);
+	duckdb_re2::RE2::Options options;
+	options.set_log_errors(false);
+	duckdb_re2::RE2 re(text, options);
+	if (re.ok() || SparkJavaOnlyRegex(text)) {
+		return pattern;
+	}
+	vector<ExprP> args;
+	args.push_back(b.Spark("as_string", Arg(input, 0)));
+	args.push_back(std::move(pattern));
+	args.push_back(Arg(input, 2));
+	return b.Spark("regex_checked_pattern", std::move(args));
+}
+
+//! overlay_length(replace, input): the replacement's length, overlay()'s default FOR: Overlay.calculate counts the
+//! characters of a string and the bytes of a binary (replace.length)
+ExprP BindOverlayLength(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "overlay_length", 2, 2);
+	Builder b(input.context);
+	auto source = Normalize(input.children[1]->GetReturnType());
+	auto replace = b.Spark("as_text_or_binary", Arg(input, 0));
+	if (source.id() == LogicalTypeId::BLOB) {
+		return b.Cast(b.Call("octet_length", b.Cast(std::move(replace), LogicalType::BLOB)), LogicalType::BIGINT);
+	}
+	return b.Cast(b.Call("length", b.Spark("as_string", std::move(replace))), LogicalType::BIGINT);
+}
+
 //! regexp_extract_index(s, p, i): DuckDB's regexp_extract for a constant group index, the per-row kernel otherwise
 //! (Spark's idx can be a column)
 ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
@@ -23889,6 +24041,12 @@ static ExprP BindAggregateFilter(FunctionBindExpressionInput &input) {
 	return std::move(child);
 }
 
+//! window_filter_error(aggregate_filter(...)): an aggregate with FILTER in a window, once its condition passed
+//! aggregate_filter's checks: _LEGACY_ERROR_TEMP_1030
+static ExprP BindWindowFilterError(FunctionBindExpressionInput &) {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");
+}
+
 static BoundCastInfo RejectByFilterCast(BindCastInput &, const LogicalType &, const LogicalType &) {
 	RaiseByFilterType();
 }
@@ -24301,6 +24459,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"percentile_accuracy", BindPercentileAccuracy},
 	    {"non_foldable_error", BindNonFoldableError},
 	    {"overlay_replace", BindOverlayReplace},
+	    {"overlay_length", BindOverlayLength},
+	    {"regex_pattern_arg", BindRegexPatternArg},
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},
 	    {"ignore_args", BindIgnoreArgs},
@@ -24312,6 +24472,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"timestamp_literal", BindTimestampLiteral},
 	    {"by_filter", BindByFilter},
 	    {"aggregate_filter", BindAggregateFilter},
+	    {"window_filter_error", BindWindowFilterError},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
 	    {"as_sum_operand", BindAsSumOperand},

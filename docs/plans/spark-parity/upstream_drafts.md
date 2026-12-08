@@ -424,6 +424,21 @@ sequential rounding for a plain GROUP BY and lists this as a fuzz known differen
 > **Draft: an option to aggregate each grouping set from the input rows (Spark's Expand plan)** for aggregates whose
 > combine is not exact, or a per-aggregate flag ("combine is not associative") that makes the planner do so.
 
+## U25 `binary-string-invalid-utf8`: a string value that is not valid UTF-8
+
+Spark's `UTF8String` is a byte array: `CAST(X'FF' AS STRING)` keeps the byte, `hex` of it is `FF`, two strings of
+different malformed bytes compare unequal, and `EXCEPT` / `GROUP BY` / `DISTINCT` keep them apart. DuckDB's `VARCHAR`
+must be valid UTF-8 (`Utf8Proc::Verify` on every string a cast or function produces), so the dialect's cast replaces
+each malformed byte with U+FFFD, and different malformed inputs become equal strings (differential fuzz, seed
+187007404: an `EXCEPT` over `CAST(binary AS STRING)`).
+
+The dialect reads the original bytes where a function of the bytes takes the cast directly (`hex`, `length`,
+`octet_length`, `bit_length`, `CAST(... AS BINARY)`). Everything else sees the replacement characters.
+
+> **Draft: an opt-in VARCHAR flavour (or a type alias) that is a byte string with UTF-8 semantics where the bytes are
+> valid**, skipping verification for values produced by an extension's cast, so that comparisons and hashing work on
+> the bytes.
+
 ## U26 List memory is not under `memory_limit` (sequence / generate_series / range)
 
 A list's child vector grows through `StandardVectorBuffer::ReserveInternal` (`src/common/vector/flat_vector.cpp`), which
