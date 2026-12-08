@@ -87,7 +87,20 @@ def main():
               "(`engine_limits.md`, `moment_partition_layout.sql` pins the cases that agree). Over a window frame "
               "Spark is reproducible (it applies the update formula in frame order: `OVER ()` gives 26.12244902111237) "
               "and the dialect's segment tree merges instead; exact window results are deferred to Part 2 "
-              "(a custom window callback, needs a bench check)."]
+              "(a custom window callback, needs a bench check).",
+              "- An erroring sub-expression Spark leaves unevaluated on a row (a NULL-intolerant expression's later "
+              "argument after a NULL, IN after its first match, CASE / IF / COALESCE branches) is guarded per row as "
+              "Spark's whole-stage code does it, except where Spark's subexpression elimination evaluates it for every "
+              "row first (a deterministic sub-expression occurring twice or more in one ProjectExec's list or in the "
+              "update expressions of one HashAggregate; counted as EquivalentExpressions counts, emulated: "
+              "`src/spark_functions.cpp` NullGuardPlan, `SparkHoistedSubexpressions`). Plan-dependent, not emulated: "
+              "a sub-expression common to every branch of a CASE / IF / COALESCE (Spark hoists it, DuckDB's CASE stays "
+              "lazy); CSE outside whole-stage codegen (`spark.sql.codegen.wholeStage=false`, a stage that falls back: "
+              "a Filter's whole condition and the partition keys of an exchange then get CSE too); the interpreted "
+              "evaluators (`factoryMode=NO_CODEGEN`), whose CSE is lazy; and the operator boundaries themselves: Spark's "
+              "ProjectExec lists (after CollapseProject, window and grouping inputs pulled into a Project) can differ "
+              "from DuckDB's projections, so which sub-expressions share a scope can differ (Spark expert, live 3.5.10; "
+              "`test/cases/never_evaluated.sql`)."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():
