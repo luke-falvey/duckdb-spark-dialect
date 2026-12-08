@@ -12,6 +12,29 @@ arithmetic_regressions.sql		56	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	SELECT co
 arithmetic_regressions.sql		57	DATATYPE_MISMATCH.DATA_DIFF_TYPES	SELECT concat(array(1, 2), 'x')
 arithmetic_regressions.sql		58	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	SELECT concat_ws('-', array(array(1), array(2, 3)), 'x')
 arithmetic_regressions.sql		60	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	SELECT sort_array(array('b', 'a'), coalesce(true, true))
+boolean_operands.sql	ansi.enabled=false	2	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE rand() > 0.5 AND 1
+boolean_operands.sql	ansi.enabled=false	3	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE a > 0 AND b
+boolean_operands.sql	ansi.enabled=false	4	DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE	SELECT count(*) FROM bo_t WHERE a AND b
+boolean_operands.sql	ansi.enabled=false	5	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE f AND a > 0 AND 2
+boolean_operands.sql	ansi.enabled=false	6	DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN	SELECT count(*) FROM bo_t WHERE 1
+boolean_operands.sql	ansi.enabled=false	7	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE f OR a
+boolean_operands.sql	ansi.enabled=false	8	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	SELECT count(*) FROM bo_t WHERE NOT a
+boolean_operands.sql	ansi.enabled=false	9	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE f AND s
+boolean_operands.sql	ansi.enabled=false	10	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT a FROM bo_t GROUP BY a HAVING a > 0 AND 1
+boolean_operands.sql	ansi.enabled=false	12	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FILTER (WHERE rand() > 0.5 AND 1) FROM bo_t
+boolean_operands.sql	ansi.enabled=false	13	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FILTER (WHERE a > 0 AND b) FROM bo_t
+boolean_operands.sql	ansi.enabled=false	20	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t JOIN bo_u ON bo_t.a = bo_u.a AND bo_t.b
+boolean_operands.sql	ansi.enabled=true	2	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE rand() > 0.5 AND 1
+boolean_operands.sql	ansi.enabled=true	3	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE a > 0 AND b
+boolean_operands.sql	ansi.enabled=true	4	DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE	SELECT count(*) FROM bo_t WHERE a AND b
+boolean_operands.sql	ansi.enabled=true	5	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE f AND a > 0 AND 2
+boolean_operands.sql	ansi.enabled=true	6	DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN	SELECT count(*) FROM bo_t WHERE 1
+boolean_operands.sql	ansi.enabled=true	7	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t WHERE f OR a
+boolean_operands.sql	ansi.enabled=true	8	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	SELECT count(*) FROM bo_t WHERE NOT a
+boolean_operands.sql	ansi.enabled=true	10	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT a FROM bo_t GROUP BY a HAVING a > 0 AND 1
+boolean_operands.sql	ansi.enabled=true	12	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FILTER (WHERE rand() > 0.5 AND 1) FROM bo_t
+boolean_operands.sql	ansi.enabled=true	13	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FILTER (WHERE a > 0 AND b) FROM bo_t
+boolean_operands.sql	ansi.enabled=true	20	DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES	SELECT count(*) FROM bo_t JOIN bo_u ON bo_t.a = bo_u.a AND bo_t.b
 coercion_contexts.sql		8	INCOMPATIBLE_COLUMN_TYPE	SELECT v FROM (SELECT named_struct('a', 1) AS v UNION ALL SELECT named_struct('x', 1.5D) AS v)
 coercion_contexts.sql		10	INCOMPATIBLE_COLUMN_TYPE	SELECT named_struct('a', 1) AS v INTERSECT SELECT named_struct('x', 1)
 coercion_contexts.sql		11	INCOMPATIBLE_COLUMN_TYPE	SELECT named_struct('a', 1) AS v EXCEPT SELECT named_struct('x', 1)
@@ -102,6 +125,10 @@ error_classes.sql		34	UNRESOLVED_COLUMN.WITHOUT_SUGGESTION	WITH t AS (SELECT bad
 error_classes.sql		48	UNRESOLVABLE_TABLE_VALUED_FUNCTION	SELECT * FROM generate_series(1, 3)
 error_classes.sql		62	PARSE_SYNTAX_ERROR	SELECT CAST(NULL AS timestamp with time zone)
 error_classes.sql		70	UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GROUP_BY	SELECT k AS lca, lca + 1 AS col FROM VALUES (1, 1), (2, 1) AS t(a, k) GROUP BY all
+error_classes_open.sql		21	Window specification W is not defined in the WINDOW clause.	SELECT a, count(*) OVER W FROM eco_t WINDOW w AS (ORDER BY a)
+error_classes_open.sql		30	INCOMPATIBLE_JOIN_TYPES	SELECT * FROM eco_t NATURAL LEFT JOIN LATERAL (SELECT a + b AS a)
+error_classes_open.sql		31	UNSUPPORTED_FEATURE.LATERAL_JOIN_USING	SELECT * FROM eco_t LEFT JOIN LATERAL (SELECT a + b AS a) s USING (a)
+error_classes_open.sql		47	FILTER expression is non-deterministic, it cannot be used in aggregate functions	SELECT count(*) FILTER (WHERE rand() > 0.5) FROM eco_t
 function_types.sql		39	DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES	SELECT array_position(array(1.0, 2.0), 2)
 grammar_audit.sql		28	UNSUPPORTED_FEATURE.TABLE_OPERATION	DELETE FROM ins WHERE a = 1
 grammar_audit.sql		29	UPDATE TABLE is not supported temporarily.	UPDATE ins SET b = 'u' WHERE a = 2
@@ -349,6 +376,7 @@ spark_corpus__ansi__literals.sql		46	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	sel
 spark_corpus__ansi__literals.sql		48	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +map(1, 2)
 spark_corpus__ansi__literals.sql		49	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +array(1,2)
 spark_corpus__ansi__literals.sql		50	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +named_struct('a', 1, 'b', 'spark')
+spark_corpus__ansi__literals.sql		51	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +X'1'
 spark_corpus__ansi__map.sql		10	DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES	select map_contains_key(map(1, 'a', 2, 'b'), '1')
 spark_corpus__ansi__string-functions.sql		177	DATATYPE_MISMATCH.NON_FOLDABLE_INPUT	SELECT to_binary('abc', fmtField) FROM fmtTable
 spark_corpus__array.sql		10	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select sort_array(array('b', 'd'), '1')
@@ -411,6 +439,7 @@ spark_corpus__literals.sql		46	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +t
 spark_corpus__literals.sql		48	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +map(1, 2)
 spark_corpus__literals.sql		49	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +array(1,2)
 spark_corpus__literals.sql		50	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +named_struct('a', 1, 'b', 'spark')
+spark_corpus__literals.sql		51	DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE	select +X'1'
 spark_corpus__map.sql		9	DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES	select map_contains_key(map('1', 'a', '2', 'b'), 1)
 spark_corpus__map.sql		10	DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES	select map_contains_key(map(1, 'a', 2, 'b'), '1')
 spark_corpus__mask-functions.sql		53	DATATYPE_MISMATCH.NON_FOLDABLE_INPUT	SELECT mask(c1, replaceArg) from values('abcd-EFGH-8765-4321', 'a') as t(c1, replaceArg)

@@ -6,7 +6,7 @@ The README's "Leniency by design" says the lenient dialect accepts DuckDB SQL an
 
 ## Source
 
-- **Run.** Full run of the 88d437e merge (`run_all_configs.sh`), default configuration including the case files' own config matrices: 8,144 cases are `LENIENT`. That means Spark raises an analysis-time error and the lenient dialect returns a result.
+- **Run.** Full run of the 916af9c merge (`run_all_configs.sh`), default configuration including the case files' own config matrices: 8,173 cases are `LENIENT`. That means Spark raises an analysis-time error and the lenient dialect returns a result.
 - **Raw list.** [`lenient_gaps.tsv`](lenient_gaps.tsv) has one row per case: file, config, index, Spark error class (or the message, when Spark gives no class) and the statement.
 - **Tiers.** Assigned by error class:
   - Tier 1: semantic rejections, where the statement has no meaning in Spark.
@@ -16,25 +16,23 @@ The README's "Leniency by design" says the lenient dialect accepts DuckDB SQL an
 
 | tier | cases |
 |---|---:|
-| 1: semantic | 395 |
-| 2: function-argument types | 3,082 |
+| 1: semantic | 416 |
+| 2: function-argument types | 3,086 |
 | 3: casts, types, DuckDB syntax | 4,511 |
-| other | 156 |
-| **total** | **8,144** |
+| other | 160 |
+| **total** | **8,173** |
 
 ## spark_strict on the same statements
 
-`spark_strict` raises Spark's error class on 8,045 of the 8,144 cases.
+`spark_strict` raises Spark's error class on 8,076 of the 8,173 cases. That includes `NATURAL JOIN LATERAL` / `JOIN LATERAL ... USING` (raised in the tokenizer since phase 3b) and `AND` / `OR` with non-boolean operands (3b's check applies to `spark_strict` only, so those 73 cases stay in Tier 1 here).
 
-- **Fixed while compiling this list** (2 cases; the xfail entry is pruned): `NATURAL JOIN LATERAL (...)` and `JOIN LATERAL (...) USING (...)` now raise `INCOMPATIBLE_JOIN_TYPES` and `UNSUPPORTED_FEATURE.LATERAL_JOIN_USING`. `spark_strict` used to return rows.
-- **The other 99 are expected failures under other ids:**
-  - `interval-typing` 76 (plan 9.4).
-  - `spark-defect-to-timestamp-numeric-format` 10.
-  - `spark-defect-range-runtime-replaceable` 5.
-  - `error-class-open` 4: `collect_set(map) FILTER (WHERE <non-boolean | non-deterministic>)`. Spark reports the FILTER error first, `spark_strict` reports the MAP input error. Moving the MAP check after the FILTER checks breaks the order of `sort_array(collect_set(map))`, where Spark reports collect_set's error before sort_array's.
-  - `error-class-spark-internal-error` 3.
-  - `error-class-spark-classcast-defect` 2.
-  - `strict-double-quoted-relation` 1.
+The other 97 are expected failures under other ids:
+- `interval-typing` 76 (plan 9.4).
+- `spark-defect-to-timestamp-numeric-format` 10.
+- `spark-defect-range-runtime-replaceable` 5.
+- `error-class-spark-internal-error` 3.
+- `error-class-spark-classcast-defect` 2.
+- `strict-double-quoted-relation` 1.
 
 ## Lenient results a Spark user would be misled by
 
@@ -70,14 +68,14 @@ Not misleading, kept for completeness:
 
 ## By error class
 
-### Tier 1: semantic rejections: 395 cases
+### Tier 1: semantic rejections: 416 cases
 
 | Spark error class | cases | files | example |
 |---|---:|---:|---|
 | `DATATYPE_MISMATCH.INVALID_ORDERING_TYPE` | 98 | 10 | `SELECT m FROM VALUES (map('a', 1)) AS t(m) ORDER BY m` |
-| `DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES` | 73 | 5 | `SELECT * FROM VALUES (CAST(1 AS INT)) AS l(k) NATURAL JOIN VALUES (true) AS r(k)` |
+| `DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES` | 90 | 6 | `SELECT * FROM VALUES (CAST(1 AS INT)) AS l(k) NATURAL JOIN VALUES (true) AS r(k)` |
 | `(no class) FILTER expression is not of type boolean. It cannot be used in an aggregate func` | 40 | 3 | `select max_by(1, map(1, 2)) filter (where 7)` |
-| `DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN` | 24 | 2 | `SELECT 1 AS r FROM VALUES (1) AS t(x) WHERE CAST(1 AS TINYINT)` |
+| `DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN` | 26 | 3 | `SELECT count(*) FROM bo_t WHERE 1` |
 | `JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE` | 24 | 2 | `SELECT a.x FROM VALUES (1) AS a(x) JOIN VALUES (1) AS b(y) ON 1.5D` |
 | `DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH` | 21 | 4 | `SELECT 'abc' IN (SELECT x FROM VALUES (X'41') AS t(x))` |
 | `UNRESOLVED_COLUMN.WITH_SUGGESTION` | 17 | 6 | `SELECT cn_t.a, u.a FROM cn_t, cn_t AS u ORDER BY a` |
@@ -91,14 +89,14 @@ Not misleading, kept for completeness:
 | `WRONG_NUM_ARGS.WITH_SUGGESTION` | 8 | 2 | `SELECT count() FROM VALUES (1) t(x)` |
 | `INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE` | 8 | 2 | `select * from int8_tbl limit (case when random() < 0.5 then bigint(null) end)` |
 | `AMBIGUOUS_REFERENCE` | 5 | 1 | `SELECT a, A FROM VALUES (1, 2) AS t(a, A)` |
-| `INCOMPATIBLE_JOIN_TYPES` | 1 | 1 | `SELECT * FROM t1 NATURAL JOIN LATERAL (SELECT c1 + c2 AS c2)` |
-| `UNSUPPORTED_FEATURE.LATERAL_JOIN_USING` | 1 | 1 | `SELECT * FROM t1 JOIN LATERAL (SELECT c1 + c2 AS c2) USING (c2)` |
+| `INCOMPATIBLE_JOIN_TYPES` | 2 | 2 | `SELECT * FROM eco_t NATURAL LEFT JOIN LATERAL (SELECT a + b AS a)` |
+| `UNSUPPORTED_FEATURE.LATERAL_JOIN_USING` | 2 | 2 | `SELECT * FROM eco_t LEFT JOIN LATERAL (SELECT a + b AS a) s USING (a)` |
 
-### Tier 2: function-argument types (FunctionRegistry / checkInputDataTypes): 3082 cases
+### Tier 2: function-argument types (FunctionRegistry / checkInputDataTypes): 3,086 cases
 
 | Spark error class | cases | files | example |
 |---|---:|---:|---|
-| `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE` | 2047 | 35 | `SELECT approx_percentile(col, array(0.5, 0.4, NULL), 100) FROM VALUES (0), (1), (2), (10) AS tab(col)` |
+| `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE` | 2051 | 36 | `SELECT approx_percentile(col, array(0.5, 0.4, NULL), 100) FROM VALUES (0), (1), (2), (10) AS tab(col)` |
 | `DATATYPE_MISMATCH.DATA_DIFF_TYPES` | 360 | 11 | `SELECT concat(array(1, 2), 'x')` |
 | `DATATYPE_MISMATCH.NON_FOLDABLE_INPUT` | 221 | 9 | `SELECT to_binary('abc', fmtField) FROM fmtTable` |
 | `DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES` | 124 | 8 | `SELECT array_position(array(1.0, 2.0), 2)` |
@@ -115,7 +113,7 @@ Not misleading, kept for completeness:
 | `UNEXPECTED_INPUT_TYPE` | 5 | 2 | `select * from range(1, null)` |
 | `(no class) The 'field' parameter of function 'datepart' needs to be a string literal.; line` | 5 | 1 | `SELECT datepart ( ifnull('YEAR', 'YEAR') , TIMESTAMP '2019-08-12 01:00:00.123456' )` |
 
-### Tier 3: casts, column types, DuckDB syntax and functions: 4511 cases
+### Tier 3: casts, column types, DuckDB syntax and functions: 4,511 cases
 
 | Spark error class | cases | files | example |
 |---|---:|---:|---|
@@ -134,25 +132,26 @@ Not misleading, kept for completeness:
 | `UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE` | 7 | 2 | `CREATE TABLE ps_iv (c INTERVAL) USING parquet` |
 | `UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING` | 5 | 3 | `SELECT from_json('{"a":"abcd"}', 'a VARCHAR(3)')` |
 
-### Other: 156 cases
+### Other: 160 cases
 
 | Spark error class | cases | files | example |
 |---|---:|---:|---|
 | `(no class) An error occurred while calling o34.sql.` | 56 | 6 | `SELECT explode(array(rank() OVER (ORDER BY x))) FROM VALUES (1) t(x)` |
 | `TABLE_OR_VIEW_NOT_FOUND` | 8 | 4 | `WITH a AS (SELECT * FROM no_such_t_p7) SELECT 1` |
 | `(no class) count(t.*) is not allowed. Please use count(*) or expand the columns manually, e` | 6 | 2 | `SELECT count(t.*) FROM VALUES (1) AS t(a)` |
+| `(no class) FILTER expression is non-deterministic, it cannot be used in aggregate functions` | 5 | 2 | `SELECT count(*) FILTER (WHERE rand() > 0.5) FROM eco_t` |
 | `GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE` | 4 | 2 | `SELECT m, count(*) FROM VALUES (map('a', 1)) AS t(m) GROUP BY m` |
 | `(no class) Cannot mix year-month and day-time fields: interval '-1 month 1 day -1 second'.(` | 4 | 2 | `select -interval '-1 month 1 day -1 second'` |
 | `(no class) Cannot mix year-month and day-time fields: interval -1 month 1 day -1 second.(li` | 4 | 2 | `select -interval -1 month 1 day -1 second` |
 | `DATATYPE_MISMATCH.UNEXPECTED_NULL` | 4 | 3 | `select schema_of_csv(null)` |
 | `INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC` | 4 | 1 | `SELECT employee_name, department, salary, median(salary) OVER (PARTITION BY department ORDER BY salary) FROM b…` |
-| `(no class) FILTER expression is non-deterministic, it cannot be used in aggregate functions` | 4 | 1 | `select collect_set(v) filter (where rand(5) >= 0) from values (1) as inputs (v)` |
 | `UNRESOLVED_COLUMN.WITHOUT_SUGGESTION` | 3 | 1 | `SELECT * FROM (WITH a AS (SELECT bad) SELECT 1)` |
 | `DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE` | 3 | 3 | `SELECT sum(1) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1' HOUR PRECEDING AND CURRENT ROW) FROM VALUES (DATE'20…` |
 | `(no class) Interval string does not match year-month format of `[+\|-]y-m`, `INTERVAL [+\|-]'` | 3 | 1 | `INSERT INTO sa19 VALUES ('abc')` |
 | `(no class) Interval string does not match day-time format of `[+\|-]d h:m:s.n`, `INTERVAL [+` | 3 | 1 | `INSERT INTO sa20 VALUES ('abc')` |
 | `(no class) Interval string does not match year-month format of `[+\|-]m`, `INTERVAL [+\|-]'[+` | 3 | 1 | `INSERT INTO sa21 VALUES ('abc')` |
 | `(no class) Interval string does not match day-time format of `[+\|-]h`, `INTERVAL [+\|-]'[+\|-` | 3 | 1 | `INSERT INTO sa22 VALUES ('abc')` |
+| `DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE` | 2 | 1 | `SELECT count(*) FROM bo_t WHERE a AND b` |
 | `UNRESOLVABLE_TABLE_VALUED_FUNCTION` | 2 | 2 | `SELECT * FROM generate_series(1, 3)` |
 | `UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GROUP_BY` | 2 | 2 | `SELECT k AS lca, lca + 1 AS col FROM VALUES (1, 1), (2, 1) AS t(a, k) GROUP BY all` |
 | `(no class) UPDATE TABLE is not supported temporarily.` | 2 | 2 | `UPDATE ins SET b = 'u' WHERE a = 2` |
@@ -167,6 +166,7 @@ Not misleading, kept for completeness:
 | `DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES` | 2 | 1 | `SELECT map ( 1.0 , true , 3.0 , '4' )` |
 | `DATATYPE_MISMATCH.MAP_CONCAT_DIFF_TYPES` | 2 | 1 | `SELECT map_concat ( NULL , map ( 3 , 'c' ) )` |
 | `(no class) Cannot specify window frame for lead function.` | 2 | 1 | `select lead(v, 1l) ignore nulls over (order by n) from values (1, 2) as t (n, v)` |
+| `(no class) Window specification W is not defined in the WINDOW clause.` | 1 | 1 | `SELECT a, count(*) OVER W FROM eco_t WINDOW w AS (ORDER BY a)` |
 | `(no class) Operation not allowed: START TRANSACTION.(line 1, pos 0)` | 1 | 1 | `START TRANSACTION` |
 | `(no class) Operation not allowed: COMMIT.(line 1, pos 0)` | 1 | 1 | `COMMIT` |
 | `(no class) Empty set in ROLLUP grouping sets is not supported.(line 1, pos 38)` | 1 | 1 | `SELECT a, count(*) FROM ps_t GROUP BY ROLLUP(a, ())` |
