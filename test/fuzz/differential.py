@@ -77,21 +77,28 @@ class Differential:
 
     def set_conf(self, assignment):
         """Apply a `{key: value}` assignment of Spark settings in Spark and in both dialects (--conf-fuzz)."""
-        for key, value in assignment.items():
-            self.spark.set_conf(key, value)
-            for runner in (self.lenient, self.strict):
-                if runner:
-                    r = runner.run(f"SET {key} = {value}")
-                    if not r.ok:
-                        raise SystemExit(f"cannot set {key}={value} in the dialect: {r.error}")
-        self.conf = dict(assignment)
-        if "spark.sql.session.timeZone" in assignment or getattr(self, "zone_was_set", False):
+        zone = "spark.sql.session.timeZone"
+
+        def apply(items):
+            for key, value in items:
+                self.spark.set_conf(key, value)
+                for runner in (self.lenient, self.strict):
+                    if runner:
+                        r = runner.run(f"SET {key} = {value}")
+                        if not r.ok:
+                            raise SystemExit(f"cannot set {key}={value} in the dialect: {r.error}")
+
+        apply([(k, v) for k, v in assignment.items() if k == zone])
+        if zone in assignment or getattr(self, "zone_was_set", False):
             # Spark's views keep the settings of their creation (the dialect expands them with the current ones:
-            # xfail view-captures-settings): create the fuzz tables again under the new time zone
+            # xfail view-captures-settings): create the fuzz tables again under the new time zone, before the other
+            # settings (under spark.sql.legacy.interval.enabled the views' ANSI interval casts do not resolve)
             self.spark.setup(self.setup_sql)
             for runner in (self.lenient, self.strict):
                 if runner:
                     runner.setup(self.setup_sql)
+        apply([(k, v) for k, v in assignment.items() if k != zone])
+        self.conf = dict(assignment)
 
     def reset_conf(self):
         self.zone_was_set = "spark.sql.session.timeZone" in getattr(self, "conf", {})

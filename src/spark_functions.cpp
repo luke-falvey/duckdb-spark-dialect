@@ -13145,8 +13145,8 @@ int IntegerDigits(const LogicalType &type) {
 //! DecimalPrecision.widerDecimalType keeps the fraction digits and drops integer digits beyond precision 38): Spark's
 //! non-ANSI cast makes a value that does not fit NULL, where DuckDB's cast raises an error. Such casts become
 //! TRY_CASTs (only narrowing ones: the other casts and the plans around them are unchanged).
-void SparkDecimalNarrowing(ClientContext &context, ExprP &expr) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { SparkDecimalNarrowing(context, child); });
+void SparkDecimalNarrowing(ClientContext &context, ExprP &expr, bool ansi) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { SparkDecimalNarrowing(context, child, ansi); });
 	auto input = BinderCastInput(expr);
 	if (!input || expr->GetReturnType().id() != LogicalTypeId::DECIMAL) {
 		return;
@@ -13156,17 +13156,28 @@ void SparkDecimalNarrowing(ClientContext &context, ExprP &expr) {
 	if (digits < 0 || digits <= IntegerDigits(expr->GetReturnType())) {
 		return;
 	}
+	if (ansi && ((*input)->IsVolatile() || (*input)->HasSubquery())) {
+		return; // the check reads the input twice (DuckDB's error stays)
+	}
 	auto target = expr->GetReturnType();
 	auto alias = expr->GetAlias();
-	expr = BoundCastExpression::AddCastToType(context, std::move(*input), target, true);
+	if (ansi) {
+		// Spark's ANSI cast: NUMERIC_VALUE_OUT_OF_RANGE naming the value and the type (Decimal.toPrecision)
+		Builder b(context);
+		auto copy = (*input)->Copy();
+		expr = RaiseCastError(b, BoundCastExpression::AddCastToType(context, std::move(*input), target, true),
+		                      std::move(copy), SparkCastError::DECIMAL_RANGE);
+	} else {
+		expr = BoundCastExpression::AddCastToType(context, std::move(*input), target, true);
+	}
 	expr->SetAlias(alias);
 }
 
-void SparkDecimalNarrowingPlan(ClientContext &context, LogicalOperator &op) {
+void SparkDecimalNarrowingPlan(ClientContext &context, LogicalOperator &op, bool ansi) {
 	for (auto &child : op.children) {
-		SparkDecimalNarrowingPlan(context, *child);
+		SparkDecimalNarrowingPlan(context, *child, ansi);
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { SparkDecimalNarrowing(context, *expr); });
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { SparkDecimalNarrowing(context, *expr, ansi); });
 }
 
 void StrictCoercionChecks(Builder &b, LogicalOperator &op, bool ansi) {
@@ -13859,6 +13870,61 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		// a DATE plus or minus a day interval is DateAdd(date, ExtractANSIIntervalDays(i)) (the parser knows the type
 		// of a DATE literal only)
 		bool computed = expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF; // not a stored column's name
+		// BooleanEquality (TypeCoercion): a BOOLEAN compared with a literal 0 / 1 is rewritten before Spark names the
+		// column: (b = 0) is (NOT b), (b = 1) is b, (b <=> 0) is ((b IS NOT NULL) AND (NOT b)), (b <=> 1) is
+		// ((b IS NOT NULL) AND b), with the literal on either side (the parser, not knowing b's type, named the comparison)
+		// (a computed item, or the column itself when binding already rewrote b = 1 to b)
+		if (name.find(" = ") != string::npos || name.find(" <=> ") != string::npos) {
+			std::set<string> boolean_columns;
+			auto plain = [](const string &text) {
+				return !text.empty() && text.find_first_of(" ()") == string::npos;
+			};
+			std::function<void(const Expression &)> find = [&](const Expression &node) {
+				if (node.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+				    node.GetReturnType().id() == LogicalTypeId::BOOLEAN && plain(node.GetAlias().GetIdentifierName())) {
+					boolean_columns.insert(node.GetAlias().GetIdentifierName());
+				}
+				ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
+			};
+			find(*projection->expressions[i]);
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			    expr.GetReturnType().id() == LogicalTypeId::BOOLEAN && name.size() > 2 && name.front() == '(' &&
+			    name.back() == ')') {
+				// the whole item is the column: (x = 1) / (1 = x) named before the rewrite
+				auto inner = name.substr(1, name.size() - 2);
+				for (auto literal : {"1", "1.0"}) {
+					auto suffix = string(" = ") + literal, prefix = string(literal) + " = ";
+					if (StringUtil::EndsWith(inner, suffix) && plain(inner.substr(0, inner.size() - suffix.size()))) {
+						boolean_columns.insert(inner.substr(0, inner.size() - suffix.size()));
+					}
+					if (StringUtil::StartsWith(inner, prefix) && plain(inner.substr(prefix.size()))) {
+						boolean_columns.insert(inner.substr(prefix.size()));
+					}
+				}
+			}
+			auto renamed = name;
+			for (auto &column : boolean_columns) {
+				for (auto literal : {"0", "1", "0.0", "1.0"}) {
+					bool one = literal[0] == '1';
+					auto equal = one ? column : "(NOT " + column + ")";
+					auto null_safe = "((" + column + " IS NOT NULL) AND " + (one ? column : "(NOT " + column + ")") + ")";
+					for (auto &pair : {std::make_pair("(" + column + " = " + literal + ")", equal),
+					                   std::make_pair("(" + string(literal) + " = " + column + ")", equal),
+					                   std::make_pair("(" + column + " <=> " + literal + ")", null_safe),
+					                   std::make_pair("(" + string(literal) + " <=> " + column + ")", null_safe)}) {
+						for (auto at = renamed.find(pair.first); at != string::npos;
+						     at = renamed.find(pair.first, at + pair.second.size())) {
+							// a whole operand: not inside a longer name (b1 = 0) or literal (0 = b2)
+							renamed.replace(at, pair.first.size(), pair.second);
+						}
+					}
+				}
+			}
+			if (renamed != name) {
+				statement.names[i] = Identifier(renamed);
+				name = renamed;
+			}
+		}
 		if (computed && name.find("TIMESTAMP '") != string::npos && SparkHasZonedTimestampLiterals(context)) {
 			auto resolved = ResolveZonedTimestampNames(context, name);
 			if (resolved != name) {
@@ -14157,9 +14223,9 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 			CheckSubqueryCorrelationsPlan(*statement.plan);
 		}
 		CheckPostBindPlan(b, *statement.plan, *dialect == "spark_strict", AnsiEnabled(input.context));
-		if (!AnsiEnabled(input.context) && !HasInsert(*statement.plan)) {
+		if (!HasInsert(*statement.plan)) {
 			// (an INSERT's casts of its values to the columns are store assignment, StoreAssignPlan's)
-			SparkDecimalNarrowingPlan(input.context, *statement.plan);
+			SparkDecimalNarrowingPlan(input.context, *statement.plan, AnsiEnabled(input.context));
 		}
 		if (!HasInsert(*statement.plan)) {
 			// when the statement is bound, as Spark's analyzer; an INSERT after its store assignment (SparkPreOptimize)
@@ -14264,12 +14330,223 @@ bool AtMostOneRow(LogicalOperator &op) {
 	}
 }
 
+static vector<vector<const Expression *>> SparkRepeatedFallible(const vector<vector<const Expression *>> &groups);
+
+static ExprP CseIsNull(const Expression &e, bool negate = false) {
+	auto result = make_uniq<BoundOperatorExpression>(
+	    negate ? ExpressionType::OPERATOR_IS_NOT_NULL : ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+	result->GetChildrenMutable().push_back(e.Copy());
+	return std::move(result);
+}
+
+static ExprP CseConjunction(ExpressionType type, ExprP a, ExprP b) {
+	return make_uniq<BoundConjunctionExpression>(type, std::move(a), std::move(b));
+}
+
+//! The always-evaluated parts of an aggregate's Spark update expressions (DeclarativeAggregate.updateExpressions, as
+//! EquivalentExpressions sees them: a conditional only through its predicate, leaves never), built over the DuckDB
+//! aggregate's bound inputs. false: an aggregate Spark's whole-stage HashAggregate does not run (an imperative one,
+//! a buffer of a type UnsafeRow cannot update in place, DISTINCT), or one this table does not know; the operator then
+//! keeps every FILTER protective. Spark expert, verified at v3.5.10 (Sum.scala, Average.scala, Count.scala, First /
+//! Last, CentralMomentAgg, Corr / Covariance, linearRegression.scala, MaxByAndMinBy.scala, bitwiseAggregates.scala).
+static bool SparkUpdateFragments(const BoundAggregateExpression &aggregate, vector<ExprP> &out) {
+	if (aggregate.IsDistinct()) {
+		return false; // RewriteDistinctAggregates: an Expand and separate aggregates
+	}
+	auto name = aggregate.Function().GetName().GetIdentifierName();
+	auto &args = aggregate.GetChildren();
+	// UnsafeRow.isMutable: a min / max / first / last / max_by buffer of another type makes Spark plan a
+	// SortAggregate (or ObjectHashAggregate), which wraps each update in If(filter, ...): the FILTER protects
+	auto mutable_type = [](const LogicalType &type) {
+		switch (type.id()) {
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::BLOB:
+		case LogicalTypeId::LIST:
+		case LogicalTypeId::ARRAY:
+		case LogicalTypeId::MAP:
+		case LogicalTypeId::STRUCT:
+		case LogicalTypeId::UNION:
+		case LogicalTypeId::VARIANT:
+			return false;
+		default:
+			return true;
+		}
+	};
+	auto repeat = [&](ExprP e, idx_t n) {
+		for (idx_t i = 0; i + 1 < n; i++) {
+			out.push_back(e->Copy());
+		}
+		out.push_back(std::move(e));
+	};
+	auto either_null = [&](const Expression &x, const Expression &y) {
+		return CseConjunction(ExpressionType::CONJUNCTION_OR, CseIsNull(x), CseIsNull(y));
+	};
+	if (name == "count_star") {
+		return true;
+	}
+	if (args.size() == 1 && (name == "spark_sum" || name == "spark_try_sum" || name == "spark_sum_exact" ||
+	                         name == "spark_try_sum_exact")) {
+		// Sum tracks emptiness (If(IsNull(x), sum, ...) and And(isEmpty, IsNull(x))) for a decimal result, and try_sum
+		// also for an integral or interval input; otherwise Coalesce(Add(Coalesce(sum, 0), cast(x)), sum)
+		auto type = args[0]->GetReturnType();
+		bool tracked = type.id() == LogicalTypeId::DECIMAL || name == "spark_sum_exact" ||
+		               name == "spark_try_sum_exact" ||
+		               (name == "spark_try_sum" && (type.IsIntegral() || type.id() == LogicalTypeId::INTERVAL));
+		if (tracked) {
+			repeat(CseIsNull(*args[0]), 2);
+		} else {
+			out.push_back(args[0]->Copy());
+		}
+		return true;
+	}
+	if (args.size() == 1 && (name == "min" || name == "max" || name == "bool_and" ||
+	                         name == "bool_or" || name == "last" || name == "bit_and" || name == "bit_or" ||
+	                         name == "bit_xor")) {
+		if (!mutable_type(args[0]->GetReturnType())) {
+			return false;
+		}
+		if (name == "last" && aggregate.GetFilter() &&
+		    aggregate.GetFilter()->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+			// last(x, true): the binder put `x IS NOT NULL AND` before the FILTER; Last(ignoreNulls) updates with
+			// If(IsNull(x), last, x) and Or(valueSet, IsNotNull(x))
+			auto &first_conjunct = *aggregate.GetFilter()->Cast<BoundConjunctionExpression>().GetChildren()[0];
+			if (first_conjunct.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL &&
+			    first_conjunct.Cast<BoundOperatorExpression>().GetChildren()[0]->Equals(*args[0])) {
+				out.push_back(CseIsNull(*args[0]));
+				out.push_back(CseIsNull(*args[0], true));
+				return true;
+			}
+		}
+		// Min / Max: Least / Greatest(buf, x); Last: x; bit_*: x, common to both branches of If(IsNull(buf), x, If(IsNull(x), ...))
+		out.push_back(args[0]->Copy());
+		return true;
+	}
+	if (args.size() == 1 && name == "first") {
+		if (!mutable_type(args[0]->GetReturnType())) {
+			return false;
+		}
+		auto &filter = aggregate.GetFilter();
+		if (filter && filter->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+			auto &first_conjunct = *filter->Cast<BoundConjunctionExpression>().GetChildren()[0];
+			if (first_conjunct.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL &&
+			    first_conjunct.Cast<BoundOperatorExpression>().GetChildren()[0]->Equals(*args[0])) {
+				out.push_back(CseIsNull(*args[0]));
+				out.push_back(CseIsNull(*args[0], true));
+				return true;
+			}
+		}
+		return true; // First(ignoreNulls = false): If(valueSet, first, x) evaluates x only in a branch
+	}
+	if (args.size() == 1 && (name == "spark_avg" || name == "spark_try_avg" || name == "spark_avg_exact" ||
+	                         name == "spark_try_avg_exact")) {
+		// Average: Add(sum, Coalesce(cast(x), 0)) and If(IsNull(x), count, count + 1): x itself twice
+		out.push_back(args[0]->Copy());
+		out.push_back(CseIsNull(*args[0]));
+		return true;
+	}
+	if (args.size() == 1 && name == "count") {
+		auto &arg = *args[0];
+		if (arg.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+			auto &checks = arg.Cast<BoundCaseExpression>().CaseChecks();
+			if (checks.size() == 1) {
+				auto &when = *checks[0].when_expr;
+				if (when.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+					// count(x, y, ...): the binder's CASE WHEN x IS NULL OR y IS NULL ...; Count updates with
+					// If(Or(IsNull(x), IsNull(y), ...), ...)
+					for (auto &term : when.Cast<BoundConjunctionExpression>().GetChildren()) {
+						out.push_back(term->Copy());
+					}
+					return true;
+				}
+				if (checks[0].then_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+					// count_if(p): Count(NullIf(p, false)), whose If evaluates EqualTo(p, false)
+					out.push_back(when.Copy());
+					return true;
+				}
+			}
+		}
+		out.push_back(CseIsNull(arg)); // Count: If(IsNull(x), count, count + 1)
+		return true;
+	}
+	if (args.size() == 1 && (name == "stddev" || name == "std" || name == "stddev_samp" || name == "stddev_pop" ||
+	                         name == "variance" || name == "var_pop" || name == "var_samp" || name == "skewness" ||
+	                         name == "kurtosis")) {
+		// CentralMomentAgg: If(IsNull(x), buf, new) for each of its momentOrder + 1 buffers
+		idx_t n = name == "kurtosis" ? 5 : name == "skewness" ? 4 : 3;
+		repeat(CseIsNull(*args[0]), n);
+		return true;
+	}
+	if (args.size() == 2 && (name == "corr" || name == "regr_r2" || name == "covar_pop" || name == "covar_samp" ||
+	                         name == "regr_sxy" || name == "regr_slope" || name == "regr_intercept")) {
+		// PearsonCorrelation / Covariance (and the regressions built on them): If(Or(IsNull(y), IsNull(x)), ...) per
+		// buffer (6, 4, 4 + 3)
+		idx_t n = name == "corr" || name == "regr_r2" ? 6 : name == "regr_slope" || name == "regr_intercept" ? 7 : 4;
+		repeat(either_null(*args[0], *args[1]), n);
+		return true;
+	}
+	if (args.size() == 2 && name == "regr_count") {
+		out.push_back(CseIsNull(*args[0]));
+		out.push_back(CseIsNull(*args[1]));
+		return true;
+	}
+	if (args.size() == 2 && (name == "regr_avgx" || name == "regr_avgy" || name == "regr_sxx" || name == "regr_syy")) {
+		// regr_avgx / avgy: Average(If(And(IsNotNull(y), IsNotNull(x)), v, null)); regr_sxx / syy: a
+		// CentralMomentAgg over If(Or(IsNull(y), IsNull(x)), null, v): the If is hoisted (its predicate evaluates y
+		// and x for every row, its value only where both are not NULL)
+		bool avg = name == "regr_avgx" || name == "regr_avgy";
+		auto &value = name == "regr_avgx" || name == "regr_sxx" ? *args[1] : *args[0];
+		auto when = avg ? CseConjunction(ExpressionType::CONJUNCTION_AND, CseIsNull(*args[0], true),
+		                                 CseIsNull(*args[1], true))
+		                : CseConjunction(ExpressionType::CONJUNCTION_OR, CseIsNull(*args[0]), CseIsNull(*args[1]));
+		auto type = value.GetReturnType();
+		auto guarded = avg ? make_uniq<BoundCaseExpression>(std::move(when), value.Copy(),
+		                                                    make_uniq<BoundConstantExpression>(Value(type)))
+		                   : make_uniq<BoundCaseExpression>(std::move(when),
+		                                                    make_uniq<BoundConstantExpression>(Value(type)), value.Copy());
+		if (avg) {
+			out.push_back(guarded->Copy());
+			out.push_back(CseIsNull(*guarded));
+		} else {
+			repeat(CseIsNull(*guarded), 3);
+		}
+		return true;
+	}
+	if (args.size() == 2 && (name == "arg_max_null" || name == "arg_min_null")) {
+		// MaxBy / MinBy (value, ordering): CaseWhen(And(IsNull(ext), IsNull(o)) ...) and Greatest / Least(ext, o)
+		if (!mutable_type(args[0]->GetReturnType()) || !mutable_type(args[1]->GetReturnType())) {
+			return false;
+		}
+		out.push_back(CseIsNull(*args[1]));
+		out.push_back(args[1]->Copy());
+		return true;
+	}
+	return false;
+}
+
+static bool SubtreeCanThrow(const Expression &expr) {
+	// (a TRY_CAST reports that it cannot throw, but evaluating it still evaluates its child)
+	bool result = expr.CanThrow();
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		result = result || SubtreeCanThrow(child);
+	});
+	return result;
+}
+
 //! An aggregate's FILTER (WHERE c) decides which rows reach it before Spark evaluates its argument (the aggregate's
 //! input is computed only for the rows that pass), so `min(split_part(g, ',', 0)) FILTER (WHERE b)` raises nothing when
 //! no row passes. DuckDB computes the arguments for every row below the aggregate: a computed argument becomes
 //! CASE WHEN c THEN arg END, which evaluates arg only where c holds (the FILTER still drops the other rows). Runs before
 //! the plan's errors are folded. A constant argument is left as it is (Spark folds it first, failing or not), and so
 //! is an aggregate with a volatile filter (it would be evaluated twice).
+//!
+//! Except what Spark evaluates first: its whole-stage HashAggregate eliminates the common subexpressions of all the
+//! operator's update expressions together and evaluates them for every row before it applies each aggregate's
+//! FILTER (HashAggregateExec / AggregateCodegenSupport.generateEvalCodeForAggFuncs; not gated by
+//! spark.sql.subexpressionElimination.enabled). So `sum(f(x)) FILTER (WHERE p), max(f(x)) FILTER (WHERE p)` or
+//! `avg(f(x)) FILTER (WHERE p)` alone (Average uses its input twice) raises where f fails even if no row passes.
+//! Such a hoisted subexpression h stays evaluated for every row: CASE WHEN c THEN arg ELSE spark_eval_discard(NULL, h)
+//! END, or the argument unwrapped when it is h. Operators Spark runs without whole-stage code (see
+//! SparkUpdateFragments) keep every FILTER protective.
 void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		FilteredAggregateInputsPlan(context, *child);
@@ -14277,7 +14554,36 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		return;
 	}
+	bool any_filter = false;
 	for (auto &expr : op.expressions) {
+		any_filter = any_filter || (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+		                            expr->Cast<BoundAggregateExpression>().GetFilter());
+	}
+	if (!any_filter) {
+		return;
+	}
+	// the operator's update expressions, as Spark's codegen counts them (all its aggregates together)
+	bool whole_stage = true;
+	vector<vector<ExprP>> fragments(op.expressions.size());
+	for (idx_t i = 0; i < op.expressions.size() && whole_stage; i++) {
+		auto &expr = *op.expressions[i];
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		whole_stage = SparkUpdateFragments(expr.Cast<BoundAggregateExpression>(), fragments[i]);
+	}
+	vector<vector<const Expression *>> repeated;
+	if (whole_stage) {
+		vector<vector<const Expression *>> groups(fragments.size());
+		for (idx_t i = 0; i < fragments.size(); i++) {
+			for (auto &fragment : fragments[i]) {
+				groups[i].push_back(fragment.get());
+			}
+		}
+		repeated = SparkRepeatedFallible(groups);
+	}
+	for (idx_t i = 0; i < op.expressions.size(); i++) {
+		auto &expr = op.expressions[i];
 		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
 			continue;
 		}
@@ -14286,7 +14592,12 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		if (!filter || filter->IsVolatile()) {
 			continue;
 		}
+		vector<const Expression *> hoisted;
+		if (whole_stage) {
+			hoisted = repeated[i];
+		}
 		bool count = aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct();
+		bool discarded = hoisted.empty();
 		for (auto &arg : aggregate.GetChildrenMutable()) {
 			if (count && IsSparkMapConstructor(*arg)) {
 				// count(map(...)) never evaluates the map (CountOfConstructorPlan, Spark's NullPropagation)
@@ -14302,9 +14613,29 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 				// 0) fails under any FILTER), and string_agg's separator must stay constant
 				continue;
 			}
+			bool itself = false;
+			for (auto h : hoisted) {
+				itself = itself || h->Equals(*arg);
+			}
+			if (itself) {
+				// the whole argument is evaluated for every row, as DuckDB evaluates it
+				continue;
+			}
 			auto type = arg->GetReturnType();
-			arg = make_uniq<BoundCaseExpression>(filter->Copy(), std::move(arg),
-			                                     make_uniq<BoundConstantExpression>(Value(type)));
+			ExprP otherwise = make_uniq<BoundConstantExpression>(Value(type));
+			if (!discarded) {
+				// the hoisted subexpressions run on the rows the FILTER drops too (once: on the first argument)
+				vector<ExprP> discard_args;
+				discard_args.push_back(make_uniq<BoundConstantExpression>(Value(type)));
+				for (auto h : hoisted) {
+					discard_args.push_back(h->Copy());
+				}
+				FunctionBinder binder(context);
+				otherwise = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("spark_eval_discard"),
+				                                      std::move(discard_args));
+				discarded = true;
+			}
+			arg = make_uniq<BoundCaseExpression>(filter->Copy(), std::move(arg), std::move(otherwise));
 		}
 	}
 }
@@ -15529,6 +15860,34 @@ unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const 
 		MarkEager(*root, counts, hoisted);
 	}
 	return hoisted;
+}
+
+//! FilteredAggregateInputsPlan: the update expressions of an aggregate operator's functions (one group per function),
+//! counted together as EquivalentExpressions counts them; per group, from the top of each root, the nodes that occur
+//! twice or more and can raise (the subexpressions Spark's whole-stage HashAggregate evaluates before the FILTERs)
+static void CollectRepeatedFallible(const Expression &expr, CseCounts &counts, vector<const Expression *> &out) {
+	if (!CseLeaf(expr) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
+		out.push_back(&expr);
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { CollectRepeatedFallible(child, counts, out); });
+}
+
+static vector<vector<const Expression *>> SparkRepeatedFallible(const vector<vector<const Expression *>> &groups) {
+	CseCounts counts;
+	for (auto &group : groups) {
+		for (auto root : group) {
+			CseCount(*root, counts);
+		}
+	}
+	vector<vector<const Expression *>> result(groups.size());
+	for (idx_t i = 0; i < groups.size(); i++) {
+		for (auto root : groups[i]) {
+			CollectRepeatedFallible(*root, counts, result[i]);
+		}
+	}
+	return result;
 }
 
 static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &groups) {
@@ -20388,13 +20747,25 @@ ExprP BindSubscript(FunctionBindExpressionInput &input) {
 ExprP BindSchemaOfInput(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "schema_of_input", 2, 2);
 	auto type = Normalize(input.children[0]->GetReturnType());
-	if (!InStrictDialect(input.context) || type.id() == LogicalTypeId::VARCHAR || IsNull(type)) {
+	if (!InStrictDialect(input.context)) {
 		return Arg(input, 0);
 	}
 	if (input.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		throw BinderException("schema_of_input expects a constant kind");
 	}
 	auto kind = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+	if (type.id() == LogicalTypeId::VARCHAR || IsNull(type)) {
+		// a foldable NULL string (NULL, CAST(NULL AS STRING), with or without options) is UNEXPECTED_NULL too
+		Value value;
+		auto &child = *input.children[0];
+		if (child.IsFoldable() && !child.HasParameter() && !child.HasSubquery() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, child, value) && value.IsNull()) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"schema_of_%s\" due to data "
+			                      "type mismatch: The %s must not be null.",
+			                      kind, kind);
+		}
+		return Arg(input, 0);
+	}
 	if (!input.children[0]->IsFoldable()) {
 		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"schema_of_%s\" due to data "
 		                      "type mismatch: the input %s should be a foldable \"%s\" expression.",
@@ -26564,6 +26935,20 @@ static void RegisterPostfixOffsetWindow(ExtensionLoader &loader) {
 	loader.RegisterFunction(std::move(function));
 }
 
+//! spark_eval_discard(NULL::T, e1, ...): its arguments are evaluated (DuckDB evaluates a function's arguments first), the
+//! result is NULL of type T
+void EvalDiscardFunction(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
+unique_ptr<FunctionData> BindEvalDiscard(BindScalarFunctionInput &input) {
+	auto type = input.GetArguments()[0]->GetReturnType();
+	input.GetBoundFunction().GetArguments()[0] = type;
+	input.GetBoundFunction().SetReturnType(type);
+	return nullptr;
+}
+
 //! one_row_value(e): an inlined one-row scalar subquery (spark_semantics.cpp, OptimizeOneRowRelationSubquery) whose
 //! expression would otherwise be a literal or foldable. Spark analyzes the ScalarSubquery, which is neither, so the
 //! value passes through a volatile function: binders that look for constants (literal precision, foldable arguments)
@@ -26942,6 +27327,16 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		one_row.SetStability(FunctionStability::VOLATILE);
 		one_row.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		loader.RegisterFunction(one_row);
+	}
+	{
+		// spark_eval_discard(NULL::T, e1, ...): evaluates its arguments (raising what they raise) and returns NULL of
+		// type T; volatile, so no rewrite proves it NULL and drops the arguments (FilteredAggregateInputsPlan)
+		ScalarFunction discard(Identifier("spark_eval_discard"), {LogicalType::ANY}, LogicalType::ANY, EvalDiscardFunction,
+		                       BindEvalDiscard, nullptr, nullptr, LogicalType::ANY);
+		discard.SetStability(FunctionStability::VOLATILE);
+		discard.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		discard.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
+		loader.RegisterFunction(discard);
 	}
 	{
 		// spark.sql.crossJoin.enabled=false: the pre-bind pass marks a SELECT with a cartesian product; the

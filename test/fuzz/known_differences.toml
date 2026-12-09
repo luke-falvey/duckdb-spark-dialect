@@ -240,6 +240,15 @@ example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'
 
 [[difference]]
 signature = "duck_error|*"
+sql = '''endswith\s*\(\s*[^,()]+(\([^()]*\))?\s*,\s*\(?\s*g\s*\|\|\s*\(?\s*y\b'''
+reason = """A fallible column of a CTE / derived table that the filter reads, which Spark never computes (Spark expert,
+live 3.5.10): Spark inlines the column into the filter (PushDownPredicates, CollapseProject), where a short circuit
+(Concat stops at its first NULL operand) skips it. The dialect computes the projection below a filter that reads the
+column for every row (a filter that does not read it is pushed below the projection). Seeds 9019 / 9021."""
+example = "WITH c AS (SELECT id, g, regexp_extract(s, '([a-z]+)', 2) AS y FROM (SELECT id, CASE WHEN id = 0 THEN CAST(NULL AS STRING) ELSE 'x' END AS g, CASE WHEN id = 0 THEN 'c' ELSE '1' END AS s FROM range(2))) SELECT id FROM c WHERE endswith('%', g || y || '') OR id > 6"
+
+[[difference]]
+signature = "duck_error|*"
 sql = 'contains\s*\(\s*CASE WHEN arrays_overlap\s*\(\s*slice\s*\('
 reason = """Spark folds contains(CASE WHEN c THEN 'false' END, 'a,b0') to false before evaluating c, through
 PushFoldableIntoBranches, NullPropagation / ConstantFolding, ReplaceNullWithFalseInPredicate, SimplifyConditionals and
