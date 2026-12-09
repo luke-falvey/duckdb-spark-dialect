@@ -43,3 +43,17 @@ SELECT map(upper(concat(s, NULL)), k) FROM VALUES (1, 'a', 5) AS t(id, s, k) CRO
 SELECT map(s || NULL, 1) FROM VALUES (1, 'a', 5) AS t(id, s, k) CROSS JOIN (SELECT 1) WHERE id = 1;
 
 SELECT id, s || NULL, NULL || k || s, typeof(s || NULL) FROM VALUES (1, 'a', 5), (2, NULL, 6) AS t(id, s, k) CROSS JOIN (SELECT 1);
+
+-- NullPropagation ends a COALESCE at its first argument Spark declares not nullable (a map constructor), and
+-- SimplifyExtractValueOps then turns the lookup into CASE WHEN 'a' = k THEN v END: the map is never built (P7
+-- differential seed 9026). element_at(map, key) is not simplified and raises
+SELECT x, coalesce(map(s, 100), m)['a'] FROM VALUES (1, CAST(NULL AS STRING), map('a', 1)), (2, 'a', map('b', 2)) AS v(x, s, m) CROSS JOIN (SELECT 1);
+
+SELECT x, element_at(coalesce(map(s, 100), m), 'a') FROM VALUES (1, CAST(NULL AS STRING), map('a', 1)) AS v(x, s, m) CROSS JOIN (SELECT 1);
+
+SELECT x, coalesce(m, map(s, 100))['a'] FROM VALUES (1, 'a', CAST(NULL AS MAP<STRING, INT>)), (2, 'b', map('a', 2)) AS v(x, s, m) CROSS JOIN (SELECT 1);
+
+-- with spark.sql.mapKeyDedupPolicy=LAST_WIN too, SimplifyExtractValueOps turns map(k, v, ...)[key] into CaseKeyWhen over
+-- the keys as written (the first equal one wins, the map is never built; conf-fuzz seed 9123)
+-- @set spark.sql.mapKeyDedupPolicy=LAST_WIN
+SELECT x, map(s, x)[0], map(s, 1, s, 2)[s], map('a', 1, 'a', 2)['a'] FROM VALUES (1, CAST(NULL AS STRING)), (2, 'a') AS v(x, s) CROSS JOIN (SELECT 1);
