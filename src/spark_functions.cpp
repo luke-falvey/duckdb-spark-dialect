@@ -10817,6 +10817,15 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 	if (StringUtil::StartsWith(kernel->key, "spark_not_nullable(")) {
 		return true;
 	}
+	if (StringUtil::StartsWith(kernel->key, "spark_size(")) {
+		// Size with legacySizeOfNull (spark.sql.legacy.sizeOfNull, ANSI off): -1 for NULL, never NULL, so
+		// count(size(map_filter(map(s, x), ...))) is count(1) and never builds the map (differential seed 9025)
+		return true;
+	}
+	if (StringUtil::StartsWith(kernel->key, "spark_size_ansi(") && func.GetChildren().size() == 1) {
+		// otherwise Size.nullable is its child's
+		return NonNullableExpression(*func.GetChildren()[0], sources);
+	}
 	if (StringUtil::StartsWith(kernel->key, "spark_to_string@@") && func.GetChildren().size() == 1) {
 		// not a TRY cast (Cast.nullable: `child.nullable || !canUpCast(from, STRING)` for one, and a complex type
 		// does not up-cast to STRING)

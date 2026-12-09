@@ -87,3 +87,10 @@ SELECT count(element_at(array(1, 7), x)) FROM VALUES (5), (2) AS v(x) CROSS JOIN
 SELECT count(hash(element_at(a, 0))), count(CAST(map(s, 1) AS STRING)) FROM VALUES (array(1), CAST(NULL AS STRING)), (array(2), 'a') AS v(a, s) CROSS JOIN (SELECT 1);
 
 SELECT count(try_cast(map(s, 1) AS STRING)) FROM VALUES (CAST(NULL AS STRING)) AS v(s) CROSS JOIN (SELECT 1);
+
+-- size() with spark.sql.legacy.sizeOfNull (the default, ANSI off) is -1 for NULL, never NULL: the count never builds the
+-- map (differential seed 9025); under ANSI Size is nullable as its argument is, and a map constructor is not
+SELECT count(size(map_filter(map(s, x), (k, v) -> v IS NULL))) FROM VALUES (CAST(NULL AS STRING), 1), ('a', 2) AS v(s, x) CROSS JOIN (SELECT 1);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT count(size(map(s, x))), count(size(a)) FROM VALUES (CAST(NULL AS STRING), 1, CAST(NULL AS ARRAY<INT>)), ('a', 2, array(1)) AS v(s, x, a) CROSS JOIN (SELECT 1);
