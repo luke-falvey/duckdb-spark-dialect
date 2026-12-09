@@ -21938,11 +21938,33 @@ ExprP BindElt(FunctionBindExpressionInput &input) {
 	auto build = [&](const std::function<ExprP()> &index_of, vector<ExprP> values) -> ExprP {
 		ExprP otherwise;
 		if (SparkAnsiEnabled(input.context)) {
-			ScalarFunction error(Identifier("elt_index_error"), {LogicalType::INTEGER, LogicalType::INTEGER}, type,
-			                     EltIndexErrorKernel);
+			// Spark's Elt is not foldable when a choice is not: its index error is raised for a row, never by
+			// ConstantFolding (elt(5, s2, 0) over no rows is empty). The error then reads a choice that is not
+			// foldable (and cannot raise) as an unused argument, so that pruning the CASE's always-false branches
+			// leaves no foldable error to fold
+			const Expression *dependency = nullptr;
+			for (auto &value : values) {
+				if (!value->IsFoldable() && !value->CanThrow() && !value->IsVolatile() && !ContainsSubquery(*value)) {
+					dependency = value.get();
+					break;
+				}
+			}
+			vector<LogicalType> arguments {LogicalType::INTEGER, LogicalType::INTEGER};
+			if (dependency) {
+				arguments.push_back(dependency->GetReturnType());
+			}
+			ScalarFunction error(Identifier("elt_index_error"), arguments, type, EltIndexErrorKernel);
 			error.SetFallible();
 			error.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-			otherwise = b.Kernel(error, index_of(), b.Constant(Value::INTEGER(count)));
+			if (dependency) {
+				vector<ExprP> error_args;
+				error_args.push_back(index_of());
+				error_args.push_back(b.Constant(Value::INTEGER(count)));
+				error_args.push_back(dependency->Copy());
+				otherwise = b.Kernel(error, std::move(error_args));
+			} else {
+				otherwise = b.Kernel(error, index_of(), b.Constant(Value::INTEGER(count)));
+			}
 		} else {
 			otherwise = b.NullOf(type);
 		}
