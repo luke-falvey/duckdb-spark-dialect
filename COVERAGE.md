@@ -169,8 +169,8 @@ settings__ansi_doubleQuotedIdentifiers.sql[ansi.doubleQuotedIdentifiers=false] P
 settings__ansi_doubleQuotedIdentifiers.sql[ansi.doubleQuotedIdentifiers=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_enabled.sql[ansi.enabled=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_enabled.sql[ansi.enabled=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=false] PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=true] PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_relationPrecedence.sql[ansi.relationPrecedence=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_relationPrecedence.sql[ansi.relationPrecedence=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__caseSensitive.sql[caseSensitive=false] PASS=30  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -741,7 +741,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=84094  LENIENT=6218  PHASE=1498  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=84136  LENIENT=6218  PHASE=1498  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -908,8 +908,8 @@ settings__ansi_doubleQuotedIdentifiers.sql[ansi.doubleQuotedIdentifiers=false] P
 settings__ansi_doubleQuotedIdentifiers.sql[ansi.doubleQuotedIdentifiers=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_enabled.sql[ansi.enabled=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_enabled.sql[ansi.enabled=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=false] PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=true] PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_relationPrecedence.sql[ansi.relationPrecedence=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_relationPrecedence.sql[ansi.relationPrecedence=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__caseSensitive.sql[caseSensitive=false] PASS=30  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1480,7 +1480,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=91807  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=91849  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1500,7 +1500,7 @@ TOTAL                                        PASS=91807  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48013 of 48015 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48055 of 48057 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
@@ -1518,7 +1518,7 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `spark.sql.allowNamedFunctionArguments` | semantic | 2 | emulated | 32 | 32 | 0 |
 | `spark.sql.ansi.doubleQuotedIdentifiers` | semantic | 2 | emulated | 26 | 26 | 0 |
 | `spark.sql.ansi.enabled` | semantic | 1 | emulated | 4 | 4 | 0 |
-| `spark.sql.ansi.enforceReservedKeywords` | semantic | 2 | emulated | 28 | 28 | 0 |
+| `spark.sql.ansi.enforceReservedKeywords` | semantic | 2 | emulated | 70 | 70 | 0 |
 | `spark.sql.ansi.relationPrecedence` | semantic | 2 | emulated | 28 | 28 | 0 |
 | `spark.sql.caseSensitive` | semantic | 1 | partial | 60 | 60 | 0 |
 | `spark.sql.charAsVarchar` | semantic | 2 | emulated | 10 | 10 | 0 |
