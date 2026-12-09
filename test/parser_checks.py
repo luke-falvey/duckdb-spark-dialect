@@ -590,6 +590,12 @@ CHECKS = [
     ("table_argument_many", None, ("script", ["reset current_dialect", "create table t as select 1 as c1",
      "set current_dialect='spark_strict'"], "select * from " + ", ".join(["range(table(t))"] * 300)),
      ("error", "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range`"), ["spark_strict"]),
+    # EXTRACT('year' FROM d): the Spark dialects take only an identifier as the field (PARSE_SYNTAX_ERROR at FROM);
+    # their grammar change must leave DuckDB's default dialect, which also accepts a string field, as it is
+    ("extract_string_field_default_dialect", None,
+     ("script", ["reset current_dialect"], "SELECT EXTRACT('year' FROM DATE '2019-08-12')"), [[2019]]),
+    ("extract_string_field_spark", None, "SELECT EXTRACT('year' FROM DATE '2019-08-12')",
+     ("error", "[PARSE_SYNTAX_ERROR] Syntax error at or near 'FROM'")),
 ]
 
 
@@ -864,6 +870,25 @@ CHECKS += [
      ("error", 'Referenced column "missing"')),
 ]
 
+
+# INCOMPATIBLE_COLUMN_TYPE's text, as Spark 3.5.10 prints it (live, both ANSI modes; the goldens compare only the
+# class): the operator is the node name (EXCEPT for MINUS, EXCEPT ALL / INTERSECT ALL), the failing input of a SQL set
+# operation is the second table of a binary node, the left type is the widened one, ordinals past "third" are "4th",
+# and the empty hint leaves the message ending in ".." (both dialects: the lenient one raises it where DuckDB has no cast)
+INCOMPATIBLE = "[INCOMPATIBLE_COLUMN_TYPE] {op} can only be performed on tables with compatible column types. The {col} column " \
+               "of the second table is \"{t1}\" type which is not compatible with \"{t2}\" at the same column of the first table.."
+CHECKS += [
+    ("setop_message_minus", None, "SELECT 1 MINUS SELECT timestamp_millis(1)",
+     ("error", INCOMPATIBLE.format(op="EXCEPT", col="first", t1="TIMESTAMP", t2="INT"))),
+    ("setop_message_except_all", None, "SELECT 1 EXCEPT ALL SELECT DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="EXCEPT ALL", col="first", t1="DATE", t2="INT"))),
+    ("setop_message_chain", None, "SELECT 1 UNION SELECT 2L UNION SELECT DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="UNION", col="first", t1="DATE", t2="BIGINT"))),
+    ("setop_message_4th_column", None, "SELECT 1, 2, 3, 4 UNION ALL SELECT 1, 2, 3, DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="UNION", col="4th", t1="DATE", t2="INT"))),
+    ("setop_message_intersect_all", None, "SELECT 1 INTERSECT ALL SELECT true",
+     ("error", INCOMPATIBLE.format(op="INTERSECT ALL", col="first", t1="BOOLEAN", t2="INT")), ["spark_strict"]),
+]
 
 def _concurrent(databases, dialect, sql, threads=8, runs=200):
     """Runs `sql` `runs` times on each of `threads` threads, alternating the databases; the distinct results"""

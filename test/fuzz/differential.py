@@ -122,6 +122,9 @@ class Differential:
         rel = compare.rel_diff_of(kind, s, duck)
         if rel is not None:
             rec["max_rel_diff"] = rel  # a known difference with a rel_tol covers it only within that tolerance
+        absd = compare.abs_diff_of(kind, s, duck)
+        if absd is not None:
+            rec["max_abs_diff"] = absd  # ... and one with an input_abs_tol within that fraction of the inputs
         if getattr(self, "conf", None):
             rec["conf"] = dict(self.conf)  # reduce.py and replays reproduce the finding under these settings
         rec["signature"] = triage.signature(rec)
@@ -241,7 +244,8 @@ def main():
                     and pre not in reduced_sigs and len(reduced_sigs) < args.reduce_limit):
                 reduced_sigs.add(pre)
                 rec = diff.reduce(rec)
-            k = compare.is_known(rec["signature"], known, rec["sql"], rec.get("max_rel_diff"), rec.get("conf"))
+            k = compare.is_known(rec["signature"], known, rec["sql"], rec.get("max_rel_diff"), rec.get("conf"),
+                                 rec.get("max_abs_diff"))
             rec["known"] = bool(k)
             counts[("known:" if k else "") + kind] += 1
             findings.append(rec)

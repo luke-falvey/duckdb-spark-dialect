@@ -4528,22 +4528,6 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			i++;
 			continue;
 		}
-		// extract('field', x): EXTRACT(field FROM x)
-		if (WordAt(ts, i, "EXTRACT") && OpAt(ts, i + 1, "(") && i + 3 < ts.size() &&
-		    ts[i + 2].type == TokenType::STRING_LITERAL && OpAt(ts, i + 3, ",")) {
-			auto field = LiteralText(ts[i + 2]);
-			bool word = !field.empty();
-			for (auto c : field) {
-				word = word && (StringUtil::CharacterIsAlpha(c) || c == '_');
-			}
-			if (word) {
-				ts[i + 2].text = field;
-				ts[i + 2].type = TokenType::IDENTIFIER;
-				ts[i + 3].text = "FROM";
-				ts[i + 3].type = TokenType::KEYWORD;
-			}
-			continue;
-		}
 		// VALUES 1, 2 AS t(c): rows of one literal each, without parentheses
 		if (WordAt(ts, i, "VALUES") && i + 1 < ts.size() && !OpAt(ts, i + 1, "(")) {
 			auto literal_at = [&](idx_t k) {
