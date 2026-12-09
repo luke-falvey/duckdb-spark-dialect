@@ -13049,9 +13049,19 @@ int IntegerDigits(const LogicalType &type) {
 //! DecimalPrecision.widerDecimalType keeps the fraction digits and drops integer digits beyond precision 38): Spark's
 //! non-ANSI cast makes a value that does not fit NULL, where DuckDB's cast raises an error. Such casts become
 //! TRY_CASTs (only narrowing ones: the other casts and the plans around them are unchanged).
-void SparkDecimalNarrowing(ClientContext &context, ExprP &expr, bool ansi) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { SparkDecimalNarrowing(context, child, ansi); });
+void SparkDecimalNarrowing(ClientContext &context, ExprP &expr, bool ansi, bool relaxed = false) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](ExprP &child) { SparkDecimalNarrowing(context, child, ansi, relaxed); });
 	auto input = BinderCastInput(expr);
+	if (!input && relaxed && BoundCastExpression::IsCast(*expr) &&
+	    !BoundCastExpression::IsTryCast(expr->Cast<BoundFunctionExpression>())) {
+		// after subquery flattening (an IN list item is planned through one), a column reference has lost the query
+		// location BinderCastInput matches; Spark's own cast of a decimal that does not fit is NULL / out of range too
+		auto &child = BoundCastExpression::ChildMutable(expr->Cast<BoundFunctionExpression>());
+		if (child->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF && !child->GetQueryLocation().IsValid()) {
+			input = &child;
+		}
+	}
 	if (!input || expr->GetReturnType().id() != LogicalTypeId::DECIMAL) {
 		return;
 	}
@@ -13077,11 +13087,12 @@ void SparkDecimalNarrowing(ClientContext &context, ExprP &expr, bool ansi) {
 	expr->SetAlias(alias);
 }
 
-void SparkDecimalNarrowingPlan(ClientContext &context, LogicalOperator &op, bool ansi) {
+void SparkDecimalNarrowingPlan(ClientContext &context, LogicalOperator &op, bool ansi, bool relaxed = false) {
 	for (auto &child : op.children) {
-		SparkDecimalNarrowingPlan(context, *child, ansi);
+		SparkDecimalNarrowingPlan(context, *child, ansi, relaxed);
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { SparkDecimalNarrowing(context, *expr, ansi); });
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](ExprP *expr) { SparkDecimalNarrowing(context, *expr, ansi, relaxed); });
 }
 
 void StrictCoercionChecks(Builder &b, LogicalOperator &op, bool ansi) {
@@ -15143,6 +15154,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	StoredIntervalPlan(input.optimizer.binder, *plan, true);
 	PropagateInstants(b, *plan);
 	NullGuardPlan(*plan);
+	if (!HasInsert(*plan)) {
+		// the rewrites above can build a comparison's narrowing decimal cast again (an IN list item: CASE WHEN dl0 > d)
+		SparkDecimalNarrowingPlan(input.context, *plan, SparkAnsiEnabled(input.context), true);
+	}
 }
 
 //===----------------------------------------------------------------------===//
@@ -15207,6 +15222,13 @@ ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 		vector<ExprP> inputs;
 		inputs.push_back(std::move(copy));
 		return AnsiNullCheck(b, SparkCast(b, std::move(e), target), std::move(inputs));
+	}
+	if (AnsiEnabled(b.context) && IsDecimal(source) && IsDecimal(target) && IntegerDigits(source) >= 0 &&
+	    IntegerDigits(source) > IntegerDigits(target) && !e->IsVolatile() && !e->HasSubquery()) {
+		// a common decimal type with fewer integer digits (DecimalPrecision.widerDecimalType caps at 38: an IN list of
+		// DECIMAL(38,0) and DECIMAL(10,2) is DECIMAL(38,2)): Spark's ANSI cast raises NUMERIC_VALUE_OUT_OF_RANGE
+		auto copy = e->Copy();
+		return RaiseCastError(b, b.Cast(std::move(e), target, true), std::move(copy), SparkCastError::DECIMAL_RANGE);
 	}
 	return SparkCast(b, std::move(e), target);
 }
