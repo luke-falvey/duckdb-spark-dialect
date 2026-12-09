@@ -391,7 +391,8 @@ def main():
         # The statements are independent, so a crash or an allocation failure that a fresh worker does not repeat is
         # the worker's address-space limit filled by earlier statements (the allocator keeps what it freed), not a
         # finding; one that repeats is recorded as it is
-        if r.status == "crash" or "Allocation failure" in (r.error or ""):
+        # (DuckDB words it "Allocation failure" or "Failed to allocate block of N bytes (bad allocation)")
+        if r.status == "crash" or "Out of Memory Error" in (r.error or "") or "Allocation failure" in (r.error or ""):
             runner.restart()
             again = runner.run(sql)
             counts["rerun_in_fresh_worker"] += 1
