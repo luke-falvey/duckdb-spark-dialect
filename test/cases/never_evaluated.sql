@@ -206,3 +206,8 @@ SELECT id FROM ne_t WHERE CAST(array(k, id)[-1] AS BOOLEAN) ORDER BY id;
 
 SELECT id, CAST(array(k, id)[3] AS STRING), CAST(array(k, id)[3] AS DOUBLE), CAST(array(k, id)[3] AS DECIMAL(5, 1)),
   array(k, id)[3] + 1, isnotnull(array(k, id)[3]) FROM ne_t ORDER BY id;
+
+-- ===== Elt is not foldable when a choice is not: its ANSI index error is per row (conf fuzz seeds 9125 / 9128) =====
+SELECT elt(5, g, '0') FROM ne_t WHERE k IN (SELECT k FROM ne_t WHERE k IS NULL);
+
+SELECT elt(5, g, '0') FROM ne_t WHERE false;

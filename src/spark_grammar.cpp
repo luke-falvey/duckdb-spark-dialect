@@ -1334,7 +1334,10 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			value = SparkCall("check_arg", std::move(check));
 		}
 		if (literal == "NULL" || literal == "UNKNOWN") {
-			value = SparkCall("null_test_operand", std::move(value));
+			if (literal == "NULL") {
+				// (not under IS UNKNOWN: its name is read from the check_arg directly under it)
+				value = SparkCall("null_test_operand", std::move(value));
+			}
 			return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
 			                                            : ExpressionType::OPERATOR_IS_NULL,
 			                                     std::move(value));
