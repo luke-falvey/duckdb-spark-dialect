@@ -82,6 +82,17 @@ message can be null (the JIT's fast throw), so the entry matches any message of 
 example = "SELECT element_at(array(1, 2, 3), -2147483648)"
 
 [[difference]]
+signature = "strict_reject|*ArrayIndexOutOfBoundsException*"
+sql = '(?i)element_at\s*\(.*-2147483648'
+reason = """The entry above, seen from spark_strict: element_at / try_element_at with the index -2147483648 over an array Spark
+holds as UnsafeArrayData (sequence(1, 1000), a column) makes Spark 3.5.10 read outside the array, since numElements + index
+overflows: the result is whatever memory is there (a NULL in args_sweep seed 9160) or a JVM crash (SIGSEGV in
+Unsafe_GetLong, twice in fresh local[1] sessions, live 3.5.10). Undefined and memory-dependent (decision D7), so the
+dialect keeps its deterministic error (spark_strict: the unclassified ArrayIndexOutOfBoundsException). The example is the
+literal-array form, which cannot crash the replaying JVM."""
+example = "SELECT element_at(array(1, 2, 3), -2147483648)"
+
+[[difference]]
 signature = "*|format_number|*"
 sql = "E0'"
 reason = """format_number with a malformed literal pattern that commits exponent notation before applyPattern throws
