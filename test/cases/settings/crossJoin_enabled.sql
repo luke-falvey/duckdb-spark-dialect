@@ -66,3 +66,19 @@ SELECT x, (SELECT max(y) FROM cj2) FROM cj1;
 SELECT * FROM cj1 NATURAL JOIN cj2;
 
 SELECT * FROM (SELECT * FROM VALUES (1) a(x)) JOIN (SELECT * FROM VALUES (2) b(y));
+
+-- a USING join is joined on its keys (one or several, inner or outer), a LATERAL subquery on the columns it reads; a
+-- relation after them that no conjunct reaches is still a cartesian product (conf-fuzz seed 9123)
+SELECT * FROM VALUES (1, 'a') a(k, s) JOIN VALUES (1, 'b') b(k, t) USING (k);
+
+SELECT * FROM VALUES (1, 'a') a(k, s) JOIN VALUES (1, 'a') b(k, s) USING (k, s);
+
+SELECT * FROM VALUES (1, 'a') a(k, s) LEFT JOIN VALUES (2, 'b') b(k, t) USING (k);
+
+SELECT * FROM VALUES (1, 'a') a(k, s) JOIN VALUES (1, 'b') b(k, t) USING (k) JOIN VALUES (1) c(x) ON c.x = a.k;
+
+SELECT * FROM VALUES (1, 'a') a(k, s) JOIN VALUES (1, 'b') b(k, t) USING (k), VALUES (3) c(x);
+
+SELECT * FROM VALUES (1) a(x), LATERAL (SELECT a.x + 1 AS z) l;
+
+SELECT * FROM VALUES (1) a(x) CROSS JOIN VALUES (2) b(y);

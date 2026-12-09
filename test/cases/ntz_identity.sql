@@ -157,3 +157,11 @@ SELECT to_timestamp(TIMESTAMP_NTZ'2024-03-05 10:11:12', 'dd/MM/yyyy'), to_timest
 SELECT * FROM (SELECT TIMESTAMP'2024-01-01 00:00:00' AS k, 1 AS v) PIVOT (sum(v) FOR k IN (TIMESTAMP'2024-01-01 00:00:00'));
 
 SELECT CAST(array('2024-01-01 00:00:00') AS ARRAY<TIMESTAMP_NTZ>);
+
+-- CAST / TRY_CAST of a TIMESTAMP_NTZ to TIMESTAMP_NTZ changes nothing, also for a wall clock in the session zone's
+-- spring-forward gap (conf-fuzz seed 9123: the fuzz views cast their NTZ column); to TIMESTAMP it moves forward
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT CAST(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP_NTZ) AS STRING), CAST(try_cast(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) AS STRING);
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT CAST(CAST(c AS TIMESTAMP_NTZ) AS STRING), CAST(CAST(c AS TIMESTAMP_NTZ) - INTERVAL 1 HOUR AS STRING) FROM VALUES (TIMESTAMP_NTZ '2024-03-10 02:30:00'), (NULL) AS v(c) CROSS JOIN (SELECT 1);

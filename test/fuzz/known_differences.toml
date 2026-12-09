@@ -1,6 +1,8 @@
 # Differences from Spark 3.5 that the fuzzers find and that are deliberately not fixed.
 # Each entry needs a reason and an example query that still reproduces it (test/fuzz/replay.py --known checks).
-# `signature` is a glob over the finding signature; the optional `sql` is a regular expression the query must contain.
+# `signature` is a glob over the finding signature; the optional `sql` is a regular expression the query must contain;
+# the optional `conf` table ({ "spark.sql.ansi.enabled" = "true" }) limits the entry to findings drawn under those settings
+# (--conf-fuzz), and replay.py --known runs its example under them.
 
 [[difference]]
 signature = "*"
@@ -100,8 +102,9 @@ example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L),
 
 [[difference]]
 signature = "mismatch|*"
-sql = '(?i)CAST\(\s*[\w.]+\s+AS\s+FLOAT\s*\)'
-reason = """A column cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5)): Spark's SimplifyCasts folds
+sql = '(?i)CAST\(\s*\(?[\w.\s&|^+*%-]+?\)?\s+AS\s+FLOAT\s*\)'
+reason = """A column or integer expression cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5),
+nanvl(CAST(2147483647 & i AS FLOAT), db): conf-fuzz seed 9123): Spark's SimplifyCasts folds
 Cast(Cast(int, FLOAT), DOUBLE) into Cast(int, DOUBLE), because Cast.canUpCast(INT, FLOAT) holds by numeric precedence,
 so 2147483647 stays exact. But only when the projection reaches that rule: over a local relation (ConvertToLocalRelation)
 or a constant (ConstantFolding) the FLOAT rounding stays (2147483648). Plan-dependent in Spark (live 3.5.10: over range() or a
@@ -239,6 +242,18 @@ both dialects too."""
 example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'2020-01-01 00:00:00') AS t(tn)"
 
 [[difference]]
+signature = "strict_lenient|?DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE? Cannot resolve*"
+sql = '(?is)[-+]\s*\(?\s*\b(coalesce|nvl|ifnull)\s*\(\s*NULL\b|\b(coalesce|nvl|ifnull)\s*\(\s*NULL\b[^()]*\)\s*\)?\s*[-+]'
+reason = """The same analyzer timing with a DATE or TIMESTAMP on the other side: a STRING minus a date (SubtractDates /
+SubtractTimestamps from ResolveBinaryArithmetic), or a date plus or minus a STRING (DateAdd / DateSub), where one
+operand is coalesce(NULL, x) / nvl(NULL, x), which resolves only in the type-coercion pass (the NULL's implicit
+cast), so PromoteStrings has already made the STRING a DOUBLE: g - coalesce(NULL, dt) and coalesce(NULL, g) - dt are
+UNEXPECTED_INPUT_TYPE in Spark, g - dt, g - coalesce(dt, dt) and g - CAST(dt AS DATE) are not (live 3.5.10, conf
+fuzz seed 9127). Both dialects subtract (or reject the date-first shapes with another class). Not emulated, as for
+the interval shape above (coordinator ruling, rule D7 option c)."""
+example = "SELECT g - coalesce(NULL, dt) FROM VALUES ('2024-01-05', DATE'2024-01-01') AS t(g, dt)"
+
+[[difference]]
 signature = "duck_error|*"
 sql = '''endswith\s*\(\s*[^,()]+(\([^()]*\))?\s*,\s*\(?\s*g\s*\|\|\s*\(?\s*y\b'''
 reason = """A fallible column of a CTE / derived table that the filter reads, which Spark never computes (Spark expert,
@@ -306,3 +321,43 @@ arguments is non-nullable (TernaryExpression), and NullPropagation folds `... IS
 would raise REGEX_GROUP_INDEX; the dialect's regexp_extract binds as a CASE that SparkNonNullable does not read (Spark
 expert, live 3.5.10)."""
 example = "SELECT id FROM range(2) WHERE regexp_extract('0', '', 5) IS NULL"
+
+[[difference]]
+signature = "*|Binder Error: *Ambiguous reference to column name*"
+sql = '(?is)\bUSING\s*\([^)]*\).*\bJOIN\b.*\bUSING\s*\('
+reason = """A chained JOIN ... USING whose key several relations on the left expose: Spark (commonNaturalJoinProcessing)
+takes the first attribute of the left output with the key's name and keeps the others as ordinary columns; DuckDB's
+USING binding (bind_context.cpp) raises an ambiguous reference (spark_strict: AMBIGUOUS_REFERENCE). Deterministic in
+Spark; emulation deferred (DuckDB USING binding, post-sign-off engine item; known_differences.md)."""
+example = "SELECT * FROM (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) a JOIN (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) b USING (k) JOIN (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) c USING (id)"
+
+[[difference]]
+signature = "duck_error|*CAST_OVERFLOW*"
+sql = '''(?is)\bisnull\s*\(\s*string\s*\('''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9123): string(x) of a non-nullable x (equal_null) is not
+nullable, so NullPropagation folds isnull(string(...)) to false and the overflowing ANSI cast inside is never evaluated;
+the dialect's string() binds through a form its nullability table does not read yet, so it computes the cast and raises
+CAST_OVERFLOW (post-sign-off; p3b)."""
+example = "SELECT x FROM (SELECT CAST('12345678901234567890' AS DECIMAL(38,0)) AS d, id AS x FROM range(2)) WHERE isnull(string(equal_null(CAST(d AS SMALLINT), x)))"
+
+[[difference]]
+signature = "duck_error|*INVALID_ARRAY_INDEX*"
+sql = '''(?i)\barray\s*\(\s*\)\s*\['''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9126): a subscript of the empty literal
+array() (ARRAY<VOID>) is VOID, and the analyzer replaces it by a NULL literal where it is coerced (a CASE branch), so
+Spark never evaluates the out-of-range index; the dialect evaluates it and raises INVALID_ARRAY_INDEX (post-sign-off;
+p3b)."""
+example = "SELECT id, CASE WHEN id >= 0 THEN array()[2] ELSE 'a' END AS c FROM range(2)"
+
+[[difference]]
+signature = "duck_error|*INVALID_ARRAY_INDEX*"
+sql = '''(?is)<=>\s*nullif\s*\('''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126): nullif(a, b) is If(a = b, NULL, a); a foldable
+`c <=> If(p, NULL, 'lit')` has both branches foldable, so PushFoldableIntoBranches and SimplifyConditionals fold it to a
+constant and the subscript in p (ast[0] of an empty array) is never evaluated; the dialect evaluates it and raises
+INVALID_ARRAY_INDEX (post-sign-off; p3b)."""
+example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS ast FROM range(2)) WHERE chr(-2147483648) <=> nullif(' x ', ast[0])"
+

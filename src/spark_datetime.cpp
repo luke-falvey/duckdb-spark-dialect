@@ -21,6 +21,10 @@
 
 namespace duckdb {
 
+//! Set while to_json writes under spark.sql.legacy.timeParserPolicy=LEGACY: SimpleDateFormat's year of era (no sign, 1
+//! for 1 BC) for a y / u field of 4 or more letters, where the java.time formatter prints +10000
+thread_local bool spark_legacy_year_of_era = false;
+
 namespace {
 
 const char *MONTH_NAMES[] = {"January", "February", "March",     "April",   "May",      "June",
@@ -693,6 +697,9 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 	Timestamp::Convert(ts, date, time);
 	int32_t year, month, day;
 	Date::Convert(date, year, month, day);
+	if (spark_legacy_year_of_era && year == 1582 && month == 10 && day >= 5 && day <= 14) {
+		day = 15; // the hybrid calendar skips these days: the legacy formatter's rebase lands on 1582-10-15
+	}
 	int32_t hour, minute, second, micros;
 	Time::Convert(time, hour, minute, second, micros);
 	for (auto &t : tokens) {
@@ -706,6 +713,10 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 			if (t.count == 2) {
 				AppendPadded(out, ((year % 100) + 100) % 100, 2);
 			} else {
+				if (spark_legacy_year_of_era) {
+					AppendPadded(out, year > 0 ? year : 1 - year, t.count);
+					break;
+				}
 				// 4 or more letters: SignStyle.EXCEEDS_PAD, a '+' when a positive year has more digits than letters
 				if (t.count >= 4 && year > 0 && to_string(year).size() > idx_t(t.count)) {
 					out += '+';

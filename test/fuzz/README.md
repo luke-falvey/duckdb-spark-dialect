@@ -109,6 +109,8 @@ nesting it grows as k^depth: give such functions a kernel or a body that uses ea
 ## Known differences
 
 `known_differences.toml` lists the differences that are deliberately not fixed, each with a reason and an example.
-An entry matches findings by a `signature` glob and an optional `sql` regular expression; matched findings are
-reported as `known` and do not fail a run. Add an entry only when a fix would need a disproportionate amount of
+An entry matches findings by a `signature` glob, an optional `sql` regular expression and an optional `conf` table of
+settings (`conf = { "spark.sql.ansi.enabled" = "true" }`: only findings drawn under those settings by `--conf-fuzz`
+match, and `replay.py --known` runs the example under them); matched findings are reported as `known` and do not fail
+a run. Add an entry only when a fix would need a disproportionate amount of
 new code, and keep the list short.

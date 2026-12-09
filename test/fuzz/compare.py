@@ -166,10 +166,21 @@ def rel_diff_of(kind, spark, duck, ordered=False):
     return max_rel_diff(e, a)
 
 
-def is_known(signature, known, sql=None, rel_diff=None):
+def conf_matches(entry_conf, conf):
+    """An entry's optional `conf` table holds for a finding drawn under `conf` (a {key: value} dict, or None for the
+    default settings): every key is set to that value (compared as lower-case strings, so TOML true and "true" agree).
+    An entry without one holds under any settings."""
+    if not entry_conf:
+        return True
+    conf = conf or {}
+    return all(k in conf and str(conf[k]).lower() == str(v).lower() for k, v in entry_conf.items())
+
+
+def is_known(signature, known, sql=None, rel_diff=None, conf=None):
     """The known difference that covers a finding: its `signature` glob matches, its optional `sql` regular
-    expression is found in the query, and, for an entry with a `rel_tol`, the finding differs from Spark only in
-    numbers, by at most that relative difference (`rel_diff`, from rel_diff_of)."""
+    expression is found in the query, for an entry with a `rel_tol` the finding differs from Spark only in numbers, by
+    at most that relative difference (`rel_diff`, from rel_diff_of), and for an entry with a `conf` table the finding's
+    settings (`conf`, the --conf-fuzz draw) hold each of its key/values (conf_matches)."""
     import re
     for k in known:
         if not fnmatch.fnmatchcase(signature, k["signature"]):
@@ -177,6 +188,8 @@ def is_known(signature, known, sql=None, rel_diff=None):
         if k.get("sql") and not (sql and re.search(k["sql"], sql)):
             continue
         if "rel_tol" in k and (rel_diff is None or rel_diff > k["rel_tol"]):
+            continue
+        if not conf_matches(k.get("conf"), conf):
             continue
         return k
     return None
