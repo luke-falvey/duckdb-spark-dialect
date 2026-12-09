@@ -132,7 +132,10 @@ def run(args):
                 rel = compare.rel_diff_of(kind, s, duck)
                 if rel is not None:
                     rec["max_rel_diff"] = rel
-                rec["known"] = bool(compare.is_known(rec["signature"], known, sql, rel))
+                absd = compare.abs_diff_of(kind, s, duck)
+                if absd is not None:
+                    rec["max_abs_diff"] = absd
+                rec["known"] = bool(compare.is_known(rec["signature"], known, sql, rel, abs_diff=absd))
                 counts[("known:" if rec["known"] else "") + kind] += 1
                 findings.append(rec)
                 with open(out_dir / "findings.jsonl", "a") as f:

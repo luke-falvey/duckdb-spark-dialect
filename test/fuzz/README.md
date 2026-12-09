@@ -113,5 +113,7 @@ An entry matches findings by a `signature` glob, an optional `sql` regular expre
 settings (`conf = { "spark.sql.ansi.enabled" = "true" }`: only findings drawn under those settings by `--conf-fuzz`
 match, and `replay.py --known` runs the example under them; an optional `spark_conf` table is set in Spark alone
 while the example replays, e.g. to exclude ConvertToLocalRelation as the fuzzers do, and never takes part in matching); matched findings are reported as `known` and do not fail
-a run. Add an entry only when a fix would need a disproportionate amount of
+a run. A numeric tolerance narrows an entry to mismatches in numbers alone: `rel_tol` bounds the relative difference
+of the results, `input_abs_tol` bounds the absolute difference by that fraction of the query's largest numeric literal
+(for cancellation noise whose exact result can be 0); `replay.py --known` also fails an example outside its tolerance. Add an entry only when a fix would need a disproportionate amount of
 new code, and keep the list short.
