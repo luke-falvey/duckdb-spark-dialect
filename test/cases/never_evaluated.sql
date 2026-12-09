@@ -535,3 +535,8 @@ SELECT id FROM ne_t WHERE (abs(id) = 6 AND element_at(ai, 5) > 0) OR (abs(id) = 
 SELECT id FROM ne_t WHERE (id % 7 = 6 AND element_at(ai, 5) > 0) OR (id % 7 = 6 AND k = 3);
 
 SELECT a.id FROM ne_t a, ne_t b WHERE (a.k * 2 = b.id * 5 AND element_at(a.ai, 5) > 0) OR (a.k * 2 = b.id * 5 AND b.k = 7);
+
+-- a factored common conjunct that is a join key (a.k * 2 = b.id * 5) does not guard an Or over one side
+-- (PushPredicateThroughJoin moves the Or below the join, where it is evaluated for every row of that side; round 20
+-- review, live 3.5.10)
+SELECT a.id FROM ne_t a, ne_t b WHERE (a.k * 2 = b.id * 5 AND element_at(a.ai, 5) > 0) OR (a.k * 2 = b.id * 5 AND a.k = 7);

@@ -17912,10 +17912,39 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 			for (auto &part : parts) {
 				auto original = part->Copy();
 				if (!before.empty() && !volatile_before && SubtreeCanThrow(*part)) {
-					unique_ptr<Expression> condition = before[0]->Copy();
-					for (idx_t i = 1; i < before.size(); i++) {
-						condition = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-						                                                  std::move(condition), before[i]->Copy());
+					// only the conjuncts before it over the part's own tables (or fewer): Spark's PushPredicateThroughJoin
+					// moves a part over one side of a join below it, away from a conjunct that is the join key (which as
+					// a guard would make the part a residual join condition, evaluated per matched pair)
+					unique_ptr<Expression> condition;
+					{
+						unordered_set<idx_t> part_tables;
+						bool part_known = CollectTables(*part, part_tables, unsafe);
+						for (auto &prior : before) {
+							unordered_set<idx_t> prior_tables;
+							bool prior_known = CollectTables(*prior, prior_tables, unsafe);
+							bool within = true;
+							if (part_known && prior_known) {
+								for (auto table : prior_tables) {
+									if (!part_tables.count(table)) {
+										within = false;
+										break;
+									}
+								}
+							}
+							if (!within) {
+								continue;
+							}
+							condition = condition
+							                ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+							                                                        std::move(condition), prior->Copy())
+							                : prior->Copy();
+						}
+					}
+					if (!condition) {
+						volatile_before = volatile_before || original->IsVolatile();
+						before.push_back(std::move(original));
+						conjuncts.push_back(std::move(part));
+						continue;
 					}
 					vector<unique_ptr<Expression>> options;
 					options.push_back(std::move(condition));
