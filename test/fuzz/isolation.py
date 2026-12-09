@@ -33,13 +33,18 @@ NONDETERMINISTIC = re.compile(
     re.I)
 # A sample without a seed (USING SAMPLE 5, TABLESAMPLE 10%) draws different rows in every connection, plain DuckDB
 # too; the sqllogictest files seed it with the runner's `set seed` directive, which is not SQL. A sample with a
-# seed ((reservoir, 42) or REPEATABLE (42)) is compared. Isolation seed 9131: set_seed_for_sample.test.
+# seed ((reservoir, 42) or REPEATABLE (42)) is compared. Isolation seed 9131: set_seed_for_sample.test. The summary counts the skipped statements
+# (skipped_unseeded_sample).
 SAMPLE = re.compile(r"\b(using\s+sample|tablesample)\b", re.I)
 SAMPLE_SEED = re.compile(r"\brepeatable\s*\(|\(\s*\w+\s*,\s*\d+\s*\)", re.I)
 
 
+def unseeded_sample(sql):
+    return bool(SAMPLE.search(sql) and not SAMPLE_SEED.search(sql))
+
+
 def nondeterministic(sql):
-    return bool(NONDETERMINISTIC.search(sql) or (SAMPLE.search(sql) and not SAMPLE_SEED.search(sql)))
+    return bool(NONDETERMINISTIC.search(sql) or unseeded_sample(sql))
 
 
 UNSUPPORTED = re.compile(r"\b(EXPLAIN|INSTALL|LOAD|ATTACH|DETACH|COPY|EXPORT|IMPORT|read_\w+|glob|parquet_\w+|"
@@ -146,7 +151,14 @@ def main():
     for path in files:
         if used >= args.budget:
             break
-        stmts = [s for s in parse_test_file(path) if not nondeterministic(s) and not UNSUPPORTED.search(s)]
+        stmts = []
+        for s in parse_test_file(path):
+            if NONDETERMINISTIC.search(s) or UNSUPPORTED.search(s):
+                continue
+            if unseeded_sample(s):
+                counts["skipped_unseeded_sample"] += 1
+                continue
+            stmts.append(s)
         if not stmts:
             continue
         used += 1
