@@ -9343,17 +9343,20 @@ static void CollectProbeCTEs(LogicalOperator &op, unordered_map<idx_t, LogicalOp
 	}
 }
 
-static bool OverOneRow(LogicalOperator &op) {
-	auto current = &op;
-	while ((current->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-	        current->type == LogicalOperatorType::LOGICAL_FILTER) &&
-	       current->children.size() == 1) {
-		current = current->children[0].get();
+//! The one-row side of a Spark view's wrapper (spark_semantics.cpp): SELECT spark_view_settings('...'), which binds to
+//! the constant TRUE. A user's cross join with a one-row relation is a Join in Spark, not a LocalRelation.
+static bool ViewSettingsRow(LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.expressions.size() != 1 || op.children.size() != 1 ||
+	    op.children[0]->type != LogicalOperatorType::LOGICAL_DUMMY_SCAN ||
+	    op.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
 	}
-	return current->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
+	auto &value = op.expressions[0]->Cast<BoundConstantExpression>().GetValue();
+	return value.type().id() == LogicalTypeId::BOOLEAN && !value.IsNull() && BooleanValue::Get(value);
 }
 
-//! The operator is VALUES data, or a Project / Filter / Limit chain over it
+//! The operator is VALUES data, or a Project / Filter / Limit chain over it (Spark's ConvertToLocalRelation shapes), seen
+//! through any Spark views of it
 static bool OverLocalRelation(LogicalOperator &op) {
 	auto current = &op;
 	while (true) {
@@ -9362,37 +9365,21 @@ static bool OverLocalRelation(LogicalOperator &op) {
 		case LogicalOperatorType::LOGICAL_CHUNK_GET:
 			return true;
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-			// a VALUES relation as the binder plans a view of it: VALUES data crossed with a one-row projection
+			// a Spark view as the binder plans it: its settings row crossed with the view's query
 			return current->children.size() == 2 &&
-			       ((OverLocalRelation(*current->children[0]) && OverOneRow(*current->children[1])) ||
-			        (OverOneRow(*current->children[0]) && OverLocalRelation(*current->children[1])));
-		case LogicalOperatorType::LOGICAL_PROJECTION:
-		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_LIMIT:
-			if (current->children.size() != 1) {
+			       ((OverLocalRelation(*current->children[0]) && ViewSettingsRow(*current->children[1])) ||
+			        (ViewSettingsRow(*current->children[0]) && OverLocalRelation(*current->children[1])));
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			// Limit(IntegerLiteral, LocalRelation) only: Spark keeps an OFFSET (live 3.5.10)
+			auto &limit = current->Cast<LogicalLimit>();
+			if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+			    limit.offset_val.Type() != LimitNodeType::UNSET) {
 				return false;
 			}
-			current = current->children[0].get();
-			break;
-		default:
-			return false;
+			DUCKDB_EXPLICIT_FALLTHROUGH;
 		}
-	}
-}
-
-//! Spark's ConvertToLocalRelation shape only: a Project / Filter / Limit chain directly over VALUES data. Unlike
-//! OverLocalRelation, a cross join with a one-row relation does not count: Spark keeps that Join, so the projection
-//! above it is optimized (and folded) before it is evaluated.
-static bool DirectlyOverLocalRelation(LogicalOperator &op) {
-	auto current = &op;
-	while (true) {
-		switch (current->type) {
-		case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
-		case LogicalOperatorType::LOGICAL_CHUNK_GET:
-			return true;
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_LIMIT:
 			if (current->children.size() != 1) {
 				return false;
 			}
@@ -16575,7 +16562,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		};
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { replace(*expr); });
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && !(op.children.size() == 1 && DirectlyOverLocalRelation(*op.children[0]))) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
 		// (not a projection over VALUES data: ConvertToLocalRelation evaluates it, as written, before any folding)
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
@@ -17243,7 +17230,7 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 			MarkEager(*expr, counts, eager);
 		}
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && DirectlyOverLocalRelation(*op.children[0]))) {
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
 		// (not a filter over VALUES data, which ConvertToLocalRelation evaluates as written, unfactored)
 		for (auto &expr : op.expressions) {
 			FactorOrConjuncts(expr);

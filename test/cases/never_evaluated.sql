@@ -423,6 +423,21 @@ SELECT CASE WHEN size(transform(array(1), x -> x)) = 1 THEN array('a', 'b')[5] E
 
 SELECT CASE WHEN current_timezone() = 'x' THEN 'a' ELSE array('a', 'b')[5] END FROM ne_t;
 
--- a cross join with a one-row relation is not VALUES data: Spark keeps the Join, so the NULL column is propagated
--- (re-review, live 3.5.10)
+-- a cross join with a one-row relation is not VALUES data, nor is a LIMIT with an OFFSET: Spark keeps the Join / Offset,
+-- so the NULL column is propagated (and the IN probe folds to NULL); a view of VALUES data is VALUES data (re-review,
+-- live 3.5.10)
 SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT v.id, v.g, lpad(v.vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc), (SELECT 1 AS one) o) x;
+
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT id, g, lpad(vc, 5, NULL) AS y FROM (SELECT * FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc) LIMIT 1 OFFSET 0)) x;
+
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT id, g, lpad(vc, 5, NULL) AS y FROM (SELECT * FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc) LIMIT 1)) x;
+
+CREATE OR REPLACE TEMPORARY VIEW ne_nv AS SELECT * FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc);
+
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT id, g, lpad(vc, 5, NULL) AS y FROM ne_nv) x;
+
+CREATE OR REPLACE TEMPORARY VIEW ne_inn AS SELECT * FROM VALUES (1), (2) AS s(k);
+
+SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a), (SELECT 1 AS one) o);
+
+SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a));
