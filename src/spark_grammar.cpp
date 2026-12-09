@@ -1602,6 +1602,10 @@ ExprPtr TransformExprMain(PEGTransformer &t, ParseResult &pr) {
 	}
 	if (!reserved.empty()) {
 		std::function<void(ExprPtr &)> rename = [&](ExprPtr &e) {
+			if (e->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				// (the rename does not reach into a query; DuckDB's error for a subquery in any lambda)
+				throw BinderException("subqueries in lambda expressions are not supported");
+			}
 			if (e->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 				auto &parts = e->Cast<ColumnRefExpression>().ColumnNamesMutable();
 				if (!parts.empty() && reserved.count(StringUtil::Lower(parts[0].GetIdentifierName()))) {

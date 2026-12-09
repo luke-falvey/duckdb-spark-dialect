@@ -69,3 +69,10 @@ SELECT ascii(regexp_extract(s, '', 2)) + size(arrays_zip(CAST(NULL AS ARRAY<INT>
 SELECT zip_with(CAST(NULL AS ARRAY<INT>), ai, (x, y) -> x), arrays_zip(ai, CAST(NULL AS ARRAY<INT>)), map_filter(CAST(NULL AS MAP<INT, INT>), (k, v) -> v > 0), size(zip_with(ai, ai, (x, y) -> x + y)) FROM hnf_t ORDER BY 4;
 
 SELECT transform(array(named_struct('a', 1)), __L_s -> __l_S.a + size(filter(ai, __l_x -> __l_x > __L_S.a))) FROM hnf_t ORDER BY 1;
+
+-- ===== macros Spark implements as higher-order functions: ArrayCompact (ArrayFilter), ArraySort's default comparator =====
+SELECT ascii(regexp_extract(s, '', 2)) + element_at(array_compact(CAST(NULL AS ARRAY<INT>)), 1) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + element_at(array_sort(CAST(NULL AS ARRAY<INT>)), 1) FROM hnf_t;
+
+SELECT array_compact(ai), array_sort(ai), array_compact(array(1, NULL)), array_sort(array(3, NULL, 1)), array_compact(CAST(NULL AS ARRAY<INT>)) IS NULL FROM hnf_t ORDER BY 1;

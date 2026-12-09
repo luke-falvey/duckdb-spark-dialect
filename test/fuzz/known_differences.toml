@@ -124,17 +124,6 @@ below -1; Spark expert, live 3.5.10; differential seed 9141). Bounded to a relat
 example = "SELECT avg(x) FROM VALUES (-2147483648D), (0.6931471805599453D), (2147483647D), (1.0986122886681096D), (-1.0D) AS t(x)"
 
 [[difference]]
-signature = "mismatch|*"
-sql = '(?i)CAST\s*\(\s*(?:[\w.\s&|^+*%-]|(?<!\w)\(|\))+?\s+AS\s+FLOAT\s*\)'
-reason = """A column or integer expression cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5),
-nanvl(CAST(2147483647 & i AS FLOAT), db): conf-fuzz seed 9123): Spark's SimplifyCasts folds
-Cast(Cast(int, FLOAT), DOUBLE) into Cast(int, DOUBLE), because Cast.canUpCast(INT, FLOAT) holds by numeric precedence,
-so 2147483647 stays exact. But only when the projection reaches that rule: over a local relation (ConvertToLocalRelation)
-or a constant (ConstantFolding) the FLOAT rounding stays (2147483648). Plan-dependent in Spark (live 3.5.10: over range() or a
-CROSS JOIN of views 2147483647 stays exact, the same projection over VALUES gives 2147483648); the dialect rounds like the local plan."""
-example = "SELECT pow(CAST(i AS FLOAT), 5) FROM (SELECT CAST(id AS INT) + 2147483646 AS i FROM range(1, 2))"
-
-[[difference]]
 signature = "duck_error|*|Out of Range Error: Date out of range"
 sql = '2147483647|2147483648'
 reason = """A DATE whose day count is INT_MIN or +-INT_MAX (date_from_unix_date(-2147483648 / 2147483647), date_add /
@@ -263,16 +252,6 @@ core count. A relative bound on the result cannot hold (exact 0), so the toleran
 input scale: the difference is at most 1e-12 x the largest numeric literal of the query (compare.input_scale); inputs
 of ordinary magnitude are not in scope."""
 example = "SELECT regr_sxy(y, x) FROM VALUES (9223372036854775807L, 2), (2, 2), (2, 3), (2, 1) AS tab(y, x)"
-
-[[difference]]
-signature = "mismatch|*"
-sql = '(?i)CAST\(\s*(?:[\w.]+\.)?(?:hash|xxhash64|crc32|length|size|bit_count)\s*\([^()]*\)\s+AS\s+FLOAT\s*\)'
-reason = """The SimplifyCasts entry above, for an integral function result cast to FLOAT where a DOUBLE is wanted (a CASE
-with a DECIMAL branch): Spark drops the FLOAT rounding of CAST(hash(s) AS FLOAT) unless the projection folds over a local
-relation, so hash 1470728161 stays exact and a later % or floor differs by whole units (2c seed 9004:
-mod(..., 2) is 1.0 in Spark, 0.0 here). Plan-dependent in Spark (SPARK-37922's nested-cast rule; Cast.canUpCast ranks
-INT below FLOAT); the dialect keeps the rounding, as Spark's local plans do."""
-example = "SELECT CASE WHEN b THEN CAST(hash(s) AS FLOAT) ELSE d END AS r FROM VALUES ('2024-02-29', true, 1.5BD) AS t(s, b, d) WHERE b = (SELECT true)"
 
 [[difference]]
 signature = "mismatch|*"
