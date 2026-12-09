@@ -442,3 +442,24 @@ trim signatures together with D6b's fix, so that the CI smoke seed stays green.
 `scripts/dev/arity_coverage.py` repeats the probe and lists any accepted (function, arity) without a seed (none
 now); run it after adding a function or moving to another Spark release.
 
+### An aggregate's FILTER and the subexpressions Spark evaluates first (round 8)
+
+Coordinator ruling (c), with phase 3b: Spark's whole-stage HashAggregate eliminates the common subexpressions of all
+the operator's update expressions together (`subexpressionEliminationForWholeStageCodegen`, not gated by
+`spark.sql.subexpressionElimination.enabled`) and evaluates them for every row before it applies each aggregate's
+FILTER (`AggregateCodegenSupport.generateEvalCodeForAggFuncs`). An input that raises therefore still raises under a
+FILTER no row passes when it occurs twice among the operator's update expressions (`sum(f(x)) FILTER (WHERE p),
+max(f(x)) FILTER (WHERE p)`), or once in an aggregate whose update expressions use it twice: `avg` / `try_avg`,
+`stddev` / `variance` / `skewness` / `kurtosis`, a decimal `sum` or `try_sum` of an integral, `first` / `last`
+IGNORE NULLS, `corr` / `covar_*` / `regr_*`, `max_by` / `min_by`'s ordering. The Spark expert verified each
+aggregate's update expressions against the v3.5.10 source and live. `FilteredAggregateInputsPlan` builds those
+always-evaluated fragments (`SparkUpdateFragments`), counts them with phase 3b's `CseCount`, and keeps the repeated
+subexpressions that can raise evaluated on the rows the FILTER drops (`CASE WHEN p THEN arg ELSE
+spark_eval_discard(NULL, h...) END`; the argument stays unwrapped when it is itself hoisted). An operator Spark runs
+without whole-stage code keeps every FILTER protective: an imperative aggregate (`collect_list`, `percentile`,
+`approx_count_distinct`, ...), a min / max / first / last / max_by buffer of a string, binary or nested type, a
+DISTINCT aggregate, or one the table does not know. 37 hand shapes match live 3.5.10;
+`test/cases/aggregate_filter_hoisting.sql` (22 statements over a parquet table, default and ANSI goldens) pins
+them. Not emulated (plan-dependent): `spark.sql.codegen.wholeStage=false`, more than `spark.sql.codegen.maxFields`
+fields, a CodegenFallback expression in the operator, `spark.sql.execution.replaceHashWithSortAgg`.
+

@@ -69,10 +69,16 @@ def parse_test_file(path):
         i += 1
 
 
-def same(a, b):
+# DuckDB v2.0.1 returns an uninitialized row count for CREATE [UNIQUE] INDEX IF NOT EXISTS of an index that exists
+# (plain DuckDB too, a different number each process: test/sql/catalog/test_catalog_errors.test, isolation seed 9123),
+# so only the outcome of a CREATE INDEX is compared
+CREATE_INDEX = re.compile(r"(?is)^\s*CREATE\s+(UNIQUE\s+)?INDEX\b")
+
+
+def same(a, b, sql=""):
     if a.status != b.status:
         return False
-    if a.status != "ok":
+    if a.status != "ok" or CREATE_INDEX.match(sql):
         return True
     return a.rows == b.rows or sorted(map(repr, a.rows)) == sorted(map(repr, b.rows))
 
@@ -101,7 +107,7 @@ def main():
         counts["statements"] += 1
         if a.status in ("crash", "internal", "timeout") or b.status in ("crash", "internal", "timeout"):
             counts["skipped_unstable"] += 1 if a.status == b.status else 0
-        if not same(a, b):
+        if not same(a, b, sql):
             rec = {"kind": "isolation", "dialect": "duckdb", "sql": sql, "file": label, "seed": args.seed,
                    "plain": {"status": a.status, "rows": repr(a.rows)[:300], "error": a.error},
                    "duck": {"status": b.status, "rows": repr(b.rows)[:300], "error": b.error}}

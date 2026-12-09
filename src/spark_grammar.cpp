@@ -10092,7 +10092,12 @@ void CheckReservedIdentifiers(PEGTransformer &t, ParseResult &pr) {
 	};
 	std::function<void(ParseResult &, bool)> visit = [&](ParseResult &node, bool keyword_as_name) {
 		auto &name = node.Name();
-		keyword_as_name = keyword_as_name || StringUtil::EndsWith(name, "Keyword");
+		// the keyword classes the grammar takes as a name (ColLabel, ColId, function and type names); a rule such as
+		// AllKeyword or DistinctKeyword is grammar, not a name (UNION ALL, count(DISTINCT x))
+		static const unordered_set<string> NAME_KEYWORDS = {"UnreservedKeyword", "ColumnNameKeyword", "FuncNameKeyword",
+		                                                    "TypeNameKeyword",   "ReservedKeyword",   "BareLabelKeyword",
+		                                                    "DefArgKeyword",     "TypeFuncKeyword"};
+		keyword_as_name = keyword_as_name || NAME_KEYWORDS.count(name);
 		if (name == "SpKeywordFunction") {
 			// any(x) / some(x): function names to Spark, which are reserved words
 			vector<string> tokens;

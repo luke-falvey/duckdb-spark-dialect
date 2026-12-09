@@ -33,3 +33,8 @@ SELECT a, window(b, '10 minutes', '5 minutes', '2 minutes') AS w FROM VALUES ('A
 SELECT count(*) AS n FROM (SELECT window(b, '10 minutes', '5 minutes') AS w FROM VALUES ('2021-01-01 00:00:00'), ('2021-01-01 00:03:00') AS tab(b));
 
 SELECT window(b, '10 minutes', '5 minutes') AS w1, window(b, '20 minutes', '5 minutes') AS w2 FROM VALUES ('2021-01-01 00:00:00') AS tab(b);
+
+-- BooleanEquality: a BOOLEAN compared with a literal 0 / 1 is rewritten before Spark names the column
+SELECT b = 0, 0 = b, b = 1, 1L = b, b = 0.0, b == 1, b = 2 FROM VALUES (true), (false), (CAST(NULL AS BOOLEAN)) AS t(b);
+
+SELECT b != 0, b <> 1, b <=> 0, 1 <=> b, NOT b <=> 1, (b = 0) AND b FROM VALUES (true), (false), (CAST(NULL AS BOOLEAN)) AS t(b);
