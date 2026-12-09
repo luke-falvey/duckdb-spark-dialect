@@ -697,6 +697,9 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 	Timestamp::Convert(ts, date, time);
 	int32_t year, month, day;
 	Date::Convert(date, year, month, day);
+	if (spark_legacy_year_of_era && year == 1582 && month == 10 && day >= 5 && day <= 14) {
+		day = 15; // the hybrid calendar skips these days: the legacy formatter's rebase lands on 1582-10-15
+	}
 	int32_t hour, minute, second, micros;
 	Time::Convert(time, hour, minute, second, micros);
 	for (auto &t : tokens) {

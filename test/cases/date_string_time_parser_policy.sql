@@ -20,3 +20,7 @@ SELECT to_json(named_struct('d', date_add(DATE'9999-12-31', 2), 'e', date_add(DA
 
 SELECT to_csv(named_struct('d', date_add(DATE'9999-12-31', 2), 'e', date_add(DATE'0001-01-01', -1))),
        format_string('%s|%s', date_add(DATE'9999-12-31', 2), date_add(DATE'0001-01-01', -1)), string(date_add(DATE'0001-01-01', -400));
+
+-- the days the hybrid calendar skips (1582-10-05 .. 1582-10-14) print as 1582-10-15 under LEGACY (conf-fuzz seed 9126)
+SELECT d, CAST(d AS STRING), to_json(named_struct('d', d)), string(date_add(d, -1))
+FROM VALUES (DATE'1582-10-04'), (DATE'1582-10-05'), (DATE'1582-10-10'), (DATE'1582-10-14'), (DATE'1582-10-15'), (DATE'1582-10-16'), (DATE'0100-03-01') AS t(d);
