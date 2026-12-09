@@ -16096,14 +16096,19 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
                                        bool is_or) {
 	bool leading = true;
 	bool decided = false;
+	// a foldable operand anywhere before that decides (DuckDB flattens a nested And: Spark may have folded
+	// `length('a') = 2 AND <lookup>` as one subtree of `id > 0 AND (...)`)
+	bool decided_anywhere = false;
 	for (auto &child : operands) {
 		bool foldable = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
 		                !ContainsEltIndexError(*child);
 		if (!foldable && ContainsNullMapKeyLookup(*child) && SparkFoldableInput(*child) &&
 		    !SparkIsNondeterministic(*child) && !ContainsSubquery(*child) && !ContainsEltIndexError(*child)) {
-			// a lookup in a constant map with a NULL key (see IsNullMapKeyLookup): foldable for Spark, and it fails
-			if (!(leading && decided)) {
-				ThrowNullMapKey();
+			// a lookup in a constant map with a NULL key (see IsNullMapKeyLookup): foldable for Spark, which evaluates
+			// the operand whole (an And / Or in it short-circuits: id > 0 AND (true OR <lookup>) does not fail); its
+			// value is not computed here, so it decides nothing for the operands after it
+			if (!decided_anywhere) {
+				RaiseFoldErrors(context, *child);
 			}
 			continue;
 		}
@@ -16113,9 +16118,10 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 		}
 		RaiseFoldErrors(context, *child);
 		Value value;
-		if (leading && ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
+		if (foldable && ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
 		    value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() == is_or) {
-			decided = true;
+			decided = decided || leading;
+			decided_anywhere = true;
 		}
 	}
 }
@@ -16295,9 +16301,22 @@ static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededCo
 		break;
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		// an aggregate's or a window's expression that nothing reads is dropped by ColumnPruning before ConstantFolding
+		unordered_set<const Expression *> unread;
+		if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+		    op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+			auto index = op.type == LogicalOperatorType::LOGICAL_WINDOW
+			                 ? op.Cast<LogicalWindow>().window_index.index
+			                 : op.Cast<LogicalAggregate>().aggregate_index.index;
+			for (idx_t i = 0; i < op.expressions.size(); i++) {
+				if (!needed.count({index, i})) {
+					unread.insert(op.expressions[i].get());
+				}
+			}
+		}
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			AddReferencedColumns(**expr, needed);
-			if (op.type != LogicalOperatorType::LOGICAL_FILTER) {
+			if (op.type != LogicalOperatorType::LOGICAL_FILTER && !unread.count(expr->get())) {
 				RaiseNullMapKeyLookups(**expr);
 			}
 		});

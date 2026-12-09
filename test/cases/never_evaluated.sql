@@ -633,3 +633,22 @@ SELECT 1 FROM (SELECT map_contains_key(map(NULL, 1), 'a') FROM range(3));
 SELECT id, if(true, map_contains_key(map(NULL, 1), 'a'), false) FROM range(0);
 
 SELECT id, coalesce(NULL, map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(0);
+
+-- an And / Or inside a foldable operand short-circuits; an aggregate's or a window's column nothing reads is pruned first
+SELECT id, id > 0 AND (true OR map_contains_key(map(NULL, 1), 'a')) FROM range(3);
+
+SELECT id FROM range(3) WHERE id > 0 AND (true OR map_contains_key(map(NULL, 1), 'a'));
+
+SELECT id, id > 0 OR (false AND map_contains_key(map(NULL, 1), 'a')) FROM range(3);
+
+SELECT id FROM range(3) WHERE (false AND map_contains_key(map(NULL, 1), 'a')) OR id > 0;
+
+SELECT id FROM range(3) WHERE id > 0 AND NOT (true OR map_contains_key(map(NULL, 1), 'a'));
+
+SELECT count(*) FROM (SELECT id, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) m FROM range(3) GROUP BY id);
+
+SELECT id FROM (SELECT id, sum(id) s, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) m FROM range(3) GROUP BY id) WHERE s >= 0;
+
+SELECT id, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) OVER () w FROM range(0);
+
+SELECT id FROM range(3) WHERE id > 0 AND (length('a') = 2 AND map_contains_key(map(NULL, 1), 'a'));
