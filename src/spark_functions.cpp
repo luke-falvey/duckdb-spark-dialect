@@ -11880,9 +11880,41 @@ Value NonNullValueOf(const LogicalType &type) {
 //! one_row: the aggregate's input has at most one row, where OptimizeOneRowPlan drops DISTINCT before the count is
 //! planned (count(DISTINCT map(s, 1)) over a one-row VALUES with a NULL s is 1; over more rows Spark fails to plan a
 //! DISTINCT map, see PlanningErrors)
-void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row) {
-	ExpressionIterator::EnumerateChildren(*expr,
-	                                      [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row); });
+using NonNullColumns = std::set<std::pair<idx_t, idx_t>>;
+
+//! `expr` is not nullable once the columns in `nonnull` (VALUES columns with no NULL, see CollectNonNullColumns) are
+//! read as not nullable: each becomes a reference to a non-nullable source for SparkNullable
+static bool NonNullableOverColumns(const Expression &expr, const NonNullColumns &nonnull) {
+	if (nonnull.empty()) {
+		return false;
+	}
+	bool replaced = false;
+	auto copy = expr.Copy();
+	std::function<void(ExprP &)> replace = [&](ExprP &e) {
+		if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &ref = e->Cast<BoundColumnRefExpression>();
+			if (ref.Depth() == 0 &&
+			    nonnull.count({ref.Binding().table_index.index, ref.Binding().column_index.GetIndex()})) {
+				e = make_uniq<BoundReferenceExpression>(e->GetReturnType(), 0);
+				replaced = true;
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*e, [&](ExprP &child) { replace(child); });
+	};
+	replace(copy);
+	if (!replaced) {
+		return false;
+	}
+	BoundConstantExpression source(Value::INTEGER(0));
+	vector<const Expression *> sources {&source};
+	return !SparkNullable(*copy, &sources);
+}
+
+void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
+                                  const NonNullColumns *nonnull = nullptr) {
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row, nonnull); });
 	vector<ExprP> *children = nullptr;
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
@@ -11908,7 +11940,8 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		// any other value Spark declares not nullable (SparkNonNullable: hash(...), CAST(map(...) AS STRING)) is
 		// counted without being evaluated too
 		auto &child = (*children)[0];
-		if (child->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT && NonNullableExpression(*child)) {
+		if (child->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
+		    (NonNullableExpression(*child) || (nonnull && NonNullableOverColumns(*child, *nonnull)))) {
 			auto value = NonNullStandIn(child->GetReturnType());
 			if (!value.IsNull()) {
 				auto type = child->GetReturnType();
@@ -12142,13 +12175,112 @@ void FoldCountNullTestsPlan(LogicalOperator &plan) {
 	}
 }
 
-void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
+static bool NonNullConstant(const Expression &expr) {
+	const Expression *e = &expr;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       !e->Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
+//! The columns Spark declares not nullable from the plan's shape: a VALUES column whose every row is a non-NULL
+//! constant (a LocalRelation's attribute is nullable only where a row is NULL), carried through projections that are
+//! plain column references and through CTE references; the null-supplying side of an outer join is not
+static void CollectNonNullColumns(LogicalOperator &op, NonNullColumns &nonnull,
+                                  unordered_map<idx_t, vector<bool>> &ctes) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		auto &cte = op.Cast<LogicalMaterializedCTE>();
+		CollectNonNullColumns(*op.children[0], nonnull, ctes);
+		auto bindings = op.children[0]->GetColumnBindings();
+		auto &columns = ctes[cte.table_index.index];
+		for (auto &binding : bindings) {
+			columns.push_back(nonnull.count({binding.table_index.index, binding.column_index.GetIndex()}) > 0);
+		}
+		CollectNonNullColumns(*op.children[1], nonnull, ctes);
+		return;
+	}
 	for (auto &child : op.children) {
-		CountOfConstructorPlan(context, *child);
+		CollectNonNullColumns(*child, nonnull, ctes);
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET: {
+		auto &get = op.Cast<LogicalExpressionGet>();
+		for (idx_t i = 0; i < get.expr_types.size(); i++) {
+			bool all = !get.expressions.empty();
+			for (auto &row : get.expressions) {
+				all = all && i < row.size() && NonNullConstant(*row[i]);
+			}
+			if (all) {
+				nonnull.emplace(get.table_index.index, i);
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			auto &e = *op.expressions[i];
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = e.Cast<BoundColumnRefExpression>();
+				if (ref.Depth() == 0 &&
+				    nonnull.count({ref.Binding().table_index.index, ref.Binding().column_index.GetIndex()})) {
+					nonnull.emplace(projection.table_index.index, i);
+				}
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_CTE_REF: {
+		auto &ref = op.Cast<LogicalCTERef>();
+		auto entry = ctes.find(ref.cte_index.index);
+		if (entry != ctes.end()) {
+			for (idx_t i = 0; i < entry->second.size(); i++) {
+				if (entry->second[i]) {
+					nonnull.emplace(ref.table_index.index, i);
+				}
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN: {
+		auto join_type = op.Cast<LogicalJoin>().join_type;
+		auto drop = [&](LogicalOperator &side) {
+			for (auto &binding : side.GetColumnBindings()) {
+				nonnull.erase({binding.table_index.index, binding.column_index.GetIndex()});
+			}
+		};
+		if (join_type == JoinType::LEFT || join_type == JoinType::OUTER || join_type == JoinType::SINGLE ||
+		    join_type == JoinType::MARK) {
+			drop(*op.children[1]);
+		}
+		if (join_type == JoinType::RIGHT || join_type == JoinType::OUTER) {
+			drop(*op.children[0]);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static void CountOfConstructorPlanImpl(ClientContext &context, LogicalOperator &op, const NonNullColumns &nonnull) {
+	for (auto &child : op.children) {
+		CountOfConstructorPlanImpl(context, *child, nonnull);
 	}
 	bool one_row = OneRowDropsDistinct(op);
 	LogicalOperatorVisitor::EnumerateExpressions(
-	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row); });
+	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row, &nonnull); });
+}
+
+void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
+	NonNullColumns nonnull;
+	unordered_map<idx_t, vector<bool>> ctes;
+	CollectNonNullColumns(op, nonnull, ctes);
+	CountOfConstructorPlanImpl(context, op, nonnull);
 }
 
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
