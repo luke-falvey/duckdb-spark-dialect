@@ -227,15 +227,6 @@ example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'
 
 [[difference]]
 signature = "duck_error|*"
-sql = '''endswith\s*\(\s*[^,()]+(\([^()]*\))?\s*,\s*\(?\s*g\s*\|\|\s*\(?\s*y\b'''
-reason = """A fallible column of a CTE / derived table that Spark never computes (Spark expert, live 3.5.10): Spark pushes
-the filter through the Project and inlines the column (PushDownPredicates, CollapseProject), where a short circuit
-(EndsWith skips its right side after a NULL left side) drops it, and ColumnPruning removes it from the output. The dialect computes the CTE's projection below the filter for every
-row (the same statements with the expression written inline pass). Seeds 9019 / 9021; round-8 known difference."""
-example = "WITH c AS (SELECT id, g, regexp_extract(s, '([a-z]+)', 2) AS y FROM (SELECT id, CAST(NULL AS STRING) AS g, 'c' AS s FROM range(1))) SELECT id FROM c WHERE endswith('%', g || y || '') OR id > 6"
-
-[[difference]]
-signature = "duck_error|*"
 sql = 'contains\s*\(\s*CASE WHEN arrays_overlap\s*\(\s*slice\s*\('
 reason = """Spark folds contains(CASE WHEN c THEN 'false' END, 'a,b0') to false before evaluating c, through
 PushFoldableIntoBranches, NullPropagation / ConstantFolding, ReplaceNullWithFalseInPredicate, SimplifyConditionals and

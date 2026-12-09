@@ -134,3 +134,32 @@ ORDER BY id;
 
 -- ===== AND evaluates its right side where its left side is not false, also when both halves share a subexpression =====
 SELECT id, k > 2 AND element_at(ai, 0) > 0, length(g) > 5 AND length(g) < element_at(ai, 0) FROM ne_t WHERE id = 1;
+
+-- ===== SimplifyConditionals: equal branches with a condition that raises (error() in a macro is deterministic) =====
+SELECT id FROM ne_t WHERE CASE array_min(array_insert(array(1, 2, 3), 0, k)) WHEN 5S THEN id > 1 ELSE id > 1 END
+ORDER BY id;
+
+SELECT id, if(map_contains_key(map(vc, k), g), k, k) FROM ne_t ORDER BY id;
+
+-- ===== a CTE column no reference reads is never computed, nor folded =====
+WITH c AS (SELECT id, regexp_extract('abc', 'a(b', 1) AS y FROM ne_t) SELECT id FROM c ORDER BY id;
+
+WITH c AS (SELECT id, regexp_extract('abc', 'a(b', 1) AS y FROM ne_t), d AS (SELECT id, y FROM c) SELECT id FROM d
+ORDER BY id;
+
+-- ===== PushPredicateThroughNonJoin: a filter that can raise crosses a deterministic projection (seed 9011) =====
+WITH c AS (SELECT id, g, try_cast(map(vc, k) AS STRING) AS y FROM ne_t)
+SELECT id, y FROM c WHERE length(g || 'abc') > 20 OR id <> 2 ORDER BY id;
+
+SELECT id, y FROM (SELECT id, g, map(vc, k) AS y FROM ne_t) WHERE length(g) > 20 OR id <> 2 ORDER BY id;
+
+-- the filter reads the fallible column: it raises for the row the filter would drop (size(map(...)) would not: Spark
+-- folds it to the number of entries)
+SELECT id FROM (SELECT id, g, map(vc, k) AS y FROM ne_t) WHERE length(g) > 20 OR element_at(y, 'a') > 5 ORDER BY id;
+
+-- ===== IsNull / IsNotNull of a non-nullable value: a constructor, a cast of one to STRING (seed 9011) =====
+SELECT id, isnull(CAST(map(vc, 2) AS STRING)), isnotnull(CAST(array(element_at(ai, 0)) AS STRING)), isnull(map(vc, k))
+FROM ne_t ORDER BY id;
+
+-- a TRY cast of a map to STRING is nullable: the map is built, and raises for the NULL key
+SELECT id, isnull(try_cast(map(vc, 2) AS STRING)) FROM ne_t ORDER BY id;
