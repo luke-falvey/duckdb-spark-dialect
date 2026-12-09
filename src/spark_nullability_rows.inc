@@ -77,6 +77,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"power", SparkNullRule::CHILDREN, "Pow"},
     {"regexp_replace_java", SparkNullRule::CHILDREN, "RegExpReplace"},
     {"repeat", SparkNullRule::CHILDREN, "StringRepeat"},
+    {"repeat_checked", SparkNullRule::CHILDREN, "StringRepeat / StringSpace (with the JVM array size limits: raises)"},
     {"replace", SparkNullRule::CHILDREN, "StringReplace"},
     {"reverse", SparkNullRule::CHILDREN, "Reverse"},
     {"right", SparkNullRule::CHILDREN, "Right (Substring)"},
