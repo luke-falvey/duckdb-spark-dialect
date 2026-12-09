@@ -194,7 +194,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"now", "() AS CAST(now() AS TIMESTAMP)"},
     {"localtimestamp", "() AS CAST(CAST(now() AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     {"current_timezone", "() AS " S "spark_session_timezone()"},
-    {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
+    {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') OR regexp_matches(" S "spark_session_timezone(), '^(UTC|UT)?[+-]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
                      S "session_utc_or(0, CAST(epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w)) AS INTEGER)), "
                      S "session_exact_utc_or('UTC', strftime(" S "session_wall_instant(w), '%Z'))) ELSE " S "format_datetime(w, f) END"},
     {"date", "(x) AS " S "as_date(x)"},
@@ -249,8 +249,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"second", "(t) AS CAST(second(" S "as_timestamp(t)) AS INTEGER)"},
     {"last_day", "(d) AS last_day(" S "as_date(d))"},
     {"next_day", "(d, w) AS " S "next_day_text(" S "as_date(d), " S "as_string(w))"},
-    {"months_between", "(a, b) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), true), "
-                       "(a, b, r) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
+    {"months_between", "(a, b) AS " S "months_between_zoned(" S "as_timestamp(a), " S "as_timestamp(b), true), "
+                       "(a, b, r) AS " S "months_between_zoned(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
+    // the change of the session zone's offset since the wall clock's local midnight (seconds; 0 in a UTC session)
+    {"wall_day_shift", "(w) AS " S "session_utc_or(0, CAST((epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w))) - "
+                       "(epoch(timezone('UTC', date_trunc('day', w))) - epoch(" S "session_wall_instant(date_trunc('day', w)))) AS INTEGER))"},
+    {"months_between_zoned", "(a, b, r) AS " S "months_between_impl(a, b, r, " S "wall_day_shift(a), " S "wall_day_shift(b))"},
     // the unit is looked up in a map (a CASE on upper(f) would copy f into every branch)
     // computed on the DATE (DuckDB's date_trunc goes through TIMESTAMP and fails past its range)
     {"trunc", "(d, f) AS " S "trunc_date(" S "as_date(d), f)"},
