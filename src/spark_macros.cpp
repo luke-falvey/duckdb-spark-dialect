@@ -47,7 +47,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"nullif", "(a, b) AS " S "case_when(" S "cmp_eq(a, b), NULL, a)"},
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
     // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
-    {"nvl2", "(a, b, c) AS " S "case_when(a IS NOT NULL, b, c)"},
+    {"nvl2", "(a, b, c) AS " S "case_when(" S "null_test_operand(a) IS NOT NULL, b, c)"},
     {"isnull", "(a) AS " S "null_test_operand(a) IS NULL"},
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN true END)"},
@@ -87,7 +87,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"split_part", "(s, d, i) AS CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "
                    "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).') "
                    "WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) "
-                   "ELSE split_part(" S "as_string(s), d, i) END"},
+                   "ELSE " S "spark_nullable_value(split_part(" S "as_string(s), d, i)) END"},
     {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
     {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d, typeof(x) IN ('FLOAT', 'DOUBLE'))"},
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
