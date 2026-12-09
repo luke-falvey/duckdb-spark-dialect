@@ -185,6 +185,19 @@ example = "SELECT count(DISTINCT map(s, 1)) FROM VALUES (CAST(NULL AS STRING), 1
 
 [[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
+sql = '''(?is)(\bWITH\b|\bFROM\s*\(\s*SELECT\b).*\bWHERE\b(?=.*\bOR\b).*\bmap_contains_key\s*\(\s*map\s*\('''
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+reason = """Plan-dependent, not emulated (ConvertToLocalRelation; conf fuzz seed 9123; p3b round-17 re-review, live 3.5.10):
+with the lookup key a CTE / derived column that folds to NULL (y = lpad(vc, 5, NULL)), Spark inlines y into the filter
+and NullPropagation folds map_contains_key(map(g, 1), y) to NULL, so the map is never built and `... OR id > 6` keeps
+the rows. Over a VALUES table with Spark's default rules, ConvertToLocalRelation evaluates the projection as written
+first and raises NULL_MAP_KEY for a NULL g; the dialect models that path (OverLocalRelation) and raises too. The fuzz
+oracle excludes ConvertToLocalRelation, so over the VALUES views t / u the two differ. Without OR the inferred-isnotnull
+entry above applies."""
+example = "WITH c AS (SELECT id, g, lpad(vc, 5, NULL) AS y FROM VALUES (1, 'a', 'x'), (7, CAST(NULL AS STRING), CAST(NULL AS STRING)) AS v(id, g, vc)) SELECT id FROM c WHERE map_contains_key(map(g, 1), y) OR id > 6"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
 sql = '(?i)count\s*\(\s*(CASE|map|named_struct|struct|array|map_\w+)\b'
 reason = """count(x) never evaluates an x that Spark 3.5.10 proves not nullable (NullPropagation rewrites it to count(1),
 Count.updateExpressions skips it), and Spark's nullability reaches through CASE / IF / coalesce branches, map_filter and
