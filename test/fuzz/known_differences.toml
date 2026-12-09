@@ -153,6 +153,16 @@ does not infer Spark's isnotnull constraints and builds the map for every row th
 example = "SELECT id FROM VALUES (1, 'a', 'x'), (2, NULL, NULL) AS v(id, ch, vc) CROSS JOIN (SELECT 1) WHERE map_contains_key(map(0 || ch, true), vc)"
 
 [[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?i)\bif\s*\(\s*map_contains_key\s*\(\s*map\s*\(\s*NULL\b'
+reason = """Plan-dependent in Spark 3.5.10: if(map_contains_key(map(NULL, v), CASE WHEN false THEN col END), a, b) returns
+b for every row over a table (range, the fuzz fixture's views), as if SimplifyConditionals folded the CASE to NULL and
+NullPropagation the lookup to NULL before the literal map is built; the bare map_contains_key(...), the same call
+under IS NULL, and any of them over a VALUES table (ConvertToLocalRelation evaluates first) raise NULL_MAP_KEY (live
+3.5.10, ANSI on and off). The dialect builds the constant map and raises in every form (conf-fuzz seed 9129)."""
+example = "SELECT id, if(map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END), 1, 2) FROM range(3)"
+
+[[difference]]
 signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
 sql = '(?i)DISTINCT'
 reason = """A DISTINCT aggregate over a map: Spark 3.5.10 fails to plan it (IllegalStateException, NormalizeFloatingNumbers)

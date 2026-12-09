@@ -16793,9 +16793,13 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		}
 		// a string next to a day-time interval is a TIMESTAMP, and the result its string (DateTimeOperations:
 		// Cast(TimeAdd(Cast(str AS TIMESTAMP), interval) AS STRING)); a year-month interval with a string is an error
+		// (with spark.sql.legacy.interval.enabled the interval is a CalendarInterval, months included: '2024-02-29' +
+		// INTERVAL '1-2' YEAR TO MONTH is '2025-04-29 00:00:00', an invalid string NULL; conf-fuzz seed 9128, live 3.5.10)
 		int start, end;
-		bool string_left = IsString(Normalize(l0)) && SparkIntervalRange(r0, start, end) && start >= 2;
-		bool string_right = !subtract && IsString(Normalize(r0)) && SparkIntervalRange(l0, start, end) && start >= 2;
+		bool string_left = IsString(Normalize(l0)) &&
+		                   ((SparkIntervalRange(r0, start, end) && start >= 2) || IsCalendarInterval(r0));
+		bool string_right = !subtract && IsString(Normalize(r0)) &&
+		                    ((SparkIntervalRange(l0, start, end) && start >= 2) || IsCalendarInterval(l0));
 		if (string_left || string_right) {
 			auto text = string_left ? std::move(left) : std::move(right);
 			auto interval = string_left ? std::move(right) : std::move(left);
