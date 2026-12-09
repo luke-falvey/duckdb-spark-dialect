@@ -17336,12 +17336,17 @@ static bool RaisesForRow(const Expression &expr, const LazyAndSources &sources, 
 
 static void LazyAndExpression(ClientContext &context, unique_ptr<Expression> &expr, const LazyAndSources &sources,
                               bool nested) {
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+	// the filter's boolean skeleton only (AND / OR / NOT, through the barrier around it): what DuckDB's filter pushdown
+	// splits and recombines; an AND inside another expression (a CASE condition, a guard's argument) is left as it is
+	auto type = expr->GetExpressionType();
+	bool is_and = type == ExpressionType::CONJUNCTION_AND;
+	bool barrier = expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	               expr->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "__internal_barrier";
+	if (!is_and && !barrier && type != ExpressionType::CONJUNCTION_OR && type != ExpressionType::OPERATOR_NOT) {
 		return;
 	}
-	bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		LazyAndExpression(context, child, sources, nested || !is_and);
+		LazyAndExpression(context, child, sources, nested || (!is_and && !barrier));
 	});
 	if (!is_and || !nested) {
 		return;
