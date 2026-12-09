@@ -6214,6 +6214,21 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 }
 
 //! Spark widens integral seconds to long before TimeUnit.SECONDS.toMicros saturates.
+//! CAST(date AS TIMESTAMP / TIMESTAMP_NTZ): the day's midnight, raising like Spark's daysToMicros (Math.multiplyExact
+//! in instantToMicros: "long overflow", an unclassified ArithmeticException, with or without ANSI) when the
+//! microseconds pass a LONG; DuckDB's cast is NULL there. TRY_CAST keeps the NULL.
+void DateToTimestampCheckedKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<date_t, timestamp_t>(args.data[0], result, args.size(), [](date_t date) {
+		int64_t micros;
+		if (!date.IsFinite() ||
+		    __builtin_mul_overflow(int64_t(date.days), Interval::MICROS_PER_DAY, &micros) ||
+		    !timestamp_t(micros).IsFinite()) {
+			throw InvalidInputException("long overflow");
+		}
+		return timestamp_t(micros);
+	});
+}
+
 void IntegralSecondsToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto convert = [](int64_t seconds) -> optional<timestamp_t> {
 		if (seconds < NumericLimits<int64_t>::Minimum() / Interval::MICROS_PER_SEC) {
@@ -6604,6 +6619,13 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			}
 			return b.Case(is_kind(0), NormalizeWall(b, wall(e->Copy())),
 			              b.Case(is_kind(1), std::move(offset_case), std::move(named_case)));
+		}
+		if (source.id() == LogicalTypeId::DATE) {
+			// the day's midnight as a wall clock (TIMESTAMP is the session's wall clock, TIMESTAMP_NTZ its own)
+			ScalarFunction function(Identifier("spark_date_to_timestamp"), {LogicalType::DATE}, target,
+			                        DateToTimestampCheckedKernel);
+			function.SetFallible();
+			return b.Kernel(function, std::move(e));
 		}
 		if (IsIntegral(source) && SessionZoneIsUtc(b)) {
 			// seconds since the epoch as the wall clock of a UTC session; the TIMESTAMPTZ path below depends on the
@@ -10640,6 +10662,29 @@ void CharVarcharAsStringPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharVarcharAsString(*expr); });
 }
 
+//! spark_not_nullable(value, stand_in): `value`, which Spark declares not nullable (ElementAt over a literal array,
+//! see BindElementAt); `stand_in` is a non-NULL value of its type that count() reads instead (CountOfConstructorPlan)
+void NotNullableMarkerKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
+//! the stand-in of a spark_not_nullable marker, or nullptr
+const Expression *NotNullableStandIn(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	if (func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo() ||
+	    func.GetChildren().size() != 2) {
+		return nullptr;
+	}
+	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
+	if (!kernel || !StringUtil::StartsWith(kernel->key, "spark_not_nullable(")) {
+		return nullptr;
+	}
+	return func.GetChildren().back().get();
+}
+
 //! Spark's map(k1, v1, ...) (CreateMap): DuckDB's map over two list_value calls (or constant lists), the keys possibly
 //! wrapped in the key-check kernel. Never NULL, unlike a map built from arrays (map_from_arrays, nullable)
 bool IsSparkMapConstructor(const Expression &expr) {
@@ -10711,6 +10756,25 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
 		if (aggregate.Function().GetName().GetIdentifierName() == "count" && (one_row || !aggregate.IsDistinct())) {
 			children = &aggregate.GetChildrenMutable();
+		}
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+		// a foldable argument stays in the window function (ExtractWindowExpressions does not move a foldable
+		// expression into the Project below), so NullPropagation's count(1) applies there too
+		auto &window = expr->Cast<BoundWindowExpression>();
+		if (window.GetExpressionType() == ExpressionType::WINDOW_AGGREGATE && window.AggregateFunction() &&
+		    window.AggregateFunction()->GetName().GetIdentifierName() == "count" && !window.Distinct() &&
+		    window.GetChildren().size() == 1 && window.GetChildren()[0]->IsFoldable()) {
+			children = &window.GetChildrenMutable();
+		}
+	}
+	if (children && children->size() == 1) {
+		if (auto stand_in = NotNullableStandIn(*(*children)[0])) {
+			(*children)[0] = stand_in->Copy();
+			return;
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+			return;
 		}
 	}
 	// (not a window's count: ExtractWindowExpressions moves its argument into a Project below the Window, which
@@ -18221,6 +18285,46 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto fractional = [](const LogicalType &t) {
 		return IsFloating(t) || IsDecimal(t) || IsIntegral(t);
 	};
+	// TypeCoercion.BooleanEquality first: a numeric literal equal to 1 or 0 (compared by value, as Scala's == of boxed
+	// numbers: 0.0, -0.0, 1.00, 1.0D too) makes `b = 1` b and `b = 0` NOT b; <=> also asks for a non-NULL b. So
+	// 0.0 = b is NOT b, although true does not fit the literal's DECIMAL(1,1)
+	if (equality && (lt.id() == LogicalTypeId::BOOLEAN) != (rt.id() == LogicalTypeId::BOOLEAN) &&
+	    fractional(lt.id() == LogicalTypeId::BOOLEAN ? rt : lt)) {
+		auto &number = lt.id() == LogicalTypeId::BOOLEAN ? r : l;
+		int one_or_zero = -1;
+		if (number->IsFoldable() && !number->IsVolatile() && !number->CanThrow()) {
+			auto value = ExpressionExecutor::EvaluateScalar(input.context, *number);
+			if (!value.IsNull()) {
+				auto as_double = value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+				if (as_double == 0.0 || as_double == 1.0) {
+					// exact: a decimal or integer equal to the double (1.0000000000000000001 is neither)
+					auto back = Value::DOUBLE(as_double).DefaultTryCastAs(value.type());
+					one_or_zero = IsFloating(value.type()) || back == value ? int(as_double) : -1;
+				}
+			}
+		}
+		if (one_or_zero >= 0) {
+			auto boolean = std::move(lt.id() == LogicalTypeId::BOOLEAN ? l : r);
+			auto not_null = b.IsNotNull(boolean->Copy());
+			ExprP truth = std::move(boolean);
+			if (one_or_zero == 0) {
+				auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				negated->GetChildrenMutable().push_back(std::move(truth));
+				truth = std::move(negated);
+			}
+			bool null_safe = type == ExpressionType::COMPARE_NOT_DISTINCT_FROM || type == ExpressionType::COMPARE_DISTINCT_FROM;
+			if (null_safe) {
+				truth = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(not_null),
+				                                              std::move(truth));
+			}
+			if (type == ExpressionType::COMPARE_NOTEQUAL || type == ExpressionType::COMPARE_DISTINCT_FROM) {
+				auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				negated->GetChildrenMutable().push_back(std::move(truth));
+				truth = std::move(negated);
+			}
+			return truth;
+		}
+	}
 	// (Cast(true AS DECIMAL(1,1)) overflows: NULL, as Spark's non-ANSI cast; ANSI mode rejected the pair above)
 	if (equality && lt.id() == LogicalTypeId::BOOLEAN && fractional(rt)) {
 		l = b.Cast(std::move(l), rt, IsDecimal(rt));
@@ -18569,9 +18673,13 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
 		// Spark truncates the microseconds of a fraction ((d * 1e6).toLong); DuckDB's to_timestamp rounds them, so pass
 		// the truncated whole microseconds (to_timestamp's rounding gives them back exactly)
-		auto micros = b.Call("trunc", b.Op("*", b.Cast(std::move(value), LogicalType::DOUBLE),
-		                                   b.Constant(Value::DOUBLE(1000000.0))));
-		return b.Call("to_timestamp", b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0))));
+		// a NaN or infinite value is NULL (SecondsToTimestamp: d.isNaN || d.isInfinite)
+		auto as_double = b.Cast(std::move(value), LogicalType::DOUBLE);
+		auto finite = b.Call("isfinite", as_double->Copy());
+		auto micros = b.Call("trunc", b.Op("*", std::move(as_double), b.Constant(Value::DOUBLE(1000000.0))));
+		auto instant = b.Call("to_timestamp", b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0))));
+		auto type = instant->GetReturnType();
+		return b.Case(std::move(finite), std::move(instant), b.NullOf(type));
 	}
 	return b.Call("to_timestamp", b.Cast(std::move(value), LogicalType::DOUBLE));
 }
@@ -19778,6 +19886,12 @@ ExprP BindBitNot(FunctionBindExpressionInput &input) {
 LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p);
 
 //! `a || b` and concat(): NULL if any input is NULL; arrays concatenate
+//! the NULL of a concatenation with a NULL argument that has column arguments too (see BindConcat)
+static void ConcatNullKernel(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
 ExprP BindConcat(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	if (input.children.empty()) {
@@ -19855,11 +19969,29 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 			}
 		}
 	}
+	// a column concatenated with a NULL is NULL for every row, but Spark's Concat is not NullIntolerant (and not
+	// foldable with a column argument): map(s2 || NULL, 1) over no rows builds no map. DuckDB's binder turns the call
+	// into a constant NULL; keep the columns as arguments of a call that returns NULL instead
+	vector<ExprP> columns;
+	for (auto &arg : args) {
+		if (!arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg)) {
+			columns.push_back(arg->Copy());
+		}
+	}
 	// `||` returns NULL if either side is NULL, for strings, lists and blobs alike (unlike DuckDB's concat())
 	ExprP result = all_lists || all_blobs ? std::move(args[0]) : ToSparkString(b, std::move(args[0]));
 	for (idx_t i = 1; i < args.size(); i++) {
 		auto next = all_lists || all_blobs ? std::move(args[i]) : ToSparkString(b, std::move(args[i]));
 		result = b.Op("||", std::move(result), std::move(next));
+	}
+	if (!columns.empty() && IsNullConstant(*result)) {
+		vector<LogicalType> types;
+		for (auto &column : columns) {
+			types.push_back(column->GetReturnType());
+		}
+		ScalarFunction null_fn(Identifier("spark_concat_null"), types, result->GetReturnType(), ConcatNullKernel);
+		null_fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		result = b.Kernel(null_fn, std::move(columns));
 	}
 	return result;
 }
@@ -22940,8 +23072,39 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 		ScalarFunction check(Identifier(ansi ? "spark_ansi_element_at" : "spark_element_at_index"),
 		                     {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT, kernel);
 		check.SetFallible();
+		// ElementAt.nullable (computeNullabilityFromArray): over a literal array (CreateArray) with a constant index 0,
+		// fewer than its elements, Spark declares the result not nullable, so count(element_at(array(1, 7), 0)) is
+		// count(1) and never evaluates it (NullPropagation; differential seed 9018). Marked for CountOfConstructorPlan
+		Value zero_index;
+		bool not_nullable = sources.empty() && base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		                    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+		                        "list_value" &&
+		                    !base->Cast<BoundFunctionExpression>().GetChildren().empty() && idx->IsFoldable() &&
+		                    !idx->IsVolatile() && ExpressionExecutor::TryEvaluateScalar(input.context, *idx, zero_index) &&
+		                    !zero_index.IsNull() && zero_index.GetValue<int64_t>() == 0;
+		Value stand_in;
+		if (not_nullable) {
+			// a non-NULL value of the element type for the count to see instead
+			not_nullable = false;
+			for (auto &element : base->Cast<BoundFunctionExpression>().GetChildren()) {
+				if (element->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+				    !element->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+					stand_in = element->Cast<BoundConstantExpression>().GetValue();
+					not_nullable = true;
+					break;
+				}
+			}
+		}
 		idx = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
-		return guarded(b.Call("list_extract", std::move(base), std::move(idx)));
+		auto result = guarded(b.Call("list_extract", std::move(base), std::move(idx)));
+		if (not_nullable && stand_in.type() == result->GetReturnType()) {
+			ScalarFunction marker(Identifier("spark_not_nullable"), {result->GetReturnType(), result->GetReturnType()},
+			                      result->GetReturnType(), NotNullableMarkerKernel);
+			marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			marker.SetFallible();
+			result = b.Kernel(marker, std::move(result), make_uniq<BoundConstantExpression>(stand_in));
+		}
+		return result;
 	}
 	throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s: first argument requires ARRAY or MAP, not %s.",
 	                      name, SparkTypeName(type));
@@ -24906,10 +25069,18 @@ ExprP BindWidthBucket(FunctionBindExpressionInput &input) {
 }
 
 //! null_type_check(v, 'function'): v unchanged; spark_strict: DATATYPE_MISMATCH.NULL_TYPE when v's type is Spark's
-//! NullType (array_contains rejects a VOID array or value, also one an expression yields: array_min(array()))
+//! NullType (array_contains rejects a VOID array or value, also one an expression yields: array_min(array()));
+//! null_type_check(v, 'function', a): only while a's element type is NULL too (array_position)
 ExprP BindNullTypeCheck(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "null_type_check", 2, 2);
-	if (InStrictDialect(input.context) && IsNull(Normalize(input.children[0]->GetReturnType())) &&
+	CheckArgs(input, "null_type_check", 2, 3);
+	// with a third argument (an array), only when that array's element type is NULL too: Spark widens the value to the
+	// element type first (array_position(array(1), NULL) is fine, array_position(array(), NULL) is not)
+	bool element_null = true;
+	if (input.children.size() == 3) {
+		auto array_type = Normalize(input.children[2]->GetReturnType());
+		element_null = array_type.id() == LogicalTypeId::LIST && IsNull(Normalize(ListType::GetChildType(array_type)));
+	}
+	if (InStrictDialect(input.context) && element_null && IsNull(Normalize(input.children[0]->GetReturnType())) &&
 	    input.children[1]->IsFoldable()) {
 		auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
 		throw BinderException("[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"%s\" due to data type mismatch: Null "
@@ -24973,6 +25144,10 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 	}
 	if (source.id() == LogicalTypeId::INTERVAL && (IsIntegral(target) || IsDecimal(target))) {
 		return IntervalToNumber(b, std::move(e), target, false);
+	}
+	if (source.id() == LogicalTypeId::DATE && target.id() == LogicalTypeId::TIMESTAMP) {
+		// a day whose microseconds pass a LONG: NULL (the CAST raises "long overflow")
+		return b.Cast(std::move(e), target, true);
 	}
 	if (IsIntegral(target) && IsNumeric(source) && source != target) {
 		if (!IsIntegral(source)) {

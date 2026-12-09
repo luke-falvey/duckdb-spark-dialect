@@ -471,6 +471,23 @@ differences (`test/fuzz/known_differences.toml`, the two SimplifyCasts entries).
 `isWiderCast` to exclude the lossy integral -> FLOAT / LONG -> DOUBLE steps; none was found (issues.apache.org was not
 reachable from this session).
 
+## Spark-side note (not a DuckDB draft): TRY_CAST(DATE AS TIMESTAMP) is NULL but declared non-nullable
+
+Found by the differential fuzzer (D6b, seed 9021). In Spark 3.5.10, `Cast.nullable` is false for DATE -> TIMESTAMP and
+DATE -> TIMESTAMP_NTZ, because `Cast.canNullSafeCast` treats those casts as safe. But a day whose midnight's
+microseconds pass a LONG (beyond about 106751991 days from the epoch, for example `date_from_unix_date(-1097262572)`)
+makes `DateTimeUtils.daysToMicros` overflow (`Math.multiplyExact`):
+- `CAST` raises an unclassified `java.lang.ArithmeticException: long overflow`, with or without ANSI. The dialect now
+  raises it too (`test/cases/date_timestamp_overflow.sql`).
+- `TRY_CAST` returns NULL, yet the optimizer still trusts the non-nullable declaration:
+  - `count(try_cast(d AS TIMESTAMP))` counts the row (it becomes `count(1)`);
+  - a constant `try_cast(...) IS NULL` folds to false;
+  - over a column, `IS NULL` is true.
+
+The dialect returns and tests the NULL consistently. The fuzzer entry is in `test/fuzz/known_differences.toml`. A Spark
+JIRA would ask for `Cast.nullable` (or `canNullSafeCast`) to return true for DATE -> TIMESTAMP in try mode, or for the
+cast to saturate. This was not filed.
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;
