@@ -114,7 +114,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_replace", "(s, p, r) AS " S "regexp_replace_java(" S "as_string(s), p, r), "
                        "(s, p, r, pos) AS substring(" S "as_string(s), 1, CAST(" S "check_arg(pos, 'regexp_replace:3:4') AS BIGINT) - 1) || " S "regexp_replace_java(substring(" S "as_string(s), CAST(pos AS BIGINT)), p, r)"},
     {"regexp_count", "(s, p) AS CAST(len(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'))) AS INTEGER)"},
-    {"regexp_substr", "(s, p) AS CASE WHEN regexp_matches(s, " S "regex_pattern_arg(s, p, 'regexp_extract')) THEN nullif(regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), '') END"},
+    // (Spark's replacement is NullIf(RegExpExtract(..), ''): a conditional, bound through case_when so the fold model
+    // sees one)
+    {"regexp_substr", "(s, p) AS " S "case_when(regexp_matches(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), nullif(regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), ''), NULL)"},
     {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
                      "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL OR i IS NULL THEN NULL WHEN regexp_matches(s, " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
     {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), 1) IS NOT NULL THEN regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), 1) END END, "

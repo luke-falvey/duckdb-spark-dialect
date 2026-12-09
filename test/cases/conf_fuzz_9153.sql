@@ -32,6 +32,13 @@ CREATE TABLE r3_t (id INT, s STRING, vc STRING, dl DOUBLE, ai ARRAY<INT>, b BOOL
 -- @setup
 INSERT INTO r3_t VALUES (1, 'a, b', 'x', CAST(NULL AS DOUBLE), array(1), true), (7, NULL, 'y', 1.0, array(1, 2, 3), true);
 
+-- @setup
+CREATE TABLE r4_t (id INT, s STRING, vc STRING, dl DOUBLE, ai ARRAY<INT>, b BOOLEAN) USING parquet;
+
+-- @setup
+INSERT INTO r4_t VALUES (1, 'a, b', 'x', CAST(NULL AS DOUBLE), array(1), true), (7, NULL, 'y', 1.0, array(1, 2, 3), true),
+  (9, '3', '5', 2.5, NULL, NULL);
+
 -- ===== SimplifyBinaryComparison =====
 SELECT id FROM f53_t WHERE split_part(s, ', ', 0) <=> split_part(s, ', ', 0) ORDER BY id;
 
@@ -346,3 +353,284 @@ SELECT id, CASE WHEN (vc < 1.5 AND NULL) OR (id > 100 AND split_part('a,b', ',',
 SELECT id, if((vc < 1.5 AND NULL) OR (id > 100 AND CAST('x' AS INT) = 1), 1, 2) FROM r3_t ORDER BY id;
 
 SELECT id FROM r3_t WHERE (vc < 1.5 AND NULL) OR (CAST('x' AS INT) = 1 AND id > 100) OR id > 6 ORDER BY id;
+
+-- ===== user conditionals (bound through case_when / if_value / coalesce_value / nanvl) deferred, the dialect's own CASEs not; right() a conditional; regexp_substr's NullIf (fourth engine review, integration comparison) =====
+SELECT id FROM r4_t WHERE CASE WHEN split_part('a,b', ',', 0) = 'x' AND NULL THEN true ELSE id > 6 END ORDER BY id;
+
+SELECT id, CASE WHEN CAST('x' AS INT) > 0 AND NULL THEN 1 ELSE 2 END FROM r4_t ORDER BY id;
+
+SELECT id, CASE WHEN (1 div 0) > 0 AND NULL THEN 1 ELSE 2 END FROM r4_t ORDER BY id;
+
+SELECT id, count(*) FROM r4_t GROUP BY id HAVING CASE WHEN split_part('a,b', ',', 0) = 'x' AND NULL THEN true ELSE count(*) > 0 END ORDER BY id;
+
+SELECT id, nvl(CASE WHEN upper(split_part('a,b', ',', 0)) = 'X' AND NULL THEN 'a' END, s) FROM r4_t ORDER BY id;
+
+SELECT id, CASE WHEN CAST('x' AS INT) > 0 AND NULL THEN 1 WHEN id > 6 THEN 3 ELSE 2 END FROM r4_t ORDER BY id;
+
+SELECT id, CASE WHEN element_at(array(1, 2), 5) > 0 AND NULL THEN 1 ELSE 2 END FROM r4_t ORDER BY id;
+
+SELECT id, CASE WHEN CAST('2147483647' AS INT) + 1 > 0 AND NULL THEN 1 ELSE 2 END FROM r4_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(ai, CAST('x' AS INT)) AND NULL THEN 1 ELSE 2 END FROM r4_t ORDER BY id;
+
+SELECT id FROM r4_t WHERE isnan(dl + length(split_part('a,b', ',', 0))) <=> isnan(dl + length(split_part('a,b', ',', 0))) ORDER BY id;
+
+SELECT id FROM r4_t WHERE isnan(dl + CAST('x' AS INT)) <=> isnan(dl + CAST('x' AS INT)) ORDER BY id;
+
+SELECT id, isnan(dl + length(split_part('a,b', ',', 0))) <=> isnan(dl + length(split_part('a,b', ',', 0))) FROM r4_t ORDER BY id;
+
+SELECT id FROM r4_t WHERE (isnan(dl + length(split_part('a,b', ',', 0))) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE CAST(concat(s, split_part('a,b', ',', 0)) AS DECIMAL(10,2)) <=> CAST(concat(s, split_part('a,b', ',', 0)) AS DECIMAL(10,2)) ORDER BY id;
+
+SELECT id FROM r4_t WHERE CAST(concat(s, split_part('a,b', ',', 0)) AS DECIMAL(10,2)) > 0 AND NULL OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(s || CAST(CAST('x' AS INT) AS STRING) AS DECIMAL(10,2)) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (split_part('a,b', ',', 0) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST('x' AS INT) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE ((1 div 0) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (element_at(array(1, 2), 5) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (abs(-2147483648) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (to_date('x') IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST('x' AS INT) IS NOT NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (array(1)[5] IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (concat('a', split_part('a,b', ',', 0)) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (length(split_part('a,b', ',', 0)) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE ((CAST('12' AS INT) + 2147483647) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE ((2147483647 + 1) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE concat(s, CAST(split_part('a,b', ',', 0) IS NULL AS STRING)) <=> concat(s, CAST(split_part('a,b', ',', 0) IS NULL AS STRING)) ORDER BY id;
+
+SELECT id FROM r4_t WHERE concat(s, CAST(CAST('x' AS INT) IS NULL AS STRING)) <=> concat(s, CAST(CAST('x' AS INT) IS NULL AS STRING)) ORDER BY id;
+
+SELECT id FROM r4_t WHERE concat(s, CAST((2147483647 + 1) IS NULL AS STRING)) <=> concat(s, CAST((2147483647 + 1) IS NULL AS STRING)) ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST('2020-13-45' AS DATE) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(1e40 AS INT) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST('x' AS DOUBLE) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST('true1' AS BOOLEAN) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (coalesce(NULL, length('a') > 0 OR split_part('a,b', ',', 0) = 'x') AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CASE WHEN length('a') = 2 OR split_part('a,b', ',', 0) = 'x' THEN true END AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CASE WHEN length('a') = 1 OR split_part('a,b', ',', 0) = 'x' THEN true END AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (if(length('a') = 1 AND NULL, split_part('a,b', ',', 0) = 'x', true) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nvl(NULL AND length('a') = 1, split_part('a,b', ',', 0) = 'x') AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (coalesce(length('a') = 1 AND NULL, CAST('x' AS INT) > 0) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(9999999999999L AS TIMESTAMP) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(300 AS TINYINT) AS k FROM r4_t) SELECT id FROM c WHERE (k IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (sequence(1, 5, 0) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (str_to_map('a:1,a:2') IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (map(1, 1, 1, 2) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (array_repeat('a', -1) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (regexp_extract('a', 'x', 3) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (format_string('%d', 'x') IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (-(-2147483648) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE ((2147483647 * 2) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE ((9223372036854775807L + 1) IS NOT NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (date_add(DATE'2020-01-01', 2147483647) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(1.5 AS DECIMAL(1,1)) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE ((1.0 / 0) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE ((5 % 0) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (pmod(5, 0) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (array(1, 2)[5] IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (map(1, 2)[5] IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (to_binary('zz', 'hex') IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (length(split_part('a,b', ',', 0)) + NULL > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST('x' AS INT) + NULL > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (upper(split_part('a,b', ',', 0)) = NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (coalesce(id, length(split_part('a,b', ',', 0))) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (coalesce(NULL, length(split_part('a,b', ',', 0))) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nvl(CAST(NULL AS INT), CAST('x' AS INT)) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT a.id FROM r4_t a JOIN r4_t b ON a.id = b.id AND (b.s = upper(split_part('a,b', ',', 0)) AND NULL OR b.id > 6) ORDER BY 1;
+
+SELECT a.id FROM r4_t a JOIN r4_t b ON a.id = b.id AND (b.s = NULL OR b.id > 6) ORDER BY 1;
+
+SELECT a.id FROM r4_t a LEFT JOIN r4_t b ON a.id = b.id AND (NULL OR b.id > CAST('x' AS INT)) ORDER BY 1;
+
+SELECT id FROM r4_t WHERE (CAST(id AS TINYINT) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(1000 + id AS TINYINT) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(CAST(300 AS TINYINT) AS STRING) = s AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE nullif(s, split_part('a,b', ',', 0)) <=> nullif(s, split_part('a,b', ',', 0)) ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nullif(s, split_part('a,b', ',', 0)) = 'a' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE nvl2(s, split_part('a,b', ',', 0), vc) <=> nvl2(s, split_part('a,b', ',', 0), vc) ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nvl2(s, split_part('a,b', ',', 0), vc) = 'x' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE right(concat(s, split_part('a,b', ',', 0)), 2) <=> right(concat(s, split_part('a,b', ',', 0)), 2) ORDER BY id;
+
+SELECT id FROM r4_t WHERE (right(concat(s, split_part('a,b', ',', 0)), 2) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (right(s, length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE nanvl(dl, CAST(split_part('a,b', ',', 0) AS DOUBLE)) <=> nanvl(dl, CAST(split_part('a,b', ',', 0) AS DOUBLE)) ORDER BY id;
+
+SELECT id FROM r4_t WHERE ifnull(s, split_part('a,b', ',', 0)) <=> ifnull(s, split_part('a,b', ',', 0)) ORDER BY id;
+
+SELECT id FROM r4_t WHERE (coalesce(s, upper(split_part('a,b', ',', 0))) = 'X' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nullif(id, CAST('x' AS INT)) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE nullif(id, CAST('x' AS INT)) <=> nullif(id, CAST('x' AS INT)) ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nvl2(dl, 1 div 0, id) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (right(s, CAST('x' AS INT)) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (if(b, CAST('q' AS INT), id) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CASE vc WHEN 'x' THEN element_at(array(1), 3) ELSE id END > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id, count(*) FROM r4_t GROUP BY id HAVING (nullif(count(*), CAST('x' AS INT)) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT a.id FROM r4_t a LEFT JOIN r4_t b ON a.id = b.id AND ((nullif(b.s, split_part('a,b', ',', 0)) = 'a' AND NULL) OR b.id > 6) ORDER BY 1;
+
+SELECT id FROM r4_t WHERE EXISTS (SELECT 1 FROM r4_t u WHERE u.id = r4_t.id AND ((nvl2(u.s, split_part('a,b', ',', 0), u.vc) = 'x' AND NULL) OR u.id > 6)) ORDER BY id;
+
+WITH c AS (SELECT id, nullif(s, split_part('a,b', ',', 0)) AS n FROM r4_t) SELECT id FROM c WHERE n <=> n ORDER BY id;
+
+SELECT id FROM r4_t WHERE (date_format(DATE'2020-01-01', 'yyyyx') IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (from_unixtime(1, 'yyyyx') IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (array_insert(array(1), 0, 2) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(CAST(300 AS BIGINT) AS SMALLINT) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(TIMESTAMP'2020-01-01 00:00:00' AS DATE) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (unhex('zz') IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (base64(CAST('a' AS BINARY)) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (repeat('a', 2147483647) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (conv('zz', 99, 2) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (bround(2147483647, -1) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (round(2147483647, -1) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, s FROM r4_t WHERE id > 0) SELECT id FROM c WHERE (right(s, length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id, count(*) FROM r4_t GROUP BY id, s HAVING (right(s, length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT a.id FROM r4_t a LEFT JOIN r4_t b ON a.id = b.id AND ((right(b.s, length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR b.id > 6) ORDER BY 1;
+
+SELECT id FROM r4_t WHERE EXISTS (SELECT 1 FROM r4_t u WHERE u.id = r4_t.id AND ((right(u.s, CAST('x' AS INT)) = 'b' AND NULL) OR u.id > 6)) ORDER BY id;
+
+SELECT id, right(s, length(split_part('a,b', ',', 0))) <=> right(s, length(split_part('a,b', ',', 0))) FROM r4_t ORDER BY id;
+
+SELECT id FROM r4_t WHERE CASE WHEN (right(s, length(split_part('a,b', ',', 0))) = 'b' AND NULL) THEN false ELSE id > 6 END ORDER BY id;
+
+SELECT id FROM r4_t WHERE (left(s, length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (array_contains(ai, length(split_part('a,b', ',', 0))) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (size(ai) > length(split_part('a,b', ',', 0)) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (lower(coalesce(s, vc)) = upper(split_part('a,b', ',', 0)) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nvl(s, 'q') = split_part('a,b', ',', 0) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(vc AS INT) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CAST(vc AS INT) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (try_cast(vc AS INT) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (substring(s, 1, 2) = 'a,' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (array_join(ai, ',') = '1' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (concat_ws(',', s, vc) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (coalesce(s, vc) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE coalesce(s, vc) <=> coalesce(s, vc) ORDER BY id;
+
+SELECT id FROM r4_t WHERE (map_from_arrays(array(1, 1), array(id, 2)) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE left(concat(s, split_part('a,b', ',', 0)), 2) <=> left(concat(s, split_part('a,b', ',', 0)), 2) ORDER BY id;
+
+SELECT id FROM r4_t WHERE (substring(s, length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (substr(s, 1, length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (substring_index(s, ',', length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nvl2(s, split_part('a,b', ',', 0), 'x') = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nullif(s, split_part('a,b', ',', 0)) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (decode(s, 'a', split_part('a,b', ',', 0), 'x') = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (ifnull(s, split_part('a,b', ',', 0)) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (regexp_substr(s, split_part('a,b', ',', 0)) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (lpad(s, length(split_part('a,b', ',', 0)), 'x') = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (overlay(s PLACING 'x' FROM length(split_part('a,b', ',', 0))) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (elt(2, s, split_part('a,b', ',', 0)) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (try_element_at(ai, length(split_part('a,b', ',', 0))) = 1 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (array_position(ai, length(split_part('a,b', ',', 0))) = 1 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (nanvl(dl, length(split_part('a,b', ',', 0))) = 1 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (CASE WHEN id > 0 THEN split_part('a,b', ',', 0) END = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r4_t WHERE (coalesce(s, split_part('a,b', ',', 0)) = 'b' AND NULL) OR id > 6 ORDER BY id;

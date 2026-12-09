@@ -16241,32 +16241,55 @@ static bool IsFoldFailure(std::exception &ex) {
 }
 
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
+const char *SparkConditionalAlias();
 
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does
 static SparkFold SparkFoldChildren(ClientContext &context, const Expression &expr) {
 	bool fails = false;
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
-		auto &else_expr = *expr.Cast<BoundCaseExpression>().ElseExpression();
-		if (else_expr.GetExpressionType() != ExpressionType::COMPARE_IN && !IsEltIndexError(else_expr)) {
-			// a conditional (If, CaseWhen; the dialect's guard CASEs look alike): ConstantFolding folds its children as
-			// conditional branches, every one of them, the first condition too: a failure there is deferred
-			return SparkFold::KEPT;
-		}
-		// Spark's IN (CASE WHEN x IS NULL ... ELSE x IN (...)) and Elt (its index error the ELSE) are no conditionals:
-		// every child is folded, the index error itself not (Elt is never foldable)
+	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	    !expr.GetAlias().empty() && expr.GetAlias() != "__spark_null_guard") {
+		// (a select list's item carries its column name instead of the mark; the dialect's own CASEs carry none)
+		// a conditional the user wrote (If, CaseWhen, Coalesce, ...): ConstantFolding folds its children as
+		// conditional branches, every one of them, the first condition too: a failure there is deferred
+		return SparkFold::KEPT;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right") {
+		// Spark's Right is If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))): a conditional
+		return SparkFold::KEPT;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// a CASE / COALESCE the dialect builds for a function that is no conditional in Spark (isnan, element_at's and
+		// sqrt's guards, IN, Elt): every child is folded, Elt's index error itself not (Elt is never foldable)
+		// (a branch that is the dialect's own run-time check, [CAST(]error(...)[)]: Spark raises it per row, not folding;
+		// where the check's condition is foldable the whole CASE is, and is evaluated as one)
+		auto raises_check = [&](const Expression &e) {
+			const Expression *plain = &e;
+			while (plain->GetExpressionType() == ExpressionType::OPERATOR_CAST || BoundCastExpression::IsCast(*plain)) {
+				const Expression *only = nullptr;
+				ExpressionIterator::EnumerateChildren(*plain, [&](const Expression &child) { only = &child; });
+				if (!only) {
+					break;
+				}
+				plain = only;
+			}
+			return plain->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			       plain->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "error";
+		};
 		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 			Value ignored;
 			if (IsEltIndexError(child)) {
 				fails = fails || SparkFoldChildren(context, child) == SparkFold::FAILS;
+			} else if (raises_check(child)) {
+				// (a branch that is the dialect's own run-time check, error(...): Spark raises it per row, not folding)
+				return;
 			} else {
 				fails = fails || SparkFoldExpression(context, child, ignored) == SparkFold::FAILS;
 			}
 		});
 		return fails ? SparkFold::FAILS : SparkFold::KEPT;
-	}
-	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
-		// a conditional: its arguments' failures deferred (coalesce, nvl, ifnull, nanvl)
-		return SparkFold::KEPT;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
 		// a higher-order function's lambda (ExpressionIterator does not enter its body)
@@ -16361,9 +16384,11 @@ static SparkFold SparkFoldExpression(ClientContext &context, const Expression &e
 	bool conditional = expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	                   expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE;
 	std::function<bool(const Expression &)> needs_parts = [&](const Expression &e) {
-		if (e.GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
-		    e.GetExpressionType() == ExpressionType::CONJUNCTION_OR || IsUserRaiseError(e) ||
-		    IsNullMapKeyLookup(e)) {
+		if (((e.GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+		      e.GetExpressionType() == ExpressionType::CONJUNCTION_OR) &&
+		     SubtreeCanThrow(e)) ||
+		    IsUserRaiseError(e) || IsNullMapKeyLookup(e)) {
+			// (an And / Or that cannot fail, as an overflow check's `inputs are not NULL`, is evaluated whole)
 			return true;
 		}
 		bool found = false;
@@ -16410,26 +16435,37 @@ static SparkFold SparkFoldExpression(ClientContext &context, const Expression &e
 	if (!conditional && needs_parts(expr)) {
 		bool fails = false;
 		bool kept = false;
-		bool has_conjunction = false;
+		vector<Value> values;
 		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 			if (fails) {
 				return;
 			}
-			Value ignored;
-			auto fold = SparkFoldExpression(context, child, ignored);
+			Value child_value;
+			auto fold = SparkFoldExpression(context, child, child_value);
 			fails = fold == SparkFold::FAILS;
 			kept = kept || fold == SparkFold::KEPT;
-			has_conjunction = has_conjunction || child.GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
-			                  child.GetExpressionType() == ExpressionType::CONJUNCTION_OR;
+			values.push_back(child_value);
 		});
 		if (fails) {
 			return SparkFold::FAILS;
 		}
-		if (has_conjunction || kept) {
-			// (a child Spark does not fold, as a user's raise_error: nor is this; evaluating it whole would evaluate
-			// every operand of an And / Or in it; its parts are folded)
+		if (kept) {
+			// (a child Spark does not fold, as a user's raise_error: nor is this)
 			return SparkFold::KEPT;
 		}
+		// the node itself over its children's values (an And / Or among them already folded as Spark evaluates it)
+		try {
+			auto over_values = expr.Copy();
+			idx_t position = 0;
+			ExpressionIterator::EnumerateChildren(*over_values, [&](unique_ptr<Expression> &child) {
+				auto type = child->GetReturnType();
+				child = make_uniq<BoundConstantExpression>(values[position++].DefaultCastAs(type));
+			});
+			value = ExpressionExecutor::EvaluateScalar(context, *over_values, true);
+		} catch (std::exception &ex) {
+			return IsFoldFailure(ex) ? SparkFold::FAILS : SparkFold::KEPT;
+		}
+		return SparkFold::VALUE;
 	}
 	try {
 		value = ExpressionExecutor::EvaluateScalar(context, expr, true);
@@ -17530,9 +17566,30 @@ static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &
 		return;
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !CountIfCase(*expr)) {
+		bool simplify = !FoldFails(context, *expr);
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		if (simplify && case_expr.CaseChecks().size() == 1 && case_expr.ElseExpression() &&
+		    SparkNullable(*case_expr.CaseChecks()[0].when_expr, nullptr)) {
+			// SimplifyConditionals: CASE WHEN c THEN true ELSE false END is c AND isnotnull(c) (THEN false ELSE true:
+			// NOT c OR isnull(c)) for a nullable c, and the null test's copy of c is not a predicate: c is evaluated
+			// (live 3.5.10, ANSI: WHERE CASE WHEN (vc < 1.5 AND NULL) OR id > 6 THEN true ELSE false END raises)
+			auto &then_value = UncastConstant(*case_expr.CaseChecks()[0].then_expr);
+			auto &else_value = UncastConstant(*case_expr.ElseExpression());
+			auto boolean = [](const Expression &e, bool b) {
+				return e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+				       !e.Cast<BoundConstantExpression>().GetValue().IsNull() &&
+				       e.Cast<BoundConstantExpression>().GetValue().type().id() == LogicalTypeId::BOOLEAN &&
+				       e.Cast<BoundConstantExpression>().GetValue().GetValue<bool>() == b;
+			};
+			if ((boolean(then_value, true) && boolean(else_value, false)) ||
+			    (boolean(then_value, false) && boolean(else_value, true))) {
+				simplify = false;
+			}
+		}
 		for (auto &check : expr->Cast<BoundCaseExpression>().CaseChecksMutable()) {
-			// (a CASE's condition is a conditional's child: ConstantFolding defers its failure, so it is always rewritten)
-			FalseForNotInWithNull(context, check.when_expr, true);
+			// (a condition of a CASE ConstantFolding does not fail on: rewritten; one that folds whole and fails (CASE
+			// WHEN CAST('x' AS INT) > 0 AND NULL THEN 1 ELSE 2 END) raises in Spark: kept)
+			FalseForNotInWithNull(context, check.when_expr, simplify);
 		}
 	}
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { FalseCaseConditions(context, child); });
@@ -18614,6 +18671,23 @@ static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 	}
 }
 
+//! The marks of BindMarkedConditional, after the passes that read them
+static void StripConditionalMarksExpression(Expression &expr) {
+	if (expr.GetAlias() == SparkConditionalAlias()) {
+		expr.SetAlias(Identifier(""));
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
+}
+
+static void StripConditionalMarks(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		StripConditionalMarksExpression(**expr);
+	});
+	for (auto &child : op.children) {
+		StripConditionalMarks(*child);
+	}
+}
+
 static void StripNullTestOperandMarkers(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		StripNullTestOperandMarker(*expr);
@@ -18781,6 +18855,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	// the user's null-test markers (BindNullTestOperand) have served the passes above
 	StripNullTestOperandMarkers(*plan);
+	StripConditionalMarks(*plan);
 }
 
 //===----------------------------------------------------------------------===//
@@ -24072,6 +24147,44 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 }
 
 void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types, const char *function);
+
+//! The alias that marks a CASE / COALESCE bound from a conditional the user wrote (If, CaseWhen, Coalesce, Nvl, Nvl2,
+//! NullIf, NaNvl): Spark's ConstantFolding defers the failures of its children (conditional branches), not those of the
+//! CASEs and COALESCEs the dialect builds for other functions (isnan, element_at's guards, ...); see SparkFoldChildren.
+//! Stripped at the end of SparkPreOptimize.
+const char *SparkConditionalAlias() {
+	return "__spark_conditional";
+}
+
+static void MarkConditional(Expression &expr) {
+	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	    expr.GetAlias().empty()) {
+		expr.SetAlias(Identifier(SparkConditionalAlias()));
+		return;
+	}
+	// nanvl: struct_extract(COALESCE(...), 'v')
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &children = expr.Cast<BoundFunctionExpression>().GetChildrenMutable();
+		if (!children.empty() && children[0]->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+		    children[0]->GetAlias().empty()) {
+			children[0]->SetAlias(Identifier(SparkConditionalAlias()));
+		}
+	}
+}
+
+template <ExprP (*BIND)(FunctionBindExpressionInput &)>
+ExprP BindMarkedConditional(FunctionBindExpressionInput &input) {
+	auto result = BIND(input);
+	if (result) {
+		MarkConditional(*result);
+	}
+	return result;
+}
+
+ExprP BindNanvl(FunctionBindExpressionInput &input);
+template <bool IS_IF>
+ExprP BindCaseWhen(FunctionBindExpressionInput &input);
 
 ExprP BindCoalesceValue(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
@@ -30240,7 +30353,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"unname_struct", BindUnnameStruct},
 	    {"array_widen", BindArrayWiden},
 	    {"map_zip_keys", BindMapZipKeys},
-	    {"nanvl_impl", BindNanvl},
+	    {"nanvl_impl", BindMarkedConditional<BindNanvl>},
 	    {"width_bucket_impl", BindWidthBucket},
 	    {"merge_type_check", BindMergeTypeCheck},
 	    {"range_bound", BindRangeBound},
@@ -30293,8 +30406,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"current_schema", BindCurrentDatabase},
 	    {"concat_ws_arg", BindConcatWsArg},
 	    {"sequence", BindSequence},
-	    {"case_when", BindCaseWhen<false>},
-	    {"if_value", BindCaseWhen<true>},
+	    {"case_when", BindMarkedConditional<BindCaseWhen<false>>},
+	    {"if_value", BindMarkedConditional<BindCaseWhen<true>>},
 	    {"join_condition", BindJoinCondition},
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},
@@ -30341,8 +30454,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"try_to_number_value", BindToNumber<true>},
 	    {"typeof", BindTypeOf},
 	    {"array", BindArray},
-	    {"coalesce_value", BindCoalesceValue},
-	    {"ifnull_value", BindCoalesceValue},
+	    {"coalesce_value", BindMarkedConditional<BindCoalesceValue>},
+	    {"ifnull_value", BindMarkedConditional<BindCoalesceValue>},
 	    {"in_list_value", BindInListValue},
 	    {"map_from_arrays", BindMapFromArrays},
 	    {"map_ctor", BindMapCtor},
