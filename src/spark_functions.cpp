@@ -82,6 +82,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/planner/table_binding.hpp"
@@ -15641,8 +15642,23 @@ static bool InWithNullLiteral(const Expression &expr) {
 		return false;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// only OrderedIn's shape: WHEN x IS NULL THEN NULL, WHEN x = item THEN true ..., ELSE the IN (a CASE the user
+		// wrote can be false where NOT of it is true)
 		auto &case_expr = expr.Cast<BoundCaseExpression>();
-		return case_expr.ElseExpression() && InWithNullLiteral(*case_expr.ElseExpression());
+		auto &checks = case_expr.CaseChecks();
+		if (!case_expr.ElseExpression() || case_expr.ElseExpression()->GetExpressionType() != ExpressionType::COMPARE_IN ||
+		    checks.empty() || checks[0].when_expr->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL ||
+		    !IsNullConstant(*checks[0].then_expr)) {
+			return false;
+		}
+		for (idx_t i = 1; i < checks.size(); i++) {
+			auto &then_expr = *checks[i].then_expr;
+			if (then_expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+			    then_expr.Cast<BoundConstantExpression>().GetValue() != Value::BOOLEAN(true)) {
+				return false;
+			}
+		}
+		return InWithNullLiteral(*case_expr.ElseExpression());
 	}
 	return false;
 }
@@ -15673,10 +15689,20 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 		for (auto &expr : op.expressions) {
 			FalseForNotInWithNull(expr);
 		}
-	} else if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
-		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-			FalseForNotInWithNull(*expr);
-		});
+	} else if ((op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	            op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) &&
+	           op.Cast<LogicalJoin>().join_type != JoinType::MARK) {
+		// only a predicate: a comparison condition's operands are values ((x NOT IN (NULL, 1)) <=> y), and a MARK
+		// join's condition yields the mark's NULL
+		if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+			FalseForNotInWithNull(op.Cast<LogicalAnyJoin>().condition);
+		} else {
+			for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
+				if (!cond.IsComparison()) {
+					FalseForNotInWithNull(cond.JoinExpressionReference());
+				}
+			}
+		}
 	}
 	bool in_values = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET;
 	if (AnsiEnabled(context)) {
@@ -16309,7 +16335,10 @@ static bool HoistedFallible(const Expression &expr, CseCounts &counts) {
 }
 
 static void LazyCoalesceArguments(Builder &b, ExprP &expr, CseCounts &counts, int64_t &serial) {
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA ||
+	    (!CseLeaf(*expr) && counts.CountOf(*expr) >= 2)) {
+		// a repeat is hoisted whole and not looked into (PerformCSEReplacement): the COALESCEs in it stay as they are,
+		// so that two equal ones are still computed once
 		return;
 	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
@@ -16449,14 +16478,15 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		CollectCteDefinitions(*plan, definitions, references);
 		BarrierFallibleFilters(*plan, definitions, references);
 	}
-	{
-		Builder lazy(input.context);
-		int64_t serial = 0;
-		LazyCoalescePlan(lazy, *plan, serial);
-	}
 	if (!HasInsert(*plan)) {
 		// the rewrites above can build a comparison's narrowing decimal cast again (an IN list item: CASE WHEN dl0 > d)
 		SparkDecimalNarrowingPlan(input.context, *plan, SparkAnsiEnabled(input.context), true);
+	}
+	{
+		// last: the arguments it wraps are out of reach of the passes above (a lambda has no children to visit)
+		Builder lazy(input.context);
+		int64_t serial = 0;
+		LazyCoalescePlan(lazy, *plan, serial);
 	}
 }
 

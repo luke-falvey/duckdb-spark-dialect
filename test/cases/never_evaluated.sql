@@ -239,3 +239,15 @@ SELECT id, coalesce(CASE WHEN true THEN array('a', 'b') END[2], g) FROM ne_t ORD
 SELECT id FROM ne_t WHERE endswith(g, coalesce(CASE WHEN true THEN array('a', 'b') WHEN CAST(NULL AS BOOLEAN) THEN array() END[2], vc)) OR id > 2;
 
 SELECT coalesce(array('a', 'b')[2], g) FROM ne_t;
+
+-- only a predicate is rewritten: a NOT IN that is a value (a join comparison's operand) or a CASE the user wrote keeps
+-- its NULL (engine review of seed 9129's fix)
+SELECT count(*) FROM ne_t a JOIN ne_t b ON (a.id NOT IN (NULL, 1)) <=> (b.k > 1);
+
+SELECT count(*) FROM ne_t WHERE NOT (CASE WHEN id > 2 THEN false ELSE id IN (NULL, 1) END);
+
+SELECT count(*) FROM ne_t WHERE NOT if(id > 2, false, id IN (NULL, 1));
+
+SELECT count(*) FROM ne_t a LEFT ANTI JOIN ne_t b ON a.id = b.id AND NOT if(a.id > 2, false, b.id IN (NULL, 1));
+
+SELECT count(*) FROM ne_t a JOIN ne_t b ON a.id = b.id AND CAST(b.vc AS INT) NOT IN (NULL, 1);
