@@ -58,3 +58,14 @@ SELECT 1 = 1 OR 1 = 2 OR 1 = 3 OR 1 = 4 OR 1 = 5, abs(1) = 1 AND abs(2) = 2 AND 
 
 -- lpad / rpad of a BINARY column: the default pad is X'00'; a written string pad
 SELECT lpad(b, 5), rpad(b, 5, ' '), typeof(rpad(b, 5, ' ')), hex(rpad(b, 5, ' ')) FROM VALUES (X'41') AS t(b);
+
+-- unary minus: the grammar folds the sign only into a number token right after it (number: MINUS? INTEGER_VALUE ...,
+-- comments and whitespace between them allowed); a cast or a function form is UnaryMinus, (- ...) (live 3.5.10)
+SELECT - CAST('NaN' AS DOUBLE), - CAST('1' AS INT), - DOUBLE('NaN'), - CAST(1.5 AS DOUBLE), - CAST(NULL AS INT);
+
+SELECT -.5, -1.5BD, -1.5D, -1E0, -1Y, -0.0, -0.0D, -/* c */1, - - 1, - CAST('abc' AS STRING);
+
+-- iff is not a Spark 3.5 function (FunctionRegistry has only if): UNRESOLVED_ROUTINE
+SELECT iff(true, 1, 2);
+
+SELECT IFF(1 > 0, 'a', 'b');

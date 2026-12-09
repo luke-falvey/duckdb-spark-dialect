@@ -2754,7 +2754,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"inline_outer", {1, 1}},       {"explode", {1, 1}},             {"explode_outer", {1, 1}},
 		    {"posexplode", {1, 1}},         {"posexplode_outer", {1, 1}},    {"substring", {2, 3}},
 		    {"str_to_map", {1, 3}},         {"reflect", {2, 100000}},        {"java_method", {2, 100000}},
-		    {"try_reflect", {2, 100000}},   {"if", {3, 3}},                  {"iff", {3, 3}},
+		    {"try_reflect", {2, 100000}},   {"if", {3, 3}},
 		    {"format_string", {1, 100000}}, {"printf", {1, 100000}},         {"elt", {2, 100000}},
 		    {"concat_ws", {1, 100000}},     {"transform", {2, 2}},           {"filter", {2, 2}},
 		    {"array_sort", {1, 2}},         {"zip_with", {3, 3}},            {"map_filter", {2, 2}},
@@ -3061,7 +3061,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		return SparkCall("coalesce_value", std::move(args));
 	}
-	if (name == "if" || name == "iff") {
+	if (name == "if") {
 		auto args = TakeArguments(func);
 		if (args.size() != 3) {
 			throw BinderException("if expects three arguments");
@@ -4060,6 +4060,36 @@ bool WrittenSourceStartsWith(const ParsedExpression &expr, const char *word) {
 	return offset + length <= source.size() && StringUtil::CIEquals(source.c_str() + offset, length, word, length) &&
 	       (offset + length == source.size() || !(StringUtil::CharacterIsAlphaNumeric(source[offset + length]) ||
 	                                              source[offset + length] == '_'));
+}
+
+//! Whether the minus written at `expr`'s query location is directly followed by a number token (Spark's grammar
+//! folds the sign into it: number: MINUS? INTEGER_VALUE / DECIMAL_VALUE / ...); true when the source is not known
+bool WrittenMinusBeforeNumber(const ParsedExpression &expr) {
+	auto tokens = NamingTokens();
+	if (!tokens || !tokens->Source() || !expr.HasQueryLocation()) {
+		return true;
+	}
+	auto &source = *tokens->Source();
+	auto offset = expr.GetQueryLocation().offset;
+	if (offset >= source.size() || source[offset] != '-') {
+		return true;
+	}
+	offset++;
+	// (whitespace and comments between the sign and the number: -/* c */1 is -1)
+	while (offset < source.size()) {
+		if (StringUtil::CharacterIsSpace(source[offset])) {
+			offset++;
+		} else if (source.compare(offset, 2, "/*") == 0) {
+			auto end = source.find("*/", offset + 2);
+			offset = end == string::npos ? source.size() : end + 2;
+		} else if (source.compare(offset, 2, "--") == 0) {
+			auto end = source.find('\n', offset);
+			offset = end == string::npos ? source.size() : end + 1;
+		} else {
+			break;
+		}
+	}
+	return offset < source.size() && (StringUtil::CharacterIsDigit(source[offset]) || source[offset] == '.');
 }
 
 //! Whether the tokens from `expr`'s query location are `value IS [NOT] UNKNOWN` (the first IS of the value's level)
@@ -6477,7 +6507,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				}
 				// -(127Y): a parenthesized literal is not folded into the sign, (- 127)
 				bool parenthesized = written == "-" && WrittenToken(expr, 1) == "(";
-				if (name == "negative" && IsNumericLiteralExpr(operand) && !user_cast && !parenthesized) {
+				// Spark's grammar folds the sign only into a number token right after it (number: MINUS? INTEGER_VALUE
+				// ...); a cast or a function form (- CAST('NaN' AS DOUBLE), - DOUBLE('NaN')) is UnaryMinus: (- ...)
+				bool number_token = written != "-" || WrittenMinusBeforeNumber(expr);
+				if (name == "negative" && IsNumericLiteralExpr(operand) && !user_cast && !parenthesized && number_token) {
 					// -0.9: Spark folds the sign into the literal (an integer or decimal zero has no sign: -0.0 is 0.0)
 					// only an integer or decimal literal: a DOUBLE (-0.0D, floating_literal) keeps Java's -0.0
 					bool exact = false;
@@ -12441,6 +12474,18 @@ bool CheckFoldableArguments(ParsedExpression &expr);
 
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION && pr.Name() == "FunctionExpression") {
+		// iff is not a Spark 3.5 function (FunctionRegistry has only `if`): UNRESOLVED_ROUTINE, as spark_strict reports
+		// it (CheckSparkFunctionName), in the lenient dialect too
+		auto &func = expr->Cast<FunctionExpression>();
+		if (func.GetQualifiedName().Schema().empty() && StringUtil::Lower(func.FunctionName().GetIdentifierName()) == "iff") {
+			vector<string> written;
+			CollectTokens(AsList(pr).GetChild(0), written);
+			throw BinderException(pr.GetLocation(),
+			                      "[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: it is not a Spark SQL function",
+			                      written.size() == 1 ? written[0] : func.FunctionName().GetIdentifierName());
+		}
+	}
 	expr = KeepIfnullIdentity(pr, std::move(expr));
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW && pr.Name() == "FunctionExpression") {
 		ApplyPostfixNullTreatment(t, pr, expr->Cast<WindowExpression>(), false);
