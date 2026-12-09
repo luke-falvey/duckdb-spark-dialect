@@ -21536,9 +21536,16 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	// Spark's Concat evaluates its children left to right and stops at the first NULL: the columns before the first
 	// NULL argument are evaluated, the ones after it never are (NULL || regexp_extract(s, '', 3) raises nothing;
 	// differential seed 9133)
+	// (a foldable argument that folds to NULL is one too: string(date_trunc('HOUR', CAST(NULL AS TIMESTAMP))) is NULL
+	// after ConstantFolding, so Spark's Concat never evaluates what follows; differential seed 9139)
 	vector<ExprP> columns;
+	bool null_argument = false;
 	for (auto &arg : args) {
-		if (IsNullConstant(*arg) || IsNull(Normalize(arg->GetReturnType()))) {
+		Value folded;
+		if (IsNullConstant(*arg) || IsNull(Normalize(arg->GetReturnType())) ||
+		    (arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg) &&
+		     ExpressionExecutor::TryEvaluateScalar(input.context, *arg, folded) && folded.IsNull())) {
+			null_argument = true;
 			break;
 		}
 		if (!arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg)) {
@@ -21550,6 +21557,11 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	for (idx_t i = 1; i < args.size(); i++) {
 		auto next = all_lists || all_blobs ? std::move(args[i]) : ToSparkString(b, std::move(args[i]));
 		result = b.Op("||", std::move(result), std::move(next));
+	}
+	if (null_argument && !IsNullConstant(*result)) {
+		// an argument folds to NULL but DuckDB's binder did not see a NULL constant: the concatenation is that NULL (the
+		// columns before it still evaluated below), not an expression that evaluates the arguments after it
+		result = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
 	}
 	if (!columns.empty() && IsNullConstant(*result)) {
 		vector<LogicalType> types;
