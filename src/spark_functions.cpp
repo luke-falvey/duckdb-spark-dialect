@@ -16742,14 +16742,25 @@ static bool IsTrueConstant(const Expression &expr) {
 }
 
 //! An IN whose value or list holds a NULL literal (as bound: x IN (...), or its CASE WHEN x IS NULL ... ELSE x IN END)
-static bool InWithNullLiteral(const Expression &expr) {
+static bool InWithNullLiteral(ClientContext &context, const Expression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
-		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
-			if (IsNullConstant(*child)) {
+		// a list item that is NULL once ConstantFolding has run (the same batch as ReplaceNullWithFalseInPredicate):
+		// a NULL literal, or a foldable item that evaluates to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI;
+		// conf-fuzz seed 9153)
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		for (idx_t i = 1; i < children.size(); i++) {
+			auto &child = *children[i];
+			if (IsNullConstant(child)) {
+				return true;
+			}
+			Value value;
+			if (child.IsFoldable() && !child.IsVolatile() && !ContainsSubquery(child) &&
+			    !ContainsHigherOrderFunction(child) && !ContainsEltIndexError(child) &&
+			    ExpressionExecutor::TryEvaluateScalar(context, child, value) && value.IsNull()) {
 				return true;
 			}
 		}
-		return false;
+		return !children.empty() && IsNullConstant(*children[0]);
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
 		// only OrderedIn's shape: WHEN x IS NULL THEN NULL, WHEN x = item THEN true ..., ELSE the IN (a CASE the user
@@ -16767,7 +16778,7 @@ static bool InWithNullLiteral(const Expression &expr) {
 				return false;
 			}
 		}
-		return InWithNullLiteral(*case_expr.ElseExpression());
+		return InWithNullLiteral(context, *case_expr.ElseExpression());
 	}
 	return false;
 }
@@ -17065,6 +17076,15 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 			auto &constant = plain.Cast<BoundConstantExpression>().GetValue();
 			return constant.IsNull() || (constant.type().id() == LogicalTypeId::BOOLEAN && !constant.GetValue<bool>());
 		};
+		// the values first (ReplaceNullWithFalseInPredicate rewrites them bottom-up, UnwrapCastInBinaryComparison has
+		// made a comparison that is never true falseIfNotNull: conf-fuzz seed 9153, CASE WHEN c THEN 0.1D = k END is
+		// CASE WHEN c THEN false END), then the CASE whose values are all NULL or false
+		for (auto &check : case_expr.CaseChecksMutable()) {
+			FalseForNotInWithNull(context, check.then_expr);
+		}
+		if (case_expr.ElseExpression()) {
+			FalseForNotInWithNull(context, case_expr.ElseMutable());
+		}
 		bool all_never = !case_expr.ElseExpression() || never(*case_expr.ElseExpression());
 		bool deterministic = true;
 		for (auto &check : case_expr.CaseChecks()) {
@@ -17075,13 +17095,6 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 			auto alias = expr->GetAlias();
 			expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
 			expr->SetAlias(alias);
-			return;
-		}
-		for (auto &check : case_expr.CaseChecksMutable()) {
-			FalseForNotInWithNull(context, check.then_expr);
-		}
-		if (case_expr.ElseExpression()) {
-			FalseForNotInWithNull(context, case_expr.ElseMutable());
 		}
 		return;
 	}
@@ -17094,7 +17107,7 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_NOT) {
 		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
-		if (children.size() == 1 && InWithNullLiteral(*children[0])) {
+		if (children.size() == 1 && InWithNullLiteral(context, *children[0])) {
 			auto alias = expr->GetAlias();
 			expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
 			expr->SetAlias(alias);
@@ -17126,16 +17139,21 @@ static bool CountIfCase(const Expression &expr) {
 	return IsTrueConstant(UncastConstant(*case_expr.CaseChecks()[0].then_expr));
 }
 
-static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &expr) {
+static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &expr, bool count_argument = false) {
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
 		return;
 	}
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !CountIfCase(*expr)) {
+	// (count_if's CASE is the argument of a count: a CASE WHEN p THEN true END the user wrote elsewhere, a filter's,
+	// has its condition rewritten as any other; conf-fuzz seed 9153)
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !(count_argument && CountIfCase(*expr))) {
 		for (auto &check : expr->Cast<BoundCaseExpression>().CaseChecksMutable()) {
 			FalseForNotInWithNull(context, check.when_expr);
 		}
 	}
-	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { FalseCaseConditions(context, child); });
+	bool is_count = expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+	                expr->Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() == "count";
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { FalseCaseConditions(context, child, is_count); });
 }
 
 //! CollapseProject inlines a projection's columns into the operators above it before NullPropagation runs, so a column

@@ -423,3 +423,17 @@ file = "ansi__decimal_sum_beside_distinct_ansi.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [1, "3-4", 8, 10, "12-18"]
+
+[[xfail]]
+id = "plan-dependent-join-deferral"
+reason = "plan-dependent (rule D7): a fallible CTE column read once on the probe side of a broadcast hash join is evaluated lazily by whole-stage codegen (ProjectExec defers a column read once; BroadcastHashJoin's stream side forces only its keys), so Spark never evaluates it where the CASE above skips it. Live 3.5.10, both ANSI modes: the default plan returns rows, spark.sql.autoBroadcastJoinThreshold=-1 (sort-merge join) or spark.sql.codegen.wholeStage=false raises NULL_MAP_KEY. The dialect evaluates the column eagerly across a join (LazyColumnsPlan stays eager there: CollapseProject does not cross a join, and a join of two references of one CTE is where the guard would read another row); owner-approved expected failure (9 Dec), coordinator ruling (a). The MERGE-hint form of the same query (sort-merge join) raises in Spark too and passes"
+file = "never_evaluated.sql"
+config = ""
+sql = 'SELECT r2\.id AS j, r1\.x AS x FROM c r1 JOIN c r2 ON r1\.id \+ 1 = r2\.id UNION ALL SELECT id AS j, .k. AS x FROM c WHERE id > 100'
+
+[[xfail]]
+id = "plan-dependent-join-deferral"
+reason = "plan-dependent (rule D7): a fallible CTE column read once on the probe side of a broadcast hash join is evaluated lazily by whole-stage codegen (ProjectExec defers a column read once; BroadcastHashJoin's stream side forces only its keys), so Spark never evaluates it where the CASE above skips it. Live 3.5.10, both ANSI modes: the default plan returns rows, spark.sql.autoBroadcastJoinThreshold=-1 (sort-merge join) or spark.sql.codegen.wholeStage=false raises NULL_MAP_KEY. The dialect evaluates the column eagerly across a join (LazyColumnsPlan stays eager there: CollapseProject does not cross a join, and a join of two references of one CTE is where the guard would read another row); owner-approved expected failure (9 Dec), coordinator ruling (a). The MERGE-hint form of the same query (sort-merge join) raises in Spark too and passes"
+file = "never_evaluated.sql"
+config = "ansi.enabled=true"
+sql = 'SELECT r2\.id AS j, r1\.x AS x FROM c r1 JOIN c r2 ON r1\.id \+ 1 = r2\.id UNION ALL SELECT id AS j, .k. AS x FROM c WHERE id > 100'
