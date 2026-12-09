@@ -94,7 +94,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     // a NULL string is NULL also for n <= 0
-    {"right", "(s, n) AS right(" S "as_string(s), CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
+    // Spark's Right: If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))), conditionals (seed 9158: with a
+    // constant len <= 0 PushFoldableIntoBranches / SimplifyConditionals make it NULL or '' before anything else)
+    {"right", "(s, n) AS " S "case_when(s IS NULL, NULL, " S "case_when(n <= 0, '', right(" S "as_string(s), CAST(n AS BIGINT))))"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
                     "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
@@ -143,7 +145,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"unbase64", "(s) AS " S "unbase64_text(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
     // ... and decodes a last unit of two or three characters without its padding ('QQ' is 0x41)
     {"unbase64_text", "(t) AS from_base64(CASE WHEN contains(t, '=') THEN t ELSE t || repeat('=', CAST((4 - length(t) % 4) % 4 AS BIGINT)) END)"},
-    {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN array_to_string(list_transform(range(0, len(to_base64(" S "as_binary(b))), 76), lambda __l_i: substr(to_base64(" S "as_binary(b)), __l_i + 1, 76)), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
+    // (chunked: CRLF after every 76 characters, none at the end; base64 text has no CR / LF of its own. No lambda: a
+    // lambda's captured argument escapes the dialect's folds, so base64(CASE ... all values equal ...) evaluated its
+    // conditions; seed 9158)
+    {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN rtrim(regexp_replace(to_base64(" S "as_binary(b)), '(.{76})', '\\1' || chr(13) || chr(10), 'g'), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
     {"unhex", "(s) AS TRY(unhex(s))"},
     {"parse_url", "(u, p) AS " S "parse_url_impl(u, p), (u, p, k) AS " S "parse_url_impl(u, p, k)"},
     {"crc32", "(b) AS " S "crc32_impl(" S "as_binary(b))"},

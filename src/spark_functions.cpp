@@ -18519,6 +18519,166 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 	}
 }
 
+//! Spark's PushFoldableIntoBranches, then SimplifyConditionals: a call over a CASE / If whose conditions are
+//! deterministic and whose values are all foldable (its other arguments foldable) is the CASE of the call's values,
+//! and a CASE whose values are all equal is that value; so `if(ch IS NULL, NULL, '') / x` is NULL / x, NullPropagation
+//! makes it NULL and x is never evaluated (right(s, -1) is If(IsNull(s), NULL, ''): seed 9158, live 3.5.10). A call
+//! that fails on a value is left as written.
+bool SparkEqualFoldedValues(ClientContext &context, const Expression &left, const Expression &right);
+
+static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		PushFoldableIntoBranches(context, child);
+	});
+	// (Spark's If / CaseWhen only: the CASEs the user wrote, marked at bind; a condition folds where Spark folds it)
+	auto spark_conditional = [](const Expression &e) {
+		// (the mark itself: a select item's root carries its column name, and has no call above it to push)
+		return e.GetExpressionClass() == ExpressionClass::BOUND_CASE && e.GetAlias() == SparkConditionalAlias();
+	};
+	auto spark_foldable = [](const Expression &e) {
+		return e.IsFoldable() && !e.IsVolatile() && !ContainsHigherOrderFunction(e) && !ContainsSubquery(e) &&
+		       !ContainsEltIndexError(e);
+	};
+	if (spark_conditional(*expr)) {
+		// SimplifyConditionals: a branch whose condition folds to false / NULL is dropped, one that folds to true ends
+		// the CASE (its value); the conditions before it must have been dropped
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		if (!case_expr.ElseExpression()) {
+			return;
+		}
+		auto &checks = case_expr.CaseChecksMutable();
+		idx_t i = 0;
+		while (i < checks.size()) {
+			auto &when = *checks[i].when_expr;
+			if (!spark_foldable(when)) {
+				break;
+			}
+			Value condition;
+			if (!ExpressionExecutor::TryEvaluateScalar(context, when, condition)) {
+				break;
+			}
+			if (!condition.IsNull() && condition.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>()) {
+				if (checks[i].then_expr->GetReturnType() != expr->GetReturnType()) {
+					return;
+				}
+				auto alias = expr->GetAlias();
+				auto value = std::move(checks[i].then_expr);
+				expr = std::move(value);
+				if (!alias.empty() && alias != SparkConditionalAlias()) {
+					expr->SetAlias(alias);
+				}
+				return;
+			}
+			checks.erase(checks.begin() + i);
+		}
+		if (checks.empty()) {
+			if (case_expr.ElseExpression()->GetReturnType() != expr->GetReturnType()) {
+				return;
+			}
+			auto alias = expr->GetAlias();
+			auto value = std::move(case_expr.ElseMutable());
+			expr = std::move(value);
+			if (!alias.empty() && alias != SparkConditionalAlias()) {
+				expr->SetAlias(alias);
+			}
+		}
+		return;
+	}
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &func = expr->Cast<BoundFunctionExpression>();
+	if (func.Function().GetStability() == FunctionStability::VOLATILE || func.Function().HasBindLambdaCallback() ||
+	    ContainsHigherOrderFunction(*expr)) {
+		return;
+	}
+	auto &children = func.GetChildrenMutable();
+	idx_t case_index = DConstants::INVALID_INDEX;
+	for (idx_t i = 0; i < children.size(); i++) {
+		auto &child = *children[i];
+		if (spark_conditional(child) && case_index == DConstants::INVALID_INDEX) {
+			case_index = i;
+		} else if (!spark_foldable(child)) {
+			return;
+		}
+	}
+	if (case_index == DConstants::INVALID_INDEX) {
+		return;
+	}
+	auto &case_expr = children[case_index]->Cast<BoundCaseExpression>();
+	if (!case_expr.ElseExpression()) {
+		return;
+	}
+	vector<const Expression *> values;
+	for (auto &check : case_expr.CaseChecks()) {
+		if (SparkIsNondeterministic(*check.when_expr) || ContainsSubquery(*check.when_expr)) {
+			return;
+		}
+		values.push_back(check.then_expr.get());
+	}
+	values.push_back(case_expr.ElseExpression().get());
+	for (auto value : values) {
+		if (!spark_foldable(*value)) {
+			return;
+		}
+	}
+	// (SimplifyConditionals runs first: a CASE whose values are already equal is the existing equal-branch fold's)
+	auto same = [](const Value &a, const Value &b) {
+		return (a.IsNull() && b.IsNull()) || (!a.IsNull() && !b.IsNull() && a.type() == b.type() &&
+		                                      Value::NotDistinctFrom(a, b) && a.ToString() == b.ToString());
+	};
+	{
+		// (Spark's Literal equality: -0.0 is 0.0, 1 month is not 30 days)
+		bool originals_equal = true;
+		for (auto value : values) {
+			originals_equal = originals_equal && SparkEqualFoldedValues(context, *value, *values[0]);
+		}
+		if (originals_equal) {
+			return;
+		}
+	}
+	vector<Value> results;
+	for (auto value : values) {
+		auto call = expr->Copy();
+		call->Cast<BoundFunctionExpression>().GetChildrenMutable()[case_index] = value->Copy();
+		try {
+			results.push_back(ExpressionExecutor::EvaluateScalar(context, *call));
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
+			    error.Type() == ExceptionType::FATAL) {
+				throw;
+			}
+			return;
+		}
+	}
+	auto type = expr->GetReturnType();
+	auto alias = expr->GetAlias();
+	bool all_equal = true;
+	for (auto &result : results) {
+		all_equal = all_equal && same(result, results[0]);
+	}
+	if (!all_equal) {
+		// the call pushed into the branches: a CASE of its values, which a call above may push further
+		auto pushed = make_uniq<BoundCaseExpression>(type);
+		idx_t i = 0;
+		for (auto &check : case_expr.CaseChecks()) {
+			BoundCaseCheck pushed_check;
+			pushed_check.when_expr = check.when_expr->Copy();
+			pushed_check.then_expr = make_uniq<BoundConstantExpression>(results[i++]);
+			pushed->CaseChecksMutable().push_back(std::move(pushed_check));
+		}
+		pushed->ElseMutable() = make_uniq<BoundConstantExpression>(results[i]);
+		pushed->SetAlias(case_expr.GetAlias());
+		expr = std::move(pushed);
+		return;
+	}
+	expr = make_uniq<BoundConstantExpression>(results[0]);
+	if (!alias.empty()) {
+		expr->SetAlias(alias);
+	}
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
@@ -18539,6 +18699,9 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 			}
 		}
 	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		PushFoldableIntoBranches(context, *expr);
+	});
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		SelfComparisonExpression(context, *expr);
 	});
