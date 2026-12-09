@@ -102,6 +102,16 @@ doubles reach it."""
 example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L), ('x', -9223372036854775808L), (NULL, 1L), ('y', -1L), ('x', 123456789012L) AS t(g, bi) GROUP BY ROLLUP(g)"
 
 [[difference]]
+signature = "mismatch|*avg|value:float"
+sql = '\b\d{16,}'
+reason = """Plan-dependent (D7). avg / try_avg of BIGINT values past 2^53 sum in DOUBLE, so the result depends on the
+order of the partial sums, which in Spark follows the partitioning. SELECT try_avg(col) FROM VALUES (MAX), (MIN), (3):
+Spark local[1] 1.0, Spark local[2] (the oracle) 0.0, DuckDB 1.0 (rows summed in order). On local[2] the partial sums
+are MAX and MIN + 3 = MIN in DOUBLE (live 3.5.10, 2026-12-09; args_sweep seed 9131). Spark's own answer changes with
+the core count, so DuckDB cannot follow it. Only literals of 16 or more digits reach it."""
+example = "SELECT try_avg ( col ) FROM VALUES ( 9223372036854775807L ) , ( -9223372036854775808L ) , ( 3 ) AS tab ( col )"
+
+[[difference]]
 signature = "mismatch|*"
 sql = '(?i)CAST\(\s*\(?[\w.\s&|^+*%-]+?\)?\s+AS\s+FLOAT\s*\)'
 reason = """A column or integer expression cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5),
