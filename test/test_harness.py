@@ -443,6 +443,18 @@ def test_mutate_cap_range_huge_literals():
     assert cap_range("SELECT * FROM range(0, 10, 2)") == "SELECT * FROM range(0, 10, 2)"
 
 
+def test_isolation_skips_unseeded_samples():
+    """An unseeded sample draws different rows in every connection (plain DuckDB too): not an isolation finding."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "fuzz"))
+    from isolation import nondeterministic
+    assert nondeterministic("select * from t1 using sample 5;")
+    assert nondeterministic("SELECT * FROM t TABLESAMPLE 10%")
+    assert nondeterministic("SELECT random()")
+    assert not nondeterministic("select * from t1 using sample 5 (reservoir, 7)")
+    assert not nondeterministic("SELECT * FROM t TABLESAMPLE reservoir(5 ROWS) REPEATABLE (7)")
+    assert not nondeterministic("SELECT 1")
+
+
 def test_out_of_range_datetimes():
     """Dates / timestamps outside Python's datetime range compare by their internal value (days / microseconds since
     the epoch): the Spark collector keeps PySpark's internal number, DuckDB's client returns text."""
