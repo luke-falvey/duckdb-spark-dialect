@@ -126,6 +126,9 @@ inline void SparkStructFieldNames(vector<string> &names) {
 //! max / min of a FLOAT / DOUBLE keeping the first of equal values like Spark (spark_aggregates.cpp)
 AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type);
 
+//! max_by / min_by: Spark's MaxBy / MinBy, the later of tied orderings winning (spark_aggregates.cpp)
+AggregateFunction SparkMaxMinBy(bool max, const LogicalType &value_type, const LogicalType &key_type);
+
 //! The text of the statement being bound (set by the pre-bind hook, read by the post-bind hook): the names the query
 //! spells, which tell DuckDB's generated names (a_1 for a duplicate a) from written ones
 class SparkStatementTextState final : public ClientContextState {
