@@ -85,8 +85,8 @@ fuzz_differential_findings.sql               PASS=21  LENIENT=0  PHASE=0  FAIL=0
 fuzz_formats_json.sql                        PASS=76  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_regressions.sql                         PASS=113  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_sweep_findings.sql                      PASS=63  LENIENT=1  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
-generated_name_coercion.sql[ansi.enabled=false] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-generated_name_coercion.sql[ansi.enabled=true] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+generated_name_coercion.sql[ansi.enabled=false] PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+generated_name_coercion.sql[ansi.enabled=true] PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_name_rules.sql                     PASS=47  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_names.sql                          PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 grammar_audit.sql                            PASS=372  LENIENT=9  PHASE=1  FAIL=0  XFAIL=9  XPASS=0
@@ -766,7 +766,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=85225  LENIENT=6005  PHASE=1297  FAIL=0  XFAIL=166  XPASS=0
+TOTAL                                        PASS=85243  LENIENT=6005  PHASE=1297  FAIL=0  XFAIL=166  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -849,8 +849,8 @@ fuzz_differential_findings.sql               PASS=21  LENIENT=0  PHASE=0  FAIL=0
 fuzz_formats_json.sql                        PASS=76  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_regressions.sql                         PASS=113  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_sweep_findings.sql                      PASS=66  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-generated_name_coercion.sql[ansi.enabled=false] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-generated_name_coercion.sql[ansi.enabled=true] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+generated_name_coercion.sql[ansi.enabled=false] PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+generated_name_coercion.sql[ansi.enabled=true] PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_name_rules.sql                     PASS=47  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_names.sql                          PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 grammar_audit.sql                            PASS=379  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
@@ -1530,7 +1530,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=92524  LENIENT=0  PHASE=0  FAIL=0  XFAIL=169  XPASS=0
+TOTAL                                        PASS=92542  LENIENT=0  PHASE=0  FAIL=0  XFAIL=169  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1550,13 +1550,13 @@ TOTAL                                        PASS=92524  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48587 of 48589 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48591 of 48593 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 41870 of 41886 compared cases (100.0%): every case where Spark and the dialect both raise an error; 951 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 41884 of 41900 compared cases (100.0%): every case where Spark and the dialect both raise an error; 951 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 41877 of 41886 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 41891 of 41900 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
