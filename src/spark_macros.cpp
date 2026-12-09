@@ -123,7 +123,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), 1) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), 1)) END END, "
                        "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), i) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), CAST(i AS INTEGER))) END END"},
     {"replace", "(s, f) AS replace(s, f, ''), (s, f, r) AS replace(s, f, r)"},
-    {"space", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n <= 0 THEN '' ELSE repeat(' ', CAST(n AS BIGINT)) END"},
+    {"space", "(n) AS " S "repeat_checked(' ', CAST(n AS BIGINT))"},
+    // Spark's string repeat with its array size limits (repeat_checked)
+    {"repeat", "(s, n) AS " S "repeat_checked(s, CAST(n AS BIGINT))"},
     {"split", "(s, p) AS " S "split_impl(s, p, -1), (s, p, l) AS " S "split_impl(s, p, CAST(l AS INTEGER))"},
     {"substr", "(s, p) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), 2147483647), "
                "(s, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), CAST(l AS BIGINT))"},
