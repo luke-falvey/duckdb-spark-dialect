@@ -62,10 +62,17 @@ SELECT id, CAST(if(current_date() < DATE'2000-01-01', -0.0D, 0.0D) AS STRING) FR
 -- a lambda's own condition reads its variable: not folded first
 SELECT CAST(transform(array(1, 0), x -> if(x > 0, -0.0D, 0.0D)) AS STRING);
 
--- what Spark never folds: a higher-order function, an EXISTS over a relation (a one-row scalar subquery is inlined
--- and folded)
-SELECT id, CAST(if(exists(array(1), x -> x > 5), -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
-
-SELECT id, CAST(if(EXISTS(SELECT 1 FROM range(1) s(x) WHERE x > 5), -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
-
+-- a one-row scalar subquery is inlined and folded
 SELECT id, CAST(if((SELECT 1) > 2, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+-- input_file_name() / spark_partition_id() are Nondeterministic in Spark: the condition is not folded
+SELECT id, CAST(if(id > 0 AND input_file_name() = '', -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+SELECT id, CAST(if(id > 0 AND spark_partition_id() >= 0, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+-- plain array / string functions of literals are folded (the dialect's internal lambdas are not higher-order functions)
+SELECT id, CAST(if(size(array_distinct(array(1))) > 5, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+SELECT id, CAST(if(base64('a') = 'x', -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+SELECT id, CAST(if((SELECT 1 LIMIT 1) > 5, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;

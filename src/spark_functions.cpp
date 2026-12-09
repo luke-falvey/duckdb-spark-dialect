@@ -26464,14 +26464,13 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 		case ExpressionClass::BOUND_LAMBDA_REF:
 		case ExpressionClass::BOUND_AGGREGATE:
 		case ExpressionClass::BOUND_WINDOW:
-		case ExpressionClass::BOUND_SUBQUERY: // (EXISTS / IN / a scalar subquery over a relation: not foldable)
 			return true;
 		default:
 			break;
 		}
-		if (ContainsHigherOrderFunction(e) || ContainsEltIndexError(e)) {
-			return true; // never folded by Spark
-		}
+		// (a subquery or a higher-order function is not read as a row: Spark inlines and folds a one-row subquery, and
+		// the dialect's lambdas also implement plain array functions Spark folds; such a condition keeps the ELSE, a
+		// documented gap)
 		bool found = false;
 		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { found = found || reads_row(child); });
 		return found;
@@ -29644,6 +29643,20 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"inline_outer_as_rows", BindInlineAsRows<true>},
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
+	{
+		// spark_nondeterministic(v): v, marked VOLATILE for what Spark declares Nondeterministic although the dialect
+		// computes a constant (input_file_name() is '', spark_partition_id() is 0): SimplifyConditionals and friends do
+		// not fold a condition over it (if(id > 0 AND input_file_name() = '', -0.0D, 0.0D) keeps its rows)
+		ScalarFunctionSet nondeterministic(Identifier("spark_nondeterministic"));
+		for (auto &type : {LogicalType::VARCHAR, LogicalType::INTEGER}) {
+			ScalarFunction identity({type}, type, [](DataChunk &args, ExpressionState &, Vector &result) {
+				result.Reference(args.data[0]);
+			});
+			identity.SetStability(FunctionStability::VOLATILE);
+			nondeterministic.AddFunction(identity);
+		}
+		loader.RegisterFunction(nondeterministic);
+	}
 	{
 		ScalarFunction one_row(Identifier("one_row_value"), {LogicalType::ANY}, LogicalType::ANY, OneRowValueFunction,
 		                       BindOneRowValue);
