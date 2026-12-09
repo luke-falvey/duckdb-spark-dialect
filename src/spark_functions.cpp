@@ -76,6 +76,7 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/expression/expression_barrier.hpp"
@@ -11664,6 +11665,12 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		}
 		return SparkNullable(inner, sources);
 	}
+	if (string(key) == "make_timestamp") {
+		// DuckDB's make_timestamp(micros): the epoch-microseconds form the dialect builds (MillisToTimestamp,
+		// SecondsToTimestamp: NullIntolerant, nullable when the child is); any other arity stands for Spark's make_timestamp,
+		// nullable without ANSI
+		return children.size() != 1 || SparkNullable(*children[0], sources);
+	}
 	if (StringUtil::StartsWith(key, "kernel:spark_date_to_timestamp")) {
 		// Cast(date, timestamp) is not force-nullable, Cast(date, timestamp_ntz) is (Cast.scala:339-357)
 		return children.empty() || IsNtzType(func.GetReturnType()) || SparkNullable(*children[0], sources);
@@ -18879,6 +18886,42 @@ static void StripNullTestOperandMarkers(LogicalOperator &op) {
 	}
 }
 
+//! ReplaceExceptWithAntiJoin / ReplaceIntersectWithSemiJoin, then NullPropagation and PruneFilters: a distinct
+//! EXCEPT / INTERSECT joins on `l_i <=> r_i`; where a column's left value is the NULL literal and its right value is
+//! not nullable, `NULL <=> r` is IsNull(r), false, the right side an empty relation, never evaluated (EXCEPT is its
+//! left side, INTERSECT empty; live 3.5.10, seed 9143). ALL keeps both (a Union and an Aggregate in Spark)
+static bool IsNullLiteral(const Expression &expr) {
+	const Expression *e = &expr;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       e->Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
+static void NullSetOperandPlan(unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		NullSetOperandPlan(child);
+	}
+	if ((op->type != LogicalOperatorType::LOGICAL_EXCEPT && op->type != LogicalOperatorType::LOGICAL_INTERSECT) ||
+	    op->children.size() != 2 || op->Cast<LogicalSetOperation>().setop_all) {
+		return;
+	}
+	auto &left = *op->children[0];
+	auto &right = *op->children[1];
+	if (left.type != LogicalOperatorType::LOGICAL_PROJECTION || right.type != LogicalOperatorType::LOGICAL_PROJECTION ||
+	    left.expressions.size() != right.expressions.size()) {
+		return;
+	}
+	for (idx_t i = 0; i < left.expressions.size(); i++) {
+		if (IsNullLiteral(*left.expressions[i]) && !right.expressions[i]->IsVolatile() &&
+		    !SparkNullable(*right.expressions[i], nullptr)) {
+			op->children[1] = make_uniq<LogicalEmptyResult>(std::move(op->children[1]));
+			return;
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -18980,6 +19023,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan, true);
 	PropagateInstants(b, *plan);
+	NullSetOperandPlan(plan);
 	NullGuardPlan(input.context, *plan);
 	{
 		unordered_map<idx_t, LogicalOperator *> definitions;
@@ -27285,6 +27329,23 @@ ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
 	return value;
 }
 
+//! Two values Spark's ConstantFolding makes literals that Literal.equals reads as the same (-0.0 and 0.0, NaNs, nested
+//! too); not an interval (CalendarInterval compares field by field, DuckDB's Value equality reads 1 month as 30 days),
+//! nor what Spark never folds (an elt, a higher-order function)
+bool SparkEqualFoldedValues(ClientContext &context, const Expression &left, const Expression &right) {
+	if (left.GetReturnType() != right.GetReturnType() ||
+	    TypeVisitor::Contains(left.GetReturnType(), LogicalTypeId::INTERVAL)) {
+		return false;
+	}
+	auto fold = [&](const Expression &value, Value &result) {
+		return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
+		       !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
+		       ExpressionExecutor::TryEvaluateScalar(context, value, result);
+	};
+	Value a, b;
+	return fold(left, a) && fold(right, b) && !a.IsNull() && !b.IsNull() && a.type() == b.type() && a == b;
+}
+
 //! case_when(cond1, value1, cond2, value2, ..., else)
 template <bool IS_IF>
 ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
@@ -27323,6 +27384,35 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 		result->CaseChecksMutable().push_back(std::move(check));
 	}
 	result->ElseMutable() = SparkImplicitCast(b, std::move(args.back()), type);
+	// (only where the condition reads a row: one ConstantFolding can evaluate, a constant, a parameter, current_date(),
+	// makes Spark evaluate the whole If first, so if(false, -0.0D, 0.0D) is 0.0)
+	std::function<bool(const Expression &)> reads_row = [&](const Expression &e) -> bool {
+		switch (e.GetExpressionClass()) {
+		case ExpressionClass::BOUND_COLUMN_REF:
+		case ExpressionClass::BOUND_REF:
+		case ExpressionClass::BOUND_LAMBDA_REF:
+		case ExpressionClass::BOUND_AGGREGATE:
+		case ExpressionClass::BOUND_WINDOW:
+			return true;
+		default:
+			break;
+		}
+		// (a subquery or a higher-order function is not read as a row: Spark inlines and folds a one-row subquery, and
+		// the dialect's lambdas also implement plain array functions Spark folds; such a condition keeps the ELSE, a
+		// documented gap)
+		bool found = false;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { found = found || reads_row(child); });
+		return found;
+	};
+	if (IS_IF && reads_row(*result->CaseChecks()[0].when_expr) &&
+	    !SparkIsNondeterministic(*result->CaseChecks()[0].when_expr) &&
+	    SparkEqualFoldedValues(input.context, *result->CaseChecks()[0].then_expr, *result->ElseExpression())) {
+		// SimplifyConditionals: If(c, t, f) with t semanticEquals f (after ConstantFolding; a deterministic c) is t,
+		// where CaseWhen keeps its else. Literal equality reads -0.0 as 0.0, nested too, so if(c, -0.0D, 0.0D) is -0.0
+		// on every row (live 3.5.10) and CASE WHEN c THEN -0.0D ELSE 0.0D END is 0.0. The ELSE becomes the THEN: the
+		// equal-branch fold (NullPropagationExpression) keeps the ELSE as it keeps a CASE's
+		result->ElseMutable() = result->CaseChecks()[0].then_expr->Copy();
+	}
 	return std::move(result);
 }
 
