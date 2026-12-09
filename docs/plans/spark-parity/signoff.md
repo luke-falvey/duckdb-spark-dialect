@@ -269,8 +269,12 @@ dispatched by hand. Runs read through the REST API on 2026-12-08:
 
 **The sign-off gate (owner decision, 2026-12-08, relayed by the coordinator).** The rule of seven consecutive clean
 nights is replaced by **seven parallel `nightly.yml` runs on the final commit, each with a different seed, all
-clean**. The coordinator dispatches them when the code freeze is reached. A run is clean when both builds, the Fuzz
-job and the typing-settings job succeed. In the Fuzz job that means:
+clean**. The coordinator dispatches them when the code freeze is reached. A run is clean when both builds, the "Fuzz
+gate" job and the typing-settings job succeed. The fuzz work runs as five parallel jobs with the run's one seed
+(`mutate-release`, `mutate-sanitizer`, `sweep-differential`, `conf-fuzz`, `isolation-budget`; round 12): in one
+sequential job it did not fit in the 300-minute limit (canary 48206496124 spent 58 min in release mutation alone).
+Each part uploads `nightly-fuzz-<part>` and gates its own comparison steps; "Fuzz gate" fails unless all five
+succeeded. Commands, counts and what gates are unchanged. Clean means:
 
 - mutation fuzzing (release and AddressSanitizer / UBSan builds): no crash, sanitizer report or internal error
   (timeouts are reported and ruled on, never gating);
@@ -283,7 +287,7 @@ job and the typing-settings job succeed. In the Fuzz job that means:
   Isolation fails on any difference.
 
 These four comparison steps used to be `continue-on-error` and did not gate; since `e3b2429` they run to the end
-(also after an earlier failure) and a final step of the job fails unless all four are clean. A known difference
+(also after an earlier failure) and a final step of each fuzz job fails unless the comparison steps it ran are clean. A known difference
 needs a reason, a Spark-checked example that `replay.py --known` keeps reproducing, and a signature as narrow as the
 difference (a value difference is `mismatch|...`, never `*`, so that crashes and internal errors keep gating).
 Runs before the freeze (below) are tracked as findings, not counted toward the gate.
