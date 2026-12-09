@@ -433,5 +433,7 @@ unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input,
 //! holds a fallible subexpression occurring twice or more, counted as EquivalentExpressions counts (pass a root once per
 //! occurrence, e.g. an average's input twice: Average.updateExpressions uses its child twice)
 unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const Expression *> &roots);
+//! Spark's Expression.nullable == false (an allow-list): the one nullability table of the dialect's rules
+bool SparkNonNullable(const Expression &expr);
 
 } // namespace duckdb
