@@ -179,3 +179,7 @@ SELECT id, ai[5] FROM ne_t ORDER BY id;
 
 -- under ANSI an out-of-range literal index of the array constructor is declared not nullable (seed 9123 [23])
 SELECT id, isnotnull(array(id, k)[3]), isnull(array(id, k)[-1]) FROM ne_t ORDER BY id;
+
+-- ===== Pmod's r + n wraps (Java int / long arithmetic), no ANSI overflow (conf fuzz seed 9129) =====
+SELECT id, pmod(-5, -2147483648), pmod(k - 7, -2147483648), pmod(CAST(id AS BIGINT) - 9, -9223372036854775808L), pmod(5, -3)
+FROM ne_t ORDER BY id;

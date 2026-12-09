@@ -170,7 +170,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"conv", "(n, f, t) AS CASE WHEN " S "ansi_flag() THEN " S "conv_impl_ansi(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) ELSE " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) END"},
     {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "pmod_add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
     // Pmod's r + n: Java adds bytes and shorts as ints (pmod(-1Y, -128Y) is -1); ints and longs wrap
-    {"pmod_add", "(r, n) AS CASE WHEN typeof(r) IN ('TINYINT', 'SMALLINT') THEN CAST(r AS INTEGER) + CAST(n AS INTEGER) ELSE " S "add(r, n) END"},
+    // Pmod's r + n is Java int / long arithmetic: it wraps, with no ANSI overflow check (pmod(-5, -2147483648) is
+    // 2147483643, also under ANSI)
+    {"pmod_add", "(r, n) AS CASE WHEN typeof(r) IN ('TINYINT', 'SMALLINT') THEN CAST(r AS INTEGER) + CAST(n AS INTEGER) "
+                 "WHEN typeof(r) = 'INTEGER' THEN CAST((CAST(r AS BIGINT) + CAST(n AS BIGINT) + 6442450944) % 4294967296 - 2147483648 AS INTEGER) "
+                 "WHEN typeof(r) = 'BIGINT' THEN CAST((CAST(r AS HUGEINT) + CAST(n AS HUGEINT) + 27670116110564327424::HUGEINT) % 18446744073709551616::HUGEINT - 9223372036854775808::HUGEINT AS BIGINT) "
+                 "ELSE " S "add(r, n) END"},
     {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_impl(v, lo, hi, n)"},
     {"rand", "() AS random(), (s) AS " S "rand_seeded(s)"},
     {"random", "() AS random(), (s) AS " S "rand_seeded(s)"},
