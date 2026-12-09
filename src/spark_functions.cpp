@@ -11462,8 +11462,13 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 		std::function<void(const Expression &)> scan = [&](const Expression &e) {
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 				auto &value = e.Cast<BoundConstantExpression>().GetValue();
-				index_zero = index_zero || (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
-				                            StringUtil::StartsWith(value.ToString(), "[INVALID_INDEX_OF_ZERO]"));
+				// array_insert's index 0, slice's start 0 / negative length (Slice is nullable only as its children
+				// are: count(slice(array(0, k), 0, 0)) is count(1), differential seed 9143)
+				index_zero = index_zero ||
+				             (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
+				              (StringUtil::StartsWith(value.ToString(), "[INVALID_INDEX_OF_ZERO]") ||
+				               StringUtil::StartsWith(value.ToString(), "Unexpected value for start in function slice") ||
+				               StringUtil::StartsWith(value.ToString(), "Unexpected value for length in function slice")));
 			}
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 			    e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "len" &&
@@ -15705,6 +15710,26 @@ void TypeOfThroughUnionPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) { visit(*root); });
 }
 
+//! elt's index error (a spark_kernel keyed elt_index_error): Spark's Elt is never foldable, nor is what contains it
+static bool IsEltIndexError(const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = e.Cast<BoundFunctionExpression>();
+	// a kernel is bound as spark_kernel, its own name the start of its registry key
+	return func.Function().GetName().GetIdentifierName() == "spark_kernel" && func.BindInfo() &&
+	       StringUtil::StartsWith(func.BindInfo()->Cast<SparkKernelData>().key, "elt_index_error(");
+}
+
+static bool ContainsEltIndexError(const Expression &e) {
+	if (IsEltIndexError(e)) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { found = found || ContainsEltIndexError(child); });
+	return found;
+}
+
 static void RaiseFoldErrors(ClientContext &context, Expression &expr);
 
 //! The operands of an And / Or (or a filter's conditions, DuckDB's split WHERE), left-associative as Spark parses them
@@ -15713,7 +15738,8 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 	bool leading = true;
 	bool decided = false;
 	for (auto &child : operands) {
-		bool foldable = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child);
+		bool foldable = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
+		                !ContainsEltIndexError(*child);
 		leading = leading && foldable;
 		if (leading && decided) {
 			continue;
@@ -15758,8 +15784,25 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		                           expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR);
 		return;
 	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &else_expr = expr.Cast<BoundCaseExpression>().Else();
+		if (IsEltIndexError(else_expr)) {
+			// Spark's Elt is never foldable (it does not override foldable): its index error is raised for a row only
+			// (elt(0, 'a', 'b') over no rows is empty; conf-fuzz seed 9145). Its children are folded as any others
+			// (elt(1/0, 'a') raises DIVIDE_BY_ZERO while optimizing), the index error itself is not
+			ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
+				if (&child == &else_expr) {
+					ExpressionIterator::EnumerateChildren(child,
+					                                      [&](Expression &arg) { RaiseFoldErrors(context, arg); });
+				} else {
+					RaiseFoldErrors(context, child);
+				}
+			});
+			return;
+		}
+	}
 	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr) &&
-	    !ContainsHigherOrderFunction(expr)) {
+	    !ContainsHigherOrderFunction(expr) && !ContainsEltIndexError(expr)) {
 		try {
 			ExpressionExecutor::EvaluateScalar(context, expr);
 		} catch (std::exception &ex) {
@@ -16076,9 +16119,27 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			       ExpressionExecutor::TryEvaluateScalar(context, value, result) && result.IsNull();
 		};
 		bool else_null = else_expr && folds_to_null(*else_expr);
+		// two values ConstantFolding makes the same literal are the same value too (if(c, isnull(CAST(X'' AS
+		// STRING)), false) is if(c, false, false): seed 9142, the condition never evaluated)
+		// (not what Spark never folds: an elt, a higher-order function)
+		auto fold = [&](const Expression &value, Value &result) {
+			return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
+			       !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
+			       ExpressionExecutor::TryEvaluateScalar(context, value, result);
+		};
+		Value else_value;
+		bool else_folds = else_expr && !else_null && fold(*else_expr, else_value) && !else_value.IsNull();
+		auto same_constant = [&](const Expression &value) {
+			Value result;
+			// (not an interval anywhere in the type: Value equality reads 1 month as 30 days)
+			return else_folds && value.GetReturnType() == else_expr->GetReturnType() &&
+			       !TypeVisitor::Contains(else_value.type(), LogicalTypeId::INTERVAL) && fold(value, result) &&
+			       !result.IsNull() && result.type() == else_value.type() && result == else_value;
+		};
 		for (auto &check : case_expr.CaseChecks()) {
 			same = same && !SparkIsNondeterministic(*check.when_expr) && !ContainsSubquery(*check.when_expr) &&
-			       (check.then_expr->Equals(*else_expr) || (else_null && folds_to_null(*check.then_expr)));
+			       (check.then_expr->Equals(*else_expr) || (else_null && folds_to_null(*check.then_expr)) ||
+			        same_constant(*check.then_expr));
 		}
 		if (same) {
 			auto alias = expr->GetAlias();
@@ -16412,29 +16473,46 @@ static bool InWithNullLiteral(const Expression &expr) {
 	return false;
 }
 
-//! UnwrapCastInBinaryComparison: CAST(e AS DECIMAL / DOUBLE / FLOAT) = literal with e of an integral type and a
-//! literal no value of e's type equals (a fraction, or out of its range) is falseIfNotNull(e), which a predicate's
-//! ReplaceNullWithFalseInPredicate makes false: e is never evaluated (seed 9132: -2147483648 - id = 3.14159 raises no
-//! ARITHMETIC_OVERFLOW over a table; live 3.5.10 plans an empty LocalTableScan)
-//! Gated as Spark gates it (canUnwrapCast: a widening, Cast.canUpCast, but not INT / BIGINT to FLOAT nor BIGINT to
-//! DOUBLE; the literal of the cast's type; e not foldable). Only EqualTo, and only where the result is a predicate.
-static bool UnwrapsIntegralCast(const LogicalType &source, const LogicalType &target) {
-	idx_t digits;
-	switch (source.id()) {
+//! UnwrapCastInBinaryComparison: CAST(e AS wider) <op> literal with e of an integral type or BOOLEAN and a literal
+//! outside e's range (or a fraction) is falseIfNotNull(e) / trueIfNotNull(e) / FalseLiteral (UnwrapCastFold), which
+//! a predicate's ReplaceNullWithFalseInPredicate makes false: e is never evaluated (seed 9132: -2147483648 - id =
+//! 3.14159 raises no ARITHMETIC_OVERFLOW over a table; live 3.5.10 plans an empty LocalTableScan). Gated as Spark
+//! gates it (canUnwrapCast; the literal of the cast's type; e not foldable).
+static bool IntegralWidth(LogicalTypeId id, idx_t &digits, int &rank) {
+	switch (id) {
 	case LogicalTypeId::TINYINT:
-		digits = 3;
-		break;
+		digits = 3, rank = 1;
+		return true;
 	case LogicalTypeId::SMALLINT:
-		digits = 5;
-		break;
+		digits = 5, rank = 2;
+		return true;
 	case LogicalTypeId::INTEGER:
-		digits = 10;
-		break;
+		digits = 10, rank = 3;
+		return true;
 	case LogicalTypeId::BIGINT:
-		digits = 20;
-		break;
+		digits = 20, rank = 4;
+		return true;
 	default:
 		return false;
+	}
+}
+
+//! canUnwrapCast: a BOOLEAN to any number; an integral type widened (Cast.canUpCast), but not INT / BIGINT to FLOAT nor
+//! BIGINT to DOUBLE
+static bool UnwrapsIntegralCast(const LogicalType &source, const LogicalType &target) {
+	if (source.id() == LogicalTypeId::BOOLEAN) {
+		idx_t digits;
+		int rank;
+		return IntegralWidth(target.id(), digits, rank) || target.id() == LogicalTypeId::DECIMAL ||
+		       target.id() == LogicalTypeId::FLOAT || target.id() == LogicalTypeId::DOUBLE;
+	}
+	idx_t digits, target_digits;
+	int rank, target_rank;
+	if (!IntegralWidth(source.id(), digits, rank)) {
+		return false;
+	}
+	if (IntegralWidth(target.id(), target_digits, target_rank)) {
+		return target_rank > rank;
 	}
 	if (target.id() == LogicalTypeId::DOUBLE) {
 		return source.id() != LogicalTypeId::BIGINT;
@@ -16448,86 +16526,216 @@ static bool UnwrapsIntegralCast(const LogicalType &source, const LogicalType &ta
 	return false;
 }
 
-static bool UnrepresentableIntegralEquality(ClientContext &context, const Expression &expr) {
-	if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
-	    expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-		return false;
+//! What UnwrapCastInBinaryComparison makes of CAST(e AS wider) <op> literal when the literal is outside e's range (or at
+//! its edge, or a fraction): falseIfNotNull(e) / trueIfNotNull(e) (a constant when e is not nullable, else e IS NULL
+//! AND / OR NULL), or FalseLiteral (<=>)
+enum class UnwrapFold : uint8_t { NONE, FALSE_IF_NOT_NULL, TRUE_IF_NOT_NULL, FALSE_CONSTANT };
+
+//! UnwrapCastFold for the cast side `other` of CAST(e) <op> value. A literal inside e's range moves to e's type and the
+//! rule applies again (Spark runs it to a fixed point: CAST(CAST(b AS TINYINT) AS BIGINT) <=> 3L is CAST(b AS TINYINT)
+//! <=> 3Y, then FalseLiteral)
+static UnwrapFold UnwrapCastSide(ClientContext &context, const Expression &other, ExpressionType op, const Value &value,
+                                 const Expression **from, idx_t depth = 0) {
+	// a cast, or an ANSI cast: RaiseCastError's / AnsiNullCheck's kernel over the TRY_CAST it checks
+	const Expression *cast_expr = &other;
+	if (cast_expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = cast_expr->Cast<BoundFunctionExpression>();
+		if (func.Function().GetName().GetIdentifierName() == "spark_kernel" && func.BindInfo() &&
+		    (StringUtil::StartsWith(func.BindInfo()->Cast<SparkKernelData>().key, "spark_cast_error@@") ||
+		     StringUtil::StartsWith(func.BindInfo()->Cast<SparkKernelData>().key, "spark_ansi_null_check(")) &&
+		    !func.GetChildren().empty() && BoundCastExpression::IsCast(*func.GetChildren()[0])) {
+			cast_expr = func.GetChildren()[0].get();
+		} else if (BoundCastExpression::IsCast(*cast_expr) && BoundCastExpression::IsTryCast(func)) {
+			return UnwrapFold::NONE;
+		}
 	}
-	auto &cmp = expr.Cast<BoundFunctionExpression>();
-	auto &left = BoundComparisonExpression::Left(cmp);
-	auto &right = BoundComparisonExpression::Right(cmp);
-	for (auto side : {&left, &right}) {
-		auto &other = side == &left ? right : left;
-		if (!side->IsFoldable() || side->IsVolatile() || !BoundCastExpression::IsCast(other) ||
-		    BoundCastExpression::IsTryCast(other.Cast<BoundFunctionExpression>())) {
-			continue;
+	if (depth > 4 || !BoundCastExpression::IsCast(*cast_expr)) {
+		return UnwrapFold::NONE;
+	}
+	auto &cast = cast_expr->Cast<BoundFunctionExpression>();
+	auto source = BoundCastExpression::SourceType(cast);
+	auto target = BoundCastExpression::TargetType(cast);
+	if (!UnwrapsIntegralCast(source, target) || BoundCastExpression::Child(cast).IsFoldable() ||
+	    value.type() != target) {
+		return UnwrapFold::NONE;
+	}
+	hugeint_t low, high;
+	switch (source.id()) {
+	case LogicalTypeId::BOOLEAN:
+		low = 0, high = 1;
+		break;
+	case LogicalTypeId::TINYINT:
+		low = NumericLimits<int8_t>::Minimum(), high = NumericLimits<int8_t>::Maximum();
+		break;
+	case LogicalTypeId::SMALLINT:
+		low = NumericLimits<int16_t>::Minimum(), high = NumericLimits<int16_t>::Maximum();
+		break;
+	case LogicalTypeId::INTEGER:
+		low = NumericLimits<int32_t>::Minimum(), high = NumericLimits<int32_t>::Maximum();
+		break;
+	default:
+		low = NumericLimits<int64_t>::Minimum(), high = NumericLimits<int64_t>::Maximum();
+		break;
+	}
+	// where the literal lies: above, at the top, a fraction / an integer inside, at the bottom, below
+	enum { ABOVE, AT_MAX, FRACTION, INSIDE, AT_MIN, BELOW, UNKNOWN } where = UNKNOWN;
+	idx_t digits;
+	int rank;
+	if (value.type().id() == LogicalTypeId::DECIMAL || IntegralWidth(value.type().id(), digits, rank) ||
+	    value.type().id() == LogicalTypeId::HUGEINT) {
+		// exactly, on the unscaled value: a double drops digits (1.0000000000000000001, 2^63 against BIGINT)
+		auto scale = value.type().id() == LogicalTypeId::DECIMAL ? DecimalType::GetScale(value.type()) : 0;
+		auto wide = value.DefaultTryCastAs(LogicalType::DECIMAL(38, scale));
+		if (!wide) {
+			return UnwrapFold::NONE;
 		}
-		auto &cast = other.Cast<BoundFunctionExpression>();
-		auto source = BoundCastExpression::SourceType(cast);
-		auto target = BoundCastExpression::TargetType(cast);
-		Value value;
-		if (!UnwrapsIntegralCast(source, target) || BoundCastExpression::Child(cast).IsFoldable() ||
-		    side->GetReturnType() != target || !ExpressionExecutor::TryEvaluateScalar(context, *side, value) ||
-		    value.IsNull()) {
-			continue;
-		}
-		if (value.type().id() == LogicalTypeId::DECIMAL) {
-			// exactly, on the unscaled value: a double drops digits (1.0000000000000000001, 2^63 against BIGINT)
-			auto scale = DecimalType::GetScale(value.type());
-			auto wide = value.DefaultTryCastAs(LogicalType::DECIMAL(38, scale));
-			if (!wide) {
-				continue;
-			}
-			auto unscaled = wide->GetValueUnsafe<hugeint_t>();
-			auto &power = Hugeint::POWERS_OF_TEN[scale];
-			if (unscaled % power != hugeint_t(0)) {
-				return true;
-			}
-			auto integer = unscaled / power;
-			hugeint_t low, high;
-			switch (source.id()) {
-			case LogicalTypeId::TINYINT:
-				low = NumericLimits<int8_t>::Minimum(), high = NumericLimits<int8_t>::Maximum();
-				break;
-			case LogicalTypeId::SMALLINT:
-				low = NumericLimits<int16_t>::Minimum(), high = NumericLimits<int16_t>::Maximum();
-				break;
-			case LogicalTypeId::INTEGER:
-				low = NumericLimits<int32_t>::Minimum(), high = NumericLimits<int32_t>::Maximum();
-				break;
-			default:
-				low = NumericLimits<int64_t>::Minimum(), high = NumericLimits<int64_t>::Maximum();
-				break;
-			}
-			return integer < low || integer > high;
-		}
+		auto unscaled = wide->GetValueUnsafe<hugeint_t>();
+		auto &power = Hugeint::POWERS_OF_TEN[scale];
+		auto top = high * power;
+		auto bottom = low * power;
+		where = unscaled > top       ? ABOVE
+		        : unscaled == top    ? AT_MAX
+		        : unscaled < bottom  ? BELOW
+		        : unscaled == bottom ? AT_MIN
+		        : unscaled % power != hugeint_t(0) ? FRACTION
+		                                            : INSIDE;
+	} else {
 		double number;
 		try {
 			number = value.GetValue<double>();
 		} catch (...) {
-			continue;
+			return UnwrapFold::NONE;
 		}
 		if (std::isnan(number) || std::isinf(number)) {
-			continue;
+			return UnwrapFold::NONE;
 		}
-		double low, high;
-		switch (source.id()) {
-		case LogicalTypeId::TINYINT:
-			low = NumericLimits<int8_t>::Minimum(), high = NumericLimits<int8_t>::Maximum();
+		if (source.id() == LogicalTypeId::BIGINT) {
+			// only what a double tells for sure (a fraction below 2^52, a magnitude past 2^64)
+			where = number > 0x1p64                                         ? ABOVE
+			        : number < -0x1p64                                      ? BELOW
+			        : std::floor(number) != number && std::fabs(number) < 0x1p52 ? FRACTION
+			                                                                     : UNKNOWN;
+		} else {
+			auto top = Hugeint::Cast<double>(high);
+			auto bottom = Hugeint::Cast<double>(low);
+			where = number > top       ? ABOVE
+			        : number == top    ? AT_MAX
+			        : number < bottom  ? BELOW
+			        : number == bottom ? AT_MIN
+			        : std::floor(number) != number ? FRACTION
+			                                       : INSIDE;
+		}
+	}
+	UnwrapFold fold = UnwrapFold::NONE;
+	switch (where) {
+	case ABOVE:
+	case BELOW: {
+		bool above = where == ABOVE;
+		switch (op) {
+		case ExpressionType::COMPARE_EQUAL:
+			fold = UnwrapFold::FALSE_IF_NOT_NULL;
 			break;
-		case LogicalTypeId::SMALLINT:
-			low = NumericLimits<int16_t>::Minimum(), high = NumericLimits<int16_t>::Maximum();
+		case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+			fold = UnwrapFold::FALSE_CONSTANT;
 			break;
-		case LogicalTypeId::INTEGER:
-			low = NumericLimits<int32_t>::Minimum(), high = NumericLimits<int32_t>::Maximum();
+		case ExpressionType::COMPARE_NOTEQUAL:
+			fold = UnwrapFold::TRUE_IF_NOT_NULL;
+			break;
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			fold = above ? UnwrapFold::FALSE_IF_NOT_NULL : UnwrapFold::TRUE_IF_NOT_NULL;
+			break;
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			fold = above ? UnwrapFold::TRUE_IF_NOT_NULL : UnwrapFold::FALSE_IF_NOT_NULL;
 			break;
 		default:
-			// BIGINT: only what a double tells for sure (a fraction below 2^52, a magnitude past 2^64)
-			return (std::floor(number) != number && std::fabs(number) < 0x1p52) || std::fabs(number) > 0x1p64;
+			break;
 		}
-		return std::floor(number) != number || number < low || number > high;
+		break;
 	}
-	return false;
+	case AT_MAX:
+		fold = op == ExpressionType::COMPARE_GREATERTHAN         ? UnwrapFold::FALSE_IF_NOT_NULL
+		       : op == ExpressionType::COMPARE_LESSTHANOREQUALTO ? UnwrapFold::TRUE_IF_NOT_NULL
+		                                                         : UnwrapFold::NONE;
+		break;
+	case AT_MIN:
+		fold = op == ExpressionType::COMPARE_LESSTHAN               ? UnwrapFold::FALSE_IF_NOT_NULL
+		       : op == ExpressionType::COMPARE_GREATERTHANOREQUALTO ? UnwrapFold::TRUE_IF_NOT_NULL
+		                                                            : UnwrapFold::NONE;
+		break;
+	case FRACTION:
+		fold = op == ExpressionType::COMPARE_EQUAL               ? UnwrapFold::FALSE_IF_NOT_NULL
+		       : op == ExpressionType::COMPARE_NOT_DISTINCT_FROM ? UnwrapFold::FALSE_CONSTANT
+		       : op == ExpressionType::COMPARE_NOTEQUAL          ? UnwrapFold::TRUE_IF_NOT_NULL
+		                                                         : UnwrapFold::NONE;
+		break;
+	default:
+		break;
+	}
+	if (fold == UnwrapFold::NONE &&
+	    (where == INSIDE || ((where == AT_MAX || where == AT_MIN) && (op == ExpressionType::COMPARE_EQUAL ||
+	                                                               op == ExpressionType::COMPARE_NOT_DISTINCT_FROM)))) {
+		// the literal in e's type, exactly (an integer inside its range)
+		auto narrow = source.id() == LogicalTypeId::BOOLEAN ? optional<Value>() : value.DefaultTryCastAs(source);
+		if (narrow) {
+			return UnwrapCastSide(context, BoundCastExpression::Child(cast), op, *narrow, from, depth + 1);
+		}
+		return UnwrapFold::NONE;
+	}
+	if (fold != UnwrapFold::NONE && from) {
+		*from = &BoundCastExpression::Child(cast);
+	}
+	return fold;
+}
+
+static UnwrapFold UnwrapCastFold(ClientContext &context, const Expression &expr, const Expression **from = nullptr) {
+	auto type = expr.GetExpressionType();
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !BoundComparisonExpression::IsComparison(expr) ||
+	    type == ExpressionType::COMPARE_DISTINCT_FROM) {
+		return UnwrapFold::NONE;
+	}
+	auto &cmp = expr.Cast<BoundFunctionExpression>();
+	if (cmp.GetChildren().size() != 2) {
+		return UnwrapFold::NONE;
+	}
+	auto &left = BoundComparisonExpression::Left(cmp);
+	auto &right = BoundComparisonExpression::Right(cmp);
+	for (auto side : {&right, &left}) {
+		auto &other = side == &left ? right : left;
+		Value value;
+		if (!side->IsFoldable() || side->IsVolatile() || side->GetReturnType() != other.GetReturnType() ||
+		    !ExpressionExecutor::TryEvaluateScalar(context, *side, value) || value.IsNull()) {
+			continue;
+		}
+		// the comparison as CAST(e) <op> literal
+		auto op = side == &left ? FlipComparisonExpression(type) : type;
+		auto fold = UnwrapCastSide(context, other, op, value, from);
+		if (fold != UnwrapFold::NONE) {
+			return fold;
+		}
+	}
+	return UnwrapFold::NONE;
+}
+
+//! UnwrapCastInBinaryComparison anywhere (a projection's too): with e not nullable, falseIfNotNull(e) is false and
+//! trueIfNotNull(e) true, and <=> a literal no value of e equals is false; e is never evaluated (conf-fuzz seed 9145:
+//! equal_null(si * -128Y, 2147483648) raises no BINARY_ARITHMETIC_OVERFLOW; CAST(b AS TINYINT) <=> 3Y). Not inside a
+//! lambda, whose parameters are not columns
+static void UnwrapCastConstants(ClientContext &context, unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		return;
+	}
+	const Expression *from = nullptr;
+	auto fold = UnwrapCastFold(context, *expr, &from);
+	if (fold == UnwrapFold::FALSE_CONSTANT ||
+	    (fold != UnwrapFold::NONE && from && NonNullableExpression(*from))) {
+		auto alias = expr->GetAlias();
+		expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(fold == UnwrapFold::TRUE_IF_NOT_NULL));
+		expr->SetAlias(alias);
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { UnwrapCastConstants(context, child); });
 }
 
 //! ReplaceNullWithFalseInPredicate: in a filter or join condition (through AND / OR), NOT (v IN (..., NULL, ...))
@@ -16578,7 +16786,8 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 		}
 		return;
 	}
-	if (UnrepresentableIntegralEquality(context, *expr)) {
+	auto fold = UnwrapCastFold(context, *expr);
+	if (fold == UnwrapFold::FALSE_IF_NOT_NULL || fold == UnwrapFold::FALSE_CONSTANT) {
 		auto alias = expr->GetAlias();
 		expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
 		expr->SetAlias(alias);
@@ -16743,6 +16952,9 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		FalseCaseConditions(context, *expr);
+	});
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		UnwrapCastConstants(context, *expr);
 	});
 	bool in_values = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET;
 	if (AnsiEnabled(context)) {
