@@ -39,6 +39,12 @@ CREATE TABLE r4_t (id INT, s STRING, vc STRING, dl DOUBLE, ai ARRAY<INT>, b BOOL
 INSERT INTO r4_t VALUES (1, 'a, b', 'x', CAST(NULL AS DOUBLE), array(1), true), (7, NULL, 'y', 1.0, array(1, 2, 3), true),
   (9, '3', '5', 2.5, NULL, NULL);
 
+-- @setup
+CREATE TABLE rv_t (id INT, s STRING) USING parquet;
+
+-- @setup
+INSERT INTO rv_t VALUES (1, 'a'), (7, 'b');
+
 -- ===== SimplifyBinaryComparison =====
 SELECT id FROM f53_t WHERE split_part(s, ', ', 0) <=> split_part(s, ', ', 0) ORDER BY id;
 
@@ -634,3 +640,24 @@ SELECT id FROM r4_t WHERE (nanvl(dl, length(split_part('a,b', ',', 0))) = 1 AND 
 SELECT id FROM r4_t WHERE (CASE WHEN id > 0 THEN split_part('a,b', ',', 0) END = 'b' AND NULL) OR id > 6 ORDER BY id;
 
 SELECT id FROM r4_t WHERE (coalesce(s, split_part('a,b', ',', 0)) = 'b' AND NULL) OR id > 6 ORDER BY id;
+
+-- ===== an And / Or whose operands all fold is computed from their values (DuckDB would evaluate every operand; final review) =====
+SELECT id FROM rv_t WHERE ((length('a') = 1 OR CAST('x' AS INT) = 1) IS NOT NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM rv_t WHERE (CAST((length('a') = 1 OR CAST('x' AS INT) = 1) AS INT) + 1 = 2 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM rv_t WHERE ((length('a') = 1 OR split_part('a,b', ',', 0) = 'x') IS NOT NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM rv_t WHERE (NOT (length('a') = 1 OR split_part('a,b', ',', 0) = 'x') AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM rv_t WHERE ((length('a') = 2 AND split_part('a,b', ',', 0) = 'x') = false AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM rv_t WHERE concat(s, string(NOT (length('a') = 1 OR split_part('a,b', ',', 0) = 'x'))) <=> concat(s, string(NOT (length('a') = 1 OR split_part('a,b', ',', 0) = 'x'))) ORDER BY id;
+
+SELECT id FROM rv_t WHERE ((length('a') = 1 OR CAST('x' AS INT) = 1) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM rv_t WHERE (NULL AND (length('a') = 1 OR CAST('x' AS INT) = 1)) OR id > 6 ORDER BY id;
+
+SELECT id FROM rv_t WHERE ((length('a') = 1 OR CAST('x' AS INT) = 1) AND length('b') = 1 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM rv_t WHERE (array_union(array(CAST((length('a') = 1 OR split_part('a,b', ',', 0) = 'x') AS INT)), array(2)) = array(1, 2) AND NULL) OR id > 6 ORDER BY id;

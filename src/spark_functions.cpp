@@ -16242,6 +16242,7 @@ static bool IsFoldFailure(std::exception &ex) {
 
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
 const char *SparkConditionalAlias();
+static string SparkDisplayName(const Expression &expr);
 
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does
 static SparkFold SparkFoldChildren(ClientContext &context, const Expression &expr) {
@@ -16340,6 +16341,7 @@ static SparkFold SparkFoldExpression(ClientContext &context, const Expression &e
 		bool is_or = expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR;
 		bool leading = true;
 		bool kept = false;
+		bool any_null = false;
 		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
 			Value child_value;
 			auto fold = SparkFoldExpression(context, *child, child_value);
@@ -16351,6 +16353,7 @@ static SparkFold SparkFoldExpression(ClientContext &context, const Expression &e
 				kept = true;
 				continue;
 			}
+			any_null = any_null || child_value.IsNull();
 			if (!child_value.IsNull() && child_value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() == is_or) {
 				// decided: the operands after it are not folded (DuckDB flattens `x AND (false AND <fails>)`, which
 				// Spark folds to false, and `x AND false AND <fails>`, which it fails on, alike: the rewrite is kept
@@ -16365,11 +16368,9 @@ static SparkFold SparkFoldExpression(ClientContext &context, const Expression &e
 		if (kept || !foldable) {
 			return SparkFold::KEPT;
 		}
-		try {
-			value = ExpressionExecutor::EvaluateScalar(context, expr, true);
-		} catch (std::exception &ex) {
-			return IsFoldFailure(ex) ? SparkFold::FAILS : SparkFold::KEPT;
-		}
+		// every operand folded and none decided: NULL where one is NULL, else !is_or (DuckDB's evaluation of the
+		// whole would evaluate every operand again, no short circuit)
+		value = any_null ? Value(LogicalType::BOOLEAN) : Value::BOOLEAN(!is_or);
 		return SparkFold::VALUE;
 	}
 	if (!foldable) {
@@ -19507,6 +19508,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		NtzAliasCastPlan(input.context, *plan, false);
 		StoredIntervalPlan(input.optimizer.binder, *plan, false);
 		StripNullMapKeyLookupPlan(*plan);
+		StripConditionalMarks(*plan);
 		return;
 	}
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
@@ -24507,8 +24509,7 @@ ExprP BindAliasField(FunctionBindExpressionInput &input) {
 	if (input.children.size() == 3) {
 		return Arg(input, 2);
 	}
-	auto base = input.children[0]->GetAlias().empty() ? input.children[0]->ToString()
-	                                                   : input.children[0]->GetAlias().GetIdentifierName();
+	auto base = SparkDisplayName(*input.children[0]);
 	throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s`.`%s` "
 	                      "cannot be resolved.",
 	                      base, name);
@@ -24548,7 +24549,7 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 	if (type.id() != LogicalTypeId::STRUCT && type.id() != LogicalTypeId::MAP && type.id() != LogicalTypeId::LIST &&
 	    !IsNull(type)) {
 		// ExtractValue of a value that is not complex
-		auto base_name = base->GetAlias().empty() ? base->ToString() : base->GetAlias().GetIdentifierName();
+		auto base_name = SparkDisplayName(*base);
 		throw BinderException("[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"%s\". Need a complex type "
 		                      "[STRUCT, ARRAY, MAP] but got \"%s\".",
 		                      base_name, StringUtil::Upper(SparkTypeName(base->GetReturnType())));
@@ -24918,6 +24919,15 @@ void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types,
 //! Stripped at the end of SparkPreOptimize.
 const char *SparkConditionalAlias() {
 	return "__spark_conditional";
+}
+
+//! An expression's name in a message: its alias, unless that is the conditional mark (or none), else its text
+static string SparkDisplayName(const Expression &expr) {
+	auto &alias = expr.GetAlias();
+	if (alias.empty() || alias == SparkConditionalAlias()) {
+		return expr.ToString();
+	}
+	return alias.GetIdentifierName();
 }
 
 static void MarkConditional(Expression &expr) {
