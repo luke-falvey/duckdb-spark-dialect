@@ -346,9 +346,10 @@ const SparkMacro SPARK_MACROS[] = {
      "WHEN p < 0 AND -p <= len(a) THEN list_concat(list_slice(a, 1, len(a) + p + 1), [v], list_slice(a, len(a) + p + 2, len(a))) "
      "WHEN p < 0 THEN list_concat([v], list_transform(range(CASE WHEN p < -2147483632 THEN 0 ELSE -p - len(a) - 1 END), lambda __l_i: NULL), a) "
      "ELSE error('[INVALID_INDEX_OF_ZERO] The index 0 is invalid.' || left(CAST(len(a) AS VARCHAR), 0)) END"},
-    {"slice", "(a, s, l) AS CASE WHEN a IS NULL OR s IS NULL OR l IS NULL THEN NULL WHEN l < 0 THEN error('Unexpected value for length in function slice: length must be greater than or equal to 0.') "
+    // the errors carry len(a) (an empty suffix) so that the count fold still sees the array once the CASE folds away
+    {"slice", "(a, s, l) AS CASE WHEN a IS NULL OR s IS NULL OR l IS NULL THEN NULL WHEN l < 0 THEN error('Unexpected value for length in function slice: length must be greater than or equal to 0.' || left(CAST(len(a) AS VARCHAR), 0)) "
               "WHEN s > 0 THEN list_slice(a, s, CAST(s AS BIGINT) + l - 1) WHEN s < 0 AND len(a) + s + 1 >= 1 THEN list_slice(a, len(a) + s + 1, len(a) + s + l) "
-              "WHEN s < 0 THEN [] ELSE error('Unexpected value for start in function slice: SQL array indices start at 1.') END"},
+              "WHEN s < 0 THEN [] ELSE error('Unexpected value for start in function slice: SQL array indices start at 1.' || left(CAST(len(a) AS VARCHAR), 0)) END"},
     {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda __l_x: {'r': random(), 'v': __l_x})), lambda __l_e: struct_extract(__l_e, 'v'))"},
     {"get", "(a, i) AS " S "get_value(a, i)"},
     {"exists", "(a, f) AS " S "exists_result(list_transform(a, f), " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists'))"},
