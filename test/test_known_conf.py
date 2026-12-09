@@ -98,3 +98,18 @@ def test_replay_spark_conf_is_set_in_spark_only():
     assert not any(e[0] != "spark" and "excludedRules" in str(e) for e in log)
     # spark_conf never takes part in matching findings
     assert compare.is_known(SIG, [dict(PLAIN, spark_conf={"k": "v"})], "q") is not None
+
+
+def test_semi_anti_join_entry_needs_a_constant_left_side():
+    """The right-side LocalLimit 1 entry (INTERSECT / EXCEPT with a left side of literals) must not cover a left side
+    that reads a column, an ALL variant or a UNION: Spark raises there too."""
+    import re
+    entry = next(k for k in compare.load_known() if "LocalLimit 1" in k.get("reason", "") and "INTERSECT" in k["reason"])
+    covers = lambda sql: compare.is_known("duck_error|Invalid Input Error: [INVALID_ARRAY_INDEX] x", [entry], sql) is not None
+    assert covers("SELECT 1 AS c0 FROM t INTERSECT SELECT pow(CAST(ai[3] AS FLOAT), 0) AS c0 FROM u")
+    assert covers("SELECT false AS c0 FROM t EXCEPT SELECT map_contains_key(map(g, i), '' || bi) AS c0 FROM u")
+    assert not covers("SELECT id AS c0 FROM t INTERSECT SELECT pow(CAST(ai[3] AS FLOAT), 0) AS c0 FROM u")
+    assert not covers("SELECT 1 + id AS c0 FROM t INTERSECT SELECT 1 FROM u")
+    assert not covers("SELECT 1 AS c0 FROM t INTERSECT ALL SELECT pow(CAST(ai[3] AS FLOAT), 0) AS c0 FROM u")
+    assert not covers("SELECT 1 AS c0 FROM t UNION SELECT pow(CAST(ai[3] AS FLOAT), 0) AS c0 FROM u")
+    assert re.search(entry["sql"], entry["example"])

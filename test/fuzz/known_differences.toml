@@ -426,14 +426,19 @@ rows, while Spark's local-relation path and the dialect evaluate negative(ti) an
 example = "SELECT ti FROM VALUES (true, CAST(-128 AS TINYINT), CAST(NULL AS DECIMAL(10,2))), (false, CAST(1 AS TINYINT), CAST(-5 AS DECIMAL(10,2))) AS x(b, ti, d) WHERE negative(ti) > d"
 
 [[difference]]
-signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?is)\b(EXCEPT|MINUS)\b.*\bmap\s*\('
-reason = """Not reproducible in Spark: whether a map with a NULL key on EXCEPT's right side raises depends on row order.
-`SELECT false AS c0 FROM t EXCEPT SELECT map_contains_key(map(g, i), '' || bi) AS c0 FROM u` becomes a LeftAnti join
-(ReplaceExceptWithAntiJoin); FoldablePropagation makes its condition use the right side only, PushPredicateThroughJoin
-filters the right side, and LimitPushDown adds LocalLimit 1 there, so u's scan stops at the first row that passes and a
-NULL-key row after it is never evaluated. With `true AS c0` no row passes, the scan reaches the NULL key and Spark
-raises NULL_MAP_KEY as the dialect does (Spark expert, live 3.5.10; differential seed 9141). The dialect evaluates
-every row of the right side."""
-example = "SELECT false AS c0 FROM VALUES (1) AS a(x) EXCEPT SELECT map_contains_key(map(g, 1), 'a') AS c0 FROM VALUES ('b'), ('b'), ('b'), (CAST(NULL AS STRING)) AS b(g)"
+signature = "duck_error|*"
+sql = '''(?is)^\s*SELECT\s+(?:-?\d+(?:\.\d+)?[LDYS]?|true|false|NULL|'[^']*')(?:\s+AS\s+\w+)?(?:\s*,\s*(?:-?\d+(?:\.\d+)?[LDYS]?|true|false|NULL|'[^']*')(?:\s+AS\s+\w+)?)*\s+FROM\s+(?:\w+|VALUES\b[^()]*\([^()]*\)[^()]*?)(?:\s+(?:AS\s+)?\w+(?:\([^()]*\))?)?\s+(?:INTERSECT|EXCEPT|MINUS)(?:\s+DISTINCT)?\s+SELECT\b'''
+reason = """Not reproducible in Spark: an error on the right side of INTERSECT / EXCEPT [DISTINCT] whose left side selects only
+literals depends on the right side's row order. Spark rewrites the operation to a LeftSemi (INTERSECT) or LeftAnti
+(EXCEPT, MINUS) join; FoldablePropagation turns the join condition into one on the right side alone (1.0 <=> pow(...)),
+PushPredicateThroughJoin filters the right side with it and LimitPushDown adds LocalLimit 1 there, so the right side's
+scan stops at its first passing row and a failing row after it is never evaluated. Phase 8 conf-fuzz seed 9148 (ANSI,
+round 17): `SELECT 1 AS c0 FROM t INTERSECT SELECT pow(CAST(ai[3] AS FLOAT), 0) AS c0 FROM u` is
+Join LeftSemi(OneRowRelation, LocalLimit 1 (Filter (1.0 <=> pow(...)) u)), Spark [[1.0]], the dialect
+INVALID_ARRAY_INDEX; differential seed 9141 the same for EXCEPT with a NULL map key (`SELECT false AS c0 FROM t EXCEPT
+SELECT map_contains_key(map(g, i), '' || bi) AS c0 FROM u`). Controls that raise in Spark too: a left side that is not
+constant (`SELECT id AS c0 FROM t INTERSECT ...`: no LocalLimit), and a constant no right row matches (`SELECT 2 ...`:
+the scan reaches the failing row); likewise a right side whose failing row comes first (Spark expert / Phase 8, live
+3.5.10). The dialect evaluates every row of the right side. INTERSECT ALL / EXCEPT ALL are not rewritten this way."""
+example = "SELECT true AS c0 FROM VALUES (1) AS a(x) INTERSECT SELECT map_contains_key(map(g, 1), 'b') AS c0 FROM VALUES ('b'), ('b'), (CAST(NULL AS STRING)) AS b(g)"
 spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
