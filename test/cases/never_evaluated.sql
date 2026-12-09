@@ -251,3 +251,20 @@ SELECT count(*) FROM ne_t WHERE NOT if(id > 2, false, id IN (NULL, 1));
 SELECT count(*) FROM ne_t a LEFT ANTI JOIN ne_t b ON a.id = b.id AND NOT if(a.id > 2, false, b.id IN (NULL, 1));
 
 SELECT count(*) FROM ne_t a JOIN ne_t b ON a.id = b.id AND CAST(b.vc AS INT) NOT IN (NULL, 1);
+
+-- ===== UnwrapCastInBinaryComparison: CAST(int AS DECIMAL) = a literal no INT equals is falseIfNotNull, false in a
+-- predicate (ReplaceNullWithFalseInPredicate): never evaluated (conf fuzz seed 9132) =====
+SELECT id FROM ne_t WHERE -2147483648 - id = 3.14159;
+
+SELECT id FROM ne_t WHERE -2147483648 - k = 3.14159 OR id > 2;
+
+SELECT a.id FROM ne_t a JOIN ne_t b ON a.id = b.id AND -2147483648 - b.k = 2.5;
+
+-- a literal an INT equals, a range comparison, a NOT or a projection evaluates it
+SELECT id FROM ne_t WHERE -2147483648 - id = 3;
+
+SELECT id FROM ne_t WHERE -2147483648 - id > 3.5;
+
+SELECT id FROM ne_t WHERE NOT (-2147483648 - id = 3.14159);
+
+SELECT (-2147483648 - id) = 3.14159 FROM ne_t;

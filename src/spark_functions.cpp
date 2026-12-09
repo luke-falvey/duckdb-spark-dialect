@@ -15663,15 +15663,109 @@ static bool InWithNullLiteral(const Expression &expr) {
 	return false;
 }
 
+//! UnwrapCastInBinaryComparison: CAST(e AS DECIMAL / DOUBLE / FLOAT) = literal with e of an integral type and a
+//! literal no value of e's type equals (a fraction, or out of its range) is falseIfNotNull(e), which a predicate's
+//! ReplaceNullWithFalseInPredicate makes false: e is never evaluated (seed 9132: -2147483648 - id = 3.14159 raises no
+//! ARITHMETIC_OVERFLOW over a table; live 3.5.10 plans an empty LocalTableScan)
+//! Gated as Spark gates it (canUnwrapCast: a widening, Cast.canUpCast, but not INT / BIGINT to FLOAT nor BIGINT to
+//! DOUBLE; the literal of the cast's type; e not foldable). Only EqualTo, and only where the result is a predicate.
+static bool UnwrapsIntegralCast(const LogicalType &source, const LogicalType &target) {
+	idx_t digits;
+	switch (source.id()) {
+	case LogicalTypeId::TINYINT:
+		digits = 3;
+		break;
+	case LogicalTypeId::SMALLINT:
+		digits = 5;
+		break;
+	case LogicalTypeId::INTEGER:
+		digits = 10;
+		break;
+	case LogicalTypeId::BIGINT:
+		digits = 20;
+		break;
+	default:
+		return false;
+	}
+	if (target.id() == LogicalTypeId::DOUBLE) {
+		return source.id() != LogicalTypeId::BIGINT;
+	}
+	if (target.id() == LogicalTypeId::FLOAT) {
+		return source.id() == LogicalTypeId::TINYINT || source.id() == LogicalTypeId::SMALLINT;
+	}
+	if (target.id() == LogicalTypeId::DECIMAL) {
+		return idx_t(DecimalType::GetWidth(target) - DecimalType::GetScale(target)) >= digits;
+	}
+	return false;
+}
+
+static bool UnrepresentableIntegralEquality(ClientContext &context, const Expression &expr) {
+	if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
+	    expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &cmp = expr.Cast<BoundFunctionExpression>();
+	auto &left = BoundComparisonExpression::Left(cmp);
+	auto &right = BoundComparisonExpression::Right(cmp);
+	for (auto side : {&left, &right}) {
+		auto &other = side == &left ? right : left;
+		if (!side->IsFoldable() || side->IsVolatile() || !BoundCastExpression::IsCast(other) ||
+		    BoundCastExpression::IsTryCast(other.Cast<BoundFunctionExpression>())) {
+			continue;
+		}
+		auto &cast = other.Cast<BoundFunctionExpression>();
+		auto source = BoundCastExpression::SourceType(cast);
+		auto target = BoundCastExpression::TargetType(cast);
+		Value value;
+		if (!UnwrapsIntegralCast(source, target) || BoundCastExpression::Child(cast).IsFoldable() ||
+		    side->GetReturnType() != target || !ExpressionExecutor::TryEvaluateScalar(context, *side, value) ||
+		    value.IsNull()) {
+			continue;
+		}
+		double number;
+		try {
+			number = value.GetValue<double>();
+		} catch (...) {
+			continue;
+		}
+		if (std::isnan(number) || std::isinf(number)) {
+			continue;
+		}
+		double low, high;
+		switch (source.id()) {
+		case LogicalTypeId::TINYINT:
+			low = NumericLimits<int8_t>::Minimum(), high = NumericLimits<int8_t>::Maximum();
+			break;
+		case LogicalTypeId::SMALLINT:
+			low = NumericLimits<int16_t>::Minimum(), high = NumericLimits<int16_t>::Maximum();
+			break;
+		case LogicalTypeId::INTEGER:
+			low = NumericLimits<int32_t>::Minimum(), high = NumericLimits<int32_t>::Maximum();
+			break;
+		default:
+			// BIGINT: only what a double tells for sure (a fraction below 2^52, a magnitude past 2^64)
+			return (std::floor(number) != number && std::fabs(number) < 0x1p52) || std::fabs(number) > 0x1p64;
+		}
+		return std::floor(number) != number || number < low || number > high;
+	}
+	return false;
+}
+
 //! ReplaceNullWithFalseInPredicate: in a filter or join condition (through AND / OR), NOT (v IN (..., NULL, ...))
 //! is never true, so it is false and the IN is never evaluated (seed 9129: x NOT IN (NULL, pmod(.., i)) raises no
 //! DIVIDE_BY_ZERO); not in a projection, where it is NULL or false per row
-static void FalseForNotInWithNull(unique_ptr<Expression> &expr) {
+static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression> &expr) {
 	if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
 	    expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
 		for (auto &child : expr->Cast<BoundConjunctionExpression>().GetChildrenMutable()) {
-			FalseForNotInWithNull(child);
+			FalseForNotInWithNull(context, child);
 		}
+		return;
+	}
+	if (UnrepresentableIntegralEquality(context, *expr)) {
+		auto alias = expr->GetAlias();
+		expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+		expr->SetAlias(alias);
 		return;
 	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_NOT) {
@@ -15687,7 +15781,7 @@ static void FalseForNotInWithNull(unique_ptr<Expression> &expr) {
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
-			FalseForNotInWithNull(expr);
+			FalseForNotInWithNull(context, expr);
 		}
 	} else if ((op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 	            op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) &&
@@ -15695,11 +15789,11 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 		// only a predicate: a comparison condition's operands are values ((x NOT IN (NULL, 1)) <=> y), and a MARK
 		// join's condition yields the mark's NULL
 		if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
-			FalseForNotInWithNull(op.Cast<LogicalAnyJoin>().condition);
+			FalseForNotInWithNull(context, op.Cast<LogicalAnyJoin>().condition);
 		} else {
 			for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
 				if (!cond.IsComparison()) {
-					FalseForNotInWithNull(cond.JoinExpressionReference());
+					FalseForNotInWithNull(context, cond.JoinExpressionReference());
 				}
 			}
 		}
