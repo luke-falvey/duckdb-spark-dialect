@@ -21,6 +21,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"printf_impl", SparkNullRule::FIRST, "FormatString (the format)"},
     {"regexp_extract", SparkNullRule::CHILDREN, "RegExpExtract"},
     {"regexp_extract_index", SparkNullRule::CHILDREN, "RegExpExtract"},
+    {"regexp_extract_row", SparkNullRule::CHILDREN, "RegExpExtract (a group index that is not a constant: '' when nothing matches)"},
     {"regex_pattern_arg", SparkNullRule::CHILDREN, "RegExpExtract (its pattern)"},
     {"regex_group_check", SparkNullRule::GUARD, "RegExpExtract's group index check (raises or passes)"},
     // math and conditional
@@ -112,6 +113,8 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_double_to_float", SparkNullRule::CHILDREN, "Cast(double, float)"},
     {"kernel:spark_integral_seconds_to_timestamp", SparkNullRule::CHILDREN, "Cast(integral, timestamp)"},
     {"kernel:spark_nested_convert@@", SparkNullRule::CHILDREN, "Cast(nested types)"},
+    {"make_timestamp", SparkNullRule::CUSTOM, "MillisToTimestamp / MicrosToTimestamp (the one-argument epoch form)"},
+    {"timezone", SparkNullRule::CHILDREN, "the dialect's time-zone conversion of a timestamp (FromUTCTimestamp / ToUTCTimestamp, NullIntolerant)"},
     // the dialect's plumbing
     {"kernel:spark_to_string@@", SparkNullRule::CUSTOM, "Cast(_, StringType)"},
     {"invoke", SparkNullRule::CUSTOM, "the dialect's evaluate-once wrapper: its lambda over the arguments"},

@@ -540,3 +540,21 @@ SELECT a.id FROM ne_t a, ne_t b WHERE (a.k * 2 = b.id * 5 AND element_at(a.ai, 5
 -- (PushPredicateThroughJoin moves the Or below the join, where it is evaluated for every row of that side; round 20
 -- review, live 3.5.10)
 SELECT a.id FROM ne_t a, ne_t b WHERE (a.k * 2 = b.id * 5 AND element_at(a.ai, 5) > 0) OR (a.k * 2 = b.id * 5 AND a.k = 7);
+
+-- seed 9143: IsNull of a non-nullable regexp_extract over literals folds before ConstantFolding raises the bad group;
+-- a distinct EXCEPT / INTERSECT whose left column is the NULL literal and right column is not nullable never evaluates
+-- its right side (ReplaceExceptWithAntiJoin, `NULL <=> r` is IsNull(r), false; PruneFilters, PropagateEmptyRelation);
+-- EXCEPT ALL and a nullable right side do (live 3.5.10)
+SELECT id FROM ne_t WHERE isnull(regexp_extract(0, '', -1));
+
+SELECT id FROM ne_t WHERE isnull(regexp_extract('a,b', '([a-z]+)', -1));
+
+SELECT NULL MINUS SELECT timestamp_millis(xxhash64(0 || g || 7)) FROM ne_t;
+
+SELECT CAST(NULL AS TIMESTAMP) FROM ne_t MINUS SELECT timestamp_millis(xxhash64(0 || g || 7)) FROM ne_t;
+
+SELECT NULL INTERSECT SELECT timestamp_millis(xxhash64(0 || g || 7)) FROM ne_t;
+
+SELECT NULL EXCEPT ALL SELECT timestamp_millis(xxhash64(0 || g || 7)) FROM ne_t;
+
+SELECT NULL MINUS SELECT timestamp_millis(xxhash64(0 || g || 7) + k) FROM ne_t;
