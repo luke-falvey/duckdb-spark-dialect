@@ -865,6 +865,25 @@ CHECKS += [
 ]
 
 
+# INCOMPATIBLE_COLUMN_TYPE's text, as Spark 3.5.10 prints it (live, both ANSI modes; the goldens compare only the
+# class): the operator is the node name (EXCEPT for MINUS, EXCEPT ALL / INTERSECT ALL), the failing input of a SQL set
+# operation is the second table of a binary node, the left type is the widened one, ordinals past "third" are "4th",
+# and the empty hint leaves the message ending in ".." (both dialects: the lenient one raises it where DuckDB has no cast)
+INCOMPATIBLE = "[INCOMPATIBLE_COLUMN_TYPE] {op} can only be performed on tables with compatible column types. The {col} column " \
+               "of the second table is \"{t1}\" type which is not compatible with \"{t2}\" at the same column of the first table.."
+CHECKS += [
+    ("setop_message_minus", None, "SELECT 1 MINUS SELECT timestamp_millis(1)",
+     ("error", INCOMPATIBLE.format(op="EXCEPT", col="first", t1="TIMESTAMP", t2="INT"))),
+    ("setop_message_except_all", None, "SELECT 1 EXCEPT ALL SELECT DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="EXCEPT ALL", col="first", t1="DATE", t2="INT"))),
+    ("setop_message_chain", None, "SELECT 1 UNION SELECT 2L UNION SELECT DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="UNION", col="first", t1="DATE", t2="BIGINT"))),
+    ("setop_message_4th_column", None, "SELECT 1, 2, 3, 4 UNION ALL SELECT 1, 2, 3, DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="UNION", col="4th", t1="DATE", t2="INT"))),
+    ("setop_message_intersect_all", None, "SELECT 1 INTERSECT ALL SELECT true",
+     ("error", INCOMPATIBLE.format(op="INTERSECT ALL", col="first", t1="BOOLEAN", t2="INT")), ["spark_strict"]),
+]
+
 def _concurrent(databases, dialect, sql, threads=8, runs=200):
     """Runs `sql` `runs` times on each of `threads` threads, alternating the databases; the distinct results"""
     import threading
