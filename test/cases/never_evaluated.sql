@@ -168,3 +168,11 @@ SELECT id, isnull(try_cast(map(vc, 2) AS STRING)) FROM ne_t ORDER BY id;
 SELECT id FROM ne_t WHERE isnull(equal_null(CAST(id * 1000000 AS TINYINT), k)) OR id > 2 ORDER BY id;
 
 SELECT id FROM ne_t WHERE format_string('%s', ai[-1], k) IS NULL OR id > 2 ORDER BY id;
+
+-- ===== SimplifyExtractValueOps: array(...)[<INT literal>] out of range is NULL, also under ANSI (conf fuzz seed 9123) =====
+SELECT id, array(id, k)[5], array(id, k)[-1], array(id, k)[1], lag(array(0, id)[5]) OVER (ORDER BY id) FROM ne_t ORDER BY id;
+
+-- a constant array is folded first (raises under ANSI), and so is an array column
+SELECT array(0, 1)[5] FROM ne_t;
+
+SELECT id, ai[5] FROM ne_t ORDER BY id;

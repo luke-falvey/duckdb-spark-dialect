@@ -20590,6 +20590,22 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 	auto type = Normalize(base->GetReturnType());
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		// 0-based; out of range (including negative) is NULL
+		if (checked && AnsiEnabled(input.context) && base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
+		    !base->IsFoldable() && index->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		    index->GetReturnType().id() == LogicalTypeId::INTEGER) {
+			// SimplifyExtractValueOps: array(...)[i] over the array constructor with an INT literal index is its element,
+			// or NULL out of range (negative included), whatever ANSI says; a constant array is folded (and raises)
+			// by ConstantFolding first
+			auto &value = index->Cast<BoundConstantExpression>().GetValue();
+			auto size = static_cast<int64_t>(base->Cast<BoundFunctionExpression>().GetChildren().size());
+			if (!value.IsNull()) {
+				auto position = value.GetValue<int32_t>();
+				if (position < 0 || position >= size) {
+					return make_uniq<BoundConstantExpression>(Value(ListType::GetChildType(type)));
+				}
+			}
+		}
 		auto idx = b.Cast(std::move(index), LogicalType::BIGINT);
 		if (checked && AnsiEnabled(input.context)) {
 			ScalarFunction check(Identifier("spark_ansi_index"), {LogicalType::BIGINT, LogicalType::BIGINT},
