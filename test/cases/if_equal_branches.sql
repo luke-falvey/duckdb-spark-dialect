@@ -71,3 +71,12 @@ SELECT id, CAST(if(size(array_distinct(array(1))) > 5, -0.0D, 0.0D) AS STRING) F
 SELECT id, CAST(if(base64('a') = 'x', -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
 
 SELECT id, CAST(if((SELECT 1 LIMIT 1) > 5, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+-- a scalar subquery over an aggregate, a sort, a distinct or a filter is not inlined (live 3.5.10): not folded first
+SELECT id, CAST(if((SELECT max(1)) > 5, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+SELECT id, CAST(if((SELECT 1 ORDER BY 1) > 5, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+SELECT id, CAST(if((SELECT DISTINCT 1) > 5, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+SELECT id, CAST(if((SELECT 1 WHERE true) > 5, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
