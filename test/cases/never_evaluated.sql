@@ -163,3 +163,8 @@ FROM ne_t ORDER BY id;
 
 -- a TRY cast of a map to STRING is nullable: the map is built, and raises for the NULL key
 SELECT id, isnull(try_cast(map(vc, 2) AS STRING)) FROM ne_t ORDER BY id;
+
+-- ===== IsNull of EqualNullSafe / of format_string with a literal format is false (conf fuzz seed 9123) =====
+SELECT id FROM ne_t WHERE isnull(equal_null(CAST(id * 1000000 AS TINYINT), k)) OR id > 2 ORDER BY id;
+
+SELECT id FROM ne_t WHERE format_string('%s', ai[-1], k) IS NULL OR id > 2 ORDER BY id;

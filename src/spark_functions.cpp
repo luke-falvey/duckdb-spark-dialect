@@ -10738,16 +10738,42 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 		return !expr.Cast<BoundConstantExpression>().GetValue().IsNull();
 	}
+	switch (expr.GetExpressionType()) {
+	case ExpressionType::COMPARE_NOT_DISTINCT_FROM: // EqualNullSafe (<=>, equal_null)
+	case ExpressionType::OPERATOR_IS_NULL:
+	case ExpressionType::OPERATOR_IS_NOT_NULL:
+		return true;
+	default:
+		break;
+	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
 	if (IsSparkConstructor(expr)) {
 		return true;
 	}
+	if (BoundCastExpression::IsCast(expr) && !BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()) &&
+	    !expr.CanThrow()) {
+		// a cast that cannot fail of a non-NULL literal (format_string(0, ...): cast(0 AS STRING))
+		auto &child = BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>());
+		return child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && NonNullableExpression(child, sources);
+	}
 	auto &func = expr.Cast<BoundFunctionExpression>();
 	auto &name = func.Function().GetName().GetIdentifierName();
 	if (name == "hash" || name == "xxhash64") {
 		return true;
+	}
+	if ((name == "format_string_impl" || name == "printf_impl") && !func.GetChildren().empty()) {
+		// FormatString.nullable = children(0).nullable: the format alone
+		return NonNullableExpression(*func.GetChildren()[0], sources);
+	}
+	if (name == "regexp_extract") {
+		// RegExpExtract (TernaryExpression): nullable when a child is
+		bool all = !func.GetChildren().empty();
+		for (auto &child : func.GetChildren()) {
+			all = all && NonNullableExpression(*child, sources);
+		}
+		return all;
 	}
 	if (name == "invoke" && func.GetChildren().size() >= 2 &&
 	    func.GetChildren()[0]->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
@@ -14941,7 +14967,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		       !operand->Cast<BoundFunctionExpression>().GetChildren().empty()) {
 			operand = operand->Cast<BoundFunctionExpression>().GetChildren()[0].get();
 		}
-		if (operand && operand->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && NonNullableExpression(*operand)) {
+		if (operand && NonNullableExpression(*operand)) {
 			auto alias = expr->GetAlias();
 			expr = make_uniq<BoundConstantExpression>(
 			    Value::BOOLEAN(expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL));
