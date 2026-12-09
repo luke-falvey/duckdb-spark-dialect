@@ -20,6 +20,12 @@ CREATE TABLE p8_t (id INT, s STRING, vc STRING, dl DOUBLE, d DECIMAL(38,2), dl0 
 INSERT INTO p8_t VALUES (1, 'a, b', 'x', CAST(NULL AS DOUBLE), 999999999999999999999999999999999999.99, -1, array(1), 'z',
   DATE'2024-01-01', 1, 'g'), (7, NULL, 'y', 1.0, 1, 1, array(1, 2, 3), '1', DATE'2024-02-01', 2, 'h');
 
+-- @setup
+CREATE TABLE r2_t (id INT, s STRING, vc STRING, dl DOUBLE, ai ARRAY<INT>) USING parquet;
+
+-- @setup
+INSERT INTO r2_t VALUES (1, 'a, b', 'x', CAST(NULL AS DOUBLE), array(1)), (7, NULL, 'y', 1.0, array(1, 2, 3));
+
 -- ===== SimplifyBinaryComparison =====
 SELECT id FROM f53_t WHERE split_part(s, ', ', 0) <=> split_part(s, ', ', 0) ORDER BY id;
 
@@ -106,3 +112,72 @@ SELECT id FROM p8_t WHERE CASE WHEN vc < 1.5 THEN true END AND NULL OR id > 6 OR
 WITH c AS (SELECT id, vc AS y FROM p8_t) SELECT id FROM c WHERE (y < 1.5) AND NULL OR id > 6 ORDER BY id;
 
 WITH c AS (SELECT id, k, g, CAST(ch AS SMALLINT) AS x, vc AS y FROM p8_t) SELECT id, char_length(y) AS r FROM c WHERE (CASE WHEN (y < 1.5) THEN true WHEN CAST(coalesce('é', y) AS BOOLEAN) THEN CAST(NULL AS BOOLEAN) END AND CAST(NULL AS BOOLEAN)) OR id > 6 ORDER BY id;
+
+-- ===== ConstantFolding first, as Spark: a part it fails on raises; And / Or short-circuit; raise_error / assert_true never folded; CASE branches deferred; lambda bodies folded (engine review) =====
+SELECT id FROM r2_t WHERE (vc < 1.5) AND NULL OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE (false AND split_part('a,b', ',', 0) = 'x') OR ((vc < 1.5) AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE ((vc < 1.5) AND NULL) OR (false AND split_part('a,b', ',', 0) = 'x') OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE (true OR split_part('a,b', ',', 0) = 'x') AND (((vc < 1.5) AND NULL) OR id > 6) ORDER BY id;
+
+SELECT id FROM r2_t WHERE concat(s, CAST(false AND split_part('a,b', ',', 0) = 'x' AS STRING)) <=> concat(s, CAST(false AND split_part('a,b', ',', 0) = 'x' AS STRING)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE concat(vc, CAST(false AND split_part('a,b', ',', 0) = 'x' AS STRING)) = concat(vc, CAST(false AND split_part('a,b', ',', 0) = 'x' AS STRING)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE concat(s, if(true, 'a', split_part('a,b', ',', 0))) <=> concat(s, if(true, 'a', split_part('a,b', ',', 0))) ORDER BY id;
+
+SELECT id FROM r2_t WHERE concat(s, coalesce('a', split_part('a,b', ',', 0))) <=> concat(s, coalesce('a', split_part('a,b', ',', 0))) ORDER BY id;
+
+SELECT id FROM r2_t WHERE (raise_error('boom') IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE concat(s, raise_error('boom')) <=> concat(s, raise_error('boom')) ORDER BY id;
+
+SELECT id FROM r2_t WHERE (concat(s, raise_error('boom')) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE (assert_true(false) IS NULL AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id, raise_error('boom') FROM r2_t WHERE false;
+
+SELECT id FROM r2_t WHERE concat(s, assert_true(1 = 2)) <=> concat(s, assert_true(1 = 2)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE ((vc < 1.5) AND NULL) OR (id > 6 AND (false AND 1 div 0 = 1)) OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE ((vc < 1.5) AND NULL) OR (id > 0 AND (true OR element_at(array(1), 5) = 1)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE CASE WHEN id > 0 THEN (split_part('a,b', ',', 0) = 'x' AND NULL) ELSE false END OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE if(id > 0, (1 div 0 = 1) AND NULL, false) OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE if(id > 0, (vc < 1.5) AND NULL AND (1 div 0 = 1), false) OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE (vc < 1.5 AND NULL) OR if(id > 0, 1 div 0 = 1, false) OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE (vc < 1.5 AND NULL) OR (date_format(TIMESTAMP'2024-01-01 00:00:00', 'yyyy') = '2024' AND id > 6) ORDER BY id;
+
+SELECT id FROM r2_t WHERE (vc < 1.5 AND NULL) OR (true OR 1 div 0 = 1) ORDER BY id;
+
+SELECT id FROM r2_t WHERE concat(s, CAST((true OR 1 div 0 = 1) AS STRING)) <=> concat(s, CAST((true OR 1 div 0 = 1) AS STRING)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE concat(s, CAST(coalesce(1, 1 div 0) AS STRING)) <=> concat(s, CAST(coalesce(1, 1 div 0) AS STRING)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE transform(array(1), x -> x + (1 div 0)) <=> transform(array(1), x -> x + (1 div 0)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE sqrt(id + (1 div 0)) <=> sqrt(id + (1 div 0)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE ln(id + length(split_part('a,b', ',', 0))) <=> ln(id + length(split_part('a,b', ',', 0))) ORDER BY id;
+
+SELECT id FROM r2_t WHERE (ln(id + length(split_part('a,b', ',', 0))) > 0 AND NULL) OR id > 6 ORDER BY id;
+
+SELECT id FROM r2_t WHERE (id IN (1, 1 div 0)) <=> (id IN (1, 1 div 0)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE ln(id + length(split_part('a,b', ',', 0))) > 0 ORDER BY id;
+
+SELECT id FROM r2_t WHERE transform(array(id), x -> x + (1 div 0)) <=> transform(array(id), x -> x + (1 div 0)) ORDER BY id;
+
+SELECT id FROM r2_t WHERE transform(ai, x -> x + (1 div 0)) IS NOT NULL ORDER BY id;
+
+SELECT id, transform(array(1), x -> x + (1 div 0)) <=> transform(array(1), x -> x + (1 div 0)) FROM r2_t ORDER BY id;
+
+SELECT id FROM r2_t WHERE (transform(ai, x -> x + (1 div 0)) IS NULL AND NULL) OR id > 6 ORDER BY id;

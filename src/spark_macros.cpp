@@ -60,8 +60,8 @@ const SparkMacro SPARK_MACROS[] = {
     // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)
     {"nanvl", "(a, b) AS " S "nanvl_impl(a, b)"},
     // Validate inside the macro: the caller's expression still supplies the inferred column name.
-    {"assert_true", "(c) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error('''' || coalesce(CAST(c AS VARCHAR), 'NULL') || ''' is not true!') END, "
-                    "(c, m) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error(" S "check_arg(m, 'assert_true', 1)) END"},
+    {"assert_true", "(c) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE " S "raise_error('''' || coalesce(CAST(c AS VARCHAR), 'NULL') || ''' is not true!') END, "
+                    "(c, m) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE " S "raise_error(" S "check_arg(m, 'assert_true', 1)) END"},
 
     // ---- strings ----
     {"ascii", "(s) AS CASE WHEN s IS NULL THEN NULL WHEN length(" S "as_string(s)) = 0 THEN 0 ELSE ascii(" S "as_string(s)) END"},
