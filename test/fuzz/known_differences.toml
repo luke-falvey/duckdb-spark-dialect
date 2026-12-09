@@ -1,6 +1,8 @@
 # Differences from Spark 3.5 that the fuzzers find and that are deliberately not fixed.
 # Each entry needs a reason and an example query that still reproduces it (test/fuzz/replay.py --known checks).
-# `signature` is a glob over the finding signature; the optional `sql` is a regular expression the query must contain.
+# `signature` is a glob over the finding signature; the optional `sql` is a regular expression the query must contain;
+# the optional `conf` table ({ "spark.sql.ansi.enabled" = "true" }) limits the entry to findings drawn under those settings
+# (--conf-fuzz), and replay.py --known runs its example under them.
 
 [[difference]]
 signature = "*"
