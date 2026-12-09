@@ -96,7 +96,7 @@ const SparkMacro SPARK_MACROS[] = {
     // a NULL string is NULL also for n <= 0
     // Spark's Right: If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))), conditionals (seed 9158: with a
     // constant len <= 0 PushFoldableIntoBranches / SimplifyConditionals make it NULL or '' before anything else)
-    {"right", "(s, n) AS " S "case_when(s IS NULL, NULL, " S "case_when(n <= 0, '', right(" S "as_string(s), CAST(n AS BIGINT))))"},
+    {"right", "(s, n) AS " S "case_when(s IS NULL, NULL, " S "case_when(n <= 0, '', " S "substr_impl(" S "as_string(s), -CAST(n AS BIGINT), 2147483647)))"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
                     "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times

@@ -16374,6 +16374,8 @@ static bool IsFoldFailure(std::exception &ex) {
 
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
 const char *SparkConditionalAlias();
+const char *SparkIfAlias();
+bool SparkIsConditionalMark(const Expression &expr);
 static string SparkDisplayName(const Expression &expr);
 
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does
@@ -18658,6 +18660,48 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 //! that fails on a value is left as written.
 bool SparkEqualFoldedValues(ClientContext &context, const Expression &left, const Expression &right);
 
+//! The calls Spark 3.5.10's PushFoldableIntoBranches pushes into (supportedUnaryExpression / SupportedBinaryExpr,
+//! optimizer/expressions.scala:625), as the dialect binds them: keyed as SparkNullabilityKey. Substring, Lpad, Repeat,
+//! ElementAt, Concat, UnaryMinus, Not, Size, InitCap, Reverse and the others are not pushed into.
+static bool SparkPushableCall(const BoundFunctionExpression &func) {
+	static const unordered_set<string> UNARY = {
+	    // UnaryMathExpression, Abs, Bin, Factorial, Hex
+	    "sin", "cos", "tan", "asin", "acos", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "expm1",
+	    "degrees", "radians", "rint", "sqrt", "java_ln", "java_log10", "java_log2", "java_log1p", "kernel:spark_atan",
+	    "kernel:spark_cbrt", "kernel:spark_signum", "kernel:spark_abs", "kernel:spark_abs_exact", "hex", "bin",
+	    "factorial", "log1p_impl", "kernel:spark_ceil_to_long", "kernel:spark_floor_to_long",
+	    // Cast
+	    "__cast", "kernel:spark_string_to_integral", "kernel:spark_string_to_date", "kernel:spark_string_to_timestamp",
+	    "kernel:spark_string_to_boolean", "kernel:spark_double_to_integral", "kernel:spark_double_to_float",
+	    "kernel:spark_double_decimal@@", "kernel:spark_java_float_text", "kernel:spark_java_decimal_text",
+	    "kernel:spark_to_string@@", "kernel:spark_string_to_binary", "kernel:spark_integral_to_binary",
+	    // String2StringExpression (Upper, Lower), Ascii, Chr, Length
+	    "upper", "lower", "ascii", "char_impl", "length",
+	    // GetDateField, LastDay
+	    "year", "quarter", "month", "day", "dayofmonth", "dayofweek", "isodow", "dayofyear", "weekofyear",
+	    "last_day_impl",
+	    // ExtractValue (GetStructField)
+	    "struct_extract"};
+	static const unordered_set<string> BINARY = {
+	    // BinaryArithmetic
+	    "+", "-", "*", "/", "%", "&", "|", "xor", "kernel:spark_integral_op", "kernel:spark_integral_try_op",
+	    "kernel:spark_divide", "kernel:spark_div", "kernel:spark_div_decimal", "kernel:spark_remainder",
+	    "kernel:spark_decimal_divide@@", "kernel:spark_decimal_multiply@@", "kernel:spark_decimal_multiply_exact@@",
+	    "kernel:spark_decimal_remainder@@", "kernel:spark_decimal_add_exact@@", "kernel:spark_decimal_subtract_exact@@",
+	    "kernel:spark_decimal_add_wide@@", "kernel:spark_decimal_subtract_wide@@",
+	    // BinaryMathExpression
+	    "kernel:spark_atan2", "pow", "power", "hypot",
+	    // RoundBase
+	    "kernel:spark_round", "kernel:spark_bround",
+	    // StringPredicate, StringRegexExpression
+	    "contains", "starts_with", "ends_with", "regexp_matches", "~~", "!~~", "~~*", "like_escape",
+	    // AddMonths, DateAdd, DateSub, DateAddInterval, TimeAdd
+	    "date_add_days", "date_sub_days", "date_plus_interval", "kernel:spark_utc_add_day_time"};
+	auto key = SparkNullabilityKey(func);
+	auto arity = func.GetChildren().size();
+	return (arity == 1 && UNARY.count(key)) || (arity == 2 && BINARY.count(key));
+}
+
 static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expression> &expr) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		PushFoldableIntoBranches(context, child);
@@ -18665,7 +18709,7 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 	// (Spark's If / CaseWhen only: the CASEs the user wrote, marked at bind; a condition folds where Spark folds it)
 	auto spark_conditional = [](const Expression &e) {
 		// (the mark itself: a select item's root carries its column name, and has no call above it to push)
-		return e.GetExpressionClass() == ExpressionClass::BOUND_CASE && e.GetAlias() == SparkConditionalAlias();
+		return e.GetExpressionClass() == ExpressionClass::BOUND_CASE && SparkIsConditionalMark(e);
 	};
 	auto spark_foldable = [](const Expression &e) {
 		return e.IsFoldable() && !e.IsVolatile() && !ContainsHigherOrderFunction(e) && !ContainsSubquery(e) &&
@@ -18694,9 +18738,10 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 					return;
 				}
 				auto alias = expr->GetAlias();
+				bool marked = SparkIsConditionalMark(*expr);
 				auto value = std::move(checks[i].then_expr);
 				expr = std::move(value);
-				if (!alias.empty() && alias != SparkConditionalAlias()) {
+				if (!alias.empty() && !marked) {
 					expr->SetAlias(alias);
 				}
 				return;
@@ -18708,9 +18753,10 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 				return;
 			}
 			auto alias = expr->GetAlias();
+			bool marked = SparkIsConditionalMark(*expr);
 			auto value = std::move(case_expr.ElseMutable());
 			expr = std::move(value);
-			if (!alias.empty() && alias != SparkConditionalAlias()) {
+			if (!alias.empty() && !marked) {
 				expr->SetAlias(alias);
 			}
 		}
@@ -18725,6 +18771,15 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 		return;
 	}
 	auto &children = func.GetChildrenMutable();
+	{
+		bool over_conditional = false;
+		for (auto &child : children) {
+			over_conditional = over_conditional || spark_conditional(*child);
+		}
+		if (!over_conditional || !SparkPushableCall(func)) {
+			return;
+		}
+	}
 	idx_t case_index = DConstants::INVALID_INDEX;
 	for (idx_t i = 0; i < children.size(); i++) {
 		auto &child = *children[i];
@@ -18755,9 +18810,16 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 		}
 	}
 	// (SimplifyConditionals runs first: a CASE whose values are already equal is the existing equal-branch fold's)
-	auto same = [](const Value &a, const Value &b) {
-		return (a.IsNull() && b.IsNull()) || (!a.IsNull() && !b.IsNull() && a.type() == b.type() &&
-		                                      Value::NotDistinctFrom(a, b) && a.ToString() == b.ToString());
+	// SimplifyConditionals' semanticEquals of the pushed values: Literal equality (-0.0 is 0.0, NaN is NaN, NULL is
+	// NULL, 1 month is not 30 days)
+	auto same = [&](const Value &a, const Value &b) {
+		if (a.IsNull() || b.IsNull()) {
+			return a.IsNull() && b.IsNull();
+		}
+		if (a.type() != b.type()) {
+			return false;
+		}
+		return SparkEqualFoldedValues(context, BoundConstantExpression(a), BoundConstantExpression(b));
 	};
 	{
 		// (Spark's Literal equality: -0.0 is 0.0, 1 month is not 30 days)
@@ -18805,7 +18867,9 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 		expr = std::move(pushed);
 		return;
 	}
-	expr = make_uniq<BoundConstantExpression>(results[0]);
+	// (an If keeps its true value, a CaseWhen its else value)
+	bool is_if = case_expr.GetAlias() == SparkIfAlias();
+	expr = make_uniq<BoundConstantExpression>(is_if ? results[0] : results.back());
 	if (!alias.empty()) {
 		expr->SetAlias(alias);
 	}
@@ -19732,7 +19796,7 @@ static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 
 //! The marks of BindMarkedConditional, after the passes that read them
 static void StripConditionalMarksExpression(Expression &expr) {
-	if (expr.GetAlias() == SparkConditionalAlias()) {
+	if (SparkIsConditionalMark(expr)) {
 		expr.SetAlias(Identifier(""));
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
@@ -25216,20 +25280,32 @@ const char *SparkConditionalAlias() {
 	return "__spark_conditional";
 }
 
+//! The mark of a CASE bound from Spark's If (SimplifyConditionals keeps an If's true value where a CaseWhen keeps its
+//! else value)
+const char *SparkIfAlias() {
+	return "__spark_conditional_if";
+}
+
+bool SparkIsConditionalMark(const Expression &expr) {
+	auto &alias = expr.GetAlias();
+	return alias == SparkConditionalAlias() || alias == SparkIfAlias();
+}
+
 //! An expression's name in a message: its alias, unless that is the conditional mark (or none), else its text
 static string SparkDisplayName(const Expression &expr) {
 	auto &alias = expr.GetAlias();
-	if (alias.empty() || alias == SparkConditionalAlias()) {
+	if (alias.empty() || SparkIsConditionalMark(expr)) {
 		return expr.ToString();
 	}
 	return alias.GetIdentifierName();
 }
 
-static void MarkConditional(Expression &expr) {
+static void MarkConditional(Expression &expr, bool is_if) {
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
 	    expr.GetAlias().empty()) {
-		expr.SetAlias(Identifier(SparkConditionalAlias()));
+		expr.SetAlias(Identifier(is_if && expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ? SparkIfAlias()
+		                                                                                        : SparkConditionalAlias()));
 		return;
 	}
 	// nanvl: struct_extract(COALESCE(...), 'v')
@@ -25242,11 +25318,11 @@ static void MarkConditional(Expression &expr) {
 	}
 }
 
-template <ExprP (*BIND)(FunctionBindExpressionInput &)>
+template <ExprP (*BIND)(FunctionBindExpressionInput &), bool IS_IF = false>
 ExprP BindMarkedConditional(FunctionBindExpressionInput &input) {
 	auto result = BIND(input);
 	if (result) {
-		MarkConditional(*result);
+		MarkConditional(*result, IS_IF);
 	}
 	return result;
 }
@@ -31522,7 +31598,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"concat_ws_arg", BindConcatWsArg},
 	    {"sequence", BindSequence},
 	    {"case_when", BindMarkedConditional<BindCaseWhen<false>>},
-	    {"if_value", BindMarkedConditional<BindCaseWhen<true>>},
+	    {"if_value", BindMarkedConditional<BindCaseWhen<true>, true>},
 	    {"join_condition", BindJoinCondition},
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},

@@ -62,3 +62,60 @@ CREATE TABLE s58d_t (id INT, s STRING) USING parquet;
 INSERT INTO s58d_t VALUES (1, repeat('a', 57)), (2, repeat('b', 114)), (3, repeat('c', 200)), (4, ''), (5, NULL), (6, repeat('d', 56));
 
 SELECT id, base64(s), length(base64(s)) FROM s58d_t ORDER BY id;
+
+-- PushFoldableIntoBranches pushes only into Spark's supportedUnaryExpression / SupportedBinaryExpr (Substring, Lpad,
+-- Repeat, ElementAt, Concat, InitCap, Reverse are not pushed into, so the regexp_extract below still raises), and the
+-- pushed values are compared as SimplifyConditionals compares them: Literal equality (-0.0 is 0.0), an If keeping its
+-- true value and a CaseWhen its else value (review of seed 9158, live 3.5.10).
+
+-- @setup
+CREATE TABLE s58e_t (id INT, ch STRING, d DOUBLE, dt DATE) USING parquet;
+
+-- @setup
+INSERT INTO s58e_t VALUES (1, 'ab', 1.5, DATE'2020-01-01'), (2, NULL, -2.0, NULL), (3, 'cd', 0.0, DATE'2021-03-04');
+
+SELECT id, substr(if(ch IS NULL, 'a', 'b'), 5) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, lpad(if(ch IS NULL, 'a', 'b'), 0, 'x') / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, repeat(if(ch IS NULL, 'a', 'b'), 0) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, element_at(array(if(ch IS NULL, 1, 2)), 5) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, substr(nvl2(ch, 'a', 'b'), 5) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, substr(nullif(if(ch IS NULL, 'a', 'b'), 'c'), 5) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, CAST(initcap(if(ch IS NULL, 'a', 'b')) AS INT) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, CAST(reverse(if(ch IS NULL, 'a', 'b')) AS INT) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, CAST(upper(if(ch IS NULL, 'a', 'b')) AS INT) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, CAST(lower(if(ch IS NULL, 'a', 'b')) AS INT) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, CASE WHEN id > 1 THEN CAST(-1 AS DOUBLE) ELSE CAST(1 AS DOUBLE) END * 0.0D FROM s58e_t ORDER BY id;
+
+SELECT id, CASE WHEN id > 1 THEN CAST(1 AS DOUBLE) ELSE CAST(-1 AS DOUBLE) END * 0.0D FROM s58e_t ORDER BY id;
+
+SELECT id, CASE WHEN id = 1 THEN CAST(-1 AS DOUBLE) WHEN id = 2 THEN 1D ELSE 2D END * 0.0D FROM s58e_t ORDER BY id;
+
+SELECT id, if(id > 1, CAST(-1 AS DOUBLE), CAST(1 AS DOUBLE)) * 0.0D FROM s58e_t ORDER BY id;
+
+SELECT id, if(id > 1, CAST(1 AS DOUBLE), CAST(-1 AS DOUBLE)) * 0.0D FROM s58e_t ORDER BY id;
+
+SELECT id, CAST(sqrt(if(ch IS NULL, 4D, 9D)) AS INT) FROM s58e_t ORDER BY id;
+
+SELECT id, year(if(ch IS NULL, DATE'2020-01-01', DATE'2020-06-01')) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, (round(if(ch IS NULL, 1.4D, 1.3D), 0) + CAST(NULL AS DOUBLE)) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, try_divide(if(ch IS NULL, 1, 2), 0) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, (if(ch IS NULL, 1, 2) div 0) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, (if(ch IS NULL, 1, 2) % 0) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, (pmod(if(ch IS NULL, 1, 2), 0)) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
+
+SELECT id, right('abcdef', CAST(id AS INT) - 2), right('abcdef', -id), right(ch, id) FROM s58e_t ORDER BY id;
