@@ -130,3 +130,19 @@ def test_inferred_isnotnull_map_entry_or_false_only():
     assert not covers("SELECT id FROM t WHERE vc IS NULL OR map_contains_key(map(vc, 1), 'x')")
     assert not covers("SELECT id FROM t WHERE map_contains_key(map(vc, 1), vc) OR false OR id > 1")
     assert not covers("SELECT id FROM t WHERE false OR id > 1 OR map_contains_key(map(vc, 1), vc)")
+
+
+def test_inferred_isnotnull_division_entry_is_narrow():
+    """The DIVIDE_BY_ZERO sibling of the inferred-isnotnull entry (conf-fuzz seed 9159, ANSI) covers isnotnull of a
+    division combined with another operand in a filter; Spark raises too without that operand, in a projection, or
+    under OR, and the entry holds only under ANSI."""
+    entry = next(k for k in compare.load_known() if k["signature"] == "duck_error|*DIVIDE_BY_ZERO*"
+                 and "seed 9159" in k.get("reason", ""))
+    sig = "duck_error|Invalid Input Error: [DIVIDE_BY_ZERO] Division by zero."
+    ansi = {"spark.sql.ansi.enabled": "true"}
+    covers = lambda sql, conf=ansi: compare.is_known(sig, [entry], sql, conf=conf) is not None
+    assert covers("SELECT id FROM u WHERE isnotnull(si div st.a - i)")
+    assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a - i)", conf=None)
+    assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a)")
+    assert not covers("SELECT id, isnotnull(si div st.a - i) FROM u")
+    assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a - i) OR id > 3")
