@@ -16150,7 +16150,23 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
 		// only a CASE that is not foldable: a foldable one is ConstantFolding's whole (its evaluation reaches the taken
 		// branch only, and raises there: ascii(array('a', 'b')[-1]), the dialect's ascii a CASE, raises; seed 9131)
-		bool branches = conditional || !expr->IsFoldable();
+		// (Spark's foldable: a higher-order function never is, the session time zone is)
+		bool spark_foldable = !ContainsHigherOrderFunction(*expr) && !SparkIsNondeterministic(*expr) &&
+		                      !ContainsSubquery(*expr);
+		if (spark_foldable) {
+			std::function<void(const Expression &)> leaves = [&](const Expression &e) {
+				auto cls = e.GetExpressionClass();
+				if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
+				    cls == ExpressionClass::BOUND_PARAMETER || cls == ExpressionClass::BOUND_AGGREGATE ||
+				    cls == ExpressionClass::BOUND_WINDOW) {
+					spark_foldable = false;
+					return;
+				}
+				ExpressionIterator::EnumerateChildren(e, leaves);
+			};
+			leaves(*expr);
+		}
+		bool branches = conditional || !spark_foldable;
 		ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 			NullConditionalConstantItems(context, child, branches);
 		});
@@ -16535,7 +16551,8 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		};
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { replace(*expr); });
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
+		// (not a projection over VALUES data: ConvertToLocalRelation evaluates it, as written, before any folding)
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			auto &expr = *projection.expressions[i];
@@ -17202,7 +17219,8 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 			MarkEager(*expr, counts, eager);
 		}
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
+		// (not a filter over VALUES data, which ConvertToLocalRelation evaluates as written, unfactored)
 		for (auto &expr : op.expressions) {
 			FactorOrConjuncts(expr);
 		}

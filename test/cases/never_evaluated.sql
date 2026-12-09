@@ -411,3 +411,14 @@ SELECT ascii(array('a', 'b')[-1]) FROM ne_t;
 SELECT count(*) FROM ne_t a JOIN ne_t b ON true WHERE (a.k = b.k AND a.id > 0) OR (a.k = b.k AND 1 / b.k > 0);
 
 SELECT count(*) FROM ne_t WHERE (id < 0 AND element_at(ai, 5) > 0) OR 1 / id > 0;
+
+-- a projection or filter over VALUES data is evaluated as written (ConvertToLocalRelation, before any folding): its NULL
+-- column is not propagated, its Or not factored (engine review, live 3.5.10)
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT id, g, lpad(vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc)) x;
+
+SELECT id FROM VALUES (1, 7, array(1)) AS v(id, k, ai) WHERE (element_at(ai, 5) > 1 AND k = 7) OR (id > 100 AND k = 7);
+
+-- Spark's foldable: a higher-order function is not, the session time zone is
+SELECT CASE WHEN size(transform(array(1), x -> x)) = 1 THEN array('a', 'b')[5] ELSE 'a' END FROM ne_t;
+
+SELECT CASE WHEN current_timezone() = 'x' THEN 'a' ELSE array('a', 'b')[5] END FROM ne_t;
