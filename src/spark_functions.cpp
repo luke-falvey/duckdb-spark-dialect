@@ -9345,14 +9345,16 @@ static void CollectProbeCTEs(LogicalOperator &op, unordered_map<idx_t, LogicalOp
 
 //! The one-row side of a Spark view's wrapper (spark_semantics.cpp): SELECT spark_view_settings('...'), which binds to
 //! a constant TRUE under SparkViewSettingsRowAlias. A user's cross join with a one-row relation, (SELECT true) included,
-//! is a Join in Spark, not a LocalRelation.
+//! is a Join in Spark, not a LocalRelation (only a quoted alias holding the control character can still look like it).
 static bool ViewSettingsRow(LogicalOperator &op) {
 	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.expressions.size() != 1 || op.children.size() != 1 ||
 	    op.children[0]->type != LogicalOperatorType::LOGICAL_DUMMY_SCAN ||
 	    op.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		return false;
 	}
-	return op.expressions[0]->GetAlias().GetIdentifierName() == SparkViewSettingsRowAlias();
+	auto &value = op.expressions[0]->Cast<BoundConstantExpression>().GetValue();
+	return op.expressions[0]->GetAlias().GetIdentifierName() == SparkViewSettingsRowAlias() &&
+	       value.type().id() == LogicalTypeId::BOOLEAN && !value.IsNull() && BooleanValue::Get(value);
 }
 
 //! The operator is VALUES data, or a Project / Filter / Limit chain over it (Spark's ConvertToLocalRelation shapes), seen

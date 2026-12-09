@@ -1096,8 +1096,8 @@ unique_ptr<Expression> TrueBindExpression(FunctionBindExpressionInput &) {
 	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 }
 
-//! spark_view_settings('...') binds to TRUE under an alias no query can write, so the optimizer can tell a view's
-//! settings row (SparkViewSettingsRowAlias) from a user's (SELECT true)
+//! spark_view_settings('...') binds to TRUE under SparkViewSettingsRowAlias, an alias starting with a control
+//! character, so the optimizer can tell a view's settings row from a user's (SELECT true)
 unique_ptr<Expression> ViewSettingsBindExpression(FunctionBindExpressionInput &) {
 	auto result = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 	result->SetAlias(Identifier(SparkViewSettingsRowAlias()));
