@@ -114,3 +114,19 @@ def test_semi_anti_join_entry_needs_a_constant_left_side():
     assert not covers("SELECT 1 AS c0 FROM t INTERSECT ALL SELECT pow(CAST(ai[3] AS FLOAT), 0) AS c0 FROM u")
     assert not covers("SELECT 1 AS c0 FROM t UNION SELECT pow(CAST(ai[3] AS FLOAT), 0) AS c0 FROM u")
     assert re.search(entry["sql"], entry["example"])
+
+
+def test_inferred_isnotnull_map_entry_or_false_only():
+    """The inferred-isnotnull map lookup entry admits an OR only as `x OR false` / `false OR x`, which Spark's
+    BooleanSimplification removes before InferFiltersFromConstraints (conf-fuzz seed 9154); any other OR is Spark's
+    per-row short circuit, which the dialect emulates."""
+    entry = next(k for k in compare.load_known() if "BooleanSimplification reduces" in k.get("reason", ""))
+    sig = "duck_error|Invalid Input Error: [NULL_MAP_KEY] Cannot use null as map key."
+    covers = lambda sql: compare.is_known(sig, [entry], sql) is not None
+    assert covers("SELECT id FROM t WHERE map_contains_key(map(vc, nvl(i, k)), ch) OR false")
+    assert covers("SELECT id FROM t WHERE false OR map_contains_key(map(vc, nvl(i, k)), ch)")
+    assert covers("SELECT id FROM t WHERE map_contains_key(map(vc, nvl(i, k)), ch)")
+    assert not covers("SELECT id FROM t WHERE map_contains_key(map(vc, nvl(i, k)), ch) OR id > 100")
+    assert not covers("SELECT id FROM t WHERE vc IS NULL OR map_contains_key(map(vc, 1), 'x')")
+    assert not covers("SELECT id FROM t WHERE map_contains_key(map(vc, 1), vc) OR false OR id > 1")
+    assert not covers("SELECT id FROM t WHERE false OR id > 1 OR map_contains_key(map(vc, 1), vc)")
