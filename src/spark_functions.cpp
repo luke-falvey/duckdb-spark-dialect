@@ -16569,9 +16569,16 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 // nondeterministic CTE read twice or a projection over VALUES data (ConvertToLocalRelation evaluates it whole); not
 // for a column read twice in one list or anywhere but a projection.
 //===----------------------------------------------------------------------===//
+//! a binding passed on from another one; through UNION ALL, from one of its branches
+struct LazyEdge {
+	pair<idx_t, idx_t> key;
+	idx_t setop;
+	idx_t branch;
+};
+
 struct LazyColumnsState {
 	//! bindings that pass another one on: a column reference of a projection, a CTE reference's columns, UNION ALL
-	map<pair<idx_t, idx_t>, vector<pair<idx_t, idx_t>>> aliases;
+	map<pair<idx_t, idx_t>, vector<LazyEdge>> aliases;
 	unordered_map<idx_t, LogicalProjection *> projections;
 	//! the projections in plan post-order (a producer before its consumers): the guards do not depend on hash order
 	vector<LogicalProjection *> order;
@@ -16600,7 +16607,7 @@ static void LazyCollect(LogicalOperator &op, LazyColumnsState &state) {
 			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 			    expr.Cast<BoundColumnRefExpression>().Depth() == 0) {
 				state.aliases[make_pair(idx_t(projection.table_index.index), i)].push_back(
-				    LazyKey(expr.Cast<BoundColumnRefExpression>().Binding()));
+				    LazyEdge {LazyKey(expr.Cast<BoundColumnRefExpression>().Binding()), DConstants::INVALID_INDEX, 0});
 			}
 		}
 		break;
@@ -16612,7 +16619,8 @@ static void LazyCollect(LogicalOperator &op, LazyColumnsState &state) {
 		if (entry != state.ctes.end()) {
 			auto bindings = entry->second->GetColumnBindings();
 			for (idx_t i = 0; i < bindings.size(); i++) {
-				state.aliases[make_pair(idx_t(ref.table_index.index), i)].push_back(LazyKey(bindings[i]));
+				state.aliases[make_pair(idx_t(ref.table_index.index), i)].push_back(
+				    LazyEdge {LazyKey(bindings[i]), DConstants::INVALID_INDEX, 0});
 			}
 		}
 		break;
@@ -16622,10 +16630,11 @@ static void LazyCollect(LogicalOperator &op, LazyColumnsState &state) {
 		if (!setop.setop_all) {
 			break;
 		}
-		for (auto &child : op.children) {
-			auto bindings = child->GetColumnBindings();
+		for (idx_t branch = 0; branch < op.children.size(); branch++) {
+			auto bindings = op.children[branch]->GetColumnBindings();
 			for (idx_t i = 0; i < bindings.size(); i++) {
-				state.aliases[make_pair(idx_t(setop.table_index.index), i)].push_back(LazyKey(bindings[i]));
+				state.aliases[make_pair(idx_t(setop.table_index.index), i)].push_back(
+				    LazyEdge {LazyKey(bindings[i]), idx_t(setop.table_index.index), branch});
 			}
 		}
 		break;
@@ -16644,7 +16653,7 @@ static void LazyOrigins(LazyColumnsState &state, pair<idx_t, idx_t> key, set<pai
 	auto alias = state.aliases.find(key);
 	if (alias != state.aliases.end()) {
 		for (auto &next : alias->second) {
-			LazyOrigins(state, next, out, visited);
+			LazyOrigins(state, next.key, out, visited);
 		}
 		return;
 	}
@@ -16656,25 +16665,68 @@ static void LazyOrigins(LazyColumnsState &state, pair<idx_t, idx_t> key, set<pai
 	LazyOrigins(state, key, out, visited);
 }
 
-//! the column of `producer` a binding passes on, or -1
-static int64_t LazyResolve(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_t producer, idx_t depth) {
-	if (depth > 4096) {
-		return -1; // (not resolved: the use is not made lazy)
+//! a way a binding reaches a column of the producer: the column and the UNION ALL branch taken at each set operation
+struct LazyRoute {
+	idx_t column;
+	map<idx_t, idx_t> branches;
+};
+
+static void LazyRoutes(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_t producer, map<idx_t, idx_t> &branches,
+                       vector<LazyRoute> &out, idx_t &budget) {
+	if (budget == 0) {
+		out.push_back(LazyRoute {DConstants::INVALID_INDEX, branches}); // (too many: not unique)
+		out.push_back(LazyRoute {DConstants::INVALID_INDEX, branches});
+		return;
 	}
+	budget--;
 	if (key.first == producer) {
-		return int64_t(key.second);
+		out.push_back(LazyRoute {key.second, branches});
+		return;
 	}
 	auto alias = state.aliases.find(key);
 	if (alias == state.aliases.end()) {
-		return -1;
+		return;
 	}
 	for (auto &next : alias->second) {
-		auto column = LazyResolve(state, next, producer, depth + 1);
-		if (column >= 0) {
-			return column;
+		if (next.setop != DConstants::INVALID_INDEX) {
+			branches[next.setop] = next.branch;
+		}
+		LazyRoutes(state, next.key, producer, branches, out, budget);
+		if (next.setop != DConstants::INVALID_INDEX) {
+			branches.erase(next.setop);
 		}
 	}
-	return -1;
+}
+
+static vector<LazyRoute> LazyRoutes(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_t producer) {
+	vector<LazyRoute> out;
+	map<idx_t, idx_t> branches;
+	idx_t budget = 4096;
+	LazyRoutes(state, key, producer, branches, out, budget);
+	return out;
+}
+
+//! the column of `producer` a binding passes on along the UNION ALL branches `route` takes, or -1 where there is not
+//! exactly one (two references of one CTE in a UNION ALL are one producer read through two branches)
+static int64_t LazyResolve(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_t producer, const LazyRoute &route) {
+	int64_t found = -1;
+	idx_t count = 0;
+	for (auto &candidate : LazyRoutes(state, key, producer)) {
+		bool agrees = candidate.column != DConstants::INVALID_INDEX;
+		for (auto &branch : candidate.branches) {
+			auto taken = route.branches.find(branch.first);
+			agrees = agrees && (taken == route.branches.end() || taken->second == branch.second);
+		}
+		for (auto &branch : route.branches) {
+			// a set operation the use passes must be passed by the condition's column too
+			agrees = agrees && candidate.branches.count(branch.first);
+		}
+		if (agrees) {
+			found = int64_t(candidate.column);
+			count++;
+		}
+	}
+	return count == 1 ? found : -1;
 }
 
 //! the consumer reaches the producer through operators Spark collapses across (or defers through)
@@ -16857,13 +16909,14 @@ static bool LazyConditions(const Expression &expr, const Expression *target, vec
 }
 
 //! a consumer's condition written over the producer's expressions; nullptr where a column is not one of them
-static ExprP LazyOverProducer(LazyColumnsState &state, const Expression &expr, LogicalProjection &producer) {
+static ExprP LazyOverProducer(LazyColumnsState &state, const Expression &expr, LogicalProjection &producer,
+                               const LazyRoute &route) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 		auto &ref = expr.Cast<BoundColumnRefExpression>();
 		if (ref.Depth() != 0) {
 			return nullptr;
 		}
-		auto column = LazyResolve(state, LazyKey(ref.Binding()), producer.table_index.index, 0);
+		auto column = LazyResolve(state, LazyKey(ref.Binding()), producer.table_index.index, route);
 		if (column < 0 || idx_t(column) >= producer.expressions.size() ||
 		    IsSparkNondeterministic(*producer.expressions[column])) {
 			return nullptr;
@@ -16879,7 +16932,7 @@ static ExprP LazyOverProducer(LazyColumnsState &state, const Expression &expr, L
 		if (!ok) {
 			return;
 		}
-		auto replaced = LazyOverProducer(state, *child, producer);
+		auto replaced = LazyOverProducer(state, *child, producer, route);
 		if (!replaced) {
 			ok = false;
 			return;
@@ -16906,10 +16959,11 @@ static bool LazySharedFallible(LazyColumnsState &state, LogicalOperator &consume
 	set<idx_t> read;
 	std::function<void(const Expression &)> columns = [&](const Expression &e) {
 		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			auto other = LazyResolve(state, LazyKey(e.Cast<BoundColumnRefExpression>().Binding()),
-			                         producer.table_index.index, 0);
-			if (other >= 0 && idx_t(other) != column) {
-				read.insert(idx_t(other));
+			for (auto &route : LazyRoutes(state, LazyKey(e.Cast<BoundColumnRefExpression>().Binding()),
+			                              producer.table_index.index)) {
+				if (route.column != DConstants::INVALID_INDEX && route.column != column) {
+					read.insert(route.column);
+				}
 			}
 			return;
 		}
@@ -16974,11 +17028,16 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 	case LogicalOperatorType::LOGICAL_CTE_REF:
-	case LogicalOperatorType::LOGICAL_GET:
 	case LogicalOperatorType::LOGICAL_CHUNK_GET:
 	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
 	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
 	case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
+		break;
+	case LogicalOperatorType::LOGICAL_GET:
+		// a table in-out function (spark_static_partition of INSERT ... PARTITION) reads its input by position
+		for (auto &child : op.children) {
+			LazyStrictUses(state, *child, uses);
+		}
 		break;
 	case LogicalOperatorType::LOGICAL_UNION:
 		if (op.Cast<LogicalSetOperation>().setop_all) {
@@ -17066,6 +17125,13 @@ static void LazyColumnsPlan(LogicalOperator &plan) {
 				for (auto &child : use.op->children) {
 					path = path || LazyPath(state, *child, producer.table_index.index, 0);
 				}
+				// the use reaches the producer along one route (not through two branches of a UNION ALL)
+				auto routes = LazyRoutes(state, LazyKey(use.node->Cast<BoundColumnRefExpression>().Binding()),
+				                         producer.table_index.index);
+				if (routes.size() != 1 || routes[0].column != column) {
+					lazy = false;
+					break;
+				}
 				vector<ExprP> conditions;
 				bool conditional = false;
 				if (!path || !LazyConditions(*use.root, use.node, conditions, conditional) || conditions.empty() ||
@@ -17075,7 +17141,7 @@ static void LazyColumnsPlan(LogicalOperator &plan) {
 				}
 				ExprP guard;
 				for (auto &condition : conditions) {
-					auto over = LazyOverProducer(state, *condition, producer);
+					auto over = LazyOverProducer(state, *condition, producer, routes[0]);
 					if (!over || SubtreeCanThrow(*over)) {
 						lazy = false;
 						break;

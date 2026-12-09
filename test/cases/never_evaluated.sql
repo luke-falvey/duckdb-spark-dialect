@@ -513,3 +513,18 @@ SELECT id, CASE WHEN id > 5 THEN x END FROM (WITH c AS (SELECT id, g, CAST(map(g
 SELECT id, CASE WHEN id > 5 THEN x END FROM (WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT c.id, c.x FROM c JOIN ne_t t ON c.x = t.g OR c.id = t.id) d;
 
 WITH c0 AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t), c1 AS (SELECT id, x FROM c0), c2 AS (SELECT id, x FROM c1), c3 AS (SELECT id, x FROM c2), c4 AS (SELECT id, x FROM c3), c5 AS (SELECT id, x FROM c4), c6 AS (SELECT id, x FROM c5), c7 AS (SELECT id, x FROM c6), c8 AS (SELECT id, x FROM c7), c9 AS (SELECT id, x FROM c8), c10 AS (SELECT id, x FROM c9), c11 AS (SELECT id, x FROM c10), c12 AS (SELECT id, x FROM c11), c13 AS (SELECT id, x FROM c12), c14 AS (SELECT id, x FROM c13), c15 AS (SELECT id, x FROM c14), c16 AS (SELECT id, x FROM c15), c17 AS (SELECT id, x FROM c16), c18 AS (SELECT id, x FROM c17), c19 AS (SELECT id, x FROM c18), c20 AS (SELECT id, x FROM c19), c21 AS (SELECT id, x FROM c20), c22 AS (SELECT id, x FROM c21), c23 AS (SELECT id, x FROM c22), c24 AS (SELECT id, x FROM c23), c25 AS (SELECT id, x FROM c24), c26 AS (SELECT id, x FROM c25), c27 AS (SELECT id, x FROM c26), c28 AS (SELECT id, x FROM c27), c29 AS (SELECT id, x FROM c28), c30 AS (SELECT id, x FROM c29), c31 AS (SELECT id, x FROM c30), c32 AS (SELECT id, x FROM c31), c33 AS (SELECT id, x FROM c32), c34 AS (SELECT id, x FROM c33), c35 AS (SELECT id, x FROM c34), c36 AS (SELECT id, x FROM c35), c37 AS (SELECT id, x FROM c36), c38 AS (SELECT id, x FROM c37), c39 AS (SELECT id, x FROM c38), c40 AS (SELECT id, x FROM c39), c41 AS (SELECT id, x FROM c40), c42 AS (SELECT id, x FROM c41), c43 AS (SELECT id, x FROM c42), c44 AS (SELECT id, x FROM c43), c45 AS (SELECT id, x FROM c44), c46 AS (SELECT id, x FROM c45), c47 AS (SELECT id, x FROM c46), c48 AS (SELECT id, x FROM c47), c49 AS (SELECT id, x FROM c48), c50 AS (SELECT id, x FROM c49), c51 AS (SELECT id, x FROM c50), c52 AS (SELECT id, x FROM c51), c53 AS (SELECT id, x FROM c52), c54 AS (SELECT id, x FROM c53), c55 AS (SELECT id, x FROM c54), c56 AS (SELECT id, x FROM c55), c57 AS (SELECT id, x FROM c56), c58 AS (SELECT id, x FROM c57), c59 AS (SELECT id, x FROM c58), c60 AS (SELECT id, x FROM c59), c61 AS (SELECT id, x FROM c60), c62 AS (SELECT id, x FROM c61), c63 AS (SELECT id, x FROM c62), c64 AS (SELECT id, x FROM c63), c65 AS (SELECT id, x FROM c64), c66 AS (SELECT id, x FROM c65), c67 AS (SELECT id, x FROM c66), c68 AS (SELECT id, x FROM c67), c69 AS (SELECT id, x FROM c68), c70 AS (SELECT id, x FROM c69) SELECT id, CASE WHEN id > 5 THEN x END FROM c0 UNION ALL SELECT id, x FROM c70 WHERE x <> 'zz';
+
+-- two references of one CTE in a UNION ALL read one column through two branches: Spark inlines the CTE into each, the
+-- second evaluates it for every row (the dialect keeps it eager)
+WITH p AS (SELECT id, CAST(map(coalesce(g, 'z'), 1) AS STRING) AS x FROM ne_t) SELECT a, CASE WHEN a > 5 THEN b END FROM (SELECT id AS a, x AS b FROM p UNION ALL SELECT 10 AS a, x AS b FROM p) u ORDER BY a, 2;
+
+WITH p AS (SELECT id, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a, CASE WHEN a > 5 THEN b END FROM (SELECT id AS a, x AS b FROM p UNION ALL SELECT 10 AS a, x AS b FROM p) u ORDER BY a, 2;
+
+-- INSERT ... PARTITION (static) stores the column it reads by position
+-- @setup
+CREATE TABLE ne_pt (id INT, x STRING, y STRING, p STRING) USING parquet PARTITIONED BY (p);
+
+-- @setup
+INSERT INTO ne_pt PARTITION (p = 'v') SELECT id, x, CASE WHEN id > 5 THEN x END FROM (SELECT id, CAST(map(coalesce(g, 'z'), 1) AS STRING) AS x FROM ne_t) d;
+
+SELECT id, x, y FROM ne_pt ORDER BY id;
