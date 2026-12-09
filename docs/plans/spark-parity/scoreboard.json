@@ -45,8 +45,8 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 37,
-      "ids": 18,
+      "entries": 39,
+      "ids": 19,
       "cases": 120,
       "by_id": {
         "central-moment-partitions": 2,
@@ -58,6 +58,7 @@
         "float-signed-zero-ties": 4,
         "histogram-numeric-partitions": 9,
         "parquet-file-statistics": 7,
+        "plan-dependent-join-deferral": 0,
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
@@ -81,8 +82,8 @@
     }
   },
   "xfail": {
-    "entries": 58,
-    "ids": 24,
+    "entries": 60,
+    "ids": 25,
     "cases": 201
   },
   "run": {

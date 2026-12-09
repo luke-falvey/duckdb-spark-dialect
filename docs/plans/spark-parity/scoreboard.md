@@ -13,16 +13,16 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 | C | ANSI mode | 0 | 0 | 0 |
 | D | Settings | 1 | 1 | 1 |
 | E | Commands and catalog | 3 | 18 | 78 |
-| F | Engine limits | 18 | 37 | 120 |
+| F | Engine limits | 19 | 39 | 120 |
 | G | Names and error classes | 2 | 2 | 2 |
-| | **total** | **24** | **58** | **201** |
+| | **total** | **25** | **60** | **201** |
 
 - **A** (Analyzer leniency): 
 - **B** (Type identity): 
 - **C** (ANSI mode): 
 - **D** (Settings): `conf-rejected` 1
 - **E** (Commands and catalog): `grammar-out-of-scope` 71, `grammar-lenient-dml` 4, `strict-double-quoted-relation` 3
-- **F** (Engine limits): `decimal-sum-distinct-one-distinct-plan` 33, `timestamp-extreme-instants` 16, `spark-jvm-identity-hash` 14, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `spark-defect-join-condition-correlated-subquery` 5, `float-signed-zero-ties` 4, `decimal-sum-distinct-partitions` 3, `spark-defect-element-at-int-min-index` 3, `struct-empty-field-name` 3, `central-moment-partitions` 2, `duckdb-struct-duplicate-field-names` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
+- **F** (Engine limits): `decimal-sum-distinct-one-distinct-plan` 33, `timestamp-extreme-instants` 16, `spark-jvm-identity-hash` 14, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `spark-defect-join-condition-correlated-subquery` 5, `float-signed-zero-ties` 4, `decimal-sum-distinct-partitions` 3, `spark-defect-element-at-int-min-index` 3, `struct-empty-field-name` 3, `central-moment-partitions` 2, `duckdb-struct-duplicate-field-names` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1, `plan-dependent-join-deferral` 0
 - **G** (Names and error classes): `error-class-spark-internal-error` 1, `names-open` 1
 
 ## Differential run
