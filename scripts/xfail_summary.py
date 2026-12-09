@@ -124,7 +124,12 @@ def main():
               "(AnsiTypeCoercion widens `coalesce(tn, '')` to TIMESTAMP_NTZ). A STRING with a year-month interval, and "
               "`interval - STRING`, are rejected in every shape, in both dialects too. spark_strict does not emulate the "
               "timing (coordinator ruling, rule D7 option c); the fuzzers' findings of this shape are a known difference "
-              "(`test/fuzz/known_differences.toml`)."]
+              "(`test/fuzz/known_differences.toml`).",
+              "- Under `spark.sql.legacy.timeParserPolicy=LEGACY`, `date_format` / `from_unixtime` with a session zone "
+              "spelled `UTC+h` / `UT+h` depend on Spark's JVM. On JDK 17 (CI's, which records the goldens), "
+              "java.util.TimeZone does not know the id java.time gives it (`UTC+05:00`) and falls back to GMT, so "
+              "SimpleDateFormat prints the UTC wall clock. JDK 21 reads it as +05:00. The dialect follows JDK 17 "
+              "(`test/cases/legacy_format_offset_zones.sql`)."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():
