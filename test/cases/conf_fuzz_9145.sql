@@ -90,3 +90,31 @@ SELECT id, -length('') BETWEEN id AND a - i FROM cf_t ORDER BY id;
 SELECT id FROM cf_t WHERE -length('') BETWEEN id AND a - i ORDER BY id;
 
 SELECT id FROM cf_t WHERE id BETWEEN 0 AND id + 1 OR id > 6 ORDER BY id;
+
+-- a widened cast of a widened cast: the literal moves to the inner type and the rule applies again (<=> 3L)
+SELECT dt, bool_and(CAST(dt >= to_date(ch) AS TINYINT) <=> 3L) FROM cf_t GROUP BY dt ORDER BY dt;
+
+SELECT count(*) FROM cf_t WHERE CAST(dt >= to_date(ch) AS TINYINT) <=> 1L;
+
+-- a foldable bound is folded (and raises) while optimizing
+SELECT id BETWEEN 1 AND 1 / 0 FROM cf_t WHERE false;
+
+SELECT id FROM cf_t WHERE id BETWEEN 1 AND CAST('a' AS INT);
+
+-- an AND under OR: its right side only where its left one is not false, through a CTE's column too
+SELECT id FROM cf_t WHERE (0 >= id AND 0 <= a - i) OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, a - i AS x FROM cf_t) SELECT id FROM c WHERE -length('') BETWEEN id AND x OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, least(a - i, 5) AS x FROM cf_t) SELECT id FROM c WHERE -length('') NOT BETWEEN id AND x OR id > 6 ORDER BY id;
+
+SELECT id FROM cf_t WHERE NOT (id < 1 AND a - i < 0) OR id > 6 ORDER BY id;
+
+-- elt inside a larger expression is not foldable either
+SELECT upper(elt(0, 'a', 'b')) FROM cf_t WHERE false;
+
+SELECT elt(0, 'a', 'b') = 'a' FROM cf_t WHERE false;
+
+SELECT concat(elt(3, 'a', 'b'), 'x') FROM cf_t WHERE false;
+
+SELECT elt(0, 0, 0) + 0 WHERE CAST(NULL AS BOOLEAN);

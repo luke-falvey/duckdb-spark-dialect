@@ -1355,11 +1355,9 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 		auto lower = Expr(t, body.GetChild(1));
 		auto upper = Expr(t, body.GetChild(3));
 		// like Spark: value >= lower AND value <= upper, each comparison with Spark's implicit casts
-		// between_and: the plain AND, or (an upper comparison that can raise) its right side evaluated only when the left
-		// one is not false, as Spark's And
 		auto ge = SparkCall("cmp_ge", value->Copy(), std::move(lower));
 		auto le = SparkCall("cmp_le", std::move(value), std::move(upper));
-		return MaybeNot(negate, SparkCall("between_and", std::move(ge), std::move(le)));
+		return MaybeNot(negate, make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(ge), std::move(le)));
 	}
 	if (rule == "spin") {
 		auto &in = Alt(body.GetChild(2)).Cast<ListParseResult>();
@@ -6455,7 +6453,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    {"remainder", "%"},  {"div", "div"},      {"op_bit_and", "&"}, {"op_bit_or", "|"},
 			    {"op_bit_xor", "^"}, {"cmp_eq", "="},     {"cmp_ne", "!="},    {"cmp_lt", "<"},
 			    {"cmp_le", "<="},    {"cmp_gt", ">"},     {"cmp_ge", ">="},    {"cmp_nsafe", "<=>"},
-			    {"concat_op", ""},   {"between_and", "AND"}};
+			    {"concat_op", ""}};
 			auto entry = operators.find(name);
 			if (entry == operators.end() || args.size() != 2) {
 				return SparkFunctionNameText(func, name, out);
