@@ -50,7 +50,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"nvl2", "(a, b, c) AS " S "case_when(a IS NOT NULL, b, c)"},
     {"isnull", "(a) AS " S "null_test_operand(a) IS NULL"},
     // 0 (not NULL) when no row is true
-    {"count_if", "(x) AS count(CASE WHEN x THEN 1 END)"},
+    {"count_if", "(x) AS count(CASE WHEN x THEN true END)"},
     {"isnan", "(a) AS coalesce(isnan(" S "as_double(a)), false)"},
     {"flatten", "(a) AS CASE WHEN list_bool_or(list_transform(" S "flatten_input(a), lambda __l_x: __l_x IS NULL)) THEN NULL ELSE flatten(a) END"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
