@@ -192,6 +192,7 @@ bool IsSparkFunction(const string &lower_name) {
 bool SparkIsAggregateName(const string &name);
 bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 
+
 namespace {
 
 using ExprP = unique_ptr<Expression>;
@@ -6486,15 +6487,13 @@ ExprP BinaryOfCastString(ClientContext &context, ExprP &e) {
 
 void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result);
 
-string JavaDoubleDigitsAsDecimal(double value);
-
-//! a DOUBLE as the plain decimal text of Java's Double.toString; NULL for NaN and the infinities (Decimal(d) fails)
+//! a DOUBLE as Java's Double.toString (1.0E-7 too: DuckDB's decimal cast reads the exponent); NULL for NaN and the infinities (Decimal(d) fails)
 static void DoubleDecimalTextKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, string_t>(args.data[0], result, args.size(), [&](double value) -> optional<string_t> {
 		if (!std::isfinite(value)) {
 			return optional<string_t>();
 		}
-		return StringVector::AddString(result, JavaDoubleDigitsAsDecimal(value));
+		return StringVector::AddString(result, jdk::JavaDoubleToString(value, false)); // DuckDB reads its exponent
 	});
 }
 
