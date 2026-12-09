@@ -99,6 +99,28 @@ def run_with_headroom(sql, dialect, headroom_kb, timeout, stack_kb=None):
     return status, detail
 
 
+def run_example(entry, spark, lenient, strict):
+    """Spark's, the lenient and the strict result of an entry's example, under the entry's optional `conf` table
+    (set in Spark and in both dialects for this example only). A setting a dialect rejects is a ValueError."""
+    conf = {k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in (entry.get("conf") or {}).items()}
+    applied = []
+    try:
+        for key, value in conf.items():
+            applied.append(key)
+            spark.set_conf(key, value)
+            for runner in (lenient, strict):
+                r = runner.run(f"SET {key} = {value}")
+                if not r.ok:
+                    raise ValueError(f"cannot set {key}={value} in the dialect: {r.error}")
+        sql = entry["example"]
+        return spark.run(sql), lenient.run(sql), strict.run(sql)
+    finally:
+        for key in applied:
+            spark.unset_conf(key)
+            for runner in (lenient, strict):
+                runner.run(f"RESET {key}")
+
+
 def check_known():
     from engines import SparkOracle
     spark = SparkOracle()
@@ -112,11 +134,16 @@ def check_known():
             stale += 1
             print(f"FAIL entry without an example: {entry['signature']} {entry['reason'][:60]!r}")
             continue
-        s, d, t = spark.run(sql), lenient.run(sql), strict.run(sql)
+        try:
+            s, d, t = run_example(entry, spark, lenient, strict)
+        except ValueError as e:
+            stale += 1
+            print(f"FAIL {e}: {sql}")
+            continue
         findings = compare.classify(s, d, t, ordered=False)
         if not findings:
             stale += 1
-            print(f"STALE example no longer differs from Spark: {sql}")
+            print(f"STALE example no longer differs from Spark{' under ' + str(entry['conf']) if entry.get('conf') else ''}: {sql}")
         elif "rel_tol" in entry:
             # the example must be covered by its own tolerance: a difference above it is a bug, not this entry
             for kind, dialect, _ in findings:

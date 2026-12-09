@@ -1848,6 +1848,7 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 namespace duckdb {
 
 string FormatDatetimeValue(timestamp_t ts, const string &pattern);
+extern thread_local bool spark_legacy_year_of_era;
 string SparkScalarString(const Value &v);
 
 namespace {
@@ -2400,7 +2401,39 @@ void ToJsonSimpleStruct(Vector &input, idx_t count, Vector &result) {
 	}
 }
 
-void ToJsonKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! to_json_impl's bind data: spark.sql.legacy.timeParserPolicy=LEGACY when the call was bound
+struct ToJsonData : public FunctionData {
+	explicit ToJsonData(bool legacy_p) : legacy(legacy_p) {
+	}
+	bool legacy;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<ToJsonData>(legacy);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return other.Cast<ToJsonData>().legacy == legacy;
+	}
+};
+
+unique_ptr<FunctionData> ToJsonBind(BindScalarFunctionInput &input) {
+	return make_uniq<ToJsonData>(
+	    StringUtil::CIEquals(SparkConfGet(input.GetClientContext(), "spark.sql.legacy.timeParserPolicy"), "LEGACY"));
+}
+
+void ToJsonKernelImpl(DataChunk &args, Vector &result);
+
+void ToJsonKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &bind = state.expr.Cast<BoundFunctionExpression>().BindInfo();
+	struct Restore {
+		bool previous;
+		~Restore() {
+			spark_legacy_year_of_era = previous;
+		}
+	} restore {spark_legacy_year_of_era};
+	spark_legacy_year_of_era = bind && bind->Cast<ToJsonData>().legacy;
+	ToJsonKernelImpl(args, result);
+}
+
+void ToJsonKernelImpl(DataChunk &args, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	bool keep_nulls = false;
 	if (args.size() > 0) {
@@ -2498,6 +2531,7 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 	RegisterFallible(loader, ScalarFunction(Identifier("interval_abs"), {interval}, interval, IntervalAbsKernel));
 	ScalarFunction to_json(Identifier("to_json_impl"), {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                       LogicalType::VARCHAR, ToJsonKernel);
+	to_json.SetBindCallback(ToJsonBind);
 	to_json.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, to_json);
 }
