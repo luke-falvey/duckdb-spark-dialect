@@ -2,7 +2,8 @@
 # Each entry needs a reason and an example query that still reproduces it (test/fuzz/replay.py --known checks).
 # `signature` is a glob over the finding signature; the optional `sql` is a regular expression the query must contain;
 # the optional `conf` table ({ "spark.sql.ansi.enabled" = "true" }) limits the entry to findings drawn under those settings
-# (--conf-fuzz), and replay.py --known runs its example under them.
+# (--conf-fuzz), and replay.py --known runs its example under them; `spark_conf` is set in Spark alone while the
+# example replays (never used to match findings).
 
 [[difference]]
 signature = "*"
@@ -370,3 +371,14 @@ stops at the first NULL argument, so in `<NULL-valued expression> || a[i]` the o
 interpreted Spark (wholeStage=false with factoryMode=NO_CODEGEN) evaluates it and raises too. The dialect evaluates
 every argument."""
 example = "SELECT id, initcap(string(trunc(CAST(NULL AS DATE), 'MM'))) || a[2] AS c FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS a FROM range(2))"
+
+[[difference]]
+signature = "duck_error|*_LEGACY_ERROR_TEMP_2043*"
+sql = '''(?is)\bWHERE\b.*\bnegative\s*\('''
+conf = { "spark.sql.ansi.enabled" = "true" }
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9129; p3b, live Spark 3.5.10): InferFiltersFromConstraints
+prepends isnotnull(...) of a filter's nullable columns, so `WHERE negative(ti) > d` drops the row whose d is NULL before
+negating its ti = -128; over a parquet table or a view the fuzzers query (ConvertToLocalRelation excluded) Spark returns
+rows, while Spark's local-relation path and the dialect evaluate negative(ti) and raise "- -128 caused overflow"."""
+example = "SELECT ti FROM VALUES (true, CAST(-128 AS TINYINT), CAST(NULL AS DECIMAL(10,2))), (false, CAST(1 AS TINYINT), CAST(-5 AS DECIMAL(10,2))) AS x(b, ti, d) WHERE negative(ti) > d"
