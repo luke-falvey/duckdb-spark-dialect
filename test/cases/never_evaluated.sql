@@ -422,3 +422,7 @@ SELECT id FROM VALUES (1, 7, array(1)) AS v(id, k, ai) WHERE (element_at(ai, 5) 
 SELECT CASE WHEN size(transform(array(1), x -> x)) = 1 THEN array('a', 'b')[5] ELSE 'a' END FROM ne_t;
 
 SELECT CASE WHEN current_timezone() = 'x' THEN 'a' ELSE array('a', 'b')[5] END FROM ne_t;
+
+-- a cross join with a one-row relation is not VALUES data: Spark keeps the Join, so the NULL column is propagated
+-- (re-review, live 3.5.10)
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT v.id, v.g, lpad(v.vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc), (SELECT 1 AS one) o) x;

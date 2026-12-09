@@ -9380,6 +9380,30 @@ static bool OverLocalRelation(LogicalOperator &op) {
 	}
 }
 
+//! Spark's ConvertToLocalRelation shape only: a Project / Filter / Limit chain directly over VALUES data. Unlike
+//! OverLocalRelation, a cross join with a one-row relation does not count: Spark keeps that Join, so the projection
+//! above it is optimized (and folded) before it is evaluated.
+static bool DirectlyOverLocalRelation(LogicalOperator &op) {
+	auto current = &op;
+	while (true) {
+		switch (current->type) {
+		case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		case LogicalOperatorType::LOGICAL_CHUNK_GET:
+			return true;
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+			if (current->children.size() != 1) {
+				return false;
+			}
+			current = current->children[0].get();
+			break;
+		default:
+			return false;
+		}
+	}
+}
+
 static bool FoldProbeColumn(ProbeState &state, LogicalOperator &op, const ColumnBinding &binding, Value &out);
 
 //! The expression folded to a constant, its column references read below `scope`
@@ -16551,7 +16575,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		};
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { replace(*expr); });
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && !(op.children.size() == 1 && DirectlyOverLocalRelation(*op.children[0]))) {
 		// (not a projection over VALUES data: ConvertToLocalRelation evaluates it, as written, before any folding)
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
@@ -17219,7 +17243,7 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 			MarkEager(*expr, counts, eager);
 		}
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && DirectlyOverLocalRelation(*op.children[0]))) {
 		// (not a filter over VALUES data, which ConvertToLocalRelation evaluates as written, unfactored)
 		for (auto &expr : op.expressions) {
 			FactorOrConjuncts(expr);
