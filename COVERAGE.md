@@ -145,6 +145,8 @@ macro_aggregate_modifiers.sql                PASS=67  LENIENT=0  PHASE=0  FAIL=0
 macro_arguments.sql                          PASS=76  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 macro_lambda_capture.sql                     PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 map_null_key.sql                             PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+max_by_ties.sql                              PASS=18  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+max_by_ties_paths.sql                        PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 moment_partition_layout.sql                  PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 months_between_dst_days.sql[session.timeZone=America-Los_Angeles] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 months_between_dst_days.sql[session.timeZone=America-Santiago] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -770,7 +772,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=85308  LENIENT=6005  PHASE=1297  FAIL=0  XFAIL=166  XPASS=0
+TOTAL                                        PASS=85333  LENIENT=6005  PHASE=1297  FAIL=0  XFAIL=166  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -913,6 +915,8 @@ macro_aggregate_modifiers.sql                PASS=67  LENIENT=0  PHASE=0  FAIL=0
 macro_arguments.sql                          PASS=76  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 macro_lambda_capture.sql                     PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 map_null_key.sql                             PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+max_by_ties.sql                              PASS=18  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+max_by_ties_paths.sql                        PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 moment_partition_layout.sql                  PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 months_between_dst_days.sql[session.timeZone=America-Los_Angeles] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 months_between_dst_days.sql[session.timeZone=America-Santiago] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1538,7 +1542,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=92607  LENIENT=0  PHASE=0  FAIL=0  XFAIL=169  XPASS=0
+TOTAL                                        PASS=92632  LENIENT=0  PHASE=0  FAIL=0  XFAIL=169  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1558,7 +1562,7 @@ TOTAL                                        PASS=92607  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48654 of 48656 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48679 of 48681 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
