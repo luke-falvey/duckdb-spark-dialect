@@ -174,6 +174,15 @@ def main():
               "[AMBIGUOUS_REFERENCE] `k` in Spark (a.k, the first USING's key, and c.k, an ordinary column of the "
               "right side); both dialects merge DuckDB's USING names and return k = 10. Lenient (the dialect answers "
               "where Spark rejects), not gated.",
+              "- `x [NOT] IN (subquery)` in a select list is NULL in Spark only where its optimizer has folded the probe "
+              "to the NULL literal before RewritePredicateSubquery (NullPropagation; otherwise an existence join, never "
+              "NULL). The dialect follows the probe down the plan as CollapseProject / FoldablePropagation do "
+              "(`src/spark_functions.cpp` ProbeFoldsToNull, `test/cases/in_subquery_null_probe.sql`). Three shapes "
+              "differ (Spark NULL, the dialect false; live 3.5.10): a probe Spark's OptimizeRand folds "
+              "(`if(rand() < 2, NULL, 1)`: rand() < 2 is true); the nullable side of a LEFT / RIGHT JOIN ON false "
+              "over a table, which Spark's optimizer removes first (over a VALUES relation Spark answers false too); "
+              "and a UNION ALL whose branches differ (`SELECT NULL AS x UNION ALL SELECT 5`: Spark pushes the "
+              "projection into each branch and answers per branch, NULL for the NULL row).",
               "- Under `spark.sql.legacy.timeParserPolicy=LEGACY`, `date_format` / `from_unixtime` with a session zone "
               "spelled `UTC+h` / `UT+h` depend on Spark's JVM. On JDK 17 (CI's, which records the goldens), "
               "java.util.TimeZone does not know the id java.time gives it (`UTC+05:00`) and falls back to GMT, so "

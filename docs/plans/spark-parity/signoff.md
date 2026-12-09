@@ -295,6 +295,34 @@ Runs before the freeze (below) are tracked as findings, not counted toward the g
 Landing is a merge train: each session pushes a gated head, and the coordinator merges it into the integration
 branch. CI on the integration merge is the gate.
 
+Each comparison step and the mutation passes print every gate-failing finding in full (kind, signature, settings,
+SQL, both outcomes; at most 50, each field capped at 2,000 characters) to the job log and the step summary
+(`triage.gate_section`, round 13), so a red run can be diagnosed from `gh api .../actions/jobs/<id>/logs` alone; the
+findings artifacts are not readable from every session.
+
+### Run time of the parallel layout (verification run 48224163523 on `d20edf5`, seed 9131, 2026-12-09)
+
+Every part reached its gate well inside its 300-minute limit; the run took about 2.5 h from the start of the builds
+(about 2 h 34 min from dispatch), bounded by the sanitizer build plus conf-fuzz. "Fuzz gate" failed because parts
+failed, and each part uploaded its own artifact.
+
+| job | duration | result (cause) |
+|---|---|---|
+| Build (release) | 25 min 36 s | success |
+| Build (asan) | 56 min 4 s | success |
+| Fuzz (mutate-release) | 41 min 13 s (step 40 min 22 s) | failure: harness `OverflowError` in `mutate.cap_range` (fixed, `be2864c`) |
+| Fuzz (mutate-sanitizer) | 33 min 34 s | success |
+| Fuzz (sweep-differential) | 37 min 51 s (sweep 6 min 44 s, differential 30 min 12 s) | failure: `try_avg` over values past 2^53 (D7 entry, `89b5db3`); `if(x NOT IN (..., NULL), ...)` raising inside the list (p3b fix, ReplaceNullWithFalseInPredicate) |
+| Fuzz (conf-fuzz) | 1 h 34 min 7 s (step 1 h 32 min 37 s, 20,000 queries, about 3.6/s) | failure: 8 findings in 7 signatures, identified by the next run (this one predates the gate section) |
+| Fuzz (isolation-budget) | 6 min 10 s (isolation 5 min 4 s, parse budget 13 s) | failure: unseeded `USING SAMPLE` drawing different rows per connection (harness, `5158eda`) |
+| Fuzz gate | 3 s | failure (parts failed) |
+| Typing settings (workstream D) | 29 min 14 s | success |
+| Benchmarks | 17 min 58 s | success |
+
+For comparison, the last sequential run (canary 48206496124, seed 9130) spent 58 min 8 s in release mutation, 28 min
+44 s in sanitizer mutation, 8 min 28 s in the sweep and 34 min 57 s in the differential before conf-fuzz, which had
+about 167 minutes of the job's 300 left.
+
 ### Night 1 (run 47964260624 on `7e0b9f1`, 2026-12-08)
 
 Failed. Benchmarks and Fuzz failed; the typing-settings job passed. Fixed on `claude/parity-p8-signoff` (PR #53):

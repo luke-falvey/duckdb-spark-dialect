@@ -251,3 +251,47 @@ SELECT count(*) FROM ne_t WHERE NOT if(id > 2, false, id IN (NULL, 1));
 SELECT count(*) FROM ne_t a LEFT ANTI JOIN ne_t b ON a.id = b.id AND NOT if(a.id > 2, false, b.id IN (NULL, 1));
 
 SELECT count(*) FROM ne_t a JOIN ne_t b ON a.id = b.id AND CAST(b.vc AS INT) NOT IN (NULL, 1);
+
+-- ===== UnwrapCastInBinaryComparison: CAST(int AS DECIMAL) = a literal no INT equals is falseIfNotNull, false in a
+-- predicate (ReplaceNullWithFalseInPredicate): never evaluated (conf fuzz seed 9132) =====
+SELECT id FROM ne_t WHERE -2147483648 - id = 3.14159;
+
+SELECT id FROM ne_t WHERE -2147483648 - k = 3.14159 OR id > 2;
+
+SELECT a.id FROM ne_t a JOIN ne_t b ON a.id = b.id AND -2147483648 - b.k = 2.5;
+
+-- a literal an INT equals, a range comparison, a NOT or a projection evaluates it
+SELECT id FROM ne_t WHERE -2147483648 - id = 3;
+
+SELECT id FROM ne_t WHERE -2147483648 - id > 3.5;
+
+SELECT id FROM ne_t WHERE NOT (-2147483648 - id = 3.14159);
+
+SELECT (-2147483648 - id) = 3.14159 FROM ne_t;
+
+-- a decimal literal is compared exactly, not as a double (engine review)
+SELECT id FROM ne_t WHERE -2147483648 - id = 1.0000000000000000001;
+
+SELECT id FROM ne_t WHERE id = 1.000 OR id = 3.0000000000000000000;
+
+-- ===== ReplaceNullWithFalseInPredicate rewrites If / CaseWhen conditions in every operator: a NOT IN with a NULL item
+-- there is false, its branch dropped (default conf differential seed 9131) =====
+SELECT id, if(g NOT IN (regexp_extract('0', '', 3), vc, '0', NULL), 1.5, k) FROM ne_t ORDER BY id;
+
+SELECT id, CASE WHEN g NOT IN (regexp_extract('0', '', 3), NULL) THEN 1 WHEN id > 2 THEN 2 ELSE 3 END FROM ne_t ORDER BY id;
+
+SELECT id, if(-2147483648 - id = 3.14159, 1, 2) FROM ne_t ORDER BY id;
+
+-- a value, no NULL item, or under a NOT: evaluated
+SELECT g NOT IN (regexp_extract('0', '', 3), NULL) FROM ne_t;
+
+SELECT if(g NOT IN (regexp_extract('0', '', 3), vc), 1.5, k) FROM ne_t;
+
+SELECT if(NOT (g NOT IN (regexp_extract('0', '', 3), NULL)), 1, 2) FROM ne_t;
+
+-- count_if(p) is Count(NullIf(p, false)) in Spark: its If evaluates p = false, so p is evaluated (engine review)
+SELECT count_if(g NOT IN (regexp_extract('0', '', 3), vc, '0', NULL)) FROM ne_t;
+
+SELECT sum(if(g NOT IN (regexp_extract('0', '', 3), vc, '0', NULL), 1, 0)) FROM ne_t;
+
+SELECT k, count_if(id > 1), count_if(NULL) FROM ne_t GROUP BY k ORDER BY k;
