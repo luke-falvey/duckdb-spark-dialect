@@ -455,6 +455,29 @@ def test_isolation_skips_unseeded_samples():
     assert not nondeterministic("SELECT 1")
 
 
+def test_gate_section_lists_every_failing_finding(tmp_path):
+    """A red nightly is diagnosable from its job log alone: every gate-failing finding is printed and appended to
+    summary.md in full (kind, signature, settings, SQL, both outcomes), capped at 50 findings of 2000 chars a field."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "fuzz"))
+    import triage
+    long_sql = "SELECT " + " + ".join(["1"] * 1500)
+    findings = [{"kind": "mismatch", "dialect": "spark", "seed": 7, "signature": f"mismatch|f{i}|x",
+                 "sql": f"SELECT {i}", "conf": {"spark.sql.ansi.enabled": "true"},
+                 "duck": {"rows": "[(1,)]"}, "spark": {"rows": "[(2,)]"}} for i in range(53)]
+    findings[0]["sql"] = long_sql
+    findings[1].update(kind="crash", duck={"status": "sanitizer", "error": "x.cpp:1: runtime error: overflow"})
+    text = triage.gate_section(findings)
+    assert "53 findings" in text and "### 50. mismatch `mismatch|f49|x`" in text and "### 51." not in text
+    assert "and 3 more gate-failing findings" in text
+    assert "spark.sql.ansi.enabled=true" in text and "SELECT 2" in text and "runtime error: overflow" in text
+    assert f"[{len(long_sql)} chars]" in text and long_sql[:2000] in text and long_sql not in text
+    triage.report_gate(tmp_path, "# run\n", findings[:2])
+    written = (tmp_path / "summary.md").read_text()
+    assert written.startswith("# run\n") and "## Gate-failing findings" in written and "### 2. crash" in written
+    triage.report_gate(tmp_path, "# clean\n", [])
+    assert (tmp_path / "summary.md").read_text() == "# clean\n"
+
+
 def test_out_of_range_datetimes():
     """Dates / timestamps outside Python's datetime range compare by their internal value (days / microseconds since
     the epoch): the Spark collector keeps PySpark's internal number, DuckDB's client returns text."""

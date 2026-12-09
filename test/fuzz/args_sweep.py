@@ -443,9 +443,9 @@ def main():
     if strict:
         strict.close()
     summary = triage.summarize(findings, counts, title=f"args_sweep seed={args.seed}")
-    (out_dir / "summary.md").write_text(summary)
     print("\n".join(summary.splitlines()[:40]))
     failing = [f for f in findings if f["kind"] in compare.FAILING and not f["known"]]
+    triage.report_gate(out_dir, summary, failing)
     print(f"failing findings: {len(failing)} in {len({f['signature'] for f in failing})} signatures")
     sys.exit(1 if failing else 0)
 
