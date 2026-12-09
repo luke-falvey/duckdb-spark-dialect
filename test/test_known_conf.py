@@ -86,3 +86,15 @@ def test_replay_reports_a_setting_the_dialect_rejects():
     assert ("spark", "unset", "spark.sql.ansi.enabled") in log
     assert ("strict", "run", "RESET spark.sql.ansi.enabled") in log
     assert not any(e[1] == "run" and e[2] == ANSI["example"] for e in log)
+
+
+def test_replay_spark_conf_is_set_in_spark_only():
+    import replay
+    log = []
+    entry = dict(ANSI, spark_conf={"spark.sql.optimizer.excludedRules": "X"})
+    replay.run_example(entry, Recorder("spark", log), Recorder("lenient", log), Recorder("strict", log))
+    assert ("spark", "set", "spark.sql.optimizer.excludedRules", "X") in log
+    assert ("spark", "unset", "spark.sql.optimizer.excludedRules") in log
+    assert not any(e[0] != "spark" and "excludedRules" in str(e) for e in log)
+    # spark_conf never takes part in matching findings
+    assert compare.is_known(SIG, [dict(PLAIN, spark_conf={"k": "v"})], "q") is not None
