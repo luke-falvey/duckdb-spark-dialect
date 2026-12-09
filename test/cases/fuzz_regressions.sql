@@ -307,3 +307,17 @@ SELECT hll_sketch_estimate(hll_union(hll_sketch_agg(col1, 12), hll_sketch_agg(co
   hll_union(hll_sketch_agg(col1, 12), hll_sketch_agg(col2, 12), CAST(NULL AS BOOLEAN)) IS NULL AS b,
   hll_sketch_estimate(hll_union(hll_sketch_agg(col1, 12), hll_sketch_agg(col2, 10), true)) AS c
 FROM VALUES (1, 4), (2, 5), (3, 6) AS tab(col1, col2);
+
+-- ===== under spark.sql.mapKeyDedupPolicy=LAST_WIN a lookup in a map written in place is CaseKeyWhen too: no map, first key wins =====
+-- @set spark.sql.mapKeyDedupPolicy=LAST_WIN
+SELECT max(map('ABC' || x, x)['x']) AS a, max(map(x, 1, x, 2)[x]) AS first_wins, max(map(x, 1, 'z', 2)['z']) AS later
+FROM VALUES (CAST(NULL AS STRING), 1), ('a', 2) AS t(x, y);
+
+-- @set spark.sql.mapKeyDedupPolicy=LAST_WIN
+SELECT a.id, map(a.s, b.v)['x'] AS l, map(b.s, a.id, 'x', -1)['x'] AS dup_later
+FROM VALUES (1, CAST(NULL AS STRING)), (2, 'x') AS a(id, s) JOIN VALUES (1, 10, NULL), (2, 20, 'x') AS b(id, v, s) ON a.id = b.id
+ORDER BY a.id;
+
+-- a lookup made only of literals is constant-folded: the map is built, its last value wins
+-- @set spark.sql.mapKeyDedupPolicy=LAST_WIN
+SELECT map('x', 1, 'x', 2)['x'];
