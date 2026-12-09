@@ -12,6 +12,14 @@ CREATE TABLE f53_t (id INT, s STRING, vc STRING, dl DOUBLE, d DECIMAL(38,0), dl0
 INSERT INTO f53_t VALUES (1, 'a, b', 'x', CAST(NULL AS DOUBLE), 99999999999999999999999999999999999999, -1),
   (7, NULL, 'y', 1.0, 1, 1);
 
+-- @setup
+CREATE TABLE p8_t (id INT, s STRING, vc STRING, dl DOUBLE, d DECIMAL(38,2), dl0 DECIMAL(38,2), ai ARRAY<INT>, ch STRING,
+  dt DATE, k INT, g STRING) USING parquet;
+
+-- @setup
+INSERT INTO p8_t VALUES (1, 'a, b', 'x', CAST(NULL AS DOUBLE), 999999999999999999999999999999999999.99, -1, array(1), 'z',
+  DATE'2024-01-01', 1, 'g'), (7, NULL, 'y', 1.0, 1, 1, array(1, 2, 3), '1', DATE'2024-02-01', 2, 'h');
+
 -- ===== SimplifyBinaryComparison =====
 SELECT id FROM f53_t WHERE split_part(s, ', ', 0) <=> split_part(s, ', ', 0) ORDER BY id;
 
@@ -60,3 +68,41 @@ SELECT id, (vc < 1.5) AND NULL OR id > 6 FROM f53_t ORDER BY id;
 SELECT id FROM range(3) WHERE NOT ((CAST(CAST(id AS STRING) || 'x' AS INT) > 0) AND NULL) OR id > 1 ORDER BY id;
 
 SELECT id FROM range(3) WHERE CASE WHEN id > 0 THEN NULL ELSE CAST(CAST(id AS STRING) || 'x' AS INT) > 0 END OR id > 1 ORDER BY id;
+
+-- ConstantFolding runs before these rewrites: a foldable part that fails still raises
+SELECT id FROM f53_t WHERE concat(s, split_part('a,b', ',', 0)) <=> concat(s, split_part('a,b', ',', 0)) ORDER BY id;
+
+SELECT id FROM f53_t WHERE (id + (1 div 0)) <=> (id + (1 div 0)) ORDER BY id;
+
+SELECT id FROM f53_t WHERE (vc = split_part('a,b', ',', 0)) AND NULL OR id > 6 ORDER BY id;
+
+SELECT id FROM f53_t WHERE (id > (1 div 0)) AND NULL OR id > 6 ORDER BY id;
+
+SELECT id FROM f53_t WHERE map_contains_key(map(NULL, 1), s) <=> map_contains_key(map(NULL, 1), s) ORDER BY id;
+
+SELECT id FROM f53_t WHERE map_contains_key(map(NULL, 1), s) AND NULL OR id > 6 ORDER BY id;
+
+SELECT id FROM f53_t WHERE CASE WHEN id > 3 THEN concat(s, split_part('a,b', ',', 0)) ELSE concat(s, split_part('a,b', ',', 0)) END <=> concat(s, split_part('a,b', ',', 0)) ORDER BY id;
+
+SELECT id FROM f53_t WHERE CASE WHEN id > 3 THEN concat(s, split_part('a,b', ',', 0)) ELSE concat(s, split_part('a,b', ',', 0)) END <=> CASE WHEN id > 3 THEN concat(s, split_part('a,b', ',', 0)) ELSE concat(s, split_part('a,b', ',', 0)) END ORDER BY id;
+
+SELECT id FROM f53_t WHERE id > 0 AND length('a') = 2 AND map_contains_key(map(NULL, 1), 'a') ORDER BY id;
+
+SELECT id FROM f53_t WHERE id > 0 OR length('a') = 1 OR map_contains_key(map(NULL, 1), 'a') ORDER BY id;
+
+SELECT id, transform(array(1), x -> x div 0) <=> transform(array(1), x -> x div 0) FROM f53_t ORDER BY id;
+
+-- the conf-fuzz originals and their reductions (Phase 8)
+WITH c AS (SELECT id, split_part(s, ', ', 0) AS y FROM p8_t) SELECT id FROM c WHERE y <=> y ORDER BY id;
+
+WITH c AS (SELECT id, split_part(s, ', ', 0) AS y FROM p8_t) SELECT id FROM c WHERE y <=> CASE 1 WHEN id THEN y ELSE y END ORDER BY id;
+
+WITH c AS (SELECT id, k, g, element_at(ai, 3) AS x, coalesce((split_part(s, ', ', 0) || id), (dt - INTERVAL 2 MONTH)) AS y FROM p8_t) SELECT id, (3L ^ length((('a' || 'é') || x))) AS r FROM c WHERE (y <=> CASE -128Y WHEN x THEN y ELSE y END) OR id > 6 ORDER BY id;
+
+SELECT cbrt(abs(hypot(dl, (d - dl0)))) AS c0 FROM p8_t ORDER BY c0;
+
+SELECT id FROM p8_t WHERE CASE WHEN vc < 1.5 THEN true END AND NULL OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, vc AS y FROM p8_t) SELECT id FROM c WHERE (y < 1.5) AND NULL OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, k, g, CAST(ch AS SMALLINT) AS x, vc AS y FROM p8_t) SELECT id, char_length(y) AS r FROM c WHERE (CASE WHEN (y < 1.5) THEN true WHEN CAST(coalesce('é', y) AS BOOLEAN) THEN CAST(NULL AS BOOLEAN) END AND CAST(NULL AS BOOLEAN)) OR id > 6 ORDER BY id;

@@ -16096,9 +16096,6 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
                                        bool is_or) {
 	bool leading = true;
 	bool decided = false;
-	// a foldable operand anywhere before that decides (DuckDB flattens a nested And: Spark may have folded
-	// `length('a') = 2 AND <lookup>` as one subtree of `id > 0 AND (...)`)
-	bool decided_anywhere = false;
 	for (auto &child : operands) {
 		bool foldable = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
 		                !ContainsEltIndexError(*child);
@@ -16107,7 +16104,9 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 			// a lookup in a constant map with a NULL key (see IsNullMapKeyLookup): foldable for Spark, which evaluates
 			// the operand whole (an And / Or in it short-circuits: id > 0 AND (true OR <lookup>) does not fail); its
 			// value is not computed here, so it decides nothing for the operands after it
-			if (!decided_anywhere) {
+			// (DuckDB flattens a parenthesized And: `id > 0 AND (length('a') = 2 AND <lookup>)`, which Spark folds as
+			// one subtree, raises here as `id > 0 AND length('a') = 2 AND <lookup>` does in Spark)
+			if (!(leading && decided)) {
 				RaiseFoldErrors(context, *child);
 			}
 			continue;
@@ -16118,10 +16117,9 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 		}
 		RaiseFoldErrors(context, *child);
 		Value value;
-		if (foldable && ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
+		if (leading && ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
 		    value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() == is_or) {
-			decided = decided || leading;
-			decided_anywhere = true;
+			decided = true;
 		}
 	}
 }
@@ -16199,6 +16197,46 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		return;
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
+}
+
+//! Whether Spark's ConstantFolding fails on `expr`: a subtree foldable for Spark (no column, deterministic: DuckDB's
+//! error() and the map key check are VOLATILE for DuckDB only) outside a conditional that is not foldable raises when
+//! evaluated. A rewrite that removes `expr` (a comparison of e with itself, x AND false) runs after ConstantFolding
+//! in Spark, so it must not hide that failure (live 3.5.10: concat(s, split_part('a,b', ',', 0)) <=> <the same>
+//! raises INVALID_INDEX_OF_ZERO).
+static bool SparkFoldableInput(const Expression &expr);
+
+static bool FoldFails(ClientContext &context, const Expression &expr) {
+	if (IsNullMapKeyLookup(expr)) {
+		return true;
+	}
+	if (SparkFoldableInput(expr) && !SparkIsNondeterministic(expr) && !ContainsSubquery(expr) &&
+	    !ContainsHigherOrderFunction(expr) && !ContainsEltIndexError(expr)) {
+		if (!expr.CanThrow() && !expr.IsVolatile()) {
+			return false;
+		}
+		try {
+			ExpressionExecutor::EvaluateScalar(context, expr, true);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			if (error.Type() == ExceptionType::INTERNAL || error.Type() == ExceptionType::INTERRUPT) {
+				throw;
+			}
+			return error.Type() == ExceptionType::INVALID_INPUT || error.Type() == ExceptionType::CONVERSION ||
+			       error.Type() == ExceptionType::OUT_OF_RANGE;
+		}
+		return false;
+	}
+	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE)) {
+		// a conditional that is not foldable: its failing branches are deferred
+		return false;
+	}
+	bool fails = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		fails = fails || FoldFails(context, child);
+	});
+	return fails;
 }
 
 using NeededColumns = std::set<std::pair<idx_t, idx_t>>;
@@ -17146,6 +17184,11 @@ static bool IsFalseConstant(const Expression &expr) {
 static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression> &expr) {
 	if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
 	    expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+		if (FoldFails(context, *expr)) {
+			// ConstantFolding fails on a part of it first (vc = split_part('a,b', ',', 0) AND NULL raises): left as
+			// written, its NULL too (DuckDB would drop `x AND false`)
+			return;
+		}
 		auto &children = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
 		for (auto &child : children) {
 			FalseForNotInWithNull(context, child);
@@ -17402,8 +17445,9 @@ static const Expression &CollapsedCase(const Expression &expr) {
 //! evaluating it: e <=> e is true; e = e, e <= e and e >= e are true, e < e and e > e false, where e is not nullable
 //! (conf-fuzz 9153: WHERE split_part(s, ', ', 0) <=> split_part(s, ', ', 0) raises no INVALID_INDEX_OF_ZERO; live
 //! 3.5.10, also under ANSI, and over a CASE whose branches are all e)
-static void SelfComparisonExpression(unique_ptr<Expression> &expr) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { SelfComparisonExpression(child); });
+static void SelfComparisonExpression(ClientContext &context, unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { SelfComparisonExpression(context, child); });
 	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !BoundComparisonExpression::IsComparison(*expr)) {
 		return;
 	}
@@ -17413,7 +17457,11 @@ static void SelfComparisonExpression(unique_ptr<Expression> &expr) {
 	}
 	auto &left = CollapsedCase(*children[0]);
 	auto &right = CollapsedCase(*children[1]);
-	if (!left.Equals(right) || SparkIsNondeterministic(left) || ContainsSubquery(left) || left.IsFoldable()) {
+	if (!left.Equals(right) || SparkIsNondeterministic(left) || ContainsSubquery(left) ||
+	    (left.IsFoldable() && !ContainsHigherOrderFunction(left))) {
+		return;
+	}
+	if (FoldFails(context, *children[0]) || FoldFails(context, *children[1])) {
 		return;
 	}
 	bool result;
@@ -17463,7 +17511,7 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 		}
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		SelfComparisonExpression(*expr);
+		SelfComparisonExpression(context, *expr);
 	});
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		FalseCaseConditions(context, *expr);

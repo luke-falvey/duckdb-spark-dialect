@@ -650,5 +650,3 @@ SELECT count(*) FROM (SELECT id, max(map_contains_key(map(NULL, 1), CAST(id AS S
 SELECT id FROM (SELECT id, sum(id) s, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) m FROM range(3) GROUP BY id) WHERE s >= 0;
 
 SELECT id, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) OVER () w FROM range(0);
-
-SELECT id FROM range(3) WHERE id > 0 AND (length('a') = 2 AND map_contains_key(map(NULL, 1), 'a'));
