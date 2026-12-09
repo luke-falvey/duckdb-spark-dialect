@@ -10857,6 +10857,45 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 	default:
 		break;
 	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// the dialect's argument guards (regexp_extract's macro): CASE WHEN a IS NOT NULL AND ... THEN v END over
+		// non-nullable operands is v
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		if (case_expr.CaseChecks().size() != 1) {
+			return false;
+		}
+		std::function<bool(const Expression &)> guard = [&](const Expression &cond) -> bool {
+			if (cond.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				for (auto &child : cond.Cast<BoundConjunctionExpression>().GetChildren()) {
+					if (!guard(*child)) {
+						return false;
+					}
+				}
+				return true;
+			}
+			if (cond.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+				auto &value = cond.Cast<BoundConstantExpression>().GetValue();
+				return !value.IsNull() && value.type().id() == LogicalTypeId::BOOLEAN && BooleanValue::Get(value);
+			}
+			if (cond.GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
+				return false;
+			}
+			auto &operand = *cond.Cast<BoundOperatorExpression>().GetChildren()[0];
+			if (operand.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    operand.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "regex_group_check") {
+				// (the group index check raises or passes; not itself non-nullable, so that IsNotNull of it is not
+				// folded away: a bare regexp_extract('a', '([a-z]+)', 5) still raises as Spark's ConstantFolding does)
+				bool all = true;
+				for (auto &child : operand.Cast<BoundFunctionExpression>().GetChildren()) {
+					all = all && NonNullableExpression(*child, sources);
+				}
+				return all;
+			}
+			return NonNullableExpression(operand, sources);
+		};
+		auto &check = case_expr.CaseChecks()[0];
+		return guard(*check.when_expr) && NonNullableExpression(*check.then_expr, sources);
+	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
@@ -10884,7 +10923,7 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 		// FormatString.nullable = children(0).nullable: the format alone
 		return NonNullableExpression(*func.GetChildren()[0], sources);
 	}
-	if (name == "regexp_extract") {
+	if (name == "regexp_extract" || name == "regexp_extract_index" || name == "regex_pattern_arg") {
 		// RegExpExtract (TernaryExpression): nullable when a child is
 		bool all = !func.GetChildren().empty();
 		for (auto &child : func.GetChildren()) {

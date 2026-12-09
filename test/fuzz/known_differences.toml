@@ -313,16 +313,6 @@ the bare call raise in Spark too (Spark expert, live 3.5.10)."""
 example = "SELECT timestamp_millis(element_at(array(), 1)) FROM range(2)"
 
 [[difference]]
-signature = "duck_error|*"
-sql = '''(?is)\bregexp_extract\s*\([^()]*\)\s*IS\s+(NOT\s+)?NULL\b'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): regexp_extract over non-nullable
-arguments is non-nullable (TernaryExpression), and NullPropagation folds `... IS NULL` to false before ConstantFolding
-would raise REGEX_GROUP_INDEX; the dialect's regexp_extract binds as a CASE that SparkNonNullable does not read (Spark
-expert, live 3.5.10)."""
-example = "SELECT id FROM range(2) WHERE regexp_extract('0', '', 5) IS NULL"
-
-[[difference]]
 signature = "*|Binder Error: *Ambiguous reference to column name*"
 sql = '(?is)\bUSING\s*\([^)]*\).*\bJOIN\b.*\bUSING\s*\('
 reason = """A chained JOIN ... USING whose key several relations on the left expose: Spark (commonNaturalJoinProcessing)
