@@ -15722,6 +15722,36 @@ static bool UnrepresentableIntegralEquality(ClientContext &context, const Expres
 		    value.IsNull()) {
 			continue;
 		}
+		if (value.type().id() == LogicalTypeId::DECIMAL) {
+			// exactly, on the unscaled value: a double drops digits (1.0000000000000000001, 2^63 against BIGINT)
+			auto scale = DecimalType::GetScale(value.type());
+			auto wide = value.DefaultTryCastAs(LogicalType::DECIMAL(38, scale));
+			if (!wide) {
+				continue;
+			}
+			auto unscaled = wide->GetValueUnsafe<hugeint_t>();
+			auto &power = Hugeint::POWERS_OF_TEN[scale];
+			if (unscaled % power != hugeint_t(0)) {
+				return true;
+			}
+			auto integer = unscaled / power;
+			hugeint_t low, high;
+			switch (source.id()) {
+			case LogicalTypeId::TINYINT:
+				low = NumericLimits<int8_t>::Minimum(), high = NumericLimits<int8_t>::Maximum();
+				break;
+			case LogicalTypeId::SMALLINT:
+				low = NumericLimits<int16_t>::Minimum(), high = NumericLimits<int16_t>::Maximum();
+				break;
+			case LogicalTypeId::INTEGER:
+				low = NumericLimits<int32_t>::Minimum(), high = NumericLimits<int32_t>::Maximum();
+				break;
+			default:
+				low = NumericLimits<int64_t>::Minimum(), high = NumericLimits<int64_t>::Maximum();
+				break;
+			}
+			return integer < low || integer > high;
+		}
 		double number;
 		try {
 			number = value.GetValue<double>();
@@ -15778,6 +15808,22 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 	}
 }
 
+//! ReplaceNullWithFalseInPredicate also rewrites the conditions of If / CaseWhen in every operator (a projection's
+//! too): a condition never TRUE is false, so its branch is dropped and never evaluated (seed 9131: if(s NOT IN
+//! (regexp_extract('0', '', 3), ts, '0', NULL), 1.5, si) raises no REGEX_GROUP_INDEX). A CASE takes a WHEN that is
+//! NULL or false alike, so this holds for the dialect's own CASEs too.
+static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		for (auto &check : expr->Cast<BoundCaseExpression>().CaseChecksMutable()) {
+			FalseForNotInWithNull(context, check.when_expr);
+		}
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { FalseCaseConditions(context, child); });
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
@@ -15798,6 +15844,9 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 			}
 		}
 	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		FalseCaseConditions(context, *expr);
+	});
 	bool in_values = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET;
 	if (AnsiEnabled(context)) {
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {

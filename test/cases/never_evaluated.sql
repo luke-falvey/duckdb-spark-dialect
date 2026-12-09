@@ -268,3 +268,23 @@ SELECT id FROM ne_t WHERE -2147483648 - id > 3.5;
 SELECT id FROM ne_t WHERE NOT (-2147483648 - id = 3.14159);
 
 SELECT (-2147483648 - id) = 3.14159 FROM ne_t;
+
+-- a decimal literal is compared exactly, not as a double (engine review)
+SELECT id FROM ne_t WHERE -2147483648 - id = 1.0000000000000000001;
+
+SELECT id FROM ne_t WHERE id = 1.000 OR id = 3.0000000000000000000;
+
+-- ===== ReplaceNullWithFalseInPredicate rewrites If / CaseWhen conditions in every operator: a NOT IN with a NULL item
+-- there is false, its branch dropped (default conf differential seed 9131) =====
+SELECT id, if(g NOT IN (regexp_extract('0', '', 3), vc, '0', NULL), 1.5, k) FROM ne_t ORDER BY id;
+
+SELECT id, CASE WHEN g NOT IN (regexp_extract('0', '', 3), NULL) THEN 1 WHEN id > 2 THEN 2 ELSE 3 END FROM ne_t ORDER BY id;
+
+SELECT id, if(-2147483648 - id = 3.14159, 1, 2) FROM ne_t ORDER BY id;
+
+-- a value, no NULL item, or under a NOT: evaluated
+SELECT g NOT IN (regexp_extract('0', '', 3), NULL) FROM ne_t;
+
+SELECT if(g NOT IN (regexp_extract('0', '', 3), vc), 1.5, k) FROM ne_t;
+
+SELECT if(NOT (g NOT IN (regexp_extract('0', '', 3), NULL)), 1, 2) FROM ne_t;
