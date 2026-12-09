@@ -79,3 +79,11 @@ INSERT INTO livs SELECT INTERVAL 1 DAY;
 SELECT count(*) FROM liv;
 
 SELECT * FROM livs;
+
+-- a string next to an interval (either order for +) is read as a TIMESTAMP and the result is its string, months included
+-- for a CalendarInterval; an unparsable string is NULL (conf-fuzz seed 9128)
+SELECT '2024-02-29' + INTERVAL 3 SECOND, INTERVAL 3 SECOND + '2024-02-29', '2024-02-29 10:00:00' - INTERVAL 1 DAY;
+
+SELECT '2024-02-29' + INTERVAL '1-2' YEAR TO MONTH, '' + INTERVAL 3 SECOND, CAST(NULL AS STRING) + INTERVAL 1 DAY;
+
+SELECT coalesce(TIMESTAMP '1970-01-01 00:00:00', '2024-02-29') + INTERVAL 3 SECOND;

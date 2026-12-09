@@ -179,3 +179,35 @@ SELECT id, ai[5] FROM ne_t ORDER BY id;
 
 -- under ANSI an out-of-range literal index of the array constructor is declared not nullable (seed 9123 [23])
 SELECT id, isnotnull(array(id, k)[3]), isnull(array(id, k)[-1]) FROM ne_t ORDER BY id;
+
+-- ===== Pmod's r + n wraps (Java int / long arithmetic), no ANSI overflow (conf fuzz seed 9129) =====
+SELECT id, pmod(-5, -2147483648), pmod(k - 7, -2147483648), pmod(CAST(id AS BIGINT) - 9, -9223372036854775808L), pmod(5, -3)
+FROM ne_t ORDER BY id;
+
+-- ===== an out-of-range constant item in a conditional is NULL: ConstantFolding keeps the branch, SimplifyExtractValueOps
+-- makes it NULL (conf fuzz seed 9129); outside one it is folded and raises under ANSI =====
+SELECT id, nvl(vc, array()[-1]), nvl(vc, array(NULL)[1]), CASE WHEN k > 5 THEN vc NOT IN ('%', array(NULL)[1]) END,
+  if(k > 5, upper(array(NULL)[1]), 'x') FROM ne_t ORDER BY id;
+
+SELECT k, count_if(startswith(array(NULL)[1], g)) FROM ne_t GROUP BY k ORDER BY k;
+
+
+-- ===== IsNull of regexp_extract over non-nullable arguments is false before ConstantFolding would raise (conf fuzz seed
+-- 9125, ANSI off; the dialect's macro guards its arguments with a CASE) =====
+SELECT k, bool_and(isnull(regexp_extract('a', '([a-z]+)', 5))) FROM ne_t GROUP BY k ORDER BY k;
+
+SELECT id FROM ne_t WHERE regexp_extract('0', '', 5) IS NULL;
+
+-- a bare one is folded and raises
+SELECT regexp_extract('a', '([a-z]+)', 5) FROM ne_t;
+
+-- the folded item is a NULL to everything but a user's IS [NOT] NULL: an ANSI cast of it is NULL (conf fuzz seed 9129)
+SELECT id FROM ne_t WHERE CAST(array(k, id)[-1] AS BOOLEAN) ORDER BY id;
+
+SELECT id, CAST(array(k, id)[3] AS STRING), CAST(array(k, id)[3] AS DOUBLE), CAST(array(k, id)[3] AS DECIMAL(5, 1)),
+  array(k, id)[3] + 1, isnotnull(array(k, id)[3]) FROM ne_t ORDER BY id;
+
+-- ===== Elt is not foldable when a choice is not: its ANSI index error is per row (conf fuzz seeds 9125 / 9128) =====
+SELECT elt(5, g, '0') FROM ne_t WHERE k IN (SELECT k FROM ne_t WHERE k IS NULL);
+
+SELECT elt(5, g, '0') FROM ne_t WHERE false;

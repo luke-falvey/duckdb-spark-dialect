@@ -153,6 +153,16 @@ does not infer Spark's isnotnull constraints and builds the map for every row th
 example = "SELECT id FROM VALUES (1, 'a', 'x'), (2, NULL, NULL) AS v(id, ch, vc) CROSS JOIN (SELECT 1) WHERE map_contains_key(map(0 || ch, true), vc)"
 
 [[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?i)\bif\s*\(\s*map_contains_key\s*\(\s*map\s*\(\s*NULL\b'
+reason = """Plan-dependent in Spark 3.5.10: if(map_contains_key(map(NULL, v), CASE WHEN false THEN col END), a, b) returns
+b for every row over a table (range, the fuzz fixture's views), as if SimplifyConditionals folded the CASE to NULL and
+NullPropagation the lookup to NULL before the literal map is built; the bare map_contains_key(...), the same call
+under IS NULL, and any of them over a VALUES table (ConvertToLocalRelation evaluates first) raise NULL_MAP_KEY (live
+3.5.10, ANSI on and off). The dialect builds the constant map and raises in every form (conf-fuzz seed 9129)."""
+example = "SELECT id, if(map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END), 1, 2) FROM range(3)"
+
+[[difference]]
 signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
 sql = '(?i)DISTINCT'
 reason = """A DISTINCT aggregate over a map: Spark 3.5.10 fails to plan it (IllegalStateException, NormalizeFloatingNumbers)
@@ -313,16 +323,6 @@ the bare call raise in Spark too (Spark expert, live 3.5.10)."""
 example = "SELECT timestamp_millis(element_at(array(), 1)) FROM range(2)"
 
 [[difference]]
-signature = "duck_error|*"
-sql = '''(?is)\bregexp_extract\s*\([^()]*\)\s*IS\s+(NOT\s+)?NULL\b'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): regexp_extract over non-nullable
-arguments is non-nullable (TernaryExpression), and NullPropagation folds `... IS NULL` to false before ConstantFolding
-would raise REGEX_GROUP_INDEX; the dialect's regexp_extract binds as a CASE that SparkNonNullable does not read (Spark
-expert, live 3.5.10)."""
-example = "SELECT id FROM range(2) WHERE regexp_extract('0', '', 5) IS NULL"
-
-[[difference]]
 signature = "*|Binder Error: *Ambiguous reference to column name*"
 sql = '(?is)\bUSING\s*\([^)]*\).*\bJOIN\b.*\bUSING\s*\('
 reason = """A chained JOIN ... USING whose key several relations on the left expose: Spark (commonNaturalJoinProcessing)
@@ -343,16 +343,6 @@ example = "SELECT x FROM (SELECT CAST('12345678901234567890' AS DECIMAL(38,0)) A
 
 [[difference]]
 signature = "duck_error|*INVALID_ARRAY_INDEX*"
-sql = '''(?i)\barray\s*\(\s*\)\s*\['''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9126): a subscript of the empty literal
-array() (ARRAY<VOID>) is VOID, and the analyzer replaces it by a NULL literal where it is coerced (a CASE branch), so
-Spark never evaluates the out-of-range index; the dialect evaluates it and raises INVALID_ARRAY_INDEX (post-sign-off;
-p3b)."""
-example = "SELECT id, CASE WHEN id >= 0 THEN array()[2] ELSE 'a' END AS c FROM range(2)"
-
-[[difference]]
-signature = "duck_error|*INVALID_ARRAY_INDEX*"
 sql = '''(?is)<=>\s*nullif\s*\('''
 conf = { "spark.sql.ansi.enabled" = "true" }
 reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126): nullif(a, b) is If(a = b, NULL, a); a foldable
@@ -361,3 +351,22 @@ constant and the subscript in p (ast[0] of an empty array) is never evaluated; t
 INVALID_ARRAY_INDEX (post-sign-off; p3b)."""
 example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS ast FROM range(2)) WHERE chr(-2147483648) <=> nullif(' x ', ast[0])"
 
+[[difference]]
+signature = "duck_error|*CAST_INVALID_INPUT*"
+sql = '''(?is)\bWITH\b.*\bnvl2\s*\(\s*CAST\s*\(\s*(true|false|NULL)\s+AS\b'''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9129; Spark expert, live 3.5.10): a constant
+nvl2 condition makes SimplifyConditionals drop the branch that reads a CTE / derived column x, CollapseProject inlines x
+into the remaining lazy branch (coalesce past a non-nullable value), so x's failing ANSI cast never runs; the dialect
+computes the CTE projection for every row (the derived-column inlining family)."""
+example = "WITH c AS (SELECT id, CAST(CAST(id AS STRING) || 'x' AS INT) AS x FROM range(2)) SELECT id, nvl2(CAST(false AS SMALLINT), coalesce(id, CASE id WHEN x THEN id ELSE 0 END), 3L) AS r FROM c"
+
+[[difference]]
+signature = "duck_error|*INVALID_ARRAY_INDEX*"
+sql = '''(?is)\|\|\s*[A-Za-z_][\w.]*\s*\[\s*-?\d+\s*\]'''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9129; Spark expert, live 3.5.10): Concat's generated code
+stops at the first NULL argument, so in `<NULL-valued expression> || a[i]` the out-of-range subscript never runs;
+interpreted Spark (wholeStage=false with factoryMode=NO_CODEGEN) evaluates it and raises too. The dialect evaluates
+every argument."""
+example = "SELECT id, initcap(string(trunc(CAST(NULL AS DATE), 'MM'))) || a[2] AS c FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS a FROM range(2))"

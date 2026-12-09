@@ -88,16 +88,21 @@ def main():
               "Spark is reproducible (it applies the update formula in frame order: `OVER ()` gives 26.12244902111237) "
               "and the dialect's segment tree merges instead; exact window results are deferred to Part 2 "
               "(a custom window callback, needs a bench check).",
-              "- Under ANSI (conf fuzz seeds 9123 / 9126; conf-scoped fuzzer known differences in "
+              "- Under ANSI (conf fuzz seeds 9123 / 9126 / 9128 / 9129; conf-scoped fuzzer known differences in "
               "`test/fuzz/known_differences.toml`, examples replayed under spark.sql.ansi.enabled=true), the dialect "
-              "raises where Spark folds the failing expression away first. Deterministic in Spark; emulation deferred: "
+              "raises where Spark folds the failing expression away first. Deterministic in Spark; emulation deferred "
+              "unless marked plan-dependent: "
               "`isnull(string(x))` of a non-nullable x (NullPropagation folds it to false, so an overflowing ANSI cast "
-              "inside x never runs: CAST_OVERFLOW); a subscript of the empty literal `array()` (ARRAY<VOID>: the "
-              "element is VOID and becomes a NULL literal where it is coerced, e.g. a CASE branch: INVALID_ARRAY_INDEX); "
-              "`c <=> nullif(a, b)` (nullif is If(a = b, NULL, a); PushFoldableIntoBranches and SimplifyConditionals fold "
-              "the comparison to a constant, so a subscript in b never runs: INVALID_ARRAY_INDEX). "
-              "`HAVING sort_array(collect_list(...)) IS NOT NULL` (the HAVING folds to true and the aggregate is pruned) "
-              "is emulated (P4b, seed 9125).",
+              "inside x never runs: CAST_OVERFLOW); a constant nvl2 condition over a CTE column x (SimplifyConditionals "
+              "drops the branch reading x, CollapseProject inlines x into a lazy branch: CAST_INVALID_INPUT); "
+              "plan-dependent, not emulated: `<NULL-valued expression> || a[i]` (Concat's generated code stops at the "
+              "first NULL argument; interpreted Spark raises too: INVALID_ARRAY_INDEX); "
+              "plan-dependent, not emulated: `c <=> nullif(a, b)` (nullif is If(a = b, NULL, a); PushFoldableIntoBranches "
+              "and SimplifyConditionals fold the comparison to a constant and PruneFilters drops the filter, so a "
+              "subscript in b never runs: INVALID_ARRAY_INDEX). "
+              "`HAVING sort_array(collect_list(...)) IS NOT NULL` (collect_list is not nullable, the HAVING folds to "
+              "true and the aggregate is pruned, so an invalid regexp_extract group index inside it never runs: "
+              "REGEX_GROUP_INDEX) is emulated (P4b, seed 9125).",
               "- An erroring sub-expression Spark leaves unevaluated on a row (a NULL-intolerant expression's later "
               "argument after a NULL, IN after its first match, CASE / IF / COALESCE branches) is guarded per row as "
               "Spark's whole-stage code does it, except where Spark's subexpression elimination evaluates it for every "
@@ -120,9 +125,12 @@ def main():
               "column y = format_string(<literal format>, ...) (Spark inlines y, then IsNull of the non-nullable "
               "FormatString folds to false; written inline the dialect folds it too); "
               "timestamp_millis(element_at(array(), 1)) (the analyzer's ImplicitTypeCasts replaces a NullType argument "
-              "of an ExpectsInputTypes function by a NULL literal); regexp_extract(<literals>) IS NULL (RegExpExtract "
-              "is non-nullable over non-nullable arguments; NullPropagation folds the test before ConstantFolding would "
-              "raise; the dialect's regexp_extract binds as a CASE the nullability table does not read).",
+              "of an ExpectsInputTypes function by a NULL literal).",
+              "- Deterministic in Spark; emulation deferred: under ANSI, an elt whose choices are all constant with an "
+              "out-of-range constant index over no rows (`SELECT elt(5, 'a', 'b') FROM t WHERE false`) is empty in Spark "
+              "(live 3.5.10: the plan is pruned to an empty relation before ConstantFolding evaluates the Elt), and the "
+              "dialect raises INVALID_ARRAY_INDEX when it folds the constant call. An elt with a column choice is "
+              "evaluated per row, as in Spark (`test/cases/never_evaluated.sql`).",
               "- A STRING operand of `+` / `-` with a day-time interval that Spark 3.5 resolves inside its type-coercion "
               "pass is rejected there (UNEXPECTED_INPUT_TYPE, the operand shown as DOUBLE), and both dialects accept "
               "it (the string read as a timestamp, then the interval added). The cause is the order of Spark's analyzer "
@@ -163,7 +171,12 @@ def main():
               "(DuckDB USING binding). `SELECT k, id FROM t a JOIN u USING (k) JOIN t c USING (id)` is "
               "[AMBIGUOUS_REFERENCE] `k` in Spark (a.k, the first USING's key, and c.k, an ordinary column of the "
               "right side); both dialects merge DuckDB's USING names and return k = 10. Lenient (the dialect answers "
-              "where Spark rejects), not gated."]
+              "where Spark rejects), not gated.",
+              "- Under `spark.sql.legacy.timeParserPolicy=LEGACY`, `date_format` / `from_unixtime` with a session zone "
+              "spelled `UTC+h` / `UT+h` depend on Spark's JVM. On JDK 17 (CI's, which records the goldens), "
+              "java.util.TimeZone does not know the id java.time gives it (`UTC+05:00`) and falls back to GMT, so "
+              "SimpleDateFormat prints the UTC wall clock. JDK 21 reads it as +05:00. The dialect follows JDK 17 "
+              "(`test/cases/legacy_format_offset_zones.sql`)."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():

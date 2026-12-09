@@ -48,13 +48,13 @@ const SparkMacro SPARK_MACROS[] = {
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
     // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
     {"nvl2", "(a, b, c) AS " S "case_when(a IS NOT NULL, b, c)"},
-    {"isnull", "(a) AS a IS NULL"},
+    {"isnull", "(a) AS " S "null_test_operand(a) IS NULL"},
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN 1 END)"},
     {"isnan", "(a) AS coalesce(isnan(" S "as_double(a)), false)"},
     {"flatten", "(a) AS CASE WHEN list_bool_or(list_transform(" S "flatten_input(a), lambda __l_x: __l_x IS NULL)) THEN NULL ELSE flatten(a) END"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
-    {"isnotnull", "(a) AS a IS NOT NULL"},
+    {"isnotnull", "(a) AS " S "null_test_operand(a) IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
     // b is evaluated only where a is NaN, like in Spark: coalesce evaluates its second argument only where the first is
     // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)
@@ -170,7 +170,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"conv", "(n, f, t) AS CASE WHEN " S "ansi_flag() THEN " S "conv_impl_ansi(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) ELSE " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) END"},
     {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "pmod_add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
     // Pmod's r + n: Java adds bytes and shorts as ints (pmod(-1Y, -128Y) is -1); ints and longs wrap
-    {"pmod_add", "(r, n) AS CASE WHEN typeof(r) IN ('TINYINT', 'SMALLINT') THEN CAST(r AS INTEGER) + CAST(n AS INTEGER) ELSE " S "add(r, n) END"},
+    // Pmod's r + n is Java int / long arithmetic: it wraps, with no ANSI overflow check (pmod(-5, -2147483648) is
+    // 2147483643, also under ANSI)
+    {"pmod_add", "(r, n) AS CASE WHEN typeof(r) IN ('TINYINT', 'SMALLINT') THEN CAST(r AS INTEGER) + CAST(n AS INTEGER) "
+                 "WHEN typeof(r) = 'INTEGER' THEN CAST((CAST(r AS BIGINT) + CAST(n AS BIGINT) + 6442450944) % 4294967296 - 2147483648 AS INTEGER) "
+                 "WHEN typeof(r) = 'BIGINT' THEN CAST((CAST(r AS HUGEINT) + CAST(n AS HUGEINT) + 27670116110564327424::HUGEINT) % 18446744073709551616::HUGEINT - 9223372036854775808::HUGEINT AS BIGINT) "
+                 "ELSE " S "add(r, n) END"},
     {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_impl(v, lo, hi, n)"},
     {"rand", "() AS random(), (s) AS " S "rand_seeded(s)"},
     {"random", "() AS random(), (s) AS " S "rand_seeded(s)"},
@@ -194,7 +199,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"now", "() AS CAST(now() AS TIMESTAMP)"},
     {"localtimestamp", "() AS CAST(CAST(now() AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     {"current_timezone", "() AS " S "spark_session_timezone()"},
-    {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
+    {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') OR regexp_matches(" S "spark_session_timezone(), '^(UTC|UT)?[+-]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
                      S "session_utc_or(0, CAST(epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w)) AS INTEGER)), "
                      S "session_exact_utc_or('UTC', strftime(" S "session_wall_instant(w), '%Z'))) ELSE " S "format_datetime(w, f) END"},
     {"date", "(x) AS " S "as_date(x)"},
@@ -249,8 +254,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"second", "(t) AS CAST(second(" S "as_timestamp(t)) AS INTEGER)"},
     {"last_day", "(d) AS last_day(" S "as_date(d))"},
     {"next_day", "(d, w) AS " S "next_day_text(" S "as_date(d), " S "as_string(w))"},
-    {"months_between", "(a, b) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), true), "
-                       "(a, b, r) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
+    {"months_between", "(a, b) AS " S "months_between_zoned(" S "as_timestamp(a), " S "as_timestamp(b), true), "
+                       "(a, b, r) AS " S "months_between_zoned(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
+    // the change of the session zone's offset since the wall clock's local midnight (seconds; 0 in a UTC session)
+    {"wall_day_shift", "(w) AS " S "session_utc_or(0, CAST((epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w))) - "
+                       "(epoch(timezone('UTC', date_trunc('day', w))) - epoch(" S "session_wall_instant(date_trunc('day', w)))) AS INTEGER))"},
+    {"months_between_zoned", "(a, b, r) AS " S "months_between_impl(a, b, r, " S "wall_day_shift(a), " S "wall_day_shift(b))"},
     // the unit is looked up in a map (a CASE on upper(f) would copy f into every branch)
     // computed on the DATE (DuckDB's date_trunc goes through TIMESTAMP and fails past its range)
     {"trunc", "(d, f) AS " S "trunc_date(" S "as_date(d), f)"},

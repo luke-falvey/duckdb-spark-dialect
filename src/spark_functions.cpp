@@ -10747,6 +10747,11 @@ void NotNullableMarkerKernel(DataChunk &args, ExpressionState &, Vector &result)
 	result.Reference(args.data[0]);
 }
 
+//! spark_null_item(value): `value` (a NULL), tagged for null_test_operand (see BindSubscriptImpl)
+void NullItemKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
 //! the stand-in of a spark_not_nullable marker, or nullptr
 const Expression *NotNullableStandIn(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
@@ -10857,6 +10862,45 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 	default:
 		break;
 	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// the dialect's argument guards (regexp_extract's macro): CASE WHEN a IS NOT NULL AND ... THEN v END over
+		// non-nullable operands is v
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		if (case_expr.CaseChecks().size() != 1) {
+			return false;
+		}
+		std::function<bool(const Expression &)> guard = [&](const Expression &cond) -> bool {
+			if (cond.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				for (auto &child : cond.Cast<BoundConjunctionExpression>().GetChildren()) {
+					if (!guard(*child)) {
+						return false;
+					}
+				}
+				return true;
+			}
+			if (cond.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+				auto &value = cond.Cast<BoundConstantExpression>().GetValue();
+				return !value.IsNull() && value.type().id() == LogicalTypeId::BOOLEAN && BooleanValue::Get(value);
+			}
+			if (cond.GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
+				return false;
+			}
+			auto &operand = *cond.Cast<BoundOperatorExpression>().GetChildren()[0];
+			if (operand.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    operand.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "regex_group_check") {
+				// (the group index check raises or passes; not itself non-nullable, so that IsNotNull of it is not
+				// folded away: a bare regexp_extract('a', '([a-z]+)', 5) still raises as Spark's ConstantFolding does)
+				bool all = true;
+				for (auto &child : operand.Cast<BoundFunctionExpression>().GetChildren()) {
+					all = all && NonNullableExpression(*child, sources);
+				}
+				return all;
+			}
+			return NonNullableExpression(operand, sources);
+		};
+		auto &check = case_expr.CaseChecks()[0];
+		return guard(*check.when_expr) && NonNullableExpression(*check.then_expr, sources);
+	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
@@ -10884,7 +10928,7 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 		// FormatString.nullable = children(0).nullable: the format alone
 		return NonNullableExpression(*func.GetChildren()[0], sources);
 	}
-	if (name == "regexp_extract") {
+	if (name == "regexp_extract" || name == "regexp_extract_index" || name == "regex_pattern_arg") {
 		// RegExpExtract (TernaryExpression): nullable when a child is
 		bool all = !func.GetChildren().empty();
 		for (auto &child : func.GetChildren()) {
@@ -15514,8 +15558,60 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	}
 }
 
+//! ConstantFolding folds the children of a conditional (CASE / IF's branches and conditions, COALESCE's arguments)
+//! without raising (isConditionalBranch), then SimplifyExtractValueOps rewrites an out-of-range literal item of the
+//! array constructor to NULL, also under ANSI: nvl(vc, array(NULL)[1]) is vc, never raising. Outside a conditional
+//! the constant item is folded first and raises (array(0, 1)[5]).
+static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expression> &expr, bool conditional) {
+	if (conditional && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr->Cast<BoundFunctionExpression>();
+		if (func.Function().GetName().GetIdentifierName() == "list_extract" && func.GetChildren().size() == 2 &&
+		    func.GetChildren()[0]->IsFoldable() && !func.GetChildren()[0]->IsVolatile() &&
+		    func.GetChildren()[1]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &index = func.GetChildren()[1]->Cast<BoundFunctionExpression>();
+			auto kernel = index.BindInfo() ? dynamic_cast<const SparkKernelData *>(index.BindInfo().get()) : nullptr;
+			Value list, position;
+			if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index") && !index.GetChildren().empty() &&
+			    index.GetChildren()[0]->IsFoldable() &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *func.GetChildren()[0], list) && !list.IsNull() &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *index.GetChildren()[0], position) &&
+			    !position.IsNull()) {
+				auto size = static_cast<int64_t>(ListValue::GetChildren(list).size());
+				auto i = position.GetValue<int64_t>();
+				if (i < 0 || i >= size) {
+					auto alias = expr->GetAlias();
+					expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+					expr->SetAlias(alias);
+					return;
+				}
+			}
+		}
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+			NullConditionalConstantItems(context, child, true);
+		});
+		return;
+	}
+	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		for (idx_t i = 0; i < children.size(); i++) {
+			NullConditionalConstantItems(context, children[i], conditional || i > 0);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		NullConditionalConstantItems(context, child, conditional);
+	});
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	bool in_values = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET;
+	if (AnsiEnabled(context)) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			NullConditionalConstantItems(context, *expr, false);
+		});
+	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		NullPropagationExpression(context, *expr, in_values);
 	});
@@ -16741,9 +16837,13 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		}
 		// a string next to a day-time interval is a TIMESTAMP, and the result its string (DateTimeOperations:
 		// Cast(TimeAdd(Cast(str AS TIMESTAMP), interval) AS STRING)); a year-month interval with a string is an error
+		// (with spark.sql.legacy.interval.enabled the interval is a CalendarInterval, months included: '2024-02-29' +
+		// INTERVAL '1-2' YEAR TO MONTH is '2025-04-29 00:00:00', an invalid string NULL; conf-fuzz seed 9128, live 3.5.10)
 		int start, end;
-		bool string_left = IsString(Normalize(l0)) && SparkIntervalRange(r0, start, end) && start >= 2;
-		bool string_right = !subtract && IsString(Normalize(r0)) && SparkIntervalRange(l0, start, end) && start >= 2;
+		bool string_left = IsString(Normalize(l0)) &&
+		                   ((SparkIntervalRange(r0, start, end) && start >= 2) || IsCalendarInterval(r0));
+		bool string_right = !subtract && IsString(Normalize(r0)) &&
+		                    ((SparkIntervalRange(l0, start, end) && start >= 2) || IsCalendarInterval(l0));
 		if (string_left || string_right) {
 			auto text = string_left ? std::move(left) : std::move(right);
 			auto interval = string_left ? std::move(right) : std::move(left);
@@ -20810,22 +20910,13 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 				auto position = value.GetValue<int32_t>();
 				if (position < 0 || position >= size) {
 					// (Spark declares it not nullable under ANSI, computeNullabilityFromArray: isnotnull(array(k, ti)[3])
-					// is true, NullPropagation running first; the value is NULL)
+					// is true, NullPropagation running first; the value is NULL). Tagged spark_null_item: a user's
+					// IS [NOT] NULL reads it as not nullable (null_test_operand), the dialect's own guards (an ANSI
+					// cast's input check) see the NULL it is
 					auto element = ListType::GetChildType(type);
-					ExprP null_value = make_uniq<BoundConstantExpression>(Value(element));
-					Value stand_in = NonNullValueOf(element);
-					if (stand_in.IsNull()) {
-						auto cast = Value::INTEGER(0).DefaultTryCastAs(element);
-						stand_in = cast ? *cast : Value(element);
-					}
-					if (stand_in.IsNull() || stand_in.type() != element) {
-						return null_value;
-					}
-					ScalarFunction marker(Identifier("spark_not_nullable"), {element, element}, element,
-					                      NotNullableMarkerKernel);
-					marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-					marker.SetFallible();
-					return b.Kernel(marker, std::move(null_value), make_uniq<BoundConstantExpression>(stand_in));
+					ScalarFunction tag(Identifier("spark_null_item"), {element}, element, NullItemKernel);
+					tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+					return b.Kernel(tag, make_uniq<BoundConstantExpression>(Value(element)));
 				}
 			}
 		}
@@ -21851,11 +21942,33 @@ ExprP BindElt(FunctionBindExpressionInput &input) {
 	auto build = [&](const std::function<ExprP()> &index_of, vector<ExprP> values) -> ExprP {
 		ExprP otherwise;
 		if (SparkAnsiEnabled(input.context)) {
-			ScalarFunction error(Identifier("elt_index_error"), {LogicalType::INTEGER, LogicalType::INTEGER}, type,
-			                     EltIndexErrorKernel);
+			// Spark's Elt is not foldable when a choice is not: its index error is raised for a row, never by
+			// ConstantFolding (elt(5, s2, 0) over no rows is empty). The error then reads a choice that is not
+			// foldable (and cannot raise) as an unused argument, so that pruning the CASE's always-false branches
+			// leaves no foldable error to fold
+			const Expression *dependency = nullptr;
+			for (auto &value : values) {
+				if (!value->IsFoldable() && !value->CanThrow() && !value->IsVolatile() && !ContainsSubquery(*value)) {
+					dependency = value.get();
+					break;
+				}
+			}
+			vector<LogicalType> arguments {LogicalType::INTEGER, LogicalType::INTEGER};
+			if (dependency) {
+				arguments.push_back(dependency->GetReturnType());
+			}
+			ScalarFunction error(Identifier("elt_index_error"), arguments, type, EltIndexErrorKernel);
 			error.SetFallible();
 			error.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-			otherwise = b.Kernel(error, index_of(), b.Constant(Value::INTEGER(count)));
+			if (dependency) {
+				vector<ExprP> error_args;
+				error_args.push_back(index_of());
+				error_args.push_back(b.Constant(Value::INTEGER(count)));
+				error_args.push_back(dependency->Copy());
+				otherwise = b.Kernel(error, std::move(error_args));
+			} else {
+				otherwise = b.Kernel(error, index_of(), b.Constant(Value::INTEGER(count)));
+			}
 		} else {
 			otherwise = b.NullOf(type);
 		}
@@ -24299,6 +24412,23 @@ void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types,
 		}
 		common = wider;
 	}
+}
+
+//! null_test_operand(x): the operand of a user's IS [NOT] NULL / isnull / isnotnull, unchanged, except that an
+//! out-of-range literal item of the array constructor (spark_null_item) is not nullable there: Spark's NullPropagation
+//! folds isnotnull(array(k, ti)[3]) to true before SimplifyExtractValueOps makes the item NULL
+ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "null_test_operand", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	if (value->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = value->Cast<BoundFunctionExpression>();
+		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_null_item(") && func.GetChildren().size() == 1) {
+			return MarkNotNullable(b, func.GetChildren()[0]->Copy());
+		}
+	}
+	return value;
 }
 
 //! case_when(cond1, value1, cond2, value2, ..., else)
@@ -27413,6 +27543,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"join_condition", BindJoinCondition},
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},
+	    {"null_test_operand", BindNullTestOperand},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
 	    {"pad_text_or_binary", BindPadTextOrBinary},
