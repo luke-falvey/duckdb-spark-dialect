@@ -10753,6 +10753,12 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 		return true;
 	}
 	if (BoundCastExpression::IsCast(expr) && !BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()) &&
+	    expr.GetReturnType().id() == LogicalTypeId::VARCHAR) {
+		// Cast(_, STRING): Cast.forceNullable(_, StringType) is false, so it is nullable only when its child is
+		// (isnull(string(equal_null(...))) is false)
+		return NonNullableExpression(BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()), sources);
+	}
+	if (BoundCastExpression::IsCast(expr) && !BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()) &&
 	    !expr.CanThrow()) {
 		// a cast that cannot fail of a non-NULL literal (format_string(0, ...): cast(0 AS STRING))
 		auto &child = BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>());
@@ -20602,7 +20608,23 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 			if (!value.IsNull()) {
 				auto position = value.GetValue<int32_t>();
 				if (position < 0 || position >= size) {
-					return make_uniq<BoundConstantExpression>(Value(ListType::GetChildType(type)));
+					// (Spark declares it not nullable under ANSI, computeNullabilityFromArray: isnotnull(array(k, ti)[3])
+					// is true, NullPropagation running first; the value is NULL)
+					auto element = ListType::GetChildType(type);
+					ExprP null_value = make_uniq<BoundConstantExpression>(Value(element));
+					Value stand_in = NonNullValueOf(element);
+					if (stand_in.IsNull()) {
+						auto cast = Value::INTEGER(0).DefaultTryCastAs(element);
+						stand_in = cast ? *cast : Value(element);
+					}
+					if (stand_in.IsNull() || stand_in.type() != element) {
+						return null_value;
+					}
+					ScalarFunction marker(Identifier("spark_not_nullable"), {element, element}, element,
+					                      NotNullableMarkerKernel);
+					marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+					marker.SetFallible();
+					return b.Kernel(marker, std::move(null_value), make_uniq<BoundConstantExpression>(stand_in));
 				}
 			}
 		}
