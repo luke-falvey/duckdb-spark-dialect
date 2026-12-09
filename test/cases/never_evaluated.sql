@@ -527,6 +527,10 @@ WITH c AS (SELECT id, CAST(map(coalesce(g, 'z'), 1) AS STRING) AS x FROM ne_t) S
 
 WITH c AS (SELECT id, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT j, CASE WHEN j > 5 THEN x END FROM (SELECT r2.id AS j, r1.x AS x FROM c r1 JOIN c r2 ON r1.id + 1 = r2.id UNION ALL SELECT id AS j, 'k' AS x FROM c WHERE id > 100) u ORDER BY j, 2;
 
+-- the same join forced to a sort-merge join (a MERGE hint on the join's select): no codegen deferral, the column is
+-- evaluated for every joined row in Spark too (live 3.5.10)
+WITH c AS (SELECT id, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT j, CASE WHEN j > 5 THEN x END FROM (SELECT /*+ MERGE(r1) */ r2.id AS j, r1.x AS x FROM c r1 JOIN c r2 ON r1.id + 1 = r2.id UNION ALL SELECT id AS j, 'k' AS x FROM c WHERE id > 100) u ORDER BY j, 2;
+
 -- INSERT ... PARTITION (static) stores the column it reads by position
 -- @setup
 CREATE TABLE ne_pt (id INT, x STRING, y STRING, p STRING) USING parquet PARTITIONED BY (p);
