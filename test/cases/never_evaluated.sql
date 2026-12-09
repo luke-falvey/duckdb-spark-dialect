@@ -445,3 +445,36 @@ SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALU
 SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT v.id, v.g, lpad(v.vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc), (SELECT true AS one) o) x;
 
 SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a), (SELECT true AS one) o);
+
+-- ===== SparkNullable (round 18): one model of Spark's nullability (src/spark_nullability_rows.inc), per rule family; a
+-- non-nullable first argument cuts the coalesce (NullPropagation), so the foldable fallback (raising under ANSI) is never evaluated (live 3.5.10) =====
+
+SELECT coalesce(upper(coalesce(g, 'x')), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(lpad(trim(coalesce(g, 'x')), 4, '-'), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(substr(coalesce(vc, 'abc'), 2), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(coalesce(k, 0) * 2 + 1, CAST('bad' AS INT)) FROM ne_t;
+
+SELECT coalesce(CAST(coalesce(k, 0) AS BIGINT), CAST(CAST('bad' AS INT) AS BIGINT)) FROM ne_t;
+
+SELECT coalesce(try_cast(coalesce(k, 0) AS BIGINT), CAST(CAST('bad' AS INT) AS BIGINT)) FROM ne_t;
+
+SELECT coalesce(CAST(coalesce(vc, 'x') AS INT), CAST('bad' AS INT)) FROM ne_t;
+
+SELECT coalesce(try_add(coalesce(k, 0), 1), CAST('bad' AS INT)) FROM ne_t;
+
+SELECT coalesce(split_part(coalesce(g, 'x'), ',', 1), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(nvl2(coalesce(g, 'x'), 'a', vc), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(coalesce(k, 0) = 1, CAST(CAST('bad' AS INT) AS BOOLEAN)) FROM ne_t;
+
+SELECT coalesce(coalesce(k, 0) <=> id, CAST(CAST('bad' AS INT) AS BOOLEAN)) FROM ne_t;
+
+SELECT coalesce(id IN (1, 2), CAST(CAST('bad' AS INT) AS BOOLEAN)) FROM ne_t;
+
+SELECT isnull(split_part('a,b', ',', 0)) FROM ne_t;
+
+SELECT (element_at(array(1, 2), 0) + 1) IS NOT NULL FROM ne_t;
