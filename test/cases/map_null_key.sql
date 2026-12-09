@@ -57,3 +57,15 @@ SELECT x, coalesce(m, map(s, 100))['a'] FROM VALUES (1, 'a', CAST(NULL AS MAP<ST
 -- the keys as written (the first equal one wins, the map is never built; conf-fuzz seed 9123)
 -- @set spark.sql.mapKeyDedupPolicy=LAST_WIN
 SELECT x, map(s, x)[0], map(s, 1, s, 2)[s], map('a', 1, 'a', 2)['a'] FROM VALUES (1, CAST(NULL AS STRING)), (2, 'a') AS v(x, s) CROSS JOIN (SELECT 1);
+
+-- Spark's Concat (generated code) evaluates its children left to right and stops at the first NULL: what follows a
+-- NULL is never evaluated, what precedes it is (differential seed 9133). Over a table (range): a VALUES table is
+-- evaluated early by the interpreted eval, which evaluates every child; one occurrence per query (a repeated
+-- subexpression is evaluated up front by Spark's subexpression elimination)
+SELECT id, NULL || regexp_extract(s, '', 3) FROM (SELECT id, CAST(id AS STRING) AS s FROM range(2));
+
+SELECT id, concat(s, NULL, regexp_extract(s, '', 3)) FROM (SELECT id, CAST(id AS STRING) AS s FROM range(2));
+
+SELECT id, s || NULL || regexp_extract(s, '', 3) FROM (SELECT id, CAST(id AS STRING) AS s FROM range(2));
+
+SELECT id, regexp_extract(s, '', 3) || NULL FROM (SELECT id, CAST(id AS STRING) AS s FROM range(2));

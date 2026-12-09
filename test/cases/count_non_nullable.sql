@@ -94,3 +94,14 @@ SELECT count(size(map_filter(map(s, x), (k, v) -> v IS NULL))) FROM VALUES (CAST
 
 -- @set spark.sql.ansi.enabled=true
 SELECT count(size(map(s, x))), count(size(a)) FROM VALUES (CAST(NULL AS STRING), 1, CAST(NULL AS ARRAY<INT>)), ('a', 2, array(1)) AS v(s, x, a) CROSS JOIN (SELECT 1);
+
+-- array_insert over a non-nullable array (a literal one, or a CASE of literal ones) and a constant position is not
+-- nullable (ArrayInsert.nullable: the array's and the position's): count is count(1), so the index 0 never raises;
+-- over a nullable array column it does (differential seed 9133)
+SELECT count(array_insert(array(x, y), 0, NULL)), count(array_insert(array(x, y), 0, 5)) FROM VALUES (1, 2), (3, 4) AS v(x, y) CROSS JOIN (SELECT 1);
+
+SELECT count(array_insert(CASE 7 WHEN x THEN array(x, NULL) ELSE array(x, y) END, 0, NULL)) FROM VALUES (1, 2), (3, 4) AS v(x, y) CROSS JOIN (SELECT 1) GROUP BY GROUPING SETS ((x), (y), ());
+
+SELECT count(array_insert(a, 0, 5)) FROM VALUES (array(1)), (CAST(NULL AS ARRAY<INT>)) AS v(a) CROSS JOIN (SELECT 1);
+
+SELECT array_insert(array(x, y), 0, 5) FROM VALUES (1, 2) AS v(x, y) CROSS JOIN (SELECT 1);

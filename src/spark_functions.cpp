@@ -10854,6 +10854,8 @@ bool IsSparkConstructor(const Expression &expr) {
 //! NULL for x / 0 where Spark's Divide is nullable). A non-NULL literal; CreateArray / CreateNamedStruct / CreateMap;
 //! Murmur3Hash / XxHash64; a (non-TRY) cast of a non-nullable ARRAY / MAP / STRUCT to STRING (Cast.forceNullable is
 //! false for it in both modes); the spark_not_nullable marker (ElementAt over a literal array, see BindElementAt).
+static bool IsNullConstant(const Expression &expr);
+
 bool NonNullableExpression(const Expression &expr, const vector<const Expression *> *sources = nullptr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
 		// a parameter of invoke's lambda: the argument it names
@@ -10876,7 +10878,52 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 		// non-nullable operands is v
 		auto &case_expr = expr.Cast<BoundCaseExpression>();
 		if (case_expr.CaseChecks().size() != 1) {
-			return false;
+			// a macro over non-nullable operands (array_insert(array(bi, k), 0, v): CASE WHEN a IS NULL OR p IS NULL
+			// THEN NULL WHEN ... THEN list_concat(...) ... ELSE error(...) END): its NULL branch is dead when every
+			// operand it tests is non-nullable, and the others return non-nullable values or raise
+			std::function<bool(const Expression &)> dead = [&](const Expression &cond) -> bool {
+				if (cond.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+					for (auto &child : cond.Cast<BoundConjunctionExpression>().GetChildren()) {
+						if (!dead(*child)) {
+							return false;
+						}
+					}
+					return true;
+				}
+				return cond.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL &&
+				       NonNullableExpression(*cond.Cast<BoundOperatorExpression>().GetChildren()[0], sources);
+			};
+			auto value = [&](const Expression &result) {
+				if (result.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				    result.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "error") {
+					return true; // raises, returns nothing
+				}
+				if (BoundCastExpression::IsCast(result) &&
+				    BoundCastExpression::Child(result.Cast<BoundFunctionExpression>()).GetExpressionClass() ==
+				        ExpressionClass::BOUND_FUNCTION &&
+				    BoundCastExpression::Child(result.Cast<BoundFunctionExpression>())
+				            .Cast<BoundFunctionExpression>()
+				            .Function()
+				            .GetName()
+				            .GetIdentifierName() == "error") {
+					return true;
+				}
+				return NonNullableExpression(result, sources);
+			};
+			if (!case_expr.ElseExpression() || !value(*case_expr.ElseExpression())) {
+				return false;
+			}
+			for (auto &check : case_expr.CaseChecks()) {
+				if (IsNullConstant(*check.then_expr) ? !dead(*check.when_expr) : !value(*check.then_expr)) {
+					return false;
+				}
+			}
+			return true;
+		}
+		if (case_expr.ElseExpression() && NonNullableExpression(*case_expr.ElseExpression(), sources) &&
+		    NonNullableExpression(*case_expr.CaseChecks()[0].then_expr, sources)) {
+			// CaseWhen.nullable: a branch value or the ELSE is (CASE 7 WHEN si THEN array(bi, NULL) ELSE array(bi, k) END)
+			return true;
 		}
 		std::function<bool(const Expression &)> guard = [&](const Expression &cond) -> bool {
 			if (cond.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
@@ -10932,6 +10979,51 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 	auto &name = func.Function().GetName().GetIdentifierName();
 	if (name == "hash" || name == "xxhash64") {
 		return true;
+	}
+	if (name == "error" && func.GetChildren().size() == 1) {
+		// array_insert's index-0 branch once its constant position has been folded (the macro's ELSE): error('[INVALID_
+		// INDEX_OF_ZERO] ...' || left(CAST(len(a) AS VARCHAR), 0)). ArrayInsert is nullable only when its array or
+		// position is, so over a non-nullable array count(array_insert(array(bi, k), 0, v)) is count(1) and never
+		// raises (differential seed 9133); over a column (nullable) it is evaluated and raises
+		const Expression *array = nullptr;
+		bool index_zero = false;
+		std::function<void(const Expression &)> scan = [&](const Expression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+				auto &value = e.Cast<BoundConstantExpression>().GetValue();
+				index_zero = index_zero || (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
+				                            StringUtil::StartsWith(value.ToString(), "[INVALID_INDEX_OF_ZERO]"));
+			}
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "len" &&
+			    e.Cast<BoundFunctionExpression>().GetChildren().size() == 1) {
+				array = e.Cast<BoundFunctionExpression>().GetChildren()[0].get();
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { scan(child); });
+		};
+		scan(*func.GetChildren()[0]);
+		return index_zero && array && NonNullableExpression(*array, sources);
+	}
+	if (BoundCastExpression::IsCast(expr) && !BoundCastExpression::IsTryCast(func) &&
+	    BoundCastExpression::Child(func).GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    BoundCastExpression::Child(func).Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+	        "error") {
+		return NonNullableExpression(BoundCastExpression::Child(func), sources); // (the remnant above, typed)
+	}
+	if (name == "list_concat") {
+		// DuckDB's list_concat skips a NULL list: non-NULL when one of its lists is ([v] in array_insert's macro)
+		for (auto &child : func.GetChildren()) {
+			if (NonNullableExpression(*child, sources)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	if (BoundCastExpression::IsCast(expr) && !BoundCastExpression::IsTryCast(func) &&
+	    expr.GetReturnType().id() == LogicalTypeId::LIST &&
+	    BoundCastExpression::Child(func).GetReturnType().id() == LogicalTypeId::LIST) {
+		// an array cast to another element type (array_insert's elem_array): its elements change, not its presence
+		return NonNullableExpression(BoundCastExpression::Child(func), sources);
 	}
 	if ((name == "format_string_impl" || name == "printf_impl") && !func.GetChildren().empty()) {
 		// FormatString.nullable = children(0).nullable: the format alone
@@ -21004,8 +21096,14 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	// a column concatenated with a NULL is NULL for every row, but Spark's Concat is not NullIntolerant (and not
 	// foldable with a column argument): map(s2 || NULL, 1) over no rows builds no map. DuckDB's binder turns the call
 	// into a constant NULL; keep the columns as arguments of a call that returns NULL instead
+	// Spark's Concat evaluates its children left to right and stops at the first NULL: the columns before the first
+	// NULL argument are evaluated, the ones after it never are (NULL || regexp_extract(s, '', 3) raises nothing;
+	// differential seed 9133)
 	vector<ExprP> columns;
 	for (auto &arg : args) {
+		if (IsNullConstant(*arg) || IsNull(Normalize(arg->GetReturnType()))) {
+			break;
+		}
 		if (!arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg)) {
 			columns.push_back(arg->Copy());
 		}
