@@ -351,3 +351,36 @@ SELECT flatten(array(array(NULL)))[5] IS NULL FROM ne_t;
 SELECT (CASE WHEN true THEN array(NULL) END)[5] IS NULL FROM ne_t;
 
 SELECT id, array(NULL, NULL)[5] IS NOT NULL, array(NULL)[0] IS NULL, array(NULL)[0], array()[-1] IS NULL FROM ne_t ORDER BY id;
+
+-- ===== round 17 (default conf differential seeds 9139 / 9140) =====
+-- ReplaceNullWithFalseInPredicate + SimplifyConditionals: nullif(false, x) is If(false = x, NULL, false), never true, so
+-- false in a predicate (also a CASE / if condition anywhere) and x, deterministic, is never evaluated
+SELECT id FROM ne_t WHERE nullif(false, arrays_overlap(slice(ai, 1, -1), ai));
+
+SELECT id FROM ne_t WHERE id > 2 OR nullif(false, arrays_overlap(slice(ai, 1, -1), ai));
+
+SELECT id, if(nullif(false, arrays_overlap(slice(ai, 1, -1), ai)), 'a', 'b') FROM ne_t ORDER BY id;
+
+SELECT id FROM ne_t WHERE CASE WHEN id = 1 THEN nullif(false, arrays_overlap(slice(ai, 1, -1), ai)) ELSE id = 2 END;
+
+-- a value, under NOT, or nullif(true, x): evaluated
+SELECT id FROM ne_t WHERE NOT nullif(false, arrays_overlap(slice(ai, 1, -1), ai));
+
+SELECT id FROM ne_t WHERE nullif(true, arrays_overlap(slice(ai, 1, -1), ai));
+
+-- ElementAt over a literal array with a constant index 0 (beyond its ends under ANSI) is not nullable: IS [NOT] NULL of
+-- it, through a NullIntolerant shift and a cast of VOID, folds without evaluating it
+SELECT id, shiftleft(element_at(array(), 0), 2) IS NOT NULL, element_at(array(NULL), 0) IS NOT NULL,
+  element_at(array(k, 2), 0) IS NOT NULL, element_at(array(1, 2), 5) IS NULL, element_at(array(), 1) IS NULL FROM ne_t ORDER BY id;
+
+SELECT element_at(ai, 0) IS NOT NULL FROM ne_t;
+
+-- an Or evaluates its right side only where its left side is not true; a filter's condition that can raise is
+-- evaluated whole, so its conjunction is guarded per row (seed 9140)
+SELECT id FROM ne_t WHERE vc IS NULL OR map_contains_key(map(vc, 1), 'x');
+
+SELECT id FROM ne_t WHERE map_contains_key(map(vc, 1), 'x') OR vc IS NULL;
+
+-- a projection column NullPropagation folds to NULL is that NULL where it is read (CollapseProject), so the map of a
+-- NULL key is never built (seed 9123)
+WITH c AS (SELECT id, g, lpad(vc, 5, NULL) AS y FROM ne_t) SELECT id FROM c WHERE map_contains_key(map(g, 1), y) OR id > 2;
