@@ -1740,8 +1740,9 @@ AggregateFunctionSet StatAggregate(const char *name, idx_t n) {
 // ---- percentile / median ---------------------------------------------------------------------------------------
 // Spark's Percentile (exact): the values sorted, position = (n - 1) * p, linear interpolation between the values at
 // floor(position) and ceil(position). Numbers (and strings, cast) are DOUBLE, year-month / day-time intervals give an
-// interval of the input type; an array of percentages gives an array; the optional frequency repeats a value. A real
-// aggregate (OVER, DISTINCT and FILTER work).
+// interval of the input type; an array of percentages gives an array; the optional frequency counts a value that many
+// times (kept as a (value, count) pair, as Spark's counts map: never expanded into rows). A real aggregate (OVER,
+// DISTINCT and FILTER work).
 
 struct PercentileBindData : public FunctionData {
 	PercentileBindData(vector<double> percentages_p, bool is_array_p, bool interval_p)
@@ -1760,7 +1761,8 @@ struct PercentileBindData : public FunctionData {
 };
 
 struct PercentileState {
-	vector<double> *values;
+	vector<double> *values;                  //! values counted once
+	vector<pair<double, int64_t>> *weighted; //! values with a frequency other than 1
 	bool day_time;
 };
 
@@ -1780,18 +1782,24 @@ struct PercentileOperation {
 	template <class STATE>
 	static void Initialize(STATE &state) {
 		state.values = nullptr;
+		state.weighted = nullptr;
 		state.day_time = false;
 	}
 
 	template <class STATE, class OP>
 	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
-		if (!source.values || source.values->empty()) {
-			return;
+		if (source.values && !source.values->empty()) {
+			if (!target.values) {
+				target.values = new vector<double>();
+			}
+			target.values->insert(target.values->end(), source.values->begin(), source.values->end());
 		}
-		if (!target.values) {
-			target.values = new vector<double>();
+		if (source.weighted && !source.weighted->empty()) {
+			if (!target.weighted) {
+				target.weighted = new vector<pair<double, int64_t>>();
+			}
+			target.weighted->insert(target.weighted->end(), source.weighted->begin(), source.weighted->end());
 		}
-		target.values->insert(target.values->end(), source.values->begin(), source.values->end());
 		target.day_time = target.day_time || source.day_time;
 	}
 
@@ -1799,6 +1807,8 @@ struct PercentileOperation {
 	static void Destroy(STATE &state, AggregateInputData &) {
 		delete state.values;
 		state.values = nullptr;
+		delete state.weighted;
+		state.weighted = nullptr;
 	}
 
 	static bool IgnoreNull() {
@@ -1849,9 +1859,6 @@ void PercentileUpdate(Vector inputs[], AggregateInputData &, idx_t input_count, 
 			}
 		}
 		auto &state = *states[i].GetValue();
-		if (!state.values) {
-			state.values = new vector<double>();
-		}
 		double number;
 		if constexpr (std::is_same<T, interval_t>::value) {
 			number = IntervalAsNumber(values[idx]);
@@ -1859,7 +1866,17 @@ void PercentileUpdate(Vector inputs[], AggregateInputData &, idx_t input_count, 
 		} else {
 			number = values[idx];
 		}
-		state.values->insert(state.values->end(), idx_t(frequency), number);
+		if (frequency == 1) {
+			if (!state.values) {
+				state.values = new vector<double>();
+			}
+			state.values->push_back(number);
+		} else {
+			if (!state.weighted) {
+				state.weighted = new vector<pair<double, int64_t>>();
+			}
+			state.weighted->emplace_back(number, frequency);
+		}
 	}
 }
 
@@ -1882,16 +1899,67 @@ inline double PercentileAt(const vector<double> &sorted, double percentage) {
 	return (double(higher) - position) * lower_key + (position - double(lower)) * higher_key;
 }
 
+//! Spark's Percentile.getPercentile over sorted keys and their accumulated counts: position = (total - 1) *
+//! percentage, the keys at the first accumulated count > floor(position) and > ceil(position) (binarySearchCount)
+inline double WeightedPercentileAt(const vector<double> &keys, const vector<int64_t> &accumulated, double percentage) {
+	// Long arithmetic wraps in Spark (a total past Long.MaxValue)
+	auto total_minus_one = int64_t(uint64_t(accumulated.back()) - 1);
+	double position = double(total_minus_one) * percentage;
+	// Scala's Double.toLong: NaN is 0, out of range saturates
+	auto to_long = [](double d) -> int64_t {
+		if (std::isnan(d)) {
+			return 0;
+		}
+		if (d >= 9223372036854775807.0) {
+			return NumericLimits<int64_t>::Maximum();
+		}
+		if (d <= -9223372036854775808.0) {
+			return NumericLimits<int64_t>::Minimum();
+		}
+		return int64_t(d);
+	};
+	if (std::isnan(position)) {
+		position = 0; // a NaN percentage: the smallest value
+	}
+	auto lower = to_long(std::floor(position));
+	auto higher = to_long(std::ceil(position));
+	// binarySearchCount: java.util.Arrays.binarySearch (the counts are sorted unless the total wrapped)
+	auto key_at = [&](int64_t index) {
+		auto value = int64_t(uint64_t(index) + 1);
+		int64_t low = 0, high = int64_t(accumulated.size()) - 1, found = -1;
+		while (low <= high) {
+			auto mid = int64_t(uint64_t(low + high) >> 1);
+			if (accumulated[idx_t(mid)] < value) {
+				low = mid + 1;
+			} else if (accumulated[idx_t(mid)] > value) {
+				high = mid - 1;
+			} else {
+				found = mid;
+				break;
+			}
+		}
+		auto ix = found >= 0 ? found : low;
+		return keys[MinValue<idx_t>(idx_t(ix), keys.size() - 1)];
+	};
+	double lower_key = key_at(lower);
+	if (higher == lower) {
+		return lower_key;
+	}
+	double higher_key = key_at(higher);
+	if (higher_key == lower_key) {
+		return lower_key;
+	}
+	return (double(higher) - position) * lower_key + (position - double(lower)) * higher_key;
+}
+
 //! Writes the result of one group into row `row` of `result` (a DOUBLE or interval, or a list of them)
 void WritePercentile(PercentileState &state, const PercentileBindData &bind, Vector &result, idx_t row) {
+	bool has_values = state.values && !state.values->empty();
+	bool has_weighted = state.weighted && !state.weighted->empty();
 	// no rows, or an empty array of percentages (Percentile.generateOutput): NULL
-	if (!state.values || state.values->empty() || (bind.is_array && bind.percentages.empty())) {
+	if ((!has_values && !has_weighted) || (bind.is_array && bind.percentages.empty())) {
 		FlatVector::SetNull(result, row, true);
 		return;
-	}
-	auto &sorted = *state.values;
-	if (bind.is_array) {
-		std::sort(sorted.begin(), sorted.end(), SparkDoubleLess);
 	}
 	auto write = [&](Vector &target, idx_t index, double number) {
 		if (!bind.interval) {
@@ -1905,6 +1973,48 @@ void WritePercentile(PercentileState &state, const PercentileBindData &bind, Vec
 		r.micros = state.day_time ? int64_t(std::trunc(number)) : 0;
 		FlatVector::GetDataMutable<interval_t>(target)[index] = r;
 	};
+	if (has_weighted) {
+		// a frequency: the (value, count) pairs sorted, the counts accumulated; a value is never repeated
+		vector<pair<double, int64_t>> pairs(*state.weighted);
+		if (has_values) {
+			for (auto v : *state.values) {
+				pairs.emplace_back(v, 1);
+			}
+		}
+		std::sort(pairs.begin(), pairs.end(), [](const pair<double, int64_t> &a, const pair<double, int64_t> &b) {
+			return SparkDoubleLess(a.first, b.first);
+		});
+		vector<double> keys;
+		vector<int64_t> accumulated;
+		keys.reserve(pairs.size());
+		accumulated.reserve(pairs.size());
+		uint64_t total = 0;
+		for (auto &entry : pairs) {
+			total += uint64_t(entry.second); // a Long sum in Spark
+			keys.push_back(entry.first);
+			accumulated.push_back(int64_t(total));
+		}
+		if (!bind.is_array) {
+			write(result, row, WeightedPercentileAt(keys, accumulated, bind.percentages[0]));
+			return;
+		}
+		auto offset = ListVector::GetListSize(result);
+		auto n = bind.percentages.size();
+		ListVector::Reserve(result, offset + n);
+		auto &child = ListVector::GetChildMutable(result);
+		for (idx_t i = 0; i < n; i++) {
+			write(child, offset + i, WeightedPercentileAt(keys, accumulated, bind.percentages[i]));
+		}
+		auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
+		entry.offset = offset;
+		entry.length = n;
+		ListVector::SetListSize(result, offset + n);
+		return;
+	}
+	auto &sorted = *state.values;
+	if (bind.is_array) {
+		std::sort(sorted.begin(), sorted.end(), SparkDoubleLess);
+	}
 	if (!bind.is_array) {
 		// one percentage: only the values at floor / ceil of the position are needed (O(n), not a sort)
 		double position = double(sorted.size() - 1) * bind.percentages[0];
