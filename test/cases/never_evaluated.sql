@@ -468,6 +468,12 @@ SELECT id, y || x, y || x2 FROM (SELECT id, g, nullif(g, g) AS y, CAST(map(g, 1)
 
 SELECT id, CASE WHEN id > 5 THEN x END, CASE WHEN id > 5 THEN x2 END FROM (SELECT id, g, nullif(g, g) AS y, CAST(map(g, 1) AS STRING) AS x, CAST(map(g, 1) AS STRING) || 'q' AS x2 FROM ne_t) d ORDER BY id;
 
+-- the item's null test folds where the user wrote it; the null guards of a function written over the item (array_append,
+-- array_repeat, array_remove, nvl2) see the NULL it is, as written inline
+SELECT id, array_append(b[5], 1), array_repeat('x', a[5]), array_remove(array(1, 2), a[5]), nvl2(a[5], 'y', 'n') FROM (SELECT id, array(array(id), array(2)) AS b, array(id, 2) AS a FROM ne_t) d ORDER BY id;
+
+SELECT count(*) FROM (SELECT id, array(id, 2) AS a FROM ne_t) d WHERE a[5] IS NULL;
+
 -- where Spark evaluates the column for every row that reaches it: a strict use, two uses, an aggregate, DISTINCT,
 -- ORDER BY or a generator in between, a nondeterministic CTE read twice
 

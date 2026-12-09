@@ -17171,16 +17171,25 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 //! CollapseProject inlines a cheap constructor column into its extractions (isCheap: CreateArray with at most one
 //! non-cheap access), so array(...)[<INT literal>] out of range over a derived table's or CTE's array column is
 //! SimplifyExtractValueOps' item: NULL, declared not nullable under ANSI (F3: a[5] IS NULL is false). Such an
-//! extraction is rebuilt as written inline (SparkConstructorItem); only where the item does not read the
-//! constructor's elements (an out-of-range index), an in-range one reads them and stays as it is.
+//! extraction is rebuilt as written inline (SparkConstructorItem) where the item does not read the constructor's
+//! elements: an out-of-range index, or any index into a constant list; an in-range item of list_value(...) reads them
+//! and stays as it is. Its null test is folded only where it is a whole select item or filter conjunct (a user's
+//! IS [NOT] NULL / isnull): the null guards of the dialect's macros (array_append, nvl2, ...) sit inside their CASE
+//! and must see the NULL the item is.
 static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		LazyConstructorItems(context, state, *child);
 	}
-	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.children.size() != 1) {
+	if ((op.type != LogicalOperatorType::LOGICAL_PROJECTION && op.type != LogicalOperatorType::LOGICAL_FILTER) ||
+	    op.children.size() != 1) {
 		return;
 	}
 	unordered_set<const Expression *> items;
+	unordered_set<const Expression *> roots;
+	for (auto &expr : op.expressions) {
+		roots.insert(expr.get());
+	}
+	bool ansi = AnsiEnabled(context);
 	std::function<void(ExprP &)> visit = [&](ExprP &expr) {
 		ExpressionIterator::EnumerateChildren(*expr, visit);
 		if (expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
@@ -17196,7 +17205,7 @@ static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state
 				auto kernel = f.BindInfo() ? dynamic_cast<const SparkKernelData *>(f.BindInfo().get()) : nullptr;
 				return kernel && StringUtil::StartsWith(kernel->key, "spark_null_item(");
 			};
-			if (operand.size() == 1 && items.count(operand[0].get()) &&
+			if (roots.count(expr.get()) && operand.size() == 1 && items.count(operand[0].get()) &&
 			    (SparkNonNullable(*operand[0]) || null_item(*operand[0]))) {
 				auto alias = expr->GetAlias();
 				expr = make_uniq<BoundConstantExpression>(
@@ -17218,9 +17227,9 @@ static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state
 		// the user's index: spark_ansi_index(CAST(i AS BIGINT), len) / spark_index(CAST(i AS BIGINT))
 		auto &position = children[1]->Cast<BoundFunctionExpression>();
 		auto kernel = position.BindInfo() ? dynamic_cast<const SparkKernelData *>(position.BindInfo().get()) : nullptr;
+		// (the checked subscript of this ANSI mode only: get()'s unchecked one is spark_index under ANSI too)
 		if (!kernel || position.GetChildren().empty() ||
-		    !(StringUtil::StartsWith(kernel->key, "spark_ansi_index(") ||
-		      StringUtil::StartsWith(kernel->key, "spark_index("))) {
+		    !StringUtil::StartsWith(kernel->key, ansi ? "spark_ansi_index(" : "spark_index(")) {
 			return;
 		}
 		const Expression *index = position.GetChildren()[0].get();
