@@ -282,10 +282,10 @@ example = "SELECT x FROM (SELECT CAST('12345678901234567890' AS DECIMAL(38,0)) A
 
 [[difference]]
 signature = "duck_error|*INVALID_ARRAY_INDEX*"
-sql = '''(?i)\barray\s*\(\s*\)\s*\['''
+sql = '''(?i)\barray\s*\(\s*(NULL\s*)?\)\s*\['''
 conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9126): a subscript of the empty literal
-array() (ARRAY<VOID>) is VOID, and the analyzer replaces it by a NULL literal where it is coerced (a CASE branch), so
+reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seeds 9126 / 9128 / 9129): a subscript of the
+empty literal array() or of array(NULL) (both ARRAY<VOID>) is VOID, and the analyzer replaces it by a NULL literal where it is coerced (a CASE branch), so
 Spark never evaluates the out-of-range index; the dialect evaluates it and raises INVALID_ARRAY_INDEX (post-sign-off;
 p3b)."""
 example = "SELECT id, CASE WHEN id >= 0 THEN array()[2] ELSE 'a' END AS c FROM range(2)"
