@@ -87,7 +87,7 @@
   },
   "run": {
     "spark": {
-      "PASS": 84554,
+      "PASS": 84603,
       "LENIENT": 6248,
       "PHASE": 1498,
       "FAIL": 0,
@@ -95,7 +95,7 @@
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 92297,
+      "PASS": 92346,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
@@ -109,18 +109,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 48438,
-    "match": 48436,
+    "compared": 48476,
+    "match": 48474,
     "differ": 2
   },
   "error_class": {
-    "compared": 41812,
-    "agree": 41796,
+    "compared": 41821,
+    "agree": 41805,
     "disagree": 16
   },
   "sqlstate": {
-    "compared": 41812,
-    "agree": 41803,
+    "compared": 41821,
+    "agree": 41812,
     "disagree": 9
   },
   "corpus": {
