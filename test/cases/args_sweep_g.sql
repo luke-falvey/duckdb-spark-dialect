@@ -81,6 +81,52 @@ SELECT CAST(5 AS SMALLINT) IS UNKNOWN, abs(5S) IS NOT UNKNOWN;
 
 SELECT c IS UNKNOWN, c IS NOT UNKNOWN FROM VALUES (5S), (NULL) AS t(c);
 
+-- the check holds while no operator of the tree is coerced (+ - * % of one type, & | ^ of one integral type, / of
+-- doubles or decimals, div of bigints or decimals, || of strings or binaries, unary - + ~); an implicit cast or a
+-- rewrite under the operand loses it (differential seed 9026, Spark expert, live 3.5.10)
+
+SELECT ~0 IS UNKNOWN;
+
+SELECT +1 IS UNKNOWN;
+
+SELECT -(-(1)) IS UNKNOWN;
+
+SELECT 5 % 2 IS UNKNOWN;
+
+SELECT 5 & 3 IS UNKNOWN;
+
+SELECT 5 | 3 IS UNKNOWN;
+
+SELECT 5 ^ 3 IS UNKNOWN;
+
+SELECT ~0 + 1 IS UNKNOWN;
+
+SELECT 1L + 1L IS UNKNOWN;
+
+SELECT 1D / 2D IS UNKNOWN;
+
+SELECT 5L div 2L IS UNKNOWN;
+
+SELECT 5.0 div 2.0 IS UNKNOWN;
+
+SELECT 1.5 % 1.25 IS UNKNOWN;
+
+SELECT 'a' || 'b' || 'c' IS UNKNOWN;
+
+SELECT X'01' || X'02' IS UNKNOWN;
+
+SELECT -INTERVAL 1 DAY IS UNKNOWN;
+
+SELECT INTERVAL 1 DAY + INTERVAL 2 DAY IS UNKNOWN;
+
+SELECT ((1 + 1) + (2 * 3)) - ~4 IS UNKNOWN;
+
+SELECT 1 + 1L IS UNKNOWN, 1S + 1 IS NOT UNKNOWN, 1 / 2 IS UNKNOWN, 1F / 2F IS UNKNOWN, 5 div 2 IS UNKNOWN;
+
+SELECT 1 || 2 IS UNKNOWN, 'a' || 1 IS UNKNOWN, 1 & 1L IS UNKNOWN, 5 % 2.0 IS UNKNOWN, (1 + 1L) + 1 IS UNKNOWN;
+
+SELECT DATE '2024-01-01' + 1 IS UNKNOWN, INTERVAL 1 DAY + INTERVAL 1 HOUR IS UNKNOWN, '1' + 1 IS UNKNOWN;
+
 -- ===== LIKE / ILIKE with an escape character of more than one byte (both dialects: Spark takes one character, DuckDB's
 -- like_escape one byte) =====
 

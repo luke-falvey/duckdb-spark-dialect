@@ -939,6 +939,31 @@ private:
 		       (join.ref_type == JoinRefType::CROSS ||
 		        (join.ref_type == JoinRefType::REGULAR && join.type == JoinType::INNER));
 	}
+	//! a subquery on the right of a join that names a relation joined before it (a.id in LATERAL (SELECT a.id + 1))
+	static bool CorrelatedLateral(TableRef &right, const vector<CartesianLeaf> &before) {
+		if (right.type != TableReferenceType::SUBQUERY) {
+			return false;
+		}
+		auto text = StringUtil::Lower(right.ToString());
+		for (auto &leaf : before) {
+			for (auto &relation : leaf.relations) {
+				if (relation.name.empty()) {
+					continue;
+				}
+				auto qualifier = StringUtil::Lower(relation.name);
+				for (auto quoted : {qualifier + ".", "\"" + qualifier + "\"."}) {
+					auto pos = text.find(quoted);
+					while (pos != string::npos) {
+						if (pos == 0 || !(StringUtil::CharacterIsAlphaNumeric(text[pos - 1]) || text[pos - 1] == '_')) {
+							return true;
+						}
+						pos = text.find(quoted, pos + 1);
+					}
+				}
+			}
+		}
+		return false;
+	}
 	void CartesianLeaves(TableRef &ref, vector<CartesianLeaf> &leaves, vector<ParsedExpression *> &conditions,
 	                     bool cross) {
 		if (InnerChainJoin(ref)) {
@@ -947,7 +972,10 @@ private:
 			CartesianLeaves(*join.left, leaves, conditions, explicit_cross);
 			CartesianLeaf right;
 			right.ref = join.right.get();
-			right.cross = explicit_cross;
+			// a USING join has its equality conjuncts of both sides (JOIN u USING (k)), and a LATERAL subquery that reads
+			// the relations before it is joined on that correlation (LateralJoin, decorrelated): both are connected
+			// (conf-fuzz seed 9123, live 3.5.10)
+			right.cross = explicit_cross || !join.using_columns.empty() || CorrelatedLateral(*join.right, leaves);
 			JoinRelations(*join.right, right.relations);
 			leaves.push_back(std::move(right));
 			if (join.condition) {
@@ -1103,8 +1131,8 @@ private:
 		    (join.type != JoinType::LEFT && join.type != JoinType::RIGHT && join.type != JoinType::OUTER)) {
 			return;
 		}
-		if (ProvablyEmpty(*join.left) || ProvablyEmpty(*join.right)) {
-			return;
+		if (ProvablyEmpty(*join.left) || ProvablyEmpty(*join.right) || !join.using_columns.empty()) {
+			return; // (a USING join's condition is its keys' equalities)
 		}
 		vector<CartesianLeaf> sides(2);
 		sides[0].ref = join.left.get();
