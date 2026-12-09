@@ -4371,6 +4371,36 @@ void IntWrapKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                         [](int64_t x) { return int32_t(uint32_t(uint64_t(x))); });
 }
 
+//! repeat(s, n) / space(n): UTF8String.repeat builds the result in one byte[] of Math.multiplyExact(bytes, n) bytes, so
+//! past Integer.MAX_VALUE it is ArithmeticException "integer overflow", and past the JVM's largest array
+//! (Integer.MAX_VALUE - 2) OutOfMemoryError "Requested array size exceeds VM limit" (live 3.5.10, JDK 17: repeat('a',
+//! 2147483645) works, 2147483646 does not; repeat('ab', 1073741824) overflows). The dialect raises the same before
+//! building gigabytes. A count of 0 or less, or an empty string, is the empty string
+void RepeatKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<string_t, int64_t, string_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t s, int64_t n) {
+		    auto size = int64_t(s.GetSize());
+		    if (n <= 0 || size == 0) {
+			    return StringVector::AddString(result, "");
+		    }
+		    hugeint_t bytes = hugeint_t(size) * hugeint_t(n);
+		    if (bytes > hugeint_t(int64_t(NumericLimits<int32_t>::Maximum()))) {
+			    throw InvalidInputException("integer overflow");
+		    }
+		    if (bytes > hugeint_t(int64_t(NumericLimits<int32_t>::Maximum()) - 2)) {
+			    throw InvalidInputException("java.lang.OutOfMemoryError: Requested array size exceeds VM limit");
+		    }
+		    auto total = idx_t(size * n);
+		    auto target = StringVector::EmptyString(result, total);
+		    auto data = target.GetDataWriteable();
+		    for (int64_t i = 0; i < n; i++) {
+			    memcpy(data + i * size, s.GetData(), idx_t(size));
+		    }
+		    target.Finalize();
+		    return target;
+	    });
+}
+
 //! lpad / rpad can raise (Spark's array size limit)
 static ScalarFunction FalliblePad(ScalarFunction function) {
 	function.SetFallible();
@@ -4407,6 +4437,10 @@ void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	rpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                PadKernel<false, false>)));
 	loader.RegisterFunction(rpad);
+	ScalarFunctionSet repeat(Identifier("repeat_checked"));
+	repeat.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big}, LogicalType::VARCHAR, RepeatKernel)));
+	repeat.AddFunction(FalliblePad(ScalarFunction({LogicalType::BLOB, big}, LogicalType::BLOB, RepeatKernel)));
+	loader.RegisterFunction(repeat);
 }
 
 //! Spark rejects LIKE patterns where the escape character precedes anything but _, % or itself
