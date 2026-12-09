@@ -122,3 +122,15 @@ SELECT a.i FROM scp a JOIN scp b ON CAST(CAST(a.i AS FLOAT) AS DOUBLE) = b.db + 
 SELECT CAST(CAST(i AS FLOAT) AS DOUBLE) g, count(*) FROM scp GROUP BY 1;
 
 SELECT (SELECT max(CAST(CAST(b.i AS FLOAT) AS DOUBLE)) FROM scp b WHERE b.i = a.i) FROM scp a;
+
+-- ===== a user's DOUBLE cast inside those functions is a Spark Cast: dropped =====
+SELECT CAST(CAST(i AS FLOAT) AS DOUBLE) % (db + 1e10), (db + 1e10) % CAST(CAST(i AS FLOAT) AS DOUBLE), pmod(CAST(CAST(i AS FLOAT) AS DOUBLE), db + 1e10) FROM scp;
+
+SELECT percentile(CAST(CAST(i AS FLOAT) AS DOUBLE), 0.5), median(CAST(CAST(i AS FLOAT) AS DOUBLE)) FROM scp;
+
+SELECT format_number(CAST(CAST(i AS FLOAT) AS DOUBLE), 1) FROM scp;
+
+-- ===== RegrAvgX / RegrAvgY average their value with no Cast: kept =====
+SELECT regr_avgy(CAST(i AS FLOAT), 1), regr_avgx(1, CAST(i AS FLOAT)), regr_avgx(1, CAST(bi AS FLOAT)) FROM scp;
+
+SELECT regr_avgx(1, CAST(i AS FLOAT)) OVER () FROM scp;

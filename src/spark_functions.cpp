@@ -198,11 +198,18 @@ bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 //! alias, so that the SimplifyCasts emulation (FloatUpCastPlan) leaves Cast(Cast(int, FLOAT), DOUBLE) alone
 static constexpr const char *SPARK_INTERNAL_CAST = "__spark_internal_cast";
 
-unique_ptr<Expression> MarkInternalCast(unique_ptr<Expression> expr) {
-	if (BoundCastExpression::IsCast(*expr)) {
-		expr->SetAlias(Identifier(SPARK_INTERNAL_CAST));
+//! (only a cast made here: an expression that is DOUBLE already, a user's CAST(... AS DOUBLE) included, is returned as it
+//! is, untagged)
+unique_ptr<Expression> InternalDoubleCast(ClientContext &context, unique_ptr<Expression> expr, bool try_cast) {
+	if (expr->GetReturnType().id() == LogicalTypeId::DOUBLE) {
+		return expr;
 	}
-	return expr;
+	auto before = expr.get();
+	auto result = BoundCastExpression::AddCastToType(context, std::move(expr), LogicalType::DOUBLE, try_cast);
+	if (result.get() != before && BoundCastExpression::IsCast(*result)) {
+		result->SetAlias(Identifier(SPARK_INTERNAL_CAST));
+	}
+	return result;
 }
 
 namespace {
@@ -21899,8 +21906,8 @@ ExprP BindRemainderImpl(FunctionBindExpressionInput &input) {
 		// (the kernel's own DOUBLE widening, no Cast in Spark's plan: SimplifyCasts never sees it)
 		auto result = b.Kernel(ScalarFunction(Identifier("spark_remainder"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 		                                      LogicalType::DOUBLE, DoubleRemainderKernel),
-		                       MarkInternalCast(b.Cast(std::move(left), LogicalType::DOUBLE)),
-		                       MarkInternalCast(b.Cast(std::move(right), LogicalType::DOUBLE)));
+		                       InternalDoubleCast(input.context, std::move(left), false),
+		                       InternalDoubleCast(input.context, std::move(right), false));
 		return stays_float ? b.Cast(std::move(result), LogicalType::FLOAT) : std::move(result);
 	}
 	// integers mixed with decimals; anything else (intervals, ...) is a type error as in Spark
@@ -28440,7 +28447,7 @@ bool IsHofResult(const Expression &expr) {
 //! internal_double(x): CAST(x AS DOUBLE) inside a macro's implementation (format_number), no Cast in Spark's plan
 ExprP BindInternalDouble(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "internal_double", 1, 1);
-	return MarkInternalCast(BoundCastExpression::AddCastToType(input.context, Arg(input, 0), LogicalType::DOUBLE));
+	return InternalDoubleCast(input.context, Arg(input, 0), false);
 }
 
 ExprP BindHofResult(FunctionBindExpressionInput &input) {
