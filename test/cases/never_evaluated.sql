@@ -520,6 +520,13 @@ WITH p AS (SELECT id, CAST(map(coalesce(g, 'z'), 1) AS STRING) AS x FROM ne_t) S
 
 WITH p AS (SELECT id, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a, CASE WHEN a > 5 THEN b END FROM (SELECT id AS a, x AS b FROM p UNION ALL SELECT 10 AS a, x AS b FROM p) u ORDER BY a, 2;
 
+-- a join of two references of one CTE in a UNION ALL branch: the column and the condition come from different rows
+WITH c AS (SELECT id, CAST(map(coalesce(g, 'z'), 1) AS STRING) AS x FROM ne_t) SELECT j, CASE WHEN j > 5 THEN x END FROM (SELECT r2.id AS j, r1.x AS x FROM c r1 JOIN c r2 ON r1.id + 1 = r2.id UNION ALL SELECT id AS j, 'k' AS x FROM c) u ORDER BY j, 2;
+
+WITH c AS (SELECT id, CAST(map(coalesce(g, 'z'), 1) AS STRING) AS x FROM ne_t) SELECT j, CASE WHEN j > 1 THEN x END FROM (SELECT r2.id AS j, r1.x AS x FROM c r1 LEFT JOIN c r2 ON r1.id + 1 = r2.id UNION ALL SELECT id AS j, 'k' AS x FROM c) u ORDER BY j, 2;
+
+WITH c AS (SELECT id, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT j, CASE WHEN j > 5 THEN x END FROM (SELECT r2.id AS j, r1.x AS x FROM c r1 JOIN c r2 ON r1.id + 1 = r2.id UNION ALL SELECT id AS j, 'k' AS x FROM c WHERE id > 100) u ORDER BY j, 2;
+
 -- INSERT ... PARTITION (static) stores the column it reads by position
 -- @setup
 CREATE TABLE ne_pt (id INT, x STRING, y STRING, p STRING) USING parquet PARTITIONED BY (p);

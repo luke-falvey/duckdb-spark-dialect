@@ -16742,15 +16742,8 @@ static int64_t LazyResolve(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_
 	int64_t found = -1;
 	idx_t count = 0;
 	for (auto &candidate : LazyRoutes(state, key, producer)) {
-		bool agrees = candidate.column != DConstants::INVALID_INDEX;
-		for (auto &branch : candidate.branches) {
-			auto taken = route.branches.find(branch.first);
-			agrees = agrees && (taken == route.branches.end() || taken->second == branch.second);
-		}
-		for (auto &branch : route.branches) {
-			// a set operation the use passes must be passed by the condition's column too
-			agrees = agrees && candidate.branches.count(branch.first);
-		}
+		// the same UNION ALL branches as the use: on the single chain from consumer to producer, the same row
+		bool agrees = candidate.column != DConstants::INVALID_INDEX && candidate.branches == route.branches;
 		if (agrees) {
 			found = int64_t(candidate.column);
 			count++;
@@ -16760,7 +16753,8 @@ static int64_t LazyResolve(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_
 }
 
 //! the consumer reaches the producer through operators Spark collapses across (or defers through)
-static bool LazyPath(LazyColumnsState &state, LogicalOperator &op, idx_t producer, idx_t depth) {
+static bool LazyPath(LazyColumnsState &state, LogicalOperator &op, idx_t producer, const LazyRoute &route,
+                     idx_t depth) {
 	if (depth > 4096) {
 		return false;
 	}
@@ -16776,12 +16770,16 @@ static bool LazyPath(LazyColumnsState &state, LogicalOperator &op, idx_t produce
 		break;
 	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 		// its columns are its body's (children[1]); the definition is reached through a CTE reference only
-		return op.children.size() == 2 && LazyPath(state, *op.children[1], producer, depth + 1);
-	case LogicalOperatorType::LOGICAL_UNION:
-		if (!op.Cast<LogicalSetOperation>().setop_all) {
+		return op.children.size() == 2 && LazyPath(state, *op.children[1], producer, route, depth + 1);
+	case LogicalOperatorType::LOGICAL_UNION: {
+		// only the branch the use's route takes (another branch reaching the producer is another row)
+		auto &setop = op.Cast<LogicalSetOperation>();
+		auto taken = route.branches.find(setop.table_index.index);
+		if (!setop.setop_all || taken == route.branches.end() || taken->second >= op.children.size()) {
 			return false;
 		}
-		break;
+		return LazyPath(state, *op.children[taken->second], producer, route, depth + 1);
+	}
 	case LogicalOperatorType::LOGICAL_CTE_REF: {
 		// InlineCTE: a CTE read once, or a deterministic one
 		auto &ref = op.Cast<LogicalCTERef>();
@@ -16790,17 +16788,13 @@ static bool LazyPath(LazyColumnsState &state, LogicalOperator &op, idx_t produce
 		    (state.cte_references[ref.cte_index.index] > 1 && PlanIsNondeterministic(*definition->second))) {
 			return false;
 		}
-		return LazyPath(state, *definition->second, producer, depth + 1);
+		return LazyPath(state, *definition->second, producer, route, depth + 1);
 	}
 	default:
 		return false;
 	}
-	for (auto &child : op.children) {
-		if (LazyPath(state, *child, producer, depth + 1)) {
-			return true;
-		}
-	}
-	return false;
+	// a single chain: an operator with several inputs (a join) is not passed
+	return op.children.size() == 1 && LazyPath(state, *op.children[0], producer, route, depth + 1);
 }
 
 static ExprP LazyNotTrue(const Expression &condition) {
@@ -17151,20 +17145,18 @@ static void LazyColumnsPlan(LogicalOperator &plan) {
 			vector<ExprP> guards;
 			for (idx_t i = 0; lazy && i < found->second.size(); i++) {
 				auto &use = found->second[i];
-				bool path = false;
-				for (auto &child : use.op->children) {
-					path = path || LazyPath(state, *child, producer.table_index.index, 0);
-				}
+
 				// the use reaches the producer along one route (not through two branches of a UNION ALL)
 				auto routes = LazyRoutes(state, LazyKey(use.node->Cast<BoundColumnRefExpression>().Binding()),
 				                         producer.table_index.index);
-				if (routes.size() != 1 || routes[0].column != column) {
+				if (routes.size() != 1 || routes[0].column != column || use.op->children.size() != 1 ||
+				    !LazyPath(state, *use.op->children[0], producer.table_index.index, routes[0], 0)) {
 					lazy = false;
 					break;
 				}
 				vector<ExprP> conditions;
 				bool conditional = false;
-				if (!path || !LazyConditions(*use.root, use.node, conditions, conditional) || conditions.empty() ||
+				if (!LazyConditions(*use.root, use.node, conditions, conditional) || conditions.empty() ||
 				    (!conditional && LazySharedFallible(state, *use.op, producer, column))) {
 					lazy = false;
 					break;
