@@ -8,6 +8,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_not_null_item", SparkNullRule::NEVER, "ElementAt over CreateArray at a constant index (computeNullabilityFromArray)"},
     {"kernel:spark_void_item", SparkNullRule::CUSTOM, "GetArrayItem over CreateArray of NULLs (computeNullabilityFromArray, ANSI)"},
     {"kernel:spark_nullable_value", SparkNullRule::ALWAYS, "ElementAt (SplitPart's replacement: nullable, its default '' aside)"},
+    {"kernel:spark_null_test_operand", SparkNullRule::CHILDREN, "the user's null-test operand marker (an identity)"},
     // collection
     {"kernel:spark_size", SparkNullRule::NEVER, "Size, legacySizeOfNull (ANSI off, spark.sql.legacy.sizeOfNull=true)"},
     {"kernel:spark_size_ansi", SparkNullRule::CHILDREN, "Size (ANSI on, or spark.sql.legacy.sizeOfNull=false)"},
