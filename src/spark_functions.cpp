@@ -9343,17 +9343,22 @@ static void CollectProbeCTEs(LogicalOperator &op, unordered_map<idx_t, LogicalOp
 	}
 }
 
-static bool OverOneRow(LogicalOperator &op) {
-	auto current = &op;
-	while ((current->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-	        current->type == LogicalOperatorType::LOGICAL_FILTER) &&
-	       current->children.size() == 1) {
-		current = current->children[0].get();
+//! The one-row side of a Spark view's wrapper (spark_semantics.cpp): SELECT spark_view_settings('...'), which binds to
+//! a constant TRUE under SparkViewSettingsRowAlias. A user's cross join with a one-row relation, (SELECT true) included,
+//! is a Join in Spark, not a LocalRelation (only a quoted alias holding the control character can still look like it).
+static bool ViewSettingsRow(LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.expressions.size() != 1 || op.children.size() != 1 ||
+	    op.children[0]->type != LogicalOperatorType::LOGICAL_DUMMY_SCAN ||
+	    op.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
 	}
-	return current->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
+	auto &value = op.expressions[0]->Cast<BoundConstantExpression>().GetValue();
+	return op.expressions[0]->GetAlias().GetIdentifierName() == SparkViewSettingsRowAlias() &&
+	       value.type().id() == LogicalTypeId::BOOLEAN && !value.IsNull() && BooleanValue::Get(value);
 }
 
-//! The operator is VALUES data, or a Project / Filter / Limit chain over it
+//! The operator is VALUES data, or a Project / Filter / Limit chain over it (Spark's ConvertToLocalRelation shapes), seen
+//! through any Spark views of it
 static bool OverLocalRelation(LogicalOperator &op) {
 	auto current = &op;
 	while (true) {
@@ -9362,13 +9367,21 @@ static bool OverLocalRelation(LogicalOperator &op) {
 		case LogicalOperatorType::LOGICAL_CHUNK_GET:
 			return true;
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-			// a VALUES relation as the binder plans a view of it: VALUES data crossed with a one-row projection
+			// a Spark view as the binder plans it: its settings row crossed with the view's query
 			return current->children.size() == 2 &&
-			       ((OverLocalRelation(*current->children[0]) && OverOneRow(*current->children[1])) ||
-			        (OverOneRow(*current->children[0]) && OverLocalRelation(*current->children[1])));
+			       ((OverLocalRelation(*current->children[0]) && ViewSettingsRow(*current->children[1])) ||
+			        (ViewSettingsRow(*current->children[0]) && OverLocalRelation(*current->children[1])));
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			// Limit(IntegerLiteral, LocalRelation) only: Spark keeps an OFFSET (live 3.5.10)
+			auto &limit = current->Cast<LogicalLimit>();
+			if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+			    limit.offset_val.Type() != LimitNodeType::UNSET) {
+				return false;
+			}
+			DUCKDB_EXPLICIT_FALLTHROUGH;
+		}
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_LIMIT:
 			if (current->children.size() != 1) {
 				return false;
 			}
@@ -16150,7 +16163,23 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
 		// only a CASE that is not foldable: a foldable one is ConstantFolding's whole (its evaluation reaches the taken
 		// branch only, and raises there: ascii(array('a', 'b')[-1]), the dialect's ascii a CASE, raises; seed 9131)
-		bool branches = conditional || !expr->IsFoldable();
+		// (Spark's foldable: a higher-order function never is, the session time zone is)
+		bool spark_foldable = !ContainsHigherOrderFunction(*expr) && !SparkIsNondeterministic(*expr) &&
+		                      !ContainsSubquery(*expr);
+		if (spark_foldable) {
+			std::function<void(const Expression &)> leaves = [&](const Expression &e) {
+				auto cls = e.GetExpressionClass();
+				if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
+				    cls == ExpressionClass::BOUND_PARAMETER || cls == ExpressionClass::BOUND_AGGREGATE ||
+				    cls == ExpressionClass::BOUND_WINDOW) {
+					spark_foldable = false;
+					return;
+				}
+				ExpressionIterator::EnumerateChildren(e, leaves);
+			};
+			leaves(*expr);
+		}
+		bool branches = conditional || !spark_foldable;
 		ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 			NullConditionalConstantItems(context, child, branches);
 		});
@@ -16535,7 +16564,8 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		};
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { replace(*expr); });
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
+		// (not a projection over VALUES data: ConvertToLocalRelation evaluates it, as written, before any folding)
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			auto &expr = *projection.expressions[i];
@@ -17817,7 +17847,8 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 			MarkEager(*expr, counts, eager);
 		}
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
+		// (not a filter over VALUES data, which ConvertToLocalRelation evaluates as written, unfactored)
 		for (auto &expr : op.expressions) {
 			FactorOrConjuncts(expr);
 		}
@@ -22699,10 +22730,8 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 }
 
 //! `checked`: under ANSI an index out of bounds is INVALID_ARRAY_INDEX ([]); get() is NULL whatever the setting
-ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
-	Builder b(input.context);
-	auto base = Arg(input, 0);
-	auto index = Arg(input, 1);
+ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checked) {
+	Builder b(context);
 	auto type = Normalize(base->GetReturnType());
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		// 0-based; out of range (including negative) is NULL
@@ -22718,7 +22747,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 			if (!value.IsNull()) {
 				auto position = value.GetValue<int32_t>();
 				if (position < 0 || position >= size) {
-					if (!AnsiEnabled(input.context)) {
+					if (!AnsiEnabled(context)) {
 						// (without ANSI the item is nullable: a plain NULL, which NullPropagation folds onwards:
 						// map_contains_key(map(ch, 0), array(g, s)[2]) is NULL, the map never built; seed 9131)
 						return b.NullOf(ListType::GetChildType(type));
@@ -22735,7 +22764,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 			}
 		}
 		auto idx = b.Cast(std::move(index), LogicalType::BIGINT);
-		if (checked && AnsiEnabled(input.context)) {
+		if (checked && AnsiEnabled(context)) {
 			// GetArrayItem.nullable with failOnError: over a literal array (CreateArray) a constant index out of range
 			// is not nullable (it raises), so count(array(1, 7)[5]) is count(1) under ANSI (live 3.5.10)
 			Value constant_index;
@@ -22743,7 +22772,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 			    base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 			    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
 			    idx->IsFoldable() && !idx->IsVolatile() &&
-			    ExpressionExecutor::TryEvaluateScalar(input.context, *idx, constant_index) && !constant_index.IsNull() &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *idx, constant_index) && !constant_index.IsNull() &&
 			    (constant_index.GetValue<int64_t>() < 0 ||
 			     constant_index.GetValue<int64_t>() >=
 			         int64_t(base->Cast<BoundFunctionExpression>().GetChildren().size()));
@@ -22766,7 +22795,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 		auto index_type = Normalize(index->GetReturnType());
 		if (IsNull(key_type)) {
 			// map(): Spark's key type is VOID, only a NULL key is accepted
-			if (!IsNull(index_type) && InStrictDialect(input.context)) {
+			if (!IsNull(index_type) && InStrictDialect(context)) {
 				throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the map lookup due to "
 				                      "data type mismatch: Parameter 2 requires the \"VOID\" type, however the key has "
 				                      "the type \"%s\".",
@@ -22787,7 +22816,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 		return b.Call("struct_extract", std::move(base), std::move(index));
 	}
 	if (IsNull(type)) {
-		if (InStrictDialect(input.context)) {
+		if (InStrictDialect(context)) {
 			throw BinderException("[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"NULL\". Need a "
 			                      "complex type [STRUCT, ARRAY, MAP] but got \"VOID\".");
 		}
@@ -22796,22 +22825,34 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 	throw BinderException("[] is not supported for %s", SparkTypeName(type));
 }
 
+ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
+	auto base = Arg(input, 0);
+	auto index = Arg(input, 1);
+	return SubscriptItem(input.context, std::move(base), std::move(index), checked);
+}
+
 ExprP BindSubscript(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "[]", 2, 2);
 	return BindSubscriptImpl(input, true);
 }
 
+ExprP TagVoidItem(ClientContext &context, ExprP result);
+
 //! void_subscript(array(NULL, ...), i): the grammar's subscript of the literal array() / array(NULL, ...); its ANSI
 //! item is marked spark_void_item (see VoidItemOutOfRange)
 ExprP BindVoidSubscript(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "[]", 2, 2);
-	auto result = BindSubscriptImpl(input, true);
-	if (!AnsiEnabled(input.context) || !IsNull(result->GetReturnType()) ||
+	return TagVoidItem(input.context, BindSubscriptImpl(input, true));
+}
+
+//! The ANSI item of the literal array() / array(NULL, ...), marked spark_void_item (see VoidItemOutOfRange)
+ExprP TagVoidItem(ClientContext &context, ExprP result) {
+	if (!AnsiEnabled(context) || !IsNull(result->GetReturnType()) ||
 	    result->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
 	    result->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "list_extract") {
 		return result;
 	}
-	Builder b(input.context);
+	Builder b(context);
 	auto type = result->GetReturnType();
 	ScalarFunction tag(Identifier("spark_void_item"), {type}, type, NullItemKernel);
 	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
@@ -29832,6 +29873,19 @@ bool SparkParseIntervalRangeString(const string &text, int start, int end, inter
 
 unique_ptr<Expression> SparkBinaryOfCastString(ClientContext &context, unique_ptr<Expression> &e) {
 	return BinaryOfCastString(context, e);
+}
+
+ExprP SparkConstructorItem(ClientContext &context, ExprP base, ExprP index) {
+	if (index->GetReturnType().id() == LogicalTypeId::INTEGER_LITERAL) {
+		index = BoundCastExpression::AddCastToType(context, std::move(index),
+		                                           IntegerLiteral::GetType(index->GetReturnType()));
+	}
+	auto type = base->GetReturnType();
+	bool void_items = (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) &&
+	                  IsNull(ListType::GetChildType(type));
+	auto result = SubscriptItem(context, std::move(base), std::move(index), true);
+	// the grammar writes the literal array() / array(NULL, ...) subscript as void_subscript (BindVoidSubscript)
+	return void_items ? TagVoidItem(context, std::move(result)) : std::move(result);
 }
 
 bool SparkNonNullable(const Expression &expr) {

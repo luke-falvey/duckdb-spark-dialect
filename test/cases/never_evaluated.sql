@@ -528,3 +528,37 @@ CREATE TABLE ne_pt (id INT, x STRING, y STRING, p STRING) USING parquet PARTITIO
 INSERT INTO ne_pt PARTITION (p = 'v') SELECT id, x, CASE WHEN id > 5 THEN x END FROM (SELECT id, CAST(map(coalesce(g, 'z'), 1) AS STRING) AS x FROM ne_t) d;
 
 SELECT id, x, y FROM ne_pt ORDER BY id;
+
+-- a projection or filter over VALUES data is evaluated as written (ConvertToLocalRelation, before any folding): its NULL
+-- column is not propagated, its Or not factored (engine review, live 3.5.10)
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT id, g, lpad(vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc)) x;
+
+SELECT id FROM VALUES (1, 7, array(1)) AS v(id, k, ai) WHERE (element_at(ai, 5) > 1 AND k = 7) OR (id > 100 AND k = 7);
+
+-- Spark's foldable: a higher-order function is not, the session time zone is
+SELECT CASE WHEN size(transform(array(1), x -> x)) = 1 THEN array('a', 'b')[5] ELSE 'a' END FROM ne_t;
+
+SELECT CASE WHEN current_timezone() = 'x' THEN 'a' ELSE array('a', 'b')[5] END FROM ne_t;
+
+-- a cross join with a one-row relation is not VALUES data, nor is a LIMIT with an OFFSET: Spark keeps the Join / Offset,
+-- so the NULL column is propagated (and the IN probe folds to NULL); a view of VALUES data is VALUES data (re-review,
+-- live 3.5.10)
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT v.id, v.g, lpad(v.vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc), (SELECT 1 AS one) o) x;
+
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT id, g, lpad(vc, 5, NULL) AS y FROM (SELECT * FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc) LIMIT 1 OFFSET 0)) x;
+
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT id, g, lpad(vc, 5, NULL) AS y FROM (SELECT * FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc) LIMIT 1)) x;
+
+CREATE OR REPLACE TEMPORARY VIEW ne_nv AS SELECT * FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc);
+
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT id, g, lpad(vc, 5, NULL) AS y FROM ne_nv) x;
+
+CREATE OR REPLACE TEMPORARY VIEW ne_inn AS SELECT * FROM VALUES (1), (2) AS s(k);
+
+SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a), (SELECT 1 AS one) o);
+
+SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a));
+
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT v.id, v.g, lpad(v.vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc), (SELECT true AS one) o) x;
+
+SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a), (SELECT true AS one) o);

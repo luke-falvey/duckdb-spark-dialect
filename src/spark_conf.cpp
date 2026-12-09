@@ -1096,6 +1096,14 @@ unique_ptr<Expression> TrueBindExpression(FunctionBindExpressionInput &) {
 	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 }
 
+//! spark_view_settings('...') binds to TRUE under SparkViewSettingsRowAlias, an alias starting with a control
+//! character, so the optimizer can tell a view's settings row from a user's (SELECT true)
+unique_ptr<Expression> ViewSettingsBindExpression(FunctionBindExpressionInput &) {
+	auto result = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+	result->SetAlias(Identifier(SparkViewSettingsRowAlias()));
+	return std::move(result);
+}
+
 void TrueKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.SetValue(0, Value::BOOLEAN(true));
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -1142,7 +1150,7 @@ void RegisterSparkConf(ExtensionLoader &loader) {
 	loader.RegisterFunction(substitute);
 	ScalarFunction view_settings(Identifier("spark_view_settings"), {varchar}, LogicalType::BOOLEAN, TrueKernel,
 	                             ViewSettingsBind);
-	view_settings.SetBindExpressionCallback(TrueBindExpression);
+	view_settings.SetBindExpressionCallback(ViewSettingsBindExpression);
 	loader.RegisterFunction(view_settings);
 	ScalarFunction view_settings_end(Identifier("spark_view_settings_end"), {}, LogicalType::BOOLEAN, TrueKernel,
 	                                 ViewSettingsEndBind);
