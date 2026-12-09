@@ -69,3 +69,24 @@ SELECT -.5, -1.5BD, -1.5D, -1E0, -1Y, -0.0, -0.0D, -/* c */1, - - 1, - CAST('abc
 SELECT iff(true, 1, 2);
 
 SELECT IFF(1 > 0, 'a', 'b');
+
+-- a nested bracketed comment or a line comment between the sign and the number (PEG review of fd9d39ad)
+SELECT -/* a /* b */ c */1Y, - --c
+1Y, -/* a */ /* b */ 1, -/* a /* b */ 1 */ (2);
+
+-- iff, however it is called, is UNRESOLVED_ROUTINE; a column named iff is a column (PEG review of fd9d39ad)
+SELECT `iff`(true, 1, 2);
+
+SELECT main.iff(true, 1, 2);
+
+SELECT iff FROM VALUES (1) t(iff);
+
+SELECT (SELECT iff(true, 1, 2));
+
+SELECT (SELECT iff(true, 1, 2) FROM missing_tbl);
+
+SELECT iff(true, 1, 2) FROM missing_tbl;
+
+SELECT nosuchfn(1), iff(true, 1, 2);
+
+SELECT iff(true, 1, 2), nosuchcol;
