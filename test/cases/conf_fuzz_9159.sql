@@ -40,3 +40,68 @@ SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN b ELSE (
 SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN false ELSE (b AND CAST(NULL AS BOOLEAN)) END FROM s59_t ORDER BY id;
 
 SELECT id, (b AND false), (b OR true), (b AND true), (false OR b) FROM s59_t ORDER BY id;
+
+-- 9159-4: ImplicitTypeCasts takes a NullType argument of an ExpectsInputTypes call that does no general implicit
+-- casting (timestamp_seconds, date_add, unix_date, size, ...) as a NULL literal of the input type, so array()[-1]
+-- (INVALID_ARRAY_INDEX under ANSI) is never evaluated; the ImplicitCastInputTypes calls (abs, sqrt, add_months,
+-- make_date, CAST) cast it and raise.
+
+SELECT timestamp_seconds(array()[-1]);
+
+SELECT timestamp_millis(array()[-1]);
+
+SELECT timestamp_micros(array()[-1]);
+
+SELECT timestamp_seconds(array(NULL)[-1]);
+
+SELECT timestamp_seconds(element_at(array(), 5));
+
+SELECT date_add(DATE'2024-01-01', array()[-1]);
+
+SELECT date_add(array()[-1], 1);
+
+SELECT date_sub(DATE'2024-01-01', array()[-1]);
+
+SELECT dateadd(DATE'2024-01-01', array()[-1]);
+
+SELECT date_add(DATE'2024-01-01', element_at(array(), 5));
+
+SELECT date_add(DATE'2024-01-01', raise_error('boom'));
+
+SELECT date_add(DATE'2024-01-01', if(rand() > 2, NULL, NULL));
+
+SELECT unix_date(array()[-1]);
+
+SELECT unix_seconds(array()[-1]);
+
+SELECT unix_millis(array()[-1]);
+
+SELECT unix_micros(array()[-1]);
+
+SELECT unix_timestamp(array()[-1]);
+
+SELECT bit_count(array()[-1]);
+
+SELECT size(array()[-1]);
+
+SELECT cardinality(array()[-1]);
+
+SELECT soundex(array()[-1]);
+
+SELECT array()[-1];
+
+SELECT abs(array()[-1]);
+
+SELECT sqrt(array()[-1]);
+
+SELECT add_months(DATE'2024-01-01', array()[-1]);
+
+SELECT make_date(2024, 1, array()[-1]);
+
+SELECT CAST(array()[-1] AS INT);
+
+SELECT coalesce(array()[-1], 1);
+
+SELECT array()[-1] + 1;
+
+SELECT id, timestamp_seconds(array()[-1]), date_add(DATE'2024-01-01', array()[id]) FROM s59_t ORDER BY id;

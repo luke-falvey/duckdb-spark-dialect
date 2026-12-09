@@ -7909,6 +7909,34 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		            ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
 		            : 0;
 	}
+	{
+		// ImplicitTypeCasts (TypeCoercion.scala:716): an ExpectsInputTypes call that does no general implicit casting
+		// takes a NullType argument its input type does not accept as a NULL literal of the type's default, so the
+		// argument is never evaluated (timestamp_seconds(array()[-1]) is NULL under ANSI, date_add(d, raise_error(..))
+		// NULL: conf-fuzz 9159-4, live 3.5.10). ImplicitCastInputTypes calls (abs, add_months, make_date, ...) cast it
+		// instead and evaluate it. A NULL literal is left as written (its own checks read it)
+		static const unordered_map<string, LogicalTypeId> VOID_AS_NULL = {
+		    {"timestamp_seconds:0", LogicalTypeId::DOUBLE},  {"timestamp_millis:0", LogicalTypeId::INTEGER},
+		    {"timestamp_micros:0", LogicalTypeId::INTEGER},  {"date_add:0", LogicalTypeId::DATE},
+		    {"date_add:1", LogicalTypeId::INTEGER},          {"dateadd:0", LogicalTypeId::DATE},
+		    {"dateadd:1", LogicalTypeId::INTEGER},           {"date_sub:0", LogicalTypeId::DATE},
+		    {"date_sub:1", LogicalTypeId::INTEGER},          {"unix_date:0", LogicalTypeId::DATE},
+		    {"unix_seconds:0", LogicalTypeId::TIMESTAMP},    {"unix_millis:0", LogicalTypeId::TIMESTAMP},
+		    {"unix_micros:0", LogicalTypeId::TIMESTAMP},     {"unix_timestamp:0", LogicalTypeId::VARCHAR},
+		    {"to_unix_timestamp:0", LogicalTypeId::VARCHAR}, {"bit_count:0", LogicalTypeId::INTEGER},
+		    {"soundex:0", LogicalTypeId::VARCHAR},           {"size:0", LogicalTypeId::LIST},
+		    {"cardinality:0", LogicalTypeId::LIST}};
+		auto &arg = *input.children[0];
+		if (arg.GetReturnType().id() == LogicalTypeId::SQLNULL &&
+		    arg.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+			auto entry = VOID_AS_NULL.find(function + ":" + to_string(position));
+			if (entry != VOID_AS_NULL.end()) {
+				auto type = entry->second == LogicalTypeId::LIST ? LogicalType::LIST(LogicalType::INTEGER)
+				                                                 : LogicalType(entry->second);
+				input.children[0] = make_uniq<BoundConstantExpression>(Value(type));
+			}
+		}
+	}
 	if (function == "lag_offset" || function == "lead_offset") {
 		// Lag / Lead build their frame from the offset as written; ResolveWindowFrame compares it with the window's
 		// frame after ImplicitTypeCasts made the offset an INT, so an offset that is not an INT fails
