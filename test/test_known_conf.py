@@ -143,6 +143,10 @@ def test_inferred_isnotnull_division_entry_is_narrow():
     covers = lambda sql, conf=ansi: compare.is_known(sig, [entry], sql, conf=conf) is not None
     assert covers("SELECT id FROM u WHERE isnotnull(si div st.a - i)")
     assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a - i)", conf=None)
+    assert covers("SELECT id, CAST(hash(id) AS FLOAT) AS c0 FROM u WHERE isnotnull(((si div st.a) - i))")
+    assert covers("SELECT id FROM u WHERE isnotnull ( si div st . a - i )")
+    assert covers("SELECT id FROM u WHERE (si div st.a - i) IS NOT NULL AND id > 0")
+    assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a - 1)")  # a literal operand infers nothing
     assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a)")
     assert not covers("SELECT id, isnotnull(si div st.a - i) FROM u")
     assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a - i) OR id > 3")

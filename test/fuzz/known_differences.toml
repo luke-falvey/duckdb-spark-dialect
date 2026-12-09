@@ -187,7 +187,7 @@ example = "SELECT id FROM VALUES (1, 'a', 'x'), (2, NULL, NULL) AS v(id, ch, vc)
 
 [[difference]]
 signature = "duck_error|*DIVIDE_BY_ZERO*"
-sql = '''(?is)\bWHERE\b(?!.*\bOR\b).*\bisnotnull\s*\(\s*[\w.]+\s*(?:\bdiv\b|/|%)\s*[\w.]+\s*[-+*]\s*[\w.]+\s*\)'''
+sql = '''(?is)\bWHERE\b(?!.*\bOR\b).*(?:\bisnotnull\s*\(\s*\(*\s*[\w. ]+?\s*(?:\bdiv\b|/|%)\s*[\w. ]+?\s*\)*\s*[-+*]\s*[A-Za-z_][\w. ]*?\s*\)|\(\s*\(*\s*[\w. ]+?\s*(?:\bdiv\b|/|%)\s*[\w. ]+?\s*\)*\s*[-+*]\s*[A-Za-z_][\w. ]*?\s*\)\s*IS\s+NOT\s+NULL\b)'''
 conf = { "spark.sql.ansi.enabled" = "true" }
 spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
 reason = """Plan-dependent (D7; conf-fuzz seed 9159, ANSI; coordinator ruling), the inferred-isnotnull mechanism of the
@@ -195,8 +195,9 @@ NULL_MAP_KEY entry above: in `WHERE isnotnull(si div st.a - i)` every operand of
 constraint, so InferFiltersFromConstraints prepends isnotnull(i) (and of si, st.a); the row whose divisor is 0 has a NULL
 i and is dropped before the division runs, Spark returns the other rows and the dialect raises DIVIDE_BY_ZERO. Spark
 raises too in a projection (`SELECT isnotnull(si div st.a - i) FROM u`) and when no other nullable operand guards the
-division (`WHERE isnotnull(si div st.a)`), so the entry needs isnotnull of a division combined with another operand,
-in a filter without OR."""
+division (`WHERE isnotnull(si div st.a)`), so the entry needs isnotnull (or IS NOT NULL) of a division combined with
+another column, in a filter without OR (Phase 8: original `isnotnull(((si div st.a) - i))`, the IS NOT NULL form
+behaves the same)."""
 example = "SELECT id FROM VALUES (1, 5, 0, CAST(NULL AS INT)), (2, 6, 2, 1), (3, 7, 1, 2) AS v(id, si, a, i) WHERE isnotnull(si div a - i)"
 [[difference]]
 signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
