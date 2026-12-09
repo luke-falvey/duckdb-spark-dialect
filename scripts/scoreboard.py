@@ -92,6 +92,7 @@ GROUPS = [
         "strict-routine-before-relation",      # function names are checked while parsing, before any relation (U19)
         "parquet-file-statistics",             # parquet-mr's file sizes, not reproducible
         "plan-dependent-join-deferral",        # depends on Spark's physical plan (lazy column on a broadcast join probe side)
+        "statistics-pruned-fallible-subtree",  # DuckDB statistics propagation prunes a fallible column Spark evaluates
     ]),
     # phase 7: the two measures that became gates (generated column names, spark_strict error classes / SQLSTATE)
     ("G", "Names and error classes", ["names-*", "error-class-*"]),
