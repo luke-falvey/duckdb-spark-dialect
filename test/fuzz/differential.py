@@ -227,7 +227,7 @@ def main():
                    "setup": "gen.setup_statements()", "seed": args.seed, "n": i, "shape": shape,
                    "generator": gen.GENERATOR}
             rec["signature"] = triage.signature(rec)
-            k = compare.is_known(rec["signature"], known, sql)
+            k = compare.is_known(rec["signature"], known, sql, conf=getattr(diff, "conf", None))
             rec["known"] = bool(k)
             counts[("known:" if k else "") + "slow_parse"] += 1
             findings.append(rec)
@@ -241,7 +241,7 @@ def main():
                     and pre not in reduced_sigs and len(reduced_sigs) < args.reduce_limit):
                 reduced_sigs.add(pre)
                 rec = diff.reduce(rec)
-            k = compare.is_known(rec["signature"], known, rec["sql"], rec.get("max_rel_diff"))
+            k = compare.is_known(rec["signature"], known, rec["sql"], rec.get("max_rel_diff"), rec.get("conf"))
             rec["known"] = bool(k)
             counts[("known:" if k else "") + kind] += 1
             findings.append(rec)

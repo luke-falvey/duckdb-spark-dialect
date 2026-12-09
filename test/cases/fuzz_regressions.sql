@@ -301,3 +301,9 @@ SELECT regexp_instr('user@spark.apache.org', '@[^.]*', x) AS a FROM VALUES (CAST
 -- sentences with a NULL language or country splits with Locale.US; only a NULL string is NULL
 SELECT sentences('Hi there! Good morning.', NULL) AS a, sentences('Hi there! Good morning.', NULL, 'US') AS b,
   sentences('Hi there! Good morning.', 'en', NULL) AS c, sentences(CAST(NULL AS STRING), 'en', 'US') AS d;
+
+-- ===== hll_union is null-intolerant in all three arguments: a NULL allowDifferentLgConfigK is a NULL result =====
+SELECT hll_sketch_estimate(hll_union(hll_sketch_agg(col1, 12), hll_sketch_agg(col2, 10), NULL)) AS a,
+  hll_union(hll_sketch_agg(col1, 12), hll_sketch_agg(col2, 12), CAST(NULL AS BOOLEAN)) IS NULL AS b,
+  hll_sketch_estimate(hll_union(hll_sketch_agg(col1, 12), hll_sketch_agg(col2, 10), true)) AS c
+FROM VALUES (1, 4), (2, 5), (3, 6) AS tab(col1, col2);

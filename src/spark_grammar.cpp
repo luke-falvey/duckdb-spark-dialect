@@ -1040,55 +1040,183 @@ ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 	return SparkCall("op_bit_not", std::move(child));
 }
 
-//! The operand of x IS [NOT] UNKNOWN that Spark's IsUnknown checks (ExpectsInputTypes(BOOLEAN)): one the parser
-//! resolves, a literal or an operator tree of literals (5S, DATE '...', 5S + 1S), and not a boolean; any other operand
-//! (a column, a function call, a CAST, NULL) loses the check when the analyzer copies the node and is IS [NOT] NULL
-//! (Spark expert, live 3.5.10)
-static bool NonBooleanLiteralOperand(const ParsedExpression &expr, idx_t depth = 0) {
+//! The operand of x IS [NOT] UNKNOWN that Spark's IsUnknown checks (ExpectsInputTypes(BOOLEAN)): the check survives
+//! only while the analyzer rewrites nothing under the operand (IsUnknown is an anonymous IsNull subclass that a copy
+//! of the node loses), so the operand is a tree of literals whose operators need no implicit cast: unary - / + on a
+//! number or an interval, ~ on an integral type, + - * % of one type (any two decimals) or of one interval type,
+//! & | ^ of one integral type, / of two doubles or two decimals, div of two bigints or two decimals, || of strings
+//! or of binaries. A column, a call, a CAST, NULL or an operator Spark coerces (1 + 1L, 5 div 2, 1 || 2) is
+//! IS [NOT] NULL (Spark expert, live 3.5.10). The type of such a tree, or empty when the check is lost.
+static string UnknownCheckedType(const ParsedExpression &expr, idx_t depth = 0) {
 	if (depth > 64) {
-		return false;
+		return string();
 	}
+	auto of_type = [](const LogicalType &type) -> string {
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+			return "TINYINT";
+		case LogicalTypeId::SMALLINT:
+			return "SMALLINT";
+		case LogicalTypeId::INTEGER:
+			return "INT";
+		case LogicalTypeId::BIGINT:
+			return "BIGINT";
+		case LogicalTypeId::HUGEINT:
+		case LogicalTypeId::DECIMAL:
+			return "DECIMAL";
+		case LogicalTypeId::FLOAT:
+			return "FLOAT";
+		case LogicalTypeId::DOUBLE:
+			return "DOUBLE";
+		case LogicalTypeId::VARCHAR:
+			return "STRING";
+		case LogicalTypeId::BLOB:
+			return "BINARY";
+		case LogicalTypeId::DATE:
+			return "DATE";
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+			return "TIMESTAMP";
+		case LogicalTypeId::BOOLEAN:
+			return "BOOLEAN";
+		default:
+			return string();
+		}
+	};
+	auto integral = [](const string &type) {
+		return type == "TINYINT" || type == "SMALLINT" || type == "INT" || type == "BIGINT";
+	};
+	auto numeric = [&](const string &type) {
+		return integral(type) || type == "FLOAT" || type == "DOUBLE" || type == "DECIMAL";
+	};
+	auto interval = [](const string &type) {
+		return StringUtil::StartsWith(type, "INTERVAL");
+	};
+	auto type_named = [](const CastExpression &c) -> string {
+		auto name = StringUtil::Upper(c.TargetType().GetTypeName().GetIdentifierName());
+		static const unordered_map<string, string> NAMES = {
+		    {"TINYINT", "TINYINT"}, {"INT1", "TINYINT"},  {"SMALLINT", "SMALLINT"}, {"INT2", "SMALLINT"},
+		    {"INTEGER", "INT"},     {"INT", "INT"},       {"INT4", "INT"},          {"BIGINT", "BIGINT"},
+		    {"INT8", "BIGINT"},     {"FLOAT", "FLOAT"},   {"REAL", "FLOAT"},        {"FLOAT4", "FLOAT"},
+		    {"DOUBLE", "DOUBLE"},   {"FLOAT8", "DOUBLE"}, {"DECIMAL", "DECIMAL"},   {"NUMERIC", "DECIMAL"},
+		    {"DATE", "DATE"},       {"BLOB", "BINARY"},   {"VARCHAR", "STRING"}};
+		auto entry = NAMES.find(name);
+		return entry == NAMES.end() ? string() : entry->second;
+	};
+	auto cast_type = [&](const ParsedExpression &cast) -> string {
+		// CAST(<constant> AS <type>) of a literal keyword (DATE '...', X'..')
+		auto &c = cast.Cast<CastExpression>();
+		if (c.Child().GetExpressionClass() != ExpressionClass::CONSTANT ||
+		    c.Child().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+			return string();
+		}
+		return type_named(c);
+	};
+	auto cast_value_type = [&](const ParsedExpression &e) -> string {
+		// cast_value(<number>, CAST(NULL AS <type>)): the type
+		if (e.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return string();
+		}
+		auto &f = e.Cast<FunctionExpression>();
+		auto &a = f.GetArguments();
+		if (!StringUtil::CIEquals(f.FunctionName().GetIdentifierName(), "cast_value") || a.size() != 2 ||
+		    a[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT ||
+		    a[1].GetExpression().GetExpressionClass() != ExpressionClass::CAST) {
+			return string();
+		}
+		return type_named(a[1].GetExpression().Cast<CastExpression>());
+	};
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT: {
 		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
-		return !value.IsNull() && value.type().id() != LogicalTypeId::BOOLEAN;
+		return value.IsNull() ? string() : of_type(value.type());
 	}
 	case ExpressionClass::CAST:
-		// DATE '2020-01-01' (an explicit CAST is cast_value)
-		return expr.Cast<CastExpression>().Child().GetExpressionClass() == ExpressionClass::CONSTANT;
+		return cast_type(expr);
 	case ExpressionClass::FUNCTION: {
 		auto &func = expr.Cast<FunctionExpression>();
 		if (!StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
-			return false;
+			return string();
 		}
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		auto &args = func.GetArguments();
-		if (name == "typed_literal" || name == "floating_literal" || name == "timestamp_literal" ||
-		    name == "interval_typed") {
-			return true; // 5S, 1D, TIMESTAMP '...', INTERVAL '1' DAY
-		}
-		if (name == "cast_value" && args.size() == 2 &&
-		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
-		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
-		    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL") {
-			return true; // 5.0BD
-		}
-		if ((name == "add" || name == "subtract" || name == "multiply" || name == "divide") && !args.empty()) {
+		vector<string> types;
+		auto operands = [&]() {
 			for (auto &arg : args) {
-				auto &operand = arg.GetExpression();
-				bool literal = operand.GetExpressionClass() == ExpressionClass::CONSTANT ||
-				               NonBooleanLiteralOperand(operand, depth + 1);
-				if (!literal) {
+				types.push_back(UnknownCheckedType(arg.GetExpression(), depth + 1));
+				if (types.back().empty()) {
 					return false;
 				}
 			}
-			return true; // 5S + 1S
+			return !types.empty();
+		};
+		if ((name == "typed_literal" || name == "floating_literal") && args.size() == 1) {
+			// 5S, 1L, 1D, -2147483648: typed_literal(cast_value(n, CAST(NULL AS type)))
+			auto &inner = args[0].GetExpression();
+			return inner.GetExpressionClass() == ExpressionClass::CAST ? cast_type(inner) : cast_value_type(inner);
 		}
-		return false;
+		if (name == "timestamp_literal") {
+			return "TIMESTAMP";
+		}
+		if (name == "interval_typed" && args.size() == 2 &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+			// INTERVAL '1' DAY: one type per range of fields
+			return "INTERVAL " + StringUtil::Upper(
+			                         args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString());
+		}
+		if (name == "cast_value") {
+			// 5.0BD is cast_value(<number>, CAST(NULL AS DECIMAL)); any other is an explicit CAST, which the analyzer
+			// resolves (its time zone), losing the check
+			return cast_value_type(expr) == "DECIMAL" ? "DECIMAL" : string();
+		}
+		if ((name == "negative" || name == "positive") && args.size() == 1) {
+			return operands() && (numeric(types[0]) || interval(types[0])) ? types[0] : string();
+		}
+		if (name == "op_bit_not" && args.size() == 1) {
+			return operands() && integral(types[0]) ? types[0] : string();
+		}
+		if (name == "concat_op") {
+			if (!operands()) {
+				return string();
+			}
+			for (auto &type : types) {
+				if (type != types[0]) {
+					return string();
+				}
+			}
+			return types[0] == "STRING" || types[0] == "BINARY" ? types[0] : string();
+		}
+		if (args.size() != 2 || !operands()) {
+			return string();
+		}
+		auto &l = types[0];
+		auto &r = types[1];
+		bool decimals = l == "DECIMAL" && r == "DECIMAL";
+		if (name == "add" || name == "subtract") {
+			return l == r && (numeric(l) || interval(l)) ? l : string();
+		}
+		if (name == "multiply" || name == "remainder") {
+			return l == r && numeric(l) ? l : string();
+		}
+		if (name == "op_bit_and" || name == "op_bit_or" || name == "op_bit_xor") {
+			return l == r && integral(l) ? l : string();
+		}
+		if (name == "divide") {
+			return (l == "DOUBLE" && r == "DOUBLE") || decimals ? l : string();
+		}
+		if (name == "div") {
+			return (l == "BIGINT" && r == "BIGINT") || decimals ? "BIGINT" : string();
+		}
+		return string();
 	}
 	default:
-		return false;
+		return string();
 	}
+}
+
+static bool NonBooleanLiteralOperand(const ParsedExpression &expr) {
+	auto type = UnknownCheckedType(expr);
+	return !type.empty() && type != "BOOLEAN";
 }
 
 //! The value of a text of integer literals, + - * and parentheses (a Spark generated name such as "(1 + 1)")

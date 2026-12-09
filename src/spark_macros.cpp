@@ -428,7 +428,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
                        "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL), TRY_CAST(k AS INTEGER))"},
     {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "hll_union_list(list(s), TRY_CAST(b AS BOOLEAN))"},
-    {"hll_union", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "hll_union_list([a, b]) END, (a, b, c) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "hll_union_list([a, b], TRY_CAST(c AS BOOLEAN)) END"},
+    {"hll_union", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "hll_union_list([a, b]) END, (a, b, c) AS CASE WHEN a IS NULL OR b IS NULL OR c IS NULL THEN NULL ELSE " S "hll_union_list([a, b], TRY_CAST(c AS BOOLEAN)) END"},
     {"hll_sketch_estimate", "(s) AS " S "hll_estimate(s)"},
     {"version", "() AS '3.5.9 duckdb'"},
 };
