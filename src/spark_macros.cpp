@@ -153,6 +153,7 @@ const SparkMacro SPARK_MACROS[] = {
 
     // ---- math ----
     {"e", "() AS CAST(2.718281828459045 AS DOUBLE)"},
+    {"arrays_zip_empty", "() AS " S "array()"},
     {"ln", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) END"},
     {"log", "(x) AS " S "ln(x), (b, x) AS CASE WHEN " S "as_double(b) <= 0 OR " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) / " S "java_ln(" S "as_double(b)) END"},
     {"log10", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_log10(" S "as_double(x)) END"},
