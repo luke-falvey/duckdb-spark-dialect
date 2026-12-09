@@ -14180,8 +14180,7 @@ bool AtMostOneRow(LogicalOperator &op) {
 	}
 }
 
-static void CseCount(const Expression &expr, expression_map_t<idx_t> &counts);
-static bool CseLeaf(const Expression &expr);
+static vector<vector<const Expression *>> SparkRepeatedFallible(const vector<vector<const Expression *>> &groups);
 
 static ExprP CseIsNull(const Expression &e, bool negate = false) {
 	auto result = make_uniq<BoundOperatorExpression>(
@@ -14374,8 +14373,6 @@ static bool SparkUpdateFragments(const BoundAggregateExpression &aggregate, vect
 	return false;
 }
 
-//! The subexpressions of `expr` that Spark's whole-stage HashAggregate evaluates for every row before the FILTERs:
-//! from the top, each node that can raise and that the operator's update expressions hold twice or more
 static bool SubtreeCanThrow(const Expression &expr) {
 	// (a TRY_CAST reports that it cannot throw, but evaluating it still evaluates its child)
 	bool result = expr.CanThrow();
@@ -14383,17 +14380,6 @@ static bool SubtreeCanThrow(const Expression &expr) {
 		result = result || SubtreeCanThrow(child);
 	});
 	return result;
-}
-
-static void CollectHoisted(const Expression &expr, const expression_map_t<idx_t> &counts, vector<const Expression *> &out) {
-	if (!CseLeaf(expr) && SubtreeCanThrow(expr)) {
-		auto entry = counts.find(expr);
-		if (entry != counts.end() && entry->second >= 2) {
-			out.push_back(&expr);
-			return;
-		}
-	}
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CollectHoisted(child, counts, out); });
 }
 
 //! An aggregate's FILTER (WHERE c) decides which rows reach it before Spark evaluates its argument (the aggregate's
@@ -14436,13 +14422,15 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		}
 		whole_stage = SparkUpdateFragments(expr.Cast<BoundAggregateExpression>(), fragments[i]);
 	}
-	expression_map_t<idx_t> counts;
+	vector<vector<const Expression *>> repeated;
 	if (whole_stage) {
-		for (auto &list : fragments) {
-			for (auto &fragment : list) {
-				CseCount(*fragment, counts);
+		vector<vector<const Expression *>> groups(fragments.size());
+		for (idx_t i = 0; i < fragments.size(); i++) {
+			for (auto &fragment : fragments[i]) {
+				groups[i].push_back(fragment.get());
 			}
 		}
+		repeated = SparkRepeatedFallible(groups);
 	}
 	for (idx_t i = 0; i < op.expressions.size(); i++) {
 		auto &expr = op.expressions[i];
@@ -14456,9 +14444,7 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		}
 		vector<const Expression *> hoisted;
 		if (whole_stage) {
-			for (auto &fragment : fragments[i]) {
-				CollectHoisted(*fragment, counts, hoisted);
-			}
+			hoisted = repeated[i];
 		}
 		bool count = aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct();
 		bool discarded = hoisted.empty();
@@ -15704,6 +15690,34 @@ unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const 
 		MarkEager(*root, counts, hoisted);
 	}
 	return hoisted;
+}
+
+//! FilteredAggregateInputsPlan: the update expressions of an aggregate operator's functions (one group per function),
+//! counted together as EquivalentExpressions counts them; per group, from the top of each root, the nodes that occur
+//! twice or more and can raise (the subexpressions Spark's whole-stage HashAggregate evaluates before the FILTERs)
+static void CollectRepeatedFallible(const Expression &expr, CseCounts &counts, vector<const Expression *> &out) {
+	if (!CseLeaf(expr) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
+		out.push_back(&expr);
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { CollectRepeatedFallible(child, counts, out); });
+}
+
+static vector<vector<const Expression *>> SparkRepeatedFallible(const vector<vector<const Expression *>> &groups) {
+	CseCounts counts;
+	for (auto &group : groups) {
+		for (auto root : group) {
+			CseCount(*root, counts);
+		}
+	}
+	vector<vector<const Expression *>> result(groups.size());
+	for (idx_t i = 0; i < groups.size(); i++) {
+		for (auto root : groups[i]) {
+			CollectRepeatedFallible(*root, counts, result[i]);
+		}
+	}
+	return result;
 }
 
 static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &groups) {
