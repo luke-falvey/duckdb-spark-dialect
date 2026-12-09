@@ -12672,42 +12672,45 @@ bool SetOpHasMap(const LogicalType &type) {
 	}
 }
 
-//! Whether DuckDB has no cast from `source` to `target` (its default cast for the pair raises "Unimplemented type for
-//! cast" on the first non-NULL row), also for an element, key, value or field of a nested type
-bool DuckCastUnimplemented(ClientContext &context, const LogicalType &source, const LogicalType &target) {
-	if (source == target || IsNull(Normalize(source))) {
-		return false;
+//! Whether DuckDB's set binder has no cast between two column types of a set operation, so the lenient dialect would
+//! fail with "Unimplemented type for cast" on the first non-NULL row: a date / timestamp with a number, boolean or
+//! binary, or a binary with a number or boolean (also as an element, key, value or field of a nested type)
+bool LenientSetOpCastFails(const LogicalType &a_p, const LogicalType &b_p) {
+	auto a = Normalize(a_p), b = Normalize(b_p);
+	if (a.id() == LogicalTypeId::LIST && b.id() == LogicalTypeId::LIST) {
+		return LenientSetOpCastFails(ListType::GetChildType(a), ListType::GetChildType(b));
 	}
-	if (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) {
-		return DuckCastUnimplemented(context, ListType::GetChildType(source), ListType::GetChildType(target));
+	if (a.id() == LogicalTypeId::MAP && b.id() == LogicalTypeId::MAP) {
+		return LenientSetOpCastFails(MapType::KeyType(a), MapType::KeyType(b)) ||
+		       LenientSetOpCastFails(MapType::ValueType(a), MapType::ValueType(b));
 	}
-	if (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP) {
-		return DuckCastUnimplemented(context, MapType::KeyType(source), MapType::KeyType(target)) ||
-		       DuckCastUnimplemented(context, MapType::ValueType(source), MapType::ValueType(target));
-	}
-	if (source.id() == LogicalTypeId::STRUCT && target.id() == LogicalTypeId::STRUCT &&
-	    StructType::GetChildCount(source) == StructType::GetChildCount(target)) {
-		for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
-			if (DuckCastUnimplemented(context, StructType::GetChildType(source, i), StructType::GetChildType(target, i))) {
+	if (a.id() == LogicalTypeId::STRUCT && b.id() == LogicalTypeId::STRUCT &&
+	    StructType::GetChildCount(a) == StructType::GetChildCount(b)) {
+		for (idx_t i = 0; i < StructType::GetChildCount(a); i++) {
+			if (LenientSetOpCastFails(StructType::GetChildType(a, i), StructType::GetChildType(b, i))) {
 				return true;
 			}
 		}
 		return false;
 	}
-	try {
-		GetCastFunctionInput get_input(context);
-		return CastFunctionSet::Get(context).GetCastFunction(source, target, get_input).IsNullCast();
-	} catch (std::exception &) {
-		return true;
+	auto ka = SetOpKindOf(a), kb = SetOpKindOf(b);
+	auto scalar = [](SetOpKind k) { return k == SetOpKind::NUMBER || k == SetOpKind::BOOLEAN; };
+	if (ka == SetOpKind::DATETIME || kb == SetOpKind::DATETIME) {
+		auto other = ka == SetOpKind::DATETIME ? kb : ka;
+		return scalar(other) || other == SetOpKind::BINARY;
 	}
+	if (ka == SetOpKind::BINARY || kb == SetOpKind::BINARY) {
+		return scalar(ka == SetOpKind::BINARY ? kb : ka);
+	}
+	return false;
 }
 
 //! UNION / EXCEPT / INTERSECT: Spark widens each column of the inputs to a common type (left to right, as Spark's
 //! nested binary set operations) and rejects the query at analysis when there is none and the types are not equal up
-//! to field names (DuckDB picks a type and fails, or not, when it casts the rows). The lenient dialect (`context` set)
-//! raises Spark's error only for a column DuckDB cannot cast to the type it chose (INT with TIMESTAMP, BOOLEAN with
-//! DATE, ...), where it would otherwise fail with "Unimplemented type for cast"; a column DuckDB can cast stays lenient.
-void StrictSetOperationTypes(LogicalOperator &op, bool ansi, optional_ptr<ClientContext> context = nullptr) {
+//! to field names (DuckDB picks a type and fails, or not, when it casts the rows). The lenient dialect (`lenient`)
+//! raises Spark's error only for a column DuckDB has no cast for (LenientSetOpCastFails: INT with TIMESTAMP, BOOLEAN
+//! with DATE, ...), where it would otherwise fail with "Unimplemented type for cast"; other columns stay lenient.
+void StrictSetOperationTypes(LogicalOperator &op, bool ansi, bool lenient = false) {
 	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_EXCEPT &&
 	    op.type != LogicalOperatorType::LOGICAL_INTERSECT) {
 		return;
@@ -12720,16 +12723,14 @@ void StrictSetOperationTypes(LogicalOperator &op, bool ansi, optional_ptr<Client
 	                                                             : "INTERSECT";
 	op.children[0]->ResolveOperatorTypes();
 	auto columns = op.children[0]->types.size();
-	if (context) {
-		op.ResolveOperatorTypes();
-	}
 	for (idx_t column = 0; column < columns; column++) {
-		if (context) {
+		if (lenient) {
 			bool fails = false;
-			for (idx_t i = 0; i < op.children.size() && !fails && column < op.types.size(); i++) {
+			auto first = SetOpInputType(*op.children[0], column);
+			for (idx_t i = 1; i < op.children.size() && !fails; i++) {
 				op.children[i]->ResolveOperatorTypes();
 				if (column < op.children[i]->types.size()) {
-					fails = DuckCastUnimplemented(*context, SetOpInputType(*op.children[i], column), op.types[column]);
+					fails = LenientSetOpCastFails(first, SetOpInputType(*op.children[i], column));
 				}
 			}
 			if (!fails) {
@@ -13921,7 +13922,7 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 		StrictCoercionChecks(b, op, ansi);
 		StrictSetOperationTypes(op, ansi);
 	} else {
-		StrictSetOperationTypes(op, ansi, b.context);
+		StrictSetOperationTypes(op, ansi, true);
 	}
 	InlineTableTypes(op, strict);
 	InlineTableEvaluation(b.context, op);
