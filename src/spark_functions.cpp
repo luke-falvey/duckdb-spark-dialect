@@ -17058,6 +17058,15 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 			auto &constant = plain.Cast<BoundConstantExpression>().GetValue();
 			return constant.IsNull() || (constant.type().id() == LogicalTypeId::BOOLEAN && !constant.GetValue<bool>());
 		};
+		// the values first (ReplaceNullWithFalseInPredicate rewrites them bottom-up, UnwrapCastInBinaryComparison has
+		// made a comparison that is never true falseIfNotNull: conf-fuzz seed 9153, CASE WHEN c THEN 0.1D = k END is
+		// CASE WHEN c THEN false END), then the CASE whose values are all NULL or false
+		for (auto &check : case_expr.CaseChecksMutable()) {
+			FalseForNotInWithNull(context, check.then_expr);
+		}
+		if (case_expr.ElseExpression()) {
+			FalseForNotInWithNull(context, case_expr.ElseMutable());
+		}
 		bool all_never = !case_expr.ElseExpression() || never(*case_expr.ElseExpression());
 		bool deterministic = true;
 		for (auto &check : case_expr.CaseChecks()) {
@@ -17068,13 +17077,6 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 			auto alias = expr->GetAlias();
 			expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
 			expr->SetAlias(alias);
-			return;
-		}
-		for (auto &check : case_expr.CaseChecksMutable()) {
-			FalseForNotInWithNull(context, check.then_expr);
-		}
-		if (case_expr.ElseExpression()) {
-			FalseForNotInWithNull(context, case_expr.ElseMutable());
 		}
 		return;
 	}
