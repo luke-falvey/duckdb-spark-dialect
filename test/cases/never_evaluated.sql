@@ -384,3 +384,30 @@ SELECT id FROM ne_t WHERE map_contains_key(map(vc, 1), 'x') OR vc IS NULL;
 -- a projection column NullPropagation folds to NULL is that NULL where it is read (CollapseProject), so the map of a
 -- NULL key is never built (seed 9123)
 WITH c AS (SELECT id, g, lpad(vc, 5, NULL) AS y FROM ne_t) SELECT id FROM c WHERE map_contains_key(map(g, 1), y) OR id > 2;
+
+-- the array() literal tag (round 16 follow-ups, parser review): parenthesised, quoted and typed-NULL forms; a nested
+-- item is not CreateArray's; arrays_zip() is no CreateArray
+SELECT (array(NULL))[5] IS NULL, `array`(NULL)[5] IS NULL, array(CAST(NULL AS INT))[5] IS NULL FROM ne_t;
+
+SELECT array(array(NULL))[0][5] IS NULL FROM ne_t;
+
+SELECT arrays_zip()[5] IS NULL FROM ne_t;
+
+SELECT array(NULL)[0], array()[1] FROM ne_t;
+
+-- a CASE / map lookup the dialect builds is not a user's: map_contains_key evaluates its key on an empty map
+SELECT id FROM ne_t WHERE map_contains_key(map_filter(map(coalesce(g, 'z'), 1), (k, v) -> false), if(id = 1, CAST(raise_error('boom') AS STRING), 'a'));
+
+-- an equal-branch CASE over the session time zone (date_format) is folded (seed 9132)
+SELECT id, CASE date_format(make_date('2024', 2, 5), 'EEE MMM d yyyy') WHEN array(g)[5] THEN bin ELSE bin END FROM ne_t ORDER BY id;
+
+-- an out-of-range INT literal item of the array constructor is NULL without ANSI too (seed 9131)
+SELECT id, map_contains_key(map(g, 0), array(vc, g)[2]) FROM ne_t ORDER BY id;
+
+-- a foldable CASE is folded whole: the dialect's ascii (a CASE) of an item raises under ANSI (seed 9131)
+SELECT ascii(array('a', 'b')[-1]) FROM ne_t;
+
+-- (a AND b) OR (a AND c) keeps a outside the guarded Or; a nested guarded And is still short-circuited
+SELECT count(*) FROM ne_t a JOIN ne_t b ON true WHERE (a.k = b.k AND a.id > 0) OR (a.k = b.k AND 1 / b.k > 0);
+
+SELECT count(*) FROM ne_t WHERE (id < 0 AND element_at(ai, 5) > 0) OR 1 / id > 0;
