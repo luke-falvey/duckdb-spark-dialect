@@ -398,6 +398,11 @@ def main():
             counts["rerun_in_fresh_worker"] += 1
             if again.status != r.status or (again.error or "") != (r.error or ""):
                 counts["rerun_in_fresh_worker:changed"] += 1
+            if again.status == "crash" or "Out of Memory Error" in (again.error or "") or \
+                    "Allocation failure" in (again.error or ""):
+                # a genuine one (range(1, 2^63)) leaves the allocator at its high-water mark, next to the limit: the
+                # statements after it would fail to allocate a block (signoff.md, the sweep worker's memory)
+                runner.restart()
             return again
         return r
 
