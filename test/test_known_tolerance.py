@@ -38,3 +38,34 @@ def test_rel_tol_bounds_the_entry():
     assert compare.is_known("mismatch|var_pop|value:float", [plain], sql) is plain
     # only a Spark-vs-dialect mismatch has a numeric difference
     assert compare.rel_diff_of("duck_error", res([]), res([])) is None
+
+
+# `input_abs_tol`: a moment aggregate over huge inputs whose exact result is 0, where a relative bound on the result
+# cannot hold; the difference is bounded by that fraction of the query's largest numeric literal
+INPUT = {"signature": "mismatch|*", "sql": r"(?is)\b(covar_pop|covar_samp|corr|regr_\w+)\s*\(.*(?<![\w.])\d{18,}",
+         "input_abs_tol": 1e-12}
+BIG = "SELECT regr_sxy(y, x) FROM VALUES (9223372036854775807L, 2), (2, 2), (2, 3), (2, 1) AS tab(y, x)"
+
+
+def covered(sql, spark, duck):
+    absd = compare.abs_diff_of("mismatch", res(spark), res(duck))
+    rel = compare.rel_diff_of("mismatch", res(spark), res(duck))
+    return compare.is_known("mismatch|regr_sxy|value:float", [INPUT], sql, rel, abs_diff=absd) is not None
+
+
+def test_input_scale():
+    assert compare.input_scale(BIG) == float(9223372036854775807)
+    assert compare.input_scale("SELECT 1.5e3, -2") == 1500.0
+    assert compare.input_scale("SELECT c1 FROM t") == 0.0
+    assert compare.input_scale("SELECT x1, t2.c3 FROM t") == 0.0  # digits inside names are not literals
+
+
+def test_input_abs_tol_bounds_the_entry():
+    assert covered(BIG, [[("float", 0.0)]], [[("float", 768.0)]])  # Spark local[2] 0.0, the dialect 768.0
+    # beyond 1e-12 x the inputs: a bug, not rounding noise
+    assert not covered(BIG, [[("float", 0.0)]], [[("float", 1e10)]])
+    # ordinary-magnitude inputs are out of scope (the sql needs an 18-digit literal)
+    assert not covered("SELECT covar_pop(c1, c2) FROM VALUES (12345, 1), (2, 2), (3, 0) AS tab(c1, c2)",
+                       [[("float", 1.0)]], [[("float", 1.0000001)]])
+    # numbers only: a NULL against a value is never covered
+    assert not covered(BIG, [[("float", 0.0)]], [[None]])

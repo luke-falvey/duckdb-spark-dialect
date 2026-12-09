@@ -161,6 +161,16 @@ def check_known():
                     stale += 1
                     print(f"FAIL example differs by more than rel_tol {entry['rel_tol']} ({rel}): {sql}")
                     break
+        elif "input_abs_tol" in entry:
+            # the same for a tolerance relative to the inputs: within input_abs_tol x the largest literal
+            bound = entry["input_abs_tol"] * compare.input_scale(sql)
+            for kind, dialect, _ in findings:
+                absd = compare.abs_diff_of(kind, s, d if dialect == "spark" else t)
+                if absd is None or absd > bound:
+                    stale += 1
+                    print(f"FAIL example differs by more than input_abs_tol {entry['input_abs_tol']} x the inputs "
+                          f"({absd} > {bound}): {sql}")
+                    break
     for r in (lenient, strict):
         r.close()
     spark.stop()

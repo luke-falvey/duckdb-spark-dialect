@@ -129,14 +129,13 @@ def load_known():
     return tomllib.loads(KNOWN_FILE.read_text()).get("difference", [])
 
 
-def max_rel_diff(expected, actual):
-    """For two results of the same shape that differ only in numbers (the cells that are not equal are all
-    numbers): the largest relative difference |a - e| / max(|a|, |e|) of those cells. None otherwise (a NULL against a
-    value, another type, a different row count, a non-finite number), so a tolerance never covers those."""
+def _numeric_cell_diffs(expected, actual):
+    """The (expected, actual) floats of the cells that differ, for two results of the same shape that differ only in
+    numbers; None otherwise (a NULL against a value, another type, a different row count, a non-finite number)."""
     import math
     if expected is None or actual is None or len(expected) != len(actual):
         return None
-    worst = 0.0
+    pairs = []
     for er, ar in zip(expected, actual):
         if len(er) != len(ar):
             return None
@@ -151,9 +150,43 @@ def max_rel_diff(expected, actual):
                 return None
             if not (math.isfinite(ev) and math.isfinite(av)):
                 return None
-            scale = max(abs(ev), abs(av))
-            worst = max(worst, abs(ev - av) / scale if scale else 0.0)
+            pairs.append((ev, av))
+    return pairs
+
+
+def max_rel_diff(expected, actual):
+    """For two results of the same shape that differ only in numbers (the cells that are not equal are all
+    numbers): the largest relative difference |a - e| / max(|a|, |e|) of those cells. None otherwise (a NULL against a
+    value, another type, a different row count, a non-finite number), so a tolerance never covers those."""
+    pairs = _numeric_cell_diffs(expected, actual)
+    if pairs is None:
+        return None
+    worst = 0.0
+    for ev, av in pairs:
+        scale = max(abs(ev), abs(av))
+        worst = max(worst, abs(ev - av) / scale if scale else 0.0)
     return worst
+
+
+def max_abs_diff(expected, actual):
+    """As max_rel_diff, the largest absolute difference |a - e| of the differing cells (None when not numbers only)."""
+    pairs = _numeric_cell_diffs(expected, actual)
+    if pairs is None:
+        return None
+    return max((abs(ev - av) for ev, av in pairs), default=0.0)
+
+
+def input_scale(sql):
+    """The largest magnitude of a numeric literal in a query (0.0 without one): the scale a moment aggregate's
+    cancellation error is relative to (an `input_abs_tol` entry)."""
+    import re
+    scale = 0.0
+    for m in re.finditer(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", sql or ""):
+        try:
+            scale = max(scale, abs(float(m.group(0))))
+        except ValueError:
+            continue
+    return scale
 
 
 def rel_diff_of(kind, spark, duck, ordered=False):
@@ -166,6 +199,16 @@ def rel_diff_of(kind, spark, duck, ordered=False):
     return max_rel_diff(e, a)
 
 
+def abs_diff_of(kind, spark, duck, ordered=False):
+    """max_abs_diff of a mismatch finding (as rel_diff_of)."""
+    if kind != "mismatch" or not spark.ok or not duck.ok:
+        return None
+    e, a = spark.rows, duck.rows
+    if not ordered:
+        e, a = sorted(e, key=repr), sorted(a, key=repr)
+    return max_abs_diff(e, a)
+
+
 def conf_matches(entry_conf, conf):
     """An entry's optional `conf` table holds for a finding drawn under `conf` (a {key: value} dict, or None for the
     default settings): every key is set to that value (compared as lower-case strings, so TOML true and "true" agree).
@@ -176,11 +219,14 @@ def conf_matches(entry_conf, conf):
     return all(k in conf and str(conf[k]).lower() == str(v).lower() for k, v in entry_conf.items())
 
 
-def is_known(signature, known, sql=None, rel_diff=None, conf=None):
+def is_known(signature, known, sql=None, rel_diff=None, conf=None, abs_diff=None):
     """The known difference that covers a finding: its `signature` glob matches, its optional `sql` regular
     expression is found in the query, for an entry with a `rel_tol` the finding differs from Spark only in numbers, by
-    at most that relative difference (`rel_diff`, from rel_diff_of), and for an entry with a `conf` table the finding's
-    settings (`conf`, the --conf-fuzz draw) hold each of its key/values (conf_matches)."""
+    at most that relative difference (`rel_diff`, from rel_diff_of), for an entry with an `input_abs_tol` the finding
+    differs only in numbers, by at most that fraction of the query's largest numeric literal (`abs_diff`, from
+    abs_diff_of; input_scale: a cancellation error scales with the inputs, not with the result, which can be 0), and
+    for an entry with a `conf` table the finding's settings (`conf`, the --conf-fuzz draw) hold each of its key/values
+    (conf_matches)."""
     import re
     for k in known:
         if not fnmatch.fnmatchcase(signature, k["signature"]):
@@ -188,6 +234,8 @@ def is_known(signature, known, sql=None, rel_diff=None, conf=None):
         if k.get("sql") and not (sql and re.search(k["sql"], sql)):
             continue
         if "rel_tol" in k and (rel_diff is None or rel_diff > k["rel_tol"]):
+            continue
+        if "input_abs_tol" in k and (abs_diff is None or abs_diff > k["input_abs_tol"] * input_scale(sql)):
             continue
         if not conf_matches(k.get("conf"), conf):
             continue
