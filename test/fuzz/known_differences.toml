@@ -251,6 +251,21 @@ example = "SELECT var_samp(2147483647 ^ x) FROM VALUES (0), (0), (1), (0), (0), 
 
 [[difference]]
 signature = "mismatch|*"
+sql = '''(?is)\b(covar_pop|covar_samp|corr|regr_\w+)\s*\(.*(?<![\w.])\d{18,}'''
+input_abs_tol = 1e-12
+reason = """Plan-dependent (coordinator ruling, args sweep seeds 9146 / 9147): covariance / regression moments
+(covar_pop, covar_samp, corr, regr_*) over inputs of 18 or more digits (|v| >= 1e17) cancel catastrophically, so the
+result is rounding noise whose value follows Spark's partition layout, as for the moments entries above.
+regr_sxy(y, x) over (9223372036854775807L, 2), (2, 2), (2, 3), (2, 1): Spark local[1] 1024.0, local[2] (the harness)
+0.0, local[4] 512.0, the dialect 768.0, exact 0. covar_pop(c1, c2) over (-9223372036854775808L, 1), (2, 2), (3, 0):
+Spark local[1] 0.0, local[2] -0.3333333333333333, local[4] 0.0, the dialect 0.0. Spark's own answer changes with the
+core count. A relative bound on the result cannot hold (exact 0), so the tolerance is absolute and relative to the
+input scale: the difference is at most 1e-12 x the largest numeric literal of the query (compare.input_scale); inputs
+of ordinary magnitude are not in scope."""
+example = "SELECT regr_sxy(y, x) FROM VALUES (9223372036854775807L, 2), (2, 2), (2, 3), (2, 1) AS tab(y, x)"
+
+[[difference]]
+signature = "mismatch|*"
 sql = '(?i)CAST\(\s*(?:[\w.]+\.)?(?:hash|xxhash64|crc32|length|size|bit_count)\s*\([^()]*\)\s+AS\s+FLOAT\s*\)'
 reason = """The SimplifyCasts entry above, for an integral function result cast to FLOAT where a DOUBLE is wanted (a CASE
 with a DECIMAL branch): Spark drops the FLOAT rounding of CAST(hash(s) AS FLOAT) unless the projection folds over a local

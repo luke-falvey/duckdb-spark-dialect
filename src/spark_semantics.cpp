@@ -5208,12 +5208,18 @@ private:
 					continue;
 				}
 				if (settings.strict && setop.setop_type != SetOperationType::UNION) {
-					auto name = setop.setop_type == SetOperationType::EXCEPT ? "EXCEPT" : "INTERSECT";
+					// Spark's message (spark_functions.cpp ThrowIncompatibleColumnType): the second table of a binary node
+					string name = setop.setop_type == SetOperationType::EXCEPT ? "EXCEPT" : "INTERSECT";
+					if (setop.setop_all) {
+						name += " ALL";
+					}
+					static const char *ordinals[] = {"first", "second", "third"};
+					auto ordinal = c < 3 ? string(ordinals[c]) : to_string(c + 1) + "th";
 					throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with "
-					                      "compatible column types. The column %llu of the table %llu is \"%s\" type "
-					                      "which is not compatible with \"%s\" at the same column of the first table.",
-					                      name, (unsigned long long)c + 1, (unsigned long long)i + 1,
-					                      types[c].ToString(), current[c].ToString());
+					                      "compatible column types. The %s column of the second table is \"%s\" type "
+					                      "which is not compatible with \"%s\" at the same column of the first table..",
+					                      name, ordinal, StringUtil::Upper(SparkTypeNameOf(types[c])),
+					                      StringUtil::Upper(SparkTypeNameOf(current[c])));
 				}
 				cast[c] = any = true;
 			}

@@ -48,7 +48,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
     // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
     // Nvl2 is If(IsNotNull(a), b, c): SimplifyConditionals keeps b when b and c are equal values (-0.0D / 0.0D)
-    {"nvl2", "(a, b, c) AS " S "if_value(a IS NOT NULL, b, c)"},
+    {"nvl2", "(a, b, c) AS " S "if_value(" S "null_test_operand(a) IS NOT NULL, b, c)"},
     {"isnull", "(a) AS " S "null_test_operand(a) IS NULL"},
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN true END)"},
@@ -88,7 +88,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"split_part", "(s, d, i) AS CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "
                    "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).') "
                    "WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) "
-                   "ELSE split_part(" S "as_string(s), d, i) END"},
+                   "ELSE " S "spark_nullable_value(split_part(" S "as_string(s), d, i)) END"},
     {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
     {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d, typeof(x) IN ('FLOAT', 'DOUBLE'))"},
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
@@ -124,7 +124,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), 1) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), 1)) END END, "
                        "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), i) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), CAST(i AS INTEGER))) END END"},
     {"replace", "(s, f) AS replace(s, f, ''), (s, f, r) AS replace(s, f, r)"},
-    {"space", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n <= 0 THEN '' ELSE repeat(' ', CAST(n AS BIGINT)) END"},
+    {"space", "(n) AS " S "repeat_checked(' ', CAST(n AS BIGINT))"},
+    // Spark's string repeat with its array size limits (repeat_checked)
+    {"repeat", "(s, n) AS " S "repeat_checked(s, CAST(n AS BIGINT))"},
     {"split", "(s, p) AS " S "split_impl(s, p, -1), (s, p, l) AS " S "split_impl(s, p, CAST(l AS INTEGER))"},
     {"substr", "(s, p) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), 2147483647), "
                "(s, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), CAST(l AS BIGINT))"},
@@ -271,6 +273,8 @@ const SparkMacro SPARK_MACROS[] = {
      "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(f)], " S "as_timestamp_gap(t))"},
     {"date_part", "(f, t) AS " S "date_part_value(f, t)"},
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
+    // `extract`(f, t), the function form called by its quoted name (EXTRACT(...) is SpExtractCall / ExtractExpression)
+    {"extract", "(f, t) AS " S "date_part_value(f, t)"},
     {"regr_count", "(y, x) AS CAST(regr_count(y, x) AS BIGINT)"},
     {"uuid", "() AS CAST(uuid() AS VARCHAR)"},
     {"make_timestamp", "(y, mo, d, h, mi, s) AS " S "normalize_wall(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6)))), "
