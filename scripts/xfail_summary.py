@@ -88,6 +88,17 @@ def main():
               "Spark is reproducible (it applies the update formula in frame order: `OVER ()` gives 26.12244902111237) "
               "and the dialect's segment tree merges instead; exact window results are deferred to Part 2 "
               "(a custom window callback, needs a bench check).",
+              "- Under ANSI (conf fuzz seeds 9123 / 9126; conf-scoped fuzzer known differences in "
+              "`test/fuzz/known_differences.toml`, examples replayed under spark.sql.ansi.enabled=true), the dialect "
+              "raises where Spark folds the failing expression away first. Deterministic in Spark; emulation deferred: "
+              "`isnull(string(x))` of a non-nullable x (NullPropagation folds it to false, so an overflowing ANSI cast "
+              "inside x never runs: CAST_OVERFLOW); a subscript of the empty literal `array()` (ARRAY<VOID>: the "
+              "element is VOID and becomes a NULL literal where it is coerced, e.g. a CASE branch: INVALID_ARRAY_INDEX); "
+              "`c <=> nullif(a, b)` (nullif is If(a = b, NULL, a); PushFoldableIntoBranches and SimplifyConditionals fold "
+              "the comparison to a constant, so a subscript in b never runs: INVALID_ARRAY_INDEX); "
+              "`HAVING sort_array(collect_list(...)) IS NOT NULL` (collect_list is not nullable, the HAVING folds to "
+              "true and the aggregate is pruned, so an invalid regexp_extract group index inside it never runs: "
+              "REGEX_GROUP_INDEX; this one also occurs under the default settings and is being fixed separately).",
               "- An erroring sub-expression Spark leaves unevaluated on a row (a NULL-intolerant expression's later "
               "argument after a NULL, IN after its first match, CASE / IF / COALESCE branches) is guarded per row as "
               "Spark's whole-stage code does it, except where Spark's subexpression elimination evaluates it for every "
