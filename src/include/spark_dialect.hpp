@@ -377,6 +377,12 @@ bool HasSparkConstantArguments(const string &lower_name);
 //! Spark's error class for an untyped NULL literal in this argument, or nullptr (src/spark_foldable.inc, from Spark's
 //! answers with NULL in each argument)
 const char *FindSparkNullArgumentError(const string &lower_name, idx_t arity, idx_t position);
+//! The alias of the constant TRUE a Spark view's settings row binds to (spark_view_settings). It starts with a control
+//! character, so only a quoted alias holding that byte, which no real query writes, can produce it.
+inline const string &SparkViewSettingsRowAlias() {
+	static const string alias("\x01spark_view_settings");
+	return alias;
+}
 bool IsSparkIntString(const string &text);
 //! The INT a string converts to with Spark's ANSI cast (UTF8String.toIntExact), false when it does not
 bool SparkIntStringValue(const string &text, int32_t &value);
