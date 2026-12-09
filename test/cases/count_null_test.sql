@@ -37,3 +37,13 @@ SELECT g, approx_count_distinct(element_at(ai, 0)) IS NULL, hll_sketch_agg(eleme
 SELECT g, collect_list(element_at(ai, 0)) IS NULL FROM VALUES ('x', array(1, 2)), ('y', array(3)) AS v(g, ai) GROUP BY g ORDER BY g;
 
 SELECT g FROM VALUES ('x', array(1, 2)), ('y', array(3)) AS v(g, ai) GROUP BY g HAVING max(element_at(ai, 0)) IS NULL;
+
+-- sort_array of a non-nullable aggregate (collect_list / collect_set) is not nullable either: IS [NOT] NULL folds and
+-- the aggregate's input is never evaluated, unless the aggregate is also read elsewhere (Phase 8 seed 9125)
+SELECT b FROM VALUES (true, 'abc'), (false, 'x') AS v(b, s) CROSS JOIN (SELECT 1) GROUP BY b HAVING sort_array(collect_list(regexp_extract(s, '([a-z]+)', 2))) IS NOT NULL;
+
+SELECT b FROM VALUES (true, 'abc'), (false, 'x') AS v(b, s) CROSS JOIN (SELECT 1) GROUP BY b HAVING sort_array(collect_list(regexp_extract(s, '([a-z]+)', 2)), false) IS NULL;
+
+SELECT b, size(collect_list(regexp_extract(s, '([a-z]+)', 2))) FROM VALUES (true, 'abc') AS v(b, s) CROSS JOIN (SELECT 1) GROUP BY b HAVING sort_array(collect_list(regexp_extract(s, '([a-z]+)', 2))) IS NOT NULL;
+
+SELECT b FROM VALUES (true, 'abc'), (false, NULL) AS v(b, s) CROSS JOIN (SELECT 1) GROUP BY b HAVING sort_array(collect_set(s)) IS NOT NULL;

@@ -11018,9 +11018,29 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 		return fallback->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 		       !fallback->Cast<BoundConstantExpression>().GetValue().IsNull();
 	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// sort_array's macro (CASE WHEN <simple key> THEN list_sort(a) ELSE <nested sort of a> END): never NULL when
+		// every value it can return is not
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		if (!case_expr.ElseExpression() || !IsNonNullableAggregateValue(*case_expr.ElseExpression(), aggregates)) {
+			return false;
+		}
+		for (auto &check : case_expr.CaseChecks()) {
+			if (!IsNonNullableAggregateValue(*check.then_expr, aggregates)) {
+				return false;
+			}
+		}
+		return true;
+	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		auto &name = func.Function().GetName().GetIdentifierName();
+		if ((name == "list_sort" || name == "list_reverse_sort" || name == "list_transform") &&
+		    !func.GetChildren().empty()) {
+			// SortArray / ArrayTransform are nullable as their array is: sort_array(collect_list(x)) IS NOT NULL is
+			// true without evaluating x (Phase 8 seed 9125)
+			return IsNonNullableAggregateValue(*func.GetChildren()[0], aggregates);
+		}
 		if (name != "count_min_sketch_impl" && name != "hll_from_list" && name != "bitmap_from_positions" &&
 		    name != "bitmap_or_list" && name != "hll_union_list") {
 			return false;
