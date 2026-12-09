@@ -4528,30 +4528,6 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			i++;
 			continue;
 		}
-		// extract('field', x): EXTRACT(field FROM x)
-		if (WordAt(ts, i, "EXTRACT") && OpAt(ts, i + 1, "(") && i + 3 < ts.size() &&
-		    ts[i + 2].type == TokenType::STRING_LITERAL && OpAt(ts, i + 3, ",")) {
-			auto field = LiteralText(ts[i + 2]);
-			bool word = !field.empty();
-			for (auto c : field) {
-				word = word && (StringUtil::CharacterIsAlpha(c) || c == '_');
-			}
-			if (word) {
-				ts[i + 2].text = field;
-				ts[i + 2].type = TokenType::IDENTIFIER;
-				ts[i + 3].text = "FROM";
-				ts[i + 3].type = TokenType::KEYWORD;
-				continue;
-			}
-		}
-		// extract(expr, x) with any other field (NULL, CAST(NULL AS STRING), concat('ye', 'ar')): Spark's function form,
-		// date_part(field, x) named extract(field FROM x). EXTRACT(word FROM x) keeps its own rule
-		if (WordAt(ts, i, "EXTRACT") && OpAt(ts, i + 1, "(") && !(i + 3 < ts.size() && WordAt(ts, i + 3, "FROM")) &&
-		    !(i + 2 < ts.size() && OpAt(ts, i + 2, ")"))) {
-			ts[i].text = "date_part";
-			ts[i].type = TokenType::IDENTIFIER;
-			continue;
-		}
 		// VALUES 1, 2 AS t(c): rows of one literal each, without parentheses
 		if (WordAt(ts, i, "VALUES") && i + 1 < ts.size() && !OpAt(ts, i + 1, "(")) {
 			auto literal_at = [&](idx_t k) {
