@@ -29644,20 +29644,6 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
 	{
-		// spark_nondeterministic(v): v, marked VOLATILE for what Spark declares Nondeterministic although the dialect
-		// computes a constant (input_file_name() is '', spark_partition_id() is 0): SimplifyConditionals and friends do
-		// not fold a condition over it (if(id > 0 AND input_file_name() = '', -0.0D, 0.0D) keeps its rows)
-		ScalarFunctionSet nondeterministic(Identifier("spark_nondeterministic"));
-		for (auto &type : {LogicalType::VARCHAR, LogicalType::INTEGER}) {
-			ScalarFunction identity({type}, type, [](DataChunk &args, ExpressionState &, Vector &result) {
-				result.Reference(args.data[0]);
-			});
-			identity.SetStability(FunctionStability::VOLATILE);
-			nondeterministic.AddFunction(identity);
-		}
-		loader.RegisterFunction(nondeterministic);
-	}
-	{
 		ScalarFunction one_row(Identifier("one_row_value"), {LogicalType::ANY}, LogicalType::ANY, OneRowValueFunction,
 		                       BindOneRowValue);
 		one_row.SetStability(FunctionStability::VOLATILE);

@@ -186,7 +186,10 @@ def main():
               "lambdas also implement plain array functions Spark folds, so a lambda does not mark a Spark higher-order "
               "function); and Literal.equals compares the nested nullability of the two types "
               "(`named_struct('a', -0.0D)` against `named_struct('a', if(true, 0.0D, NULL))` is not equal in Spark), "
-              "which the dialect's equality does not see.",
+              "which the dialect's equality does not see; input_file_name() / spark_partition_id() are Nondeterministic in "
+              "Spark but constants here, so `if(id > 0 AND input_file_name() = '', -0.0D, 0.0D)` is -0.0 on every row "
+              "where Spark keeps 0.0 for id = 0 (a VOLATILE marker would make DuckDB reject them in a window's "
+              "PARTITION BY / ORDER BY and under TRY, which Spark accepts).",
               "- A chained JOIN ... USING whose key several relations on the left expose: deterministic in Spark; "
               "emulation deferred (DuckDB USING binding). Spark's commonNaturalJoinProcessing takes the first attribute "
               "of the left output with the key's name and keeps the others as ordinary columns: "

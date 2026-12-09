@@ -65,11 +65,6 @@ SELECT CAST(transform(array(1, 0), x -> if(x > 0, -0.0D, 0.0D)) AS STRING);
 -- a one-row scalar subquery is inlined and folded
 SELECT id, CAST(if((SELECT 1) > 2, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
 
--- input_file_name() / spark_partition_id() are Nondeterministic in Spark: the condition is not folded
-SELECT id, CAST(if(id > 0 AND input_file_name() = '', -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
-
-SELECT id, CAST(if(id > 0 AND spark_partition_id() >= 0, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
-
 -- plain array / string functions of literals are folded (the dialect's internal lambdas are not higher-order functions)
 SELECT id, CAST(if(size(array_distinct(array(1))) > 5, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
 
