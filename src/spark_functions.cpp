@@ -10758,12 +10758,18 @@ bool IsSparkMapConstructor(const Expression &expr) {
 		return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 		       e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value";
 	};
-	auto *keys = map.GetChildren()[0].get();
-	if (!is_list(*keys) && keys->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	    keys->Cast<BoundFunctionExpression>().GetChildren().size() == 1) {
-		keys = keys->Cast<BoundFunctionExpression>().GetChildren()[0].get(); // the key-check kernel
-	}
-	return is_list(*keys) && is_list(*map.GetChildren()[1]);
+	auto unwrap = [&](const Expression *list) -> const Expression * {
+		if (!is_list(*list) && list->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &call = list->Cast<BoundFunctionExpression>();
+			if (call.GetChildren().size() == 1 ||
+			    (call.Function().GetName().GetIdentifierName() == "list_select" && call.GetChildren().size() == 2)) {
+				// the key-check kernel; mapKeyDedupPolicy=LAST_WIN's list_select of the written keys / values
+				return call.GetChildren()[0].get();
+			}
+		}
+		return list;
+	};
+	return is_list(*unwrap(map.GetChildren()[0].get())) && is_list(*unwrap(map.GetChildren()[1].get()));
 }
 
 //! A constructor Spark knows is never NULL: map(...) (above), named_struct / struct (struct_pack), array (list_value)
@@ -20259,8 +20265,12 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 		const Expression *list = &list_p;
 		if (list->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 		    list->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "list_value" &&
-		    list->Cast<BoundFunctionExpression>().GetChildren().size() == 1) {
-			list = list->Cast<BoundFunctionExpression>().GetChildren()[0].get(); // the key-check kernel
+		    (list->Cast<BoundFunctionExpression>().GetChildren().size() == 1 ||
+		     (list->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_select" &&
+		      list->Cast<BoundFunctionExpression>().GetChildren().size() == 2))) {
+			// the key-check kernel, or LAST_WIN's list_select: Spark's CaseKeyWhen reads the keys as written, the
+			// first equal one wins (whatever the dedup policy; live 3.5.10)
+			list = list->Cast<BoundFunctionExpression>().GetChildren()[0].get();
 		}
 		vector<ExprP> out;
 		if (list->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {

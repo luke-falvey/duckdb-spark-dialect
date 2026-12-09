@@ -52,3 +52,8 @@ SELECT x, coalesce(map(s, 100), m)['a'] FROM VALUES (1, CAST(NULL AS STRING), ma
 SELECT x, element_at(coalesce(map(s, 100), m), 'a') FROM VALUES (1, CAST(NULL AS STRING), map('a', 1)) AS v(x, s, m) CROSS JOIN (SELECT 1);
 
 SELECT x, coalesce(m, map(s, 100))['a'] FROM VALUES (1, 'a', CAST(NULL AS MAP<STRING, INT>)), (2, 'b', map('a', 2)) AS v(x, s, m) CROSS JOIN (SELECT 1);
+
+-- with spark.sql.mapKeyDedupPolicy=LAST_WIN too, SimplifyExtractValueOps turns map(k, v, ...)[key] into CaseKeyWhen over
+-- the keys as written (the first equal one wins, the map is never built; conf-fuzz seed 9123)
+-- @set spark.sql.mapKeyDedupPolicy=LAST_WIN
+SELECT x, map(s, x)[0], map(s, 1, s, 2)[s], map('a', 1, 'a', 2)['a'] FROM VALUES (1, CAST(NULL AS STRING)), (2, 'a') AS v(x, s) CROSS JOIN (SELECT 1);
