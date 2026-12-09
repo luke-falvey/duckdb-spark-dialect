@@ -463,3 +463,21 @@ DISTINCT aggregate, or one the table does not know. 37 hand shapes match live 3.
 them. Not emulated (plan-dependent): `spark.sql.codegen.wholeStage=false`, more than `spark.sql.codegen.maxFields`
 fields, a CodegenFallback expression in the operator, `spark.sql.execution.replaceHashWithSortAgg`.
 
+### The sweep worker's memory (round 10)
+
+A full seed-9125 sweep failed 15 `rank(b) OVER (...)` statements with `Out of Memory Error: Failed to allocate
+block of 262144 bytes`, which pass alone. Measured with one sweep worker (`DuckRunner`: `memory_limit` 2048 MB,
+`RLIMIT_AS` its start plus 4096 MB) running the sweep's 14,259 statements in order, VmSize / VmRSS sampled every 100:
+
+| statements | VmSize (MB) | VmRSS (MB) | |
+|---|---:|---:|---|
+| 0 | 373 | 95 | start |
+| 2,000 - 8,300 | 810 - 821 | 158 - 175 | flat over about 6,000 statements |
+| 8,351 - 8,355 | 4,386 - 4,453 | 2,244 - 2,353 | `range(100, 9223372036854775807L)` and two others: a genuine out-of-memory |
+| 8,400 - 9,400 | 4,453 | about 2,244 | stays at the allocator's high-water mark, next to the limit: `rank` cannot allocate |
+| 9,500 - 14,259 | 378 - 719 | 100 - 173 | after a worker restart, flat |
+
+Per function, `range` accounts for 3,632 MB of the growth, `approx_percentile` 283, `try_divide` 264, the rest at
+most 52, each a single step: no function grows linearly, so no leak. The sweep reruns an out-of-memory statement in
+a fresh worker before it records it, and restarts the worker after one that fails there too (round 10), so a size
+argument no longer leaves the worker unable to allocate for the statements after it.
