@@ -53,8 +53,8 @@ date_add_strings.sql[ansi.enabled=true]      PASS=17  LENIENT=0  PHASE=0  FAIL=0
 date_format_weekday_values.sql               PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_range_arithmetic.sql[ansi.enabled=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_range_arithmetic.sql[ansi.enabled=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-date_string_time_parser_policy.sql[legacy.timeParserPolicy=CORRECTED] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-date_string_time_parser_policy.sql[legacy.timeParserPolicy=LEGACY] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+date_string_time_parser_policy.sql[legacy.timeParserPolicy=CORRECTED] PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+date_string_time_parser_policy.sql[legacy.timeParserPolicy=LEGACY] PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_timestamp_overflow.sql                  PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ddl_dml.sql                                  PASS=79  LENIENT=5  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 decimal_avg_range.sql[ansi.enabled=false]    PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -749,7 +749,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=84262  LENIENT=6230  PHASE=1498  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=84264  LENIENT=6230  PHASE=1498  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -800,8 +800,8 @@ date_add_strings.sql[ansi.enabled=true]      PASS=17  LENIENT=0  PHASE=0  FAIL=0
 date_format_weekday_values.sql               PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_range_arithmetic.sql[ansi.enabled=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_range_arithmetic.sql[ansi.enabled=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-date_string_time_parser_policy.sql[legacy.timeParserPolicy=CORRECTED] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-date_string_time_parser_policy.sql[legacy.timeParserPolicy=LEGACY] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+date_string_time_parser_policy.sql[legacy.timeParserPolicy=CORRECTED] PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+date_string_time_parser_policy.sql[legacy.timeParserPolicy=LEGACY] PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_timestamp_overflow.sql                  PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ddl_dml.sql                                  PASS=84  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 decimal_avg_range.sql[ansi.enabled=false]    PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1496,7 +1496,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=91987  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=91989  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1516,7 +1516,7 @@ TOTAL                                        PASS=91987  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48159 of 48161 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48161 of 48163 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
