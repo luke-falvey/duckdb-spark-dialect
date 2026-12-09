@@ -771,3 +771,9 @@ SELECT k, count(*) FROM (SELECT id, k, g, CAST(map(g, 1) AS STRING) AS x FROM ne
 WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM (SELECT * FROM c LIMIT 10) a JOIN c b ON a.id < b.id WHERE a.id > 0 AND (b.g || b.x) IS NOT NULL ORDER BY 1, 2;
 
 WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM (SELECT * FROM c LIMIT 10) a JOIN c b ON a.id < b.id WHERE (b.g || b.x) IS NOT NULL OR a.id > 1 ORDER BY 1, 2;
+
+-- an outer join's null-supplying side is taken only for a conjunct over that side alone that rejects NULL: a conjunct
+-- over the preserved side does not make the join inner (engine review)
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM c a LEFT JOIN c b ON a.id = b.id + 100 WHERE a.id > 0 AND (b.id IS NULL OR b.x = '{x=1}') ORDER BY 1, 2;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM c a LEFT JOIN c b ON a.id = b.id WHERE a.id > 0 AND (b.g || b.x) IS NOT NULL ORDER BY 1, 2;
