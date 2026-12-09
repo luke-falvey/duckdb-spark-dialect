@@ -1491,7 +1491,13 @@ ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 			auto name_of_base = result->GetExpressionClass() == ExpressionClass::FUNCTION
 			                        ? StringUtil::Lower(result->Cast<FunctionExpression>().FunctionName().GetIdentifierName())
 			                        : string();
-			bool void_literal = name_of_base == "array";
+			// (the dialect's array constructor: unqualified or system.spark, not another schema's array (foo.array))
+			bool void_literal = false;
+			if (name_of_base == "array") {
+				auto &qualified = result->Cast<FunctionExpression>().GetQualifiedName();
+				auto schema = qualified.Schema().GetIdentifierName();
+				void_literal = schema.empty() || StringUtil::CIEquals(schema, SPARK_SCHEMA);
+			}
 			if (void_literal) {
 				for (auto &arg : result->Cast<FunctionExpression>().GetArguments()) {
 					auto &value = arg.GetExpression();
@@ -3324,7 +3330,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			                                         Operator("+", ColRef("__spark_idx"), ConstantExpression::Integer(1))));
 		}
 		if (args.empty()) {
-			return SparkCall("array", vector<ExprPtr>());
+			// (not "array": ArraysZip is no CreateArray, so arrays_zip()[5] IS NULL is evaluated)
+			return SparkCall("arrays_zip_empty", vector<ExprPtr>());
 		}
 		auto longest = lengths.size() == 1 ? std::move(lengths[0]) : DuckCall("greatest", std::move(lengths));
 		auto zipped = NullIfAnyNull(args, DuckCall("list_transform", DuckCall("range", std::move(longest)),
@@ -6214,6 +6221,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				out = renamed->second == "IF" ? "(IF(" + text + "))"
 				                              : renamed->second + "(" + (func.Distinct() ? "DISTINCT " : "") + text + ")" +
 				                                    filter;
+				return true;
+			}
+			if (name == "arrays_zip_empty" && args.empty()) {
+				out = "arrays_zip()"; // the empty arrays_zip() (its own name so it is not array()'s CreateArray)
 				return true;
 			}
 			if (name == "concat_ws_impl") {

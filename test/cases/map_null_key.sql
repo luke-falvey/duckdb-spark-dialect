@@ -69,3 +69,8 @@ SELECT id, concat(s, NULL, regexp_extract(s, '', 3)) FROM (SELECT id, CAST(id AS
 SELECT id, s || NULL || regexp_extract(s, '', 3) FROM (SELECT id, CAST(id AS STRING) AS s FROM range(2));
 
 SELECT id, regexp_extract(s, '', 3) || NULL FROM (SELECT id, CAST(id AS STRING) AS s FROM range(2));
+
+-- an argument that folds to NULL (not a NULL literal) stops the concatenation too (differential seed 9139; replayed by the
+-- differential, a derived table of range() being rewritten by Spark's optimizer first). Row by row the dialect does not
+-- make the later arguments lazy (Spark's CSE and interpreted paths evaluate them); an argument that raises still raises
+SELECT id, s || element_at(a, 0) FROM (SELECT id, CAST(id AS STRING) AS s, array(id) AS a FROM range(2));
