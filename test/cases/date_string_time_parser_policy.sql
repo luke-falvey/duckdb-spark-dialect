@@ -11,3 +11,12 @@ SELECT coalesce(date_add(DATE'9999-12-31', 2), ''), concat(date_add(DATE'9999-12
        CAST(array(date_add(DATE'9999-12-31', 2)) AS STRING), CAST(CAST(date_add(DATE'9999-12-31', 2) AS TIMESTAMP) AS STRING);
 
 SELECT d, CAST(d AS STRING) FROM VALUES (DATE'1970-01-01'), (date_add(DATE'9999-12-31', 1)), (date_add(DATE'0001-01-01', -1)), (NULL) AS t(d);
+
+-- to_json writes its dates / timestamps with the same formatters (also a dateFormat option); to_csv / format_string
+SELECT to_json(named_struct('d', date_add(DATE'9999-12-31', 2), 'e', date_add(DATE'0001-01-01', -1), 'f', DATE'2024-02-29')),
+       to_json(array(date_add(DATE'9999-12-31', 2))), to_json(map('k', date_add(DATE'0001-01-01', -1))),
+       to_json(named_struct('t', CAST(date_add(DATE'9999-12-31', 2) AS TIMESTAMP))),
+       to_json(named_struct('d', date_add(DATE'9999-12-31', 2)), map('dateFormat', 'yyyy/MM/dd'));
+
+SELECT to_csv(named_struct('d', date_add(DATE'9999-12-31', 2), 'e', date_add(DATE'0001-01-01', -1))),
+       format_string('%s|%s', date_add(DATE'9999-12-31', 2), date_add(DATE'0001-01-01', -1)), string(date_add(DATE'0001-01-01', -400));
