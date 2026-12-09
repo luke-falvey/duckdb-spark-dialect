@@ -150,3 +150,16 @@ SELECT length(format_number(1.5D, 341)), length(format_number(CAST(2.5 AS FLOAT)
 SELECT format_number(CAST(3.4028235E38 AS FLOAT), 0), format_number(1e30D, 0), format_number(0.15D, 1), format_number(0.45D, 1), format_number(-0.001D, 1), format_number(1e-300D, 3);
 
 SELECT format_number(CASE si WHEN 1S THEN i ELSE f END, 0) FROM VALUES (1S, 7, CAST(3.4028235E38 AS FLOAT)), (2S, 7, CAST(3.4028235E38 AS FLOAT)) AS t(si, i, f);
+
+-- ===== CAST(<DOUBLE / FLOAT> AS DECIMAL): Spark's Decimal(d) is BigDecimal(Double.toString(d)) (a FLOAT widened to
+-- DOUBLE first) changed to the scale with HALF_UP, not the double's binary expansion; NaN and the infinities are NULL. So
+-- to_char of a DOUBLE (implicitly DECIMAL(30, 15)) formats 128.92, not an overflow (P8, conf-fuzz seed 9131) =====
+SELECT CAST(128.92D AS DECIMAL(30,15)), CAST(-128.92D AS DECIMAL(30,15)), CAST(0.1D AS DECIMAL(38,18)), CAST(123456789.123456789D AS DECIMAL(30,15));
+
+SELECT CAST(CAST(1.1 AS FLOAT) AS DECIMAL(20,15)), CAST(1.005D AS DECIMAL(10,2)), CAST(2.5D AS DECIMAL(10,0)), CAST(-2.5D AS DECIMAL(10,0)), CAST(1E-7D AS DECIMAL(20,10));
+
+SELECT CAST(CAST('NaN' AS DOUBLE) AS DECIMAL(10,2)), CAST(CAST('Infinity' AS DOUBLE) AS DECIMAL(10,2)), CAST(1E300D AS DECIMAL(10,2));
+
+SELECT to_char(-128.92D, '999.99'), to_char(128.92D, '999.99'), to_char(-128.92D, 'S999.99'), to_char(128.925D, '999.99'), to_char(-128.92D, '999.99MI');
+
+SELECT x, to_char(x, '999.99'), CAST(x AS DECIMAL(30,15)) FROM VALUES (-128.92D), (0.1D), (99.995D) AS v(x) CROSS JOIN (SELECT 1);

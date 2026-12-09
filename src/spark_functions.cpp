@@ -6486,6 +6486,18 @@ ExprP BinaryOfCastString(ClientContext &context, ExprP &e) {
 
 void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result);
 
+string JavaDoubleDigitsAsDecimal(double value);
+
+//! a DOUBLE as the plain decimal text of Java's Double.toString; NULL for NaN and the infinities (Decimal(d) fails)
+static void DoubleDecimalTextKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<double, string_t>(args.data[0], result, args.size(), [&](double value) -> optional<string_t> {
+		if (!std::isfinite(value)) {
+			return optional<string_t>();
+		}
+		return StringVector::AddString(result, JavaDoubleDigitsAsDecimal(value));
+	});
+}
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -6572,6 +6584,16 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		}
 	}
 	if (IsDecimal(target)) {
+		if (IsFloating(source)) {
+			// Spark: Decimal(d) is BigDecimal(Double.toString(d)) (a FLOAT widened to DOUBLE first), changed to the
+			// target's precision with HALF_UP; NaN / infinity / too wide are NULL. Not the double's binary expansion:
+			// CAST(128.92D AS DECIMAL(30, 15)) is 128.920000000000000, so to_char(128.92D, '999.99') fits (P8,
+			// conf-fuzz seed 9131; live 3.5.10)
+			auto text = b.Kernel(ScalarFunction(Identifier("spark_double_decimal_text"), {LogicalType::DOUBLE},
+			                                    LogicalType::VARCHAR, DoubleDecimalTextKernel),
+			                     b.Cast(std::move(e), LogicalType::DOUBLE));
+			return b.Cast(std::move(text), target, true);
+		}
 		if (IsString(source)) {
 			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
 			                                       LogicalType::VARCHAR, WideDecimalGuardKernel),
