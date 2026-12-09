@@ -14843,6 +14843,8 @@ static bool NullIntolerantCall(const Expression &expr) {
 }
 
 
+ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression &key, const LogicalType &value_type);
+
 static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child, in_values);
@@ -14982,6 +14984,8 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			Value constant;
 			bool stop = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
 			            ExpressionExecutor::TryEvaluateScalar(context, *child, constant) && !constant.IsNull();
+			// any argument Spark declares not nullable ends it too: coalesce(map(ch, 100), m) is map(ch, 100)
+			stop = stop || NonNullableExpression(*child);
 			kept.push_back(std::move(child));
 			if (stop) {
 				break;
@@ -15000,6 +15004,22 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			}
 		} else {
 			children = std::move(kept);
+		}
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "map_extract_value" &&
+	    expr->Cast<BoundFunctionExpression>().GetChildren().size() == 2) {
+		// SimplifyExtractValueOps after NullPropagation left a map constructor as the base (coalesce(map(ch, 100), m)['a']
+		// is CASE WHEN 'a' = ch THEN 100 END: the map is never built; P7 differential seed 9026)
+		auto &call = expr->Cast<BoundFunctionExpression>();
+		Builder b(context);
+		if (auto lookup = MapConstructorLookup(b, *call.GetChildren()[0], *call.GetChildren()[1], expr->GetReturnType())) {
+			auto alias = expr->GetAlias();
+			expr = std::move(lookup);
+			if (!alias.empty()) {
+				expr->SetAlias(alias);
+			}
 		}
 		return;
 	}
