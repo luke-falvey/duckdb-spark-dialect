@@ -154,7 +154,7 @@ example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) 
 
 [[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?i)\bWHERE\b.*\bmap_contains_key\s*\(\s*((nvl|coalesce|ifnull)\s*\(\s*)?map\s*\('
+sql = '(?i)\bWHERE\b.*\bmap_contains_key\s*\(\s*((nvl|coalesce|ifnull|map_filter)\s*\(\s*)?map\s*\('
 reason = """Plan-dependent in Spark 3.5.10: InferFiltersFromConstraints adds isnotnull(a) for every attribute a filter
 conjunct reaches through NullIntolerant expressions (ArrayContains, which map_contains_key is), and puts those inferred
 predicates first: `Filter (isnotnull(vc) AND array_contains(map_keys(map(concat(0, ch), b)), vc))`. A row whose lookup
@@ -163,7 +163,9 @@ in a projection, or map_keys(map(...)), raises NULL_MAP_KEY (live 3.5.10, Conver
 does not infer Spark's isnotnull constraints and builds the map for every row the filter sees (differential seeds
 9019 / 9020). The same through nvl /
 coalesce(map(...), m) (seed 9132: WHERE map_contains_key(nvl(map(vc, ...), m), CAST(timestamp_seconds(char_length(vc))
-AS STRING)) returns [] in Spark, the projection raises)."""
+AS STRING)) returns [] in Spark, the projection raises), and through map_filter (differential seed 9140: WHERE
+map_contains_key(map_filter(map(vc, NULL), (k, v) -> v > 0), vc) returns [] in Spark while the
+dialect raises; live 3.5.10 via D6b)."""
 example = "SELECT id FROM VALUES (1, 'a', 'x'), (2, NULL, NULL) AS v(id, ch, vc) CROSS JOIN (SELECT 1) WHERE map_contains_key(map(0 || ch, true), vc)"
 
 [[difference]]
