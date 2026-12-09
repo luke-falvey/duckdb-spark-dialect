@@ -47,7 +47,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"nullif", "(a, b) AS " S "case_when(" S "cmp_eq(a, b), NULL, a)"},
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
     // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
-    {"nvl2", "(a, b, c) AS " S "case_when(a IS NOT NULL, b, c)"},
+    // Nvl2 is If(IsNotNull(a), b, c): SimplifyConditionals keeps b when b and c are equal values (-0.0D / 0.0D)
+    {"nvl2", "(a, b, c) AS " S "if_value(a IS NOT NULL, b, c)"},
     {"isnull", "(a) AS " S "null_test_operand(a) IS NULL"},
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN true END)"},

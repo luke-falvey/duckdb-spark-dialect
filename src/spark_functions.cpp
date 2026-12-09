@@ -25987,6 +25987,23 @@ ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
 	return value;
 }
 
+//! Two values Spark's ConstantFolding makes literals that Literal.equals reads as the same (-0.0 and 0.0, NaNs, nested
+//! too); not an interval (CalendarInterval compares field by field, DuckDB's Value equality reads 1 month as 30 days),
+//! nor what Spark never folds (an elt, a higher-order function)
+bool SparkEqualFoldedValues(ClientContext &context, const Expression &left, const Expression &right) {
+	if (left.GetReturnType() != right.GetReturnType() ||
+	    TypeVisitor::Contains(left.GetReturnType(), LogicalTypeId::INTERVAL)) {
+		return false;
+	}
+	auto fold = [&](const Expression &value, Value &result) {
+		return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
+		       !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
+		       ExpressionExecutor::TryEvaluateScalar(context, value, result);
+	};
+	Value a, b;
+	return fold(left, a) && fold(right, b) && !a.IsNull() && !b.IsNull() && a.type() == b.type() && a == b;
+}
+
 //! case_when(cond1, value1, cond2, value2, ..., else)
 template <bool IS_IF>
 ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
@@ -26025,6 +26042,14 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 		result->CaseChecksMutable().push_back(std::move(check));
 	}
 	result->ElseMutable() = SparkImplicitCast(b, std::move(args.back()), type);
+	if (IS_IF && SparkEqualFoldedValues(input.context, *result->CaseChecks()[0].then_expr, *result->ElseExpression()) &&
+	    !SparkIsNondeterministic(*result->CaseChecks()[0].when_expr)) {
+		// SimplifyConditionals: If(c, t, f) with t semanticEquals f (after ConstantFolding; a deterministic c) is t,
+		// where CaseWhen keeps its else. Literal equality reads -0.0 as 0.0, nested too, so if(c, -0.0D, 0.0D) is -0.0
+		// on every row (live 3.5.10) and CASE WHEN c THEN -0.0D ELSE 0.0D END is 0.0. The ELSE becomes the THEN: the
+		// equal-branch fold (NullPropagationExpression) keeps the ELSE as it keeps a CASE's
+		result->ElseMutable() = result->CaseChecks()[0].then_expr->Copy();
+	}
 	return std::move(result);
 }
 
