@@ -1486,7 +1486,20 @@ ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 		auto name = StringUtil::Lower(item.Name());
 		if (name == "spsubscript") {
 			auto index = Expr(t, item.Cast<ListParseResult>().GetChild(1));
-			result = SparkCall("subscript", std::move(result), std::move(index));
+			// a subscript of the literal array() / array(NULL, ...) (CreateArray of VOID): its out-of-range item is not
+			// nullable under ANSI, which only the literal shows (its base is folded to a constant list when bound)
+			auto name_of_base = result->GetExpressionClass() == ExpressionClass::FUNCTION
+			                        ? StringUtil::Lower(result->Cast<FunctionExpression>().FunctionName().GetIdentifierName())
+			                        : string();
+			bool void_literal = name_of_base == "array";
+			if (void_literal) {
+				for (auto &arg : result->Cast<FunctionExpression>().GetArguments()) {
+					auto &value = arg.GetExpression();
+					void_literal = void_literal && value.GetExpressionClass() == ExpressionClass::CONSTANT &&
+					               value.Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::NULL_LITERAL;
+				}
+			}
+			result = SparkCall(void_literal ? "void_subscript" : "subscript", std::move(result), std::move(index));
 		} else if (name == "spfield") {
 			auto field = t.Transform<string>(item.Cast<ListParseResult>().GetChild(1));
 			vector<ExprPtr> args;
@@ -1946,7 +1959,8 @@ string DefaultFieldName(const ParsedExpression &expr, idx_t index) {
 		// (x).a and x['a'] (Spark's UnresolvedExtractValue with a string literal): the string
 		auto &func = expr.Cast<FunctionExpression>();
 		auto name = func.FunctionName().GetIdentifierName();
-		if ((StringUtil::CIEquals(name, "get_field") || StringUtil::CIEquals(name, "subscript")) &&
+		if ((StringUtil::CIEquals(name, "get_field") || StringUtil::CIEquals(name, "subscript") ||
+		     StringUtil::CIEquals(name, "void_subscript")) &&
 		    func.GetArguments().size() == 2 &&
 		    func.GetArguments()[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
 			auto &literal = func.GetArguments()[1].GetExpression().Cast<ConstantExpression>().GetLiteral();
@@ -6093,7 +6107,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				out = "grouping_id" + text.substr(8); // grouping(a, b) -> grouping_id(a, b)
 				return true;
 			}
-			if (name == "subscript" && args.size() == 2) {
+			if ((name == "subscript" || name == "void_subscript") && args.size() == 2) {
 				// a[i], m[k]: GetArrayItem / GetMapValue
 				string base, index;
 				if (!SparkNameText(args[0].GetExpression(), base) || !SparkNameText(args[1].GetExpression(), index)) {

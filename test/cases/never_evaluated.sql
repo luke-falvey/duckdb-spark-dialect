@@ -295,3 +295,59 @@ SELECT count_if(g NOT IN (regexp_extract('0', '', 3), vc, '0', NULL)) FROM ne_t;
 SELECT sum(if(g NOT IN (regexp_extract('0', '', 3), vc, '0', NULL), 1, 0)) FROM ne_t;
 
 SELECT k, count_if(id > 1), count_if(NULL) FROM ne_t GROUP BY k ORDER BY k;
+
+-- ===== an item of array() / array(NULL) (ARRAY<VOID>) at a literal index out of range is not nullable under ANSI:
+-- IS [NOT] NULL of it folds without evaluating it (conf fuzz seed 9132) =====
+SELECT id FROM ne_t WHERE array(NULL)[2] IS NULL;
+
+SELECT id FROM ne_t WHERE array()[2] IS NULL;
+
+SELECT id, isnull(array(NULL)[2]), array(NULL)[2] IS NOT NULL, array(NULL)[0] IS NULL FROM ne_t ORDER BY id;
+
+-- a COALESCE whose first argument is nullable folds all its arguments as conditional branches: the item becomes NULL;
+-- one cut after a first argument that is not nullable is folded whole and raises (seed 9132)
+SELECT id, coalesce(translate(array(NULL)[5], g, g), g), coalesce(vc, array(NULL)[5]), coalesce(array(1)[5] + k, 0)
+FROM ne_t ORDER BY id;
+
+SELECT coalesce(array(1)[5] + 1, 0) FROM ne_t;
+
+-- the IS NOT NULL twin and a negative index (seed 9132)
+SELECT count(*) FROM ne_t WHERE array()[-1] IS NOT NULL;
+
+-- coalesce(array(...), x) is the array constructor (not nullable), and its INT literal item out of range is NULL
+-- (SimplifyExtractValueOps), whatever ANSI says (seed 9129)
+SELECT id, coalesce(array(CAST(k AS BIGINT), id), ai)[5] FROM ne_t ORDER BY id;
+
+-- Greatest / Least are not nullable when an argument is not: isnotnull of it folds (seed 9128)
+SELECT id, isnotnull(greatest(element_at(ai, 0), 0)), isnull(least(element_at(ai, 0), 1)) FROM ne_t ORDER BY id;
+
+SELECT greatest(element_at(ai, 0), 0) FROM ne_t;
+
+-- equal CASE branches over a constant operand: the comparison with the item is never evaluated (seed 9132)
+SELECT id, CASE date_format(make_date('2024', 2, 5), 'EEE MMM d yyyy') WHEN array(g)[5] THEN bin ELSE bin END
+FROM ne_t ORDER BY id;
+
+-- Concat is nullable when a child is, ConcatWs when its separator is, Coalesce not when an argument is not: the
+-- COALESCE is cut after such a first argument and its item folded as a conditional branch (engine review, live 3.5.10)
+SELECT id, coalesce(concat_ws(',', g, array('a')[5]), g), coalesce(concat(coalesce(g, 'x'), array('a')[5]), g),
+  coalesce(nvl(g, 'x') || array('a')[5], g), coalesce(concat(g, array('a')[5]), 'z') FROM ne_t ORDER BY id;
+
+SELECT id FROM ne_t WHERE array(NULL)[2] IS UNKNOWN;
+
+-- an inner COALESCE cut after its not-nullable item leaves no column: the whole first argument is folded and raises
+-- (engine review, live 3.5.10)
+SELECT coalesce(coalesce(array('a')[5], g), 'z') FROM ne_t;
+
+SELECT nvl(nvl(array('a')[5], g), g) FROM ne_t;
+
+SELECT coalesce(upper(coalesce(array('a')[5], g)), 'z') FROM ne_t;
+
+-- only an item of the literal array() / array(NULL, ...) is not nullable: other VOID arrays are not CreateArray, their
+-- out-of-range item is nullable and IsNull of it is evaluated (round 16; live 3.5.10)
+SELECT array_repeat(NULL, 3)[5] IS NULL FROM ne_t;
+
+SELECT flatten(array(array(NULL)))[5] IS NULL FROM ne_t;
+
+SELECT (CASE WHEN true THEN array(NULL) END)[5] IS NULL FROM ne_t;
+
+SELECT id, array(NULL, NULL)[5] IS NOT NULL, array(NULL)[0] IS NULL, array(NULL)[0], array()[-1] IS NULL FROM ne_t ORDER BY id;

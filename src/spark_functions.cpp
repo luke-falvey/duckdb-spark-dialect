@@ -11115,6 +11115,65 @@ bool IsSparkConstructor(const Expression &expr) {
 //! false for it in both modes); the spark_not_nullable marker (ElementAt over a literal array, see BindElementAt).
 static bool IsNullConstant(const Expression &expr);
 
+//! An item of array() / array(NULL) (ARRAY<VOID>, which no spark_not_nullable marker can mark: VOID has no stand-in) at
+//! a literal index out of range under ANSI (the spark_ansi_index check): Spark's GetArrayItem over a CreateArray with a
+//! literal ordinal out of range is not nullable under ANSI (computeNullabilityFromArray), so NullPropagation folds
+//! IsNull of it to false (seed 9132)
+bool VoidItemOutOfRange(const Expression &tagged) {
+	// only the literal's item, tagged spark_void_item by BindVoidSubscript: other VOID arrays (array_repeat(NULL, 3),
+	// flatten(array(array(NULL))), a CASE) are nullable items Spark evaluates (live 3.5.10: they raise)
+	if (tagged.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !IsNull(tagged.GetReturnType())) {
+		return false;
+	}
+	auto &tag = tagged.Cast<BoundFunctionExpression>();
+	auto tag_kernel = tag.BindInfo() ? dynamic_cast<const SparkKernelData *>(tag.BindInfo().get()) : nullptr;
+	if (!tag_kernel || !StringUtil::StartsWith(tag_kernel->key, "spark_void_item(") || tag.GetChildren().size() != 1) {
+		return false;
+	}
+	auto &expr = *tag.GetChildren()[0];
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	if (func.Function().GetName().GetIdentifierName() != "list_extract" || func.GetChildren().size() != 2) {
+		return false;
+	}
+	auto &base = *func.GetChildren()[0];
+	auto &index = *func.GetChildren()[1];
+	int64_t size;
+	if (base.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	    !base.Cast<BoundConstantExpression>().GetValue().IsNull()) {
+		// (array() and array(NULL, ...) reach here folded to a constant list)
+		size = int64_t(ListValue::GetChildren(base.Cast<BoundConstantExpression>().GetValue()).size());
+	} else if (base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	           base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value") {
+		size = int64_t(base.Cast<BoundFunctionExpression>().GetChildren().size());
+	} else {
+		return false;
+	}
+	if (index.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &check = index.Cast<BoundFunctionExpression>();
+	auto kernel = check.BindInfo() ? dynamic_cast<const SparkKernelData *>(check.BindInfo().get()) : nullptr;
+	if (!kernel || !StringUtil::StartsWith(kernel->key, "spark_ansi_index") || check.GetChildren().empty()) {
+		return false;
+	}
+	const Expression *position = check.GetChildren()[0].get();
+	if (BoundCastExpression::IsCast(*position)) {
+		position = &BoundCastExpression::Child(position->Cast<BoundFunctionExpression>());
+	}
+	if (position->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &value = position->Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || !value.type().IsIntegral()) {
+		return false;
+	}
+	auto i = value.GetValue<int64_t>();
+	return i < 0 || i >= size;
+}
+
 bool NonNullableExpression(const Expression &expr, const vector<const Expression *> *sources = nullptr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
 		// a parameter of invoke's lambda: the argument it names
@@ -11123,6 +11182,46 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 		return !expr.Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	if (VoidItemOutOfRange(expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// Greatest / Least skip NULL arguments: not nullable when one argument is not (nullable = children.forall),
+		// so isnotnull(greatest(element_at(ai, 0), 0)) is true without evaluating element_at (seed 9128)
+		auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		auto &arguments = expr.Cast<BoundFunctionExpression>().GetChildren();
+		if (name == "||" || name == "concat") {
+			// Concat: nullable when a child is (live 3.5.10: coalesce(concat(coalesce(g, 'x'), array('a')[5]), g) is
+			// NULL, the coalesce cut to the concat)
+			for (auto &child : arguments) {
+				if (!NonNullableExpression(*child, sources)) {
+					return false;
+				}
+			}
+			return !arguments.empty();
+		}
+		if (name == "concat_ws") {
+			// ConcatWs: nullable when its separator is
+			return !arguments.empty() && NonNullableExpression(*arguments[0], sources);
+		}
+		if (name == "greatest" || name == "least") {
+			for (auto &child : expr.Cast<BoundFunctionExpression>().GetChildren()) {
+				if (NonNullableExpression(*child, sources)) {
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// Coalesce: not nullable when an argument is not (nvl(g, 'x'))
+		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (NonNullableExpression(*child, sources)) {
+				return true;
+			}
+		}
+		return false;
 	}
 	switch (expr.GetExpressionType()) {
 	case ExpressionType::COMPARE_NOT_DISTINCT_FROM: // EqualNullSafe (<=>, equal_null)
@@ -15868,6 +15967,39 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		return;
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_extract" &&
+	    expr->Cast<BoundFunctionExpression>().GetChildren().size() == 2) {
+		// SimplifyExtractValueOps over an array constructor this pass exposed (coalesce(array(x, y), ai) is array(x, y),
+		// the constructor not nullable): an INT literal index out of range is NULL, whatever ANSI says (seed 9129:
+		// coalesce(array(CAST(b AS BIGINT), bit_count(k)), ai)[5] is NULL). BindSubscriptImpl does the same at bind
+		// time over a constructor written as the base; a foldable one is folded first by Spark, and raises
+		auto &func = expr->Cast<BoundFunctionExpression>();
+		auto &base = *func.GetChildren()[0];
+		auto &index = *func.GetChildren()[1];
+		if (base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && !base.IsFoldable() &&
+		    base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
+		    index.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &check = index.Cast<BoundFunctionExpression>();
+			auto kernel = check.BindInfo() ? dynamic_cast<const SparkKernelData *>(check.BindInfo().get()) : nullptr;
+			const Expression *position = check.GetChildren().empty() ? nullptr : check.GetChildren()[0].get();
+			if (position && BoundCastExpression::IsCast(*position)) {
+				position = &BoundCastExpression::Child(position->Cast<BoundFunctionExpression>());
+			}
+			if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index") && position &&
+			    position->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+			    position->GetReturnType().id() == LogicalTypeId::INTEGER) {
+				auto &value = position->Cast<BoundConstantExpression>().GetValue();
+				auto size = int64_t(base.Cast<BoundFunctionExpression>().GetChildren().size());
+				if (!value.IsNull() && (value.GetValue<int64_t>() < 0 || value.GetValue<int64_t>() >= size)) {
+					auto alias = expr->GetAlias();
+					expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+					expr->SetAlias(alias);
+					return;
+				}
+			}
+		}
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 	    expr->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "map_extract_value" &&
 	    expr->Cast<BoundFunctionExpression>().GetChildren().size() == 2) {
 		// SimplifyExtractValueOps after NullPropagation left a map constructor as the base (coalesce(map(ch, 100), m)['a']
@@ -15922,6 +16054,39 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 //! without raising (isConditionalBranch), then SimplifyExtractValueOps rewrites an out-of-range literal item of the
 //! array constructor to NULL, also under ANSI: nvl(vc, array(NULL)[1]) is vc, never raising. Outside a conditional
 //! the constant item is folded first and raises (array(0, 1)[5]).
+//! Whether Spark folds `expr` once NullPropagation has cut its COALESCEs after their first argument declared not
+//! nullable: a column, a volatile call or a subquery left after the cut keeps it unfoldable (coalesce(array('a')[5], g)
+//! is cut to the foldable item; coalesce(g, array('a')[5]) keeps g)
+static bool FoldableAfterCut(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF || expr.IsVolatile() ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+		return false;
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (!FoldableAfterCut(*child)) {
+				return false;
+			}
+			if (NonNullableExpression(*child)) {
+				return true;
+			}
+		}
+		return true;
+	}
+	bool any_child = false;
+	bool result = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		any_child = true;
+		result = result && FoldableAfterCut(child);
+	});
+	return any_child ? result : expr.IsFoldable();
+}
+
 static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expression> &expr, bool conditional) {
 	if (conditional && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr->Cast<BoundFunctionExpression>();
@@ -15959,18 +16124,42 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 		// under ANSI, so coalesce(array(NULL)[1], vc) keeps only it and raises, while
 		// coalesce(CASE WHEN true THEN array('a', 'b') END[2], y) is y (seed 9129)
 		auto &children = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		// NullPropagation truncates a COALESCE after its first argument Spark declares not nullable, and a COALESCE
+		// cut to foldable arguments is folded whole (and raises); otherwise all its arguments are conditional. So the
+		// first one is conditional where it is nullable: a bare item of something other than the array constructor
+		// (a CASE, or the constant it folded to), or an expression over a column that the dialect cannot prove not
+		// nullable (live 3.5.10: coalesce(translate(array(NULL)[5], g, g), g) is g; coalesce(upper(array(NULL)[5]), g)
+		// and coalesce(array(NULL)[1], g) raise; seed 9132)
+		// Spark cuts the COALESCE after its first argument it declares not nullable; what is left, if not foldable,
+		// keeps its arguments conditional branches, the first one too. The dialect proves non-nullability only for
+		// some expressions, so the first argument counts as conditional only where that is sure: proven not nullable,
+		// over a column, or a bare item of a non-constructor base (coalesce(upper(array(NULL)[5]), g) still raises)
 		bool first_conditional = false;
-		if (!expr->IsFoldable() && !children.empty() &&
-		    children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-			auto &first = children[0]->Cast<BoundFunctionExpression>();
-			if (first.Function().GetName().GetIdentifierName() == "list_extract" && !first.GetChildren().empty()) {
-				// an item of the array constructor out of range is bound marked not nullable (BindSubscriptImpl), so a
-				// bare list_extract here has another base: a CASE (or a constant it folded to) is nullable
-				auto &base = *first.GetChildren()[0];
-				first_conditional =
-				    !(base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-				      base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value");
+		if (!children.empty()) {
+			idx_t cut = children.size();
+			for (idx_t i = 0; i < children.size(); i++) {
+				if (NonNullableExpression(*children[i])) {
+					cut = i + 1;
+					break;
+				}
 			}
+			bool foldable = true;
+			for (idx_t i = 0; i < cut; i++) {
+				foldable = foldable && FoldableAfterCut(*children[i]);
+			}
+			auto &first = *children[0];
+			bool sure = NonNullableExpression(first);
+			if (!sure && first.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    first.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_extract" &&
+			    !first.Cast<BoundFunctionExpression>().GetChildren().empty()) {
+				auto &base = *first.Cast<BoundFunctionExpression>().GetChildren()[0];
+				sure = !(base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				         base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value");
+			}
+			// a column left after Spark's cut (not one in a tail it drops: coalesce(coalesce(array('a')[5], g), 'z')
+			// raises, live 3.5.10)
+			sure = sure || !FoldableAfterCut(first);
+			first_conditional = !foldable && sure;
 		}
 		for (idx_t i = 0; i < children.size(); i++) {
 			NullConditionalConstantItems(context, children[i], conditional || i > 0 || first_conditional);
@@ -21733,6 +21922,24 @@ ExprP BindSubscript(FunctionBindExpressionInput &input) {
 	return BindSubscriptImpl(input, true);
 }
 
+//! void_subscript(array(NULL, ...), i): the grammar's subscript of the literal array() / array(NULL, ...); its ANSI
+//! item is marked spark_void_item (see VoidItemOutOfRange)
+ExprP BindVoidSubscript(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "[]", 2, 2);
+	auto result = BindSubscriptImpl(input, true);
+	if (!AnsiEnabled(input.context) || !IsNull(result->GetReturnType()) ||
+	    result->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    result->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "list_extract") {
+		return result;
+	}
+	Builder b(input.context);
+	auto type = result->GetReturnType();
+	ScalarFunction tag(Identifier("spark_void_item"), {type}, type, NullItemKernel);
+	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	tag.SetFallible();
+	return b.Kernel(tag, std::move(result));
+}
+
 //! schema_of_input(value, 'json' | 'csv'): the value of schema_of_json / schema_of_csv. In spark_strict a value that is
 //! not a string follows Spark 3.5.10: a column is NON_FOLDABLE_INPUT, a foldable NULL UNEXPECTED_NULL, and any other
 //! foldable value the unclassified ClassCastException of checkInputDataTypes, which evaluates the child as a UTF8String
@@ -25174,6 +25381,11 @@ ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
 			return MarkNotNullable(b, func.GetChildren()[0]->Copy());
 		}
 	}
+	if (VoidItemOutOfRange(*value)) {
+		// an item of array() / array(NULL) at a literal index out of range under ANSI: not nullable, so the user's
+		// IS [NOT] NULL folds without evaluating it (seed 9132: WHERE array(NULL)[2] IS NULL is false)
+		return b.Constant(Value::BOOLEAN(true));
+	}
 	return value;
 }
 
@@ -28307,6 +28519,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"concat_op", BindConcat},
 	    {"concat", BindConcat},
 	    {"subscript", BindSubscript},
+	    {"void_subscript", BindVoidSubscript},
 	    {"get_value", BindGet},
 	    {"schema_of_input", BindSchemaOfInput},
 	    {"get_field", BindGetField},
