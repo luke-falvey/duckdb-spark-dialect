@@ -13061,8 +13061,8 @@ int IntegerDigits(const LogicalType &type) {
 //! DecimalPrecision.widerDecimalType keeps the fraction digits and drops integer digits beyond precision 38): Spark's
 //! non-ANSI cast makes a value that does not fit NULL, where DuckDB's cast raises an error. Such casts become
 //! TRY_CASTs (only narrowing ones: the other casts and the plans around them are unchanged).
-void SparkDecimalNarrowing(ClientContext &context, ExprP &expr) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { SparkDecimalNarrowing(context, child); });
+void SparkDecimalNarrowing(ClientContext &context, ExprP &expr, bool ansi) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { SparkDecimalNarrowing(context, child, ansi); });
 	auto input = BinderCastInput(expr);
 	if (!input || expr->GetReturnType().id() != LogicalTypeId::DECIMAL) {
 		return;
@@ -13072,17 +13072,28 @@ void SparkDecimalNarrowing(ClientContext &context, ExprP &expr) {
 	if (digits < 0 || digits <= IntegerDigits(expr->GetReturnType())) {
 		return;
 	}
+	if (ansi && ((*input)->IsVolatile() || (*input)->HasSubquery())) {
+		return; // the check reads the input twice (DuckDB's error stays)
+	}
 	auto target = expr->GetReturnType();
 	auto alias = expr->GetAlias();
-	expr = BoundCastExpression::AddCastToType(context, std::move(*input), target, true);
+	if (ansi) {
+		// Spark's ANSI cast: NUMERIC_VALUE_OUT_OF_RANGE naming the value and the type (Decimal.toPrecision)
+		Builder b(context);
+		auto copy = (*input)->Copy();
+		expr = RaiseCastError(b, BoundCastExpression::AddCastToType(context, std::move(*input), target, true),
+		                      std::move(copy), SparkCastError::DECIMAL_RANGE);
+	} else {
+		expr = BoundCastExpression::AddCastToType(context, std::move(*input), target, true);
+	}
 	expr->SetAlias(alias);
 }
 
-void SparkDecimalNarrowingPlan(ClientContext &context, LogicalOperator &op) {
+void SparkDecimalNarrowingPlan(ClientContext &context, LogicalOperator &op, bool ansi) {
 	for (auto &child : op.children) {
-		SparkDecimalNarrowingPlan(context, *child);
+		SparkDecimalNarrowingPlan(context, *child, ansi);
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { SparkDecimalNarrowing(context, *expr); });
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { SparkDecimalNarrowing(context, *expr, ansi); });
 }
 
 void StrictCoercionChecks(Builder &b, LogicalOperator &op, bool ansi) {
@@ -14128,9 +14139,9 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 			CheckSubqueryCorrelationsPlan(*statement.plan);
 		}
 		CheckPostBindPlan(b, *statement.plan, *dialect == "spark_strict", AnsiEnabled(input.context));
-		if (!AnsiEnabled(input.context) && !HasInsert(*statement.plan)) {
+		if (!HasInsert(*statement.plan)) {
 			// (an INSERT's casts of its values to the columns are store assignment, StoreAssignPlan's)
-			SparkDecimalNarrowingPlan(input.context, *statement.plan);
+			SparkDecimalNarrowingPlan(input.context, *statement.plan, AnsiEnabled(input.context));
 		}
 		if (!HasInsert(*statement.plan)) {
 			// when the statement is bound, as Spark's analyzer; an INSERT after its store assignment (SparkPreOptimize)
