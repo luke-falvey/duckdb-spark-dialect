@@ -9298,7 +9298,9 @@ void TypedLiteralPlan(Builder &b, LogicalOperator &op) {
 // x [NOT] IN (subquery): Spark plans it as an existence join, so it is never NULL: IN is true where a row matches and
 // false otherwise (also for a NULL x or a NULL in the subquery); NOT IN (Not(InSubquery), null-aware) is false where
 // a row matches or compares NULL, true otherwise (also for a NULL x against an empty subquery). A NULL literal x
-// stays NULL (Spark folds it). DuckDB plans the subquery as a MARK join whose mark column is NULL in these cases:
+// stays NULL (Spark folds it), also a column the optimizer folds to NULL before RewritePredicateSubquery: a
+// projection's NULL alias carried up through Project / Filter / Join / Limit / Distinct and UNION ALL branches
+// (ProbeFoldsToNull; Spark expert, live 3.5.10). DuckDB plans the subquery as a MARK join whose mark column is NULL in these cases:
 // references to the mark become coalesce(mark, false), or coalesce(mark, true) under an odd number of NOTs (see
 // RewriteMarks). Filter predicates made of AND / OR / NOT are left alone so DuckDB still plans semi / anti joins.
 //===----------------------------------------------------------------------===//
@@ -9314,9 +9316,253 @@ struct InSubqueryMark {
 	bool keep = false;
 };
 
-void CollectInSubqueryMarks(ClientContext &context, LogicalOperator &op, vector<InSubqueryMark> &marks) {
+//! The value of a probe column as Spark's optimizer sees it before RewritePredicateSubquery: CollapseProject /
+//! FoldablePropagation carry a projection's foldable alias up through Project, Filter, inner joins and the preserved
+//! side of outer joins, Limit, Distinct, Order, Window, grouping columns, CTEs (inlined), INTERSECT / EXCEPT (semi /
+//! anti joins of the left side) and into each branch of UNION, then ConstantFolding / NullPropagation fold the probe.
+//! Values of a VALUES list (ConvertToLocalRelation turns a projection over it into data first), a table scan, an
+//! aggregate, a window function and the nullable side of an outer or single join are never propagated (Spark expert,
+//! live 3.5.10). Each column is folded once (memo) within a work budget.
+struct ProbeState {
+	explicit ProbeState(ClientContext &context_p) : context(context_p) {
+	}
+	ClientContext &context;
+	//! the definitions of the plan's materialized CTEs by index
+	unordered_map<idx_t, LogicalOperator *> ctes;
+	//! folded columns by (table index, column index): the constant, or no value where the column is not foldable
+	map<pair<idx_t, idx_t>, unique_ptr<Value>> memo;
+	idx_t budget = 4096;
+};
+
+static void CollectProbeCTEs(LogicalOperator &op, unordered_map<idx_t, LogicalOperator *> &ctes) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && !op.children.empty()) {
+		ctes[op.Cast<LogicalMaterializedCTE>().table_index.index] = op.children[0].get();
+	}
 	for (auto &child : op.children) {
-		CollectInSubqueryMarks(context, *child, marks);
+		CollectProbeCTEs(*child, ctes);
+	}
+}
+
+static bool OverOneRow(LogicalOperator &op) {
+	auto current = &op;
+	while ((current->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	        current->type == LogicalOperatorType::LOGICAL_FILTER) &&
+	       current->children.size() == 1) {
+		current = current->children[0].get();
+	}
+	return current->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
+}
+
+//! The operator is VALUES data, or a Project / Filter / Limit chain over it
+static bool OverLocalRelation(LogicalOperator &op) {
+	auto current = &op;
+	while (true) {
+		switch (current->type) {
+		case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		case LogicalOperatorType::LOGICAL_CHUNK_GET:
+			return true;
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			// a VALUES relation as the binder plans a view of it: VALUES data crossed with a one-row projection
+			return current->children.size() == 2 &&
+			       ((OverLocalRelation(*current->children[0]) && OverOneRow(*current->children[1])) ||
+			        (OverOneRow(*current->children[0]) && OverLocalRelation(*current->children[1])));
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+			if (current->children.size() != 1) {
+				return false;
+			}
+			current = current->children[0].get();
+			break;
+		default:
+			return false;
+		}
+	}
+}
+
+static bool FoldProbeColumn(ProbeState &state, LogicalOperator &op, const ColumnBinding &binding, Value &out);
+
+//! The expression folded to a constant, its column references read below `scope`
+static bool FoldProbe(ProbeState &state, const Expression &expr, LogicalOperator &scope, Value &out) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return FoldProbeColumn(state, scope, expr.Cast<BoundColumnRefExpression>().Binding(), out);
+	}
+	ExprP copy;
+	bool folded = true;
+	if (!expr.IsFoldable()) {
+		// replace its column references by their constants (the rest must then be foldable)
+		copy = expr.Copy();
+		std::function<void(ExprP &)> replace = [&](ExprP &child) {
+			if (!folded) {
+				return;
+			}
+			if (child->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				Value value;
+				if (!FoldProbeColumn(state, scope, child->Cast<BoundColumnRefExpression>().Binding(), value)) {
+					folded = false;
+					return;
+				}
+				child = make_uniq<BoundConstantExpression>(value.DefaultCastAs(child->GetReturnType()));
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(*child, replace);
+		};
+		replace(copy);
+		if (!folded || !copy->IsFoldable()) {
+			return false;
+		}
+	}
+	return ExpressionExecutor::TryEvaluateScalar(state.context, copy ? *copy : expr, out);
+}
+
+static bool FoldProbeColumnUncached(ProbeState &state, LogicalOperator &op, const ColumnBinding &binding, Value &out) {
+	if (state.budget == 0) {
+		return false;
+	}
+	state.budget--;
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = op.Cast<LogicalProjection>();
+		if (projection.table_index == binding.table_index) {
+			auto column = binding.column_index.GetIndex();
+			if (column >= projection.expressions.size() || op.children.empty() || OverLocalRelation(*op.children[0])) {
+				return false;
+			}
+			return FoldProbe(state, *projection.expressions[column], *op.children[0], out);
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_UNION: {
+		// the projection is pushed into each branch: the probe is NULL when every branch's column is
+		auto &setop = op.Cast<LogicalSetOperation>();
+		auto column = binding.column_index.GetIndex();
+		if (setop.table_index != binding.table_index || op.children.empty()) {
+			return false;
+		}
+		for (auto &child : op.children) {
+			auto bindings = child->GetColumnBindings();
+			Value value;
+			if (column >= bindings.size() || !FoldProbeColumn(state, *child, bindings[column], value) ||
+			    !value.IsNull()) {
+				return false;
+			}
+			out = value;
+		}
+		return true;
+	}
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_EXCEPT: {
+		// ReplaceIntersectWithSemiJoin / ReplaceExceptWithAntiJoin: the left side's columns
+		auto &setop = op.Cast<LogicalSetOperation>();
+		if (setop.table_index != binding.table_index || op.children.empty()) {
+			return false;
+		}
+		auto bindings = op.children[0]->GetColumnBindings();
+		auto column = binding.column_index.GetIndex();
+		return column < bindings.size() && FoldProbeColumn(state, *op.children[0], bindings[column], out);
+	}
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		// a grouping column (FoldablePropagation through Aggregate); an aggregate's value is never propagated
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		auto column = binding.column_index.GetIndex();
+		if (aggregate.group_index != binding.table_index || aggregate.grouping_sets.size() > 1 ||
+		    column >= aggregate.groups.size() || op.children.empty()) {
+			return false;
+		}
+		return FoldProbe(state, *aggregate.groups[column], *op.children[0], out);
+	}
+	case LogicalOperatorType::LOGICAL_CTE_REF: {
+		auto &ref = op.Cast<LogicalCTERef>();
+		if (ref.table_index != binding.table_index) {
+			return false;
+		}
+		auto entry = state.ctes.find(ref.cte_index.index);
+		if (entry == state.ctes.end()) {
+			return false;
+		}
+		auto bindings = entry->second->GetColumnBindings();
+		auto column = binding.column_index.GetIndex();
+		return column < bindings.size() && FoldProbeColumn(state, *entry->second, bindings[column], out);
+	}
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		// the query over the CTE is its last child
+		return !op.children.empty() && FoldProbeColumnUncached(state, *op.children.back(), binding, out);
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN: {
+		// FoldablePropagation stops at the nullable side of an outer join and of a single join (a correlated scalar
+		// subquery, a left outer join in Spark); an outer join ON false, which the optimizer may remove first, depends
+		// on the other side's relation: not followed either
+		auto &join = op.Cast<LogicalJoin>();
+		if (join.join_type == JoinType::INNER || join.join_type == JoinType::MARK || join.join_type == JoinType::SEMI ||
+		    join.join_type == JoinType::ANTI || op.children.size() != 2) {
+			break;
+		}
+		bool from_left = false;
+		for (auto &left_binding : op.children[0]->GetColumnBindings()) {
+			from_left = from_left || left_binding == binding;
+		}
+		bool nullable = join.join_type == JoinType::OUTER ||
+		                ((join.join_type == JoinType::LEFT || join.join_type == JoinType::SINGLE) && !from_left) ||
+		                (join.join_type == JoinType::RIGHT && from_left);
+		if (nullable) {
+			return false;
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		break;
+	default:
+		return false;
+	}
+	// an operator that passes its children's columns on
+	for (auto &child : op.children) {
+		for (auto &child_binding : child->GetColumnBindings()) {
+			if (child_binding == binding) {
+				// the same column one operator down (not a new one: no memo entry of its own)
+				return FoldProbeColumnUncached(state, *child, binding, out);
+			}
+		}
+	}
+	return false;
+}
+
+static bool FoldProbeColumn(ProbeState &state, LogicalOperator &op, const ColumnBinding &binding, Value &out) {
+	auto key = make_pair(binding.table_index.index, binding.column_index.GetIndex());
+	auto entry = state.memo.find(key);
+	if (entry != state.memo.end()) {
+		if (!entry->second) {
+			return false;
+		}
+		out = *entry->second;
+		return true;
+	}
+	// (a column reached from another scope is the same column: bindings are unique in the plan)
+	state.memo[key] = nullptr;
+	Value value;
+	if (!FoldProbeColumnUncached(state, op, binding, value)) {
+		return false;
+	}
+	state.memo[key] = make_uniq<Value>(value);
+	out = value;
+	return true;
+}
+
+//! x of x IN (subquery) folds to NULL in Spark's optimizer (NullPropagation then makes the IN NULL)
+static bool ProbeFoldsToNull(ProbeState &state, const Expression &probe, LogicalOperator &left) {
+	Value value;
+	return FoldProbe(state, probe, left, value) && value.IsNull();
+}
+
+void CollectInSubqueryMarks(ProbeState &state, LogicalOperator &op, vector<InSubqueryMark> &marks) {
+	auto &context = state.context;
+	for (auto &child : op.children) {
+		CollectInSubqueryMarks(state, *child, marks);
 	}
 	if ((op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.type != LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
 		return;
@@ -9334,7 +9580,9 @@ void CollectInSubqueryMarks(ClientContext &context, LogicalOperator &op, vector<
 		equality = true;
 		equalities++;
 		auto &left = condition.GetLHS();
-		if (left.IsFoldable() && ExpressionExecutor::EvaluateScalar(context, left).IsNull()) {
+		Value literal;
+		if ((left.IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, left, literal) && literal.IsNull()) ||
+		    (!join.children.empty() && ProbeFoldsToNull(state, left, *join.children[0]))) {
 			null_value = true;
 		}
 	}
@@ -9475,9 +9723,9 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 //! IllegalStateException "Couldn't find exists#.. in [..]" when the query runs (RewritePredicateSubquery). DuckDB plans
 //! it as a MARK join over the aggregate that the projection reads; HAVING (a filter), a predicate that is itself a
 //! grouping expression and `max(a) IN (...)` work in Spark too and are not matched.
-void StrictInSubqueryOverAggregate(LogicalOperator &op) {
+void StrictInSubqueryOverAggregate(ProbeState &state, LogicalOperator &op) {
 	for (auto &child : op.children) {
-		StrictInSubqueryOverAggregate(*child);
+		StrictInSubqueryOverAggregate(state, *child);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.children.empty()) {
 		return;
@@ -9514,6 +9762,17 @@ void StrictInSubqueryOverAggregate(LogicalOperator &op) {
 	for (auto &join_ref : joins) {
 		auto &join = join_ref.get();
 		if (!referenced.count(join.mark_index.index)) {
+			continue;
+		}
+		// x IN (...) whose x the optimizer folds to NULL is the NULL literal before RewritePredicateSubquery runs
+		bool folded = false;
+		for (auto &condition : join.conditions) {
+			if (condition.IsComparison() && condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
+			    join.conditions.size() == 1 && !join.children.empty()) {
+				folded = ProbeFoldsToNull(state, condition.GetLHS(), *join.children[0]);
+			}
+		}
+		if (folded) {
 			continue;
 		}
 		any_marks = true;
@@ -16428,7 +16687,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		UnusedUnionColumnsPlan(*plan, referenced, false);
 	}
 	if (strict) {
-		StrictInSubqueryOverAggregate(*plan);
+		ProbeState probe_state(input.context);
+		CollectProbeCTEs(*plan, probe_state.ctes);
+		StrictInSubqueryOverAggregate(probe_state, *plan);
 	}
 	ScalarSubqueryErrorPlan(*plan);
 	CountOfConstructorPlan(input.context, *plan);
@@ -16459,7 +16720,12 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		RejectedAliasCastPlan(*plan);
 	}
 	vector<InSubqueryMark> marks;
-	CollectInSubqueryMarks(input.context, *plan, marks);
+	{
+		// (a state of its own: the passes in between rewrite the plan)
+		ProbeState probe_state(input.context);
+		CollectProbeCTEs(*plan, probe_state.ctes);
+		CollectInSubqueryMarks(probe_state, *plan, marks);
+	}
 	if (!marks.empty()) {
 		InSubqueryPlan(marks, *plan);
 		for (auto &mark : marks) {
