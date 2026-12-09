@@ -306,31 +306,3 @@ arguments is non-nullable (TernaryExpression), and NullPropagation folds `... IS
 would raise REGEX_GROUP_INDEX; the dialect's regexp_extract binds as a CASE that SparkNonNullable does not read (Spark
 expert, live 3.5.10)."""
 example = "SELECT id FROM range(2) WHERE regexp_extract('0', '', 5) IS NULL"
-
-[[difference]]
-signature = "duck_error|*"
-sql = '''(?is)\bisnull\s*\(\s*(string|CAST)\s*\(\s*(equal_null|.*<=>)'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123 [4]): isnull(string(equal_null(a, b)))
-is false in Spark without evaluating a or b (EqualNullSafe and its cast to STRING are non-nullable; NullPropagation);
-the dialect's string() of a BOOLEAN binds in a form its nullability table does not read yet (Spark expert, live 3.5.10)."""
-example = "SELECT id FROM (SELECT id, CAST(12345678901234567890 AS DECIMAL(38,0)) + id AS d FROM range(2)) WHERE isnull(string(equal_null(CAST(d AS SMALLINT), id)))"
-
-[[difference]]
-signature = "duck_error|*"
-sql = '''(?is)\barray\s*\(\s*\)\s*\[\s*-?\d+\s*\]'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9126 [29]): array()[n] in a CASE branch
-Spark does not always take: ConstantFolding keeps a conditional branch whose folding fails, then
-SimplifyExtractValueOps rewrites the empty array constructor's out-of-range item to NULL; the dialect evaluates it."""
-example = "SELECT id, CASE WHEN id >= 0 THEN array()[2] END AS c FROM range(2)"
-
-[[difference]]
-signature = "duck_error|*"
-sql = '''(?is)<=>\s*nullif\s*\('''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126 [31]; the PushFoldableIntoBranches family of the
-seed 9022 entry): `'' <=> nullif(' x ', a[0])` is `'' <=> if(' x ' = a[0], NULL, ' x ')`, which Spark folds through
-PushFoldableIntoBranches to if(c, false, false), SimplifyConditionals to false and PruneFilters to an empty relation:
-a[0] never runs; the dialect evaluates it."""
-example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS a FROM range(2)) WHERE ('' <=> nullif(' x ', a[0]))"

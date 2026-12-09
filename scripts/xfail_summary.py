@@ -112,12 +112,7 @@ def main():
               "timestamp_millis(element_at(array(), 1)) (the analyzer's ImplicitTypeCasts replaces a NullType argument "
               "of an ExpectsInputTypes function by a NULL literal); regexp_extract(<literals>) IS NULL (RegExpExtract "
               "is non-nullable over non-nullable arguments; NullPropagation folds the test before ConstantFolding would "
-              "raise; the dialect's regexp_extract binds as a CASE the nullability table does not read); "
-              "isnull(string(equal_null(a, b))) (seed 9123: non-nullable through the cast to STRING; the dialect's "
-              "string() of a BOOLEAN is not read yet); array()[n] in a CASE branch not always taken (seed 9126: "
-              "ConstantFolding keeps the failing branch, SimplifyExtractValueOps makes it NULL). Plan-dependent, not "
-              "emulated: `'' <=> nullif(x, a[0])` (seed 9126: PushFoldableIntoBranches folds it to false before a[0] "
-              "runs).",
+              "raise; the dialect's regexp_extract binds as a CASE the nullability table does not read).",
               "- A STRING operand of `+` / `-` with a day-time interval that Spark 3.5 resolves inside its type-coercion "
               "pass is rejected there (UNEXPECTED_INPUT_TYPE, the operand shown as DOUBLE), and both dialects accept "
               "it (the string read as a timestamp, then the interval added). The cause is the order of Spark's analyzer "
