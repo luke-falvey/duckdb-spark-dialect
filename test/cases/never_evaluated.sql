@@ -503,3 +503,15 @@ SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DECIMAL(10,2)) AS DECIMAL(13,2)) =
 -- nvl2 is If(IsNotNull(a), b, c): a user's null test, so the out-of-range item of an array constructor is not nullable
 -- there under ANSI (computeNullabilityFromArray) and nvl2 takes b (P7, live 3.5.10)
 SELECT id, nvl2(array(id, 2)[5], 'y', 'n') FROM ne_t;
+
+-- SparkNullable re-review (live 3.5.10): DATE -> TIMESTAMP_NTZ coercion in COALESCE / nvl is force-nullable (evaluated,
+-- raises under ANSI); plain casts of a non-nullable value keep it (Cast.nullable, both modes: folded)
+SELECT isnull(coalesce(element_at(array(current_date()), coalesce(id, 0) + 5), CAST(NULL AS TIMESTAMP_NTZ))) FROM ne_t;
+
+SELECT isnull(nvl(element_at(array(current_date()), coalesce(id, 0) + 5), CAST(NULL AS TIMESTAMP_NTZ))) FROM ne_t;
+
+SELECT isnull(CAST(element_at(array(1.5D), coalesce(id, 0) + 5) AS FLOAT)) FROM ne_t;
+
+SELECT count(CAST(element_at(array(1.5D), coalesce(id, 0) + 5) AS FLOAT)) FROM ne_t;
+
+SELECT isnull(CAST(element_at(array(array(1)), coalesce(id, 0) + 5) AS ARRAY<BIGINT>)) FROM ne_t;

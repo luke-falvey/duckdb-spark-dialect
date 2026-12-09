@@ -9,8 +9,9 @@ Ground truth is Spark's *optimized* nullability: whether the optimizer folds `is
 | Bound node | Spark class | Rule |
 |---|---|---|
 | constant | Literal | nullable iff NULL |
-| cast (not TRY) | Cast Cast.scala:449 | child.nullable || Cast.forceNullable(from, to) (Cast.scala:339-357, `SparkCastForceNullable`); a cast of a non-NULL constant that cannot fail is not nullable (ConstantFolding) |
-| TRY cast | Cast (TRY) | (String, Binary) and an up-cast (canUpCast) keep child.nullable; otherwise nullable (Cast.scala:514-524) |
+| cast (not TRY) | Cast Cast.scala:449 | child.nullable || Cast.forceNullable(from, to) (Cast.scala:339-357, `SparkModelForceNullable`, TIMESTAMP_NTZ a type of its own); a cast of a non-NULL constant that cannot fail is not nullable (ConstantFolding). Every cast node reads so: a plain cast without ANSI binds as a DuckDB TRY_CAST |
+| a user's try_cast | Cast (TRY) | decided at bind (BindTryCastValue): (String, Binary) and an up-cast (canUpCast, `SparkModelCanUpCast`) keep child.nullable; any other is tagged `spark_nullable_value` (Cast.scala:514-524) |
+| raise_error, try_add / try_subtract / try_multiply | RaiseError, TryAdd / ... | tagged `spark_nullable_value` at bind (nullable; the tag passes its value's statistics through, marked may-be-NULL) |
 | CASE | CaseWhen / If conditionalExpressions.scala:159 | a branch value or the ELSE (none: NULL), after SimplifyConditionals: a branch whose condition is never true is dropped, one always true ends the CASE (IsNotNull / IsNull of a non-nullable operand fold first); a value that raises (the dialect's `error`) returns nothing |
 | COALESCE | Coalesce nullExpressions.scala:51 | children.forall(nullable) |
 | IS [NOT] NULL, <=>, IS DISTINCT FROM | IsNull / IsNotNull / EqualNullSafe | never nullable |
@@ -73,8 +74,8 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_atan2` | CHILDREN | Atan2 | Atan2 mathExpressions.scala:1251 |
 | `kernel:spark_cast_error@@` | CHILDREN | Cast (ANSI overflow check: raises) | Cast Cast.scala:449 |
 | `kernel:spark_comparator_sort` | CHILDREN | ArraySort | ArraySort higherOrderFunctions.scala:388 |
-| `kernel:spark_date_to_timestamp` | CHILDREN | Cast(date, timestamp) | Cast Cast.scala:449 |
-| `kernel:spark_instant_value` | CUSTOM | SecondsToTimestamp / MillisToTimestamp / MicrosToTimestamp | SecondsToTimestamp datetimeExpressions.scala:596; MillisToTimestamp datetimeExpressions.scala:662; MicrosToTimestamp datetimeExpressions.scala:684 |
+| `kernel:spark_date_to_timestamp` | CUSTOM | Cast(date, timestamp / timestamp_ntz) | Cast Cast.scala:449 |
+| `kernel:spark_instant_value` | CHILDREN | SecondsToTimestamp / MillisToTimestamp / MicrosToTimestamp | SecondsToTimestamp datetimeExpressions.scala:596; MillisToTimestamp datetimeExpressions.scala:662; MicrosToTimestamp datetimeExpressions.scala:684 |
 | `kernel:spark_negate` | CHILDREN | UnaryMinus | UnaryMinus arithmetic.scala:46 |
 | `kernel:spark_negate_exact` | CHILDREN | UnaryMinus (ANSI) | UnaryMinus arithmetic.scala:46 |
 | `kernel:spark_string_to_binary` | CHILDREN | Cast(string, binary) | Cast Cast.scala:449 |
@@ -123,6 +124,9 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `spark_session_timezone` | NEVER | CurrentTimeZone | CurrentTimeZone datetimeExpressions.scala:105 |
 | `kernel:spark_integral_op` | CHILDREN | Add / Subtract / Multiply of integrals (both modes: ANSI raises) | Add arithmetic.scala:422; Subtract arithmetic.scala:509; Multiply arithmetic.scala:585 |
 | `kernel:spark_integral_try_op` | ALWAYS | TryAdd / TrySubtract / TryMultiply (TryEval: nullable) | TryAdd TryEval.scala:78; TrySubtract TryEval.scala:155; TryMultiply TryEval.scala:187; TryEval TryEval.scala:25 |
+| `kernel:spark_double_to_float` | CHILDREN | Cast(double, float) | Cast Cast.scala:449 |
+| `kernel:spark_integral_seconds_to_timestamp` | CHILDREN | Cast(integral, timestamp) | Cast Cast.scala:449 |
+| `kernel:spark_nested_convert@@` | CHILDREN | Cast(nested types) | Cast Cast.scala:449 |
 | `kernel:spark_to_string@@` | CUSTOM | Cast(_, StringType) | Cast Cast.scala:449 |
 | `invoke` | CUSTOM | the dialect's evaluate-once wrapper: its lambda over the arguments | — |
 | `error` | CUSTOM | ArrayInsert's index-0 branch (the dialect's raise) | ArrayInsert collectionOperations.scala:4713 |
@@ -210,7 +214,7 @@ The model evaluates where Spark's optimizer folds; never wrong in the other dire
 | `bitmap_construct_agg` | ansi, default | `bitmap_from_positions` |
 | `bitmap_or_agg` | ansi, default | `bitmap_or_list` |
 | `btrim` | ansi, default | `trim` |
-| `cast` | ansi, default | `CASE`, `kernel:spark_ansi_null_check`, `kernel:spark_cast_error@@1_BIGINT_INTEGER`, `kernel:spark_cast_error@@1_INTEGER_SMALLINT`, `kernel:spark_cast_error@@1_INTEGER_TINYINT`, `kernel:spark_double_to_float`, `kernel:spark_integral_seconds_to_timestamp`, `kernel:spark_narrow`, `kernel:spark_nested_convert@@CASE  WHEN `, `kernel:spark_nested_convert@@CAST`, `kernel:spark_nested_convert@@spark_kernel`, `kernel:spark_to_string@@`, `kernel:spark_to_string@@plain`, `try_cast:BIGINT`, `try_cast:BOOLEAN`, `try_cast:DATE`, `try_cast:DOUBLE`, `try_cast:INTEGER` |
+| `cast` | ansi, default | `CASE`, `kernel:spark_ansi_null_check`, `kernel:spark_narrow`, `kernel:spark_to_string@@`, `kernel:spark_to_string@@plain`, `try_cast:BIGINT` |
 | `char_length` | ansi, default | `cast:INTEGER` |
 | `character_length` | ansi, default | `cast:INTEGER` |
 | `collect_set` | ansi, default | `#` |
@@ -305,3 +309,10 @@ The model evaluates where Spark's optimizer folds; never wrong in the other dire
 | `uuid` | ansi, default | `cast:VARCHAR` |
 | `window` | ansi, default | `invoke` |
 | `zip_with` | ansi, default | `CASE` |
+
+## Known residuals (the model is more nullable than Spark, by construction)
+
+- A TRY cast that is an up-cast to a force-nullable target (`try_cast(<date> AS TIMESTAMP_NTZ)`) binds the same kernel as the plain cast (`spark_date_to_timestamp`), which is force-nullable: evaluated where Spark folds.
+- `spark_to_string` (casts to STRING of atomic values) is read nullable: the kernel also renders values inside functions Spark declares nullable (`contains` / `startswith` / `endswith` over BINARY).
+- The two `SparkCastForceNullable` implementations used by type coercion (src/spark_type_coercion.cpp, src/spark_functions.cpp) differ from Spark on BOOLEAN -> DECIMAL(n,n), decimal rescales and CalendarInterval; the model uses its own (`SparkModelForceNullable`). Merging them changes type coercion and is left to its owner.
+- NullIntolerant (NullPropagation over a NULL argument) is not read from these rows: DuckDB's binder folds a DEFAULT_NULL_HANDLING call with a NULL literal argument at bind, for Spark expressions that are not NullIntolerant too (trim, lpad, ...). Measured: 1791 positions agree with Spark, 120 fold where Spark does not, 553 do not fold where Spark does.

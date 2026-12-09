@@ -11505,10 +11505,11 @@ bool SparkDecimalWiderThan(const LogicalType &to, const LogicalType &from) {
 	       to_p - to_s >= from_p - from_s && to_s >= from_s;
 }
 
-//! Cast.canUpCast (UpCastRule.scala:40-49) for the types a TRY cast meets: NULL; an atomic type to STRING; a numeric
+//! Cast.canUpCast (UpCastRule.scala:40-49) for the types a TRY cast meets, TIMESTAMP_NTZ a type of its own (unlike
+//! SparkCanUpCast, which is store assignment's): NULL; an atomic type to STRING; a numeric
 //! widening (Byte < Short < Int < Long < Float < Double); an integral or decimal into a wider decimal (isWiderThan);
 //! DATE to TIMESTAMP. Anything else is read as not an up-cast (nullable)
-bool SparkCanUpCast(const LogicalType &from, const LogicalType &to) {
+bool SparkModelCanUpCast(const LogicalType &from, const LogicalType &to) {
 	auto f = SparkKindOf(from), t = SparkKindOf(to);
 	if (f == SparkTypeKind::VOID || Normalize(from) == Normalize(to)) {
 		return true;
@@ -11540,20 +11541,17 @@ bool SparkCanUpCast(const LogicalType &from, const LogicalType &to) {
 	if (t == SparkTypeKind::DECIMAL && (f == SparkTypeKind::INTEGRAL || f == SparkTypeKind::DECIMAL)) {
 		return SparkDecimalWiderThan(to, from);
 	}
-	return f == SparkTypeKind::DATE && t == SparkTypeKind::TIMESTAMP;
+	// DATE / TIMESTAMP to TIMESTAMP or TIMESTAMP_NTZ
+	return (f == SparkTypeKind::DATE && (t == SparkTypeKind::TIMESTAMP || t == SparkTypeKind::TIMESTAMP_NTZ)) ||
+	       (f == SparkTypeKind::TIMESTAMP && t == SparkTypeKind::TIMESTAMP_NTZ);
 }
 
 bool SparkNullableCast(const BoundFunctionExpression &cast, const vector<const Expression *> *sources) {
 	auto &child = BoundCastExpression::Child(cast);
 	auto from = BoundCastExpression::SourceType(cast);
 	auto &to = cast.GetReturnType();
-	if (BoundCastExpression::IsTryCast(cast)) {
-		// Cast.nullable for TRY (Cast.scala:514-524): (String, Binary) and an up-cast keep the child's nullability,
-		// (Decimal, Integral) and any other cast are nullable
-		bool keeps = (SparkKindOf(from) == SparkTypeKind::STRING && SparkKindOf(to) == SparkTypeKind::BINARY) ||
-		             SparkCanUpCast(from, to);
-		return !keeps || SparkNullable(child, sources);
-	}
+	// every cast node reads as Spark's non-TRY Cast: a user's try_cast that Spark declares nullable is tagged
+	// spark_nullable_value when it is bound (BindTryCastValue); a plain cast without ANSI binds as a DuckDB TRY_CAST
 	if (child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && !cast.CanThrow()) {
 		// ConstantFolding: a cast of a non-NULL literal that cannot fail is a non-NULL literal
 		return child.Cast<BoundConstantExpression>().GetValue().IsNull();
@@ -11565,14 +11563,9 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
                        const vector<const Expression *> *sources) {
 	auto &children = func.GetChildren();
 	auto &key = row.key;
-	if (StringUtil::StartsWith(key, "kernel:spark_instant_value")) {
-		// SecondsToTimestamp / MillisToTimestamp / MicrosToTimestamp: nullable for a FLOAT / DOUBLE input (NaN,
-		// infinity), otherwise when the child is (datetimeExpressions.scala:603-606)
-		if (children.empty()) {
-			return true;
-		}
-		auto id = Normalize(children[0]->GetReturnType()).id();
-		return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE || SparkNullable(*children[0], sources);
+	if (StringUtil::StartsWith(key, "kernel:spark_date_to_timestamp")) {
+		// Cast(date, timestamp) is not force-nullable, Cast(date, timestamp_ntz) is (Cast.scala:339-357)
+		return children.empty() || IsNtzType(func.GetReturnType()) || SparkNullable(*children[0], sources);
 	}
 	if (StringUtil::StartsWith(key, "kernel:spark_void_item")) {
 		// GetArrayItem over array() / array(NULL, ...) at a literal index out of range under ANSI
@@ -11580,6 +11573,8 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 	}
 	if (StringUtil::StartsWith(key, "kernel:spark_to_string@@")) {
 		// Cast(complex, STRING): not nullable unless the child is (canUpCast fails for TRY)
+		// Cast(complex, STRING): not nullable unless the child is. Other inputs stay nullable: the kernel also renders
+		// values inside functions Spark declares nullable (contains / startswith / endswith over BINARY)
 		auto flags = func.BindInfo()->Cast<SparkKernelData>().key;
 		flags = flags.substr(0, flags.find('('));
 		if (children.size() != 1 || flags.find("try") != string::npos) {
@@ -22529,10 +22524,18 @@ ExprP TagVoidItem(ClientContext &context, ExprP result) {
 
 //! `value` under the spark_nullable_value tag: Spark declares it nullable whatever its inputs (SparkNullable's row is
 //! ALWAYS), though the dialect may compute it never NULL or raise instead
+//! the tag's statistics: its value's, which may also be NULL (so that DuckDB folds no IS NULL of it)
+unique_ptr<BaseStatistics> NullableValueStatistics(ClientContext &, FunctionStatisticsInput &input) {
+	auto result = input.child_stats[0].ToUnique();
+	result->SetHasNull();
+	return result;
+}
+
 ExprP NullableValue(Builder &b, ExprP value) {
 	auto type = value->GetReturnType();
 	ScalarFunction tag(Identifier("spark_nullable_value"), {type}, type, NullItemKernel);
 	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	tag.SetStatisticsCallback(NullableValueStatistics);
 	return b.Kernel(tag, std::move(value));
 }
 
@@ -27676,7 +27679,16 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	if (ntz_target && (IsNtzType(e->GetReturnType()) || IsKnownNtz(*e))) {
 		return e; // (as CAST: an NTZ value to its own type is unchanged)
 	}
+	// Cast.nullable for TRY (Cast.scala:514-524): (String, Binary) and an up-cast keep the child's nullability, any other
+	// TRY cast is nullable. Decided here, where the user's try_cast is known: the bound cast nodes are DuckDB TRY_CASTs
+	// for plain non-ANSI casts too, so SparkNullable reads every cast node as a non-TRY Cast
+	bool keeps_nullability = (SparkKindOf(source) == SparkTypeKind::STRING &&
+	                          SparkKindOf(target) == SparkTypeKind::BINARY) ||
+	                         SparkModelCanUpCast(e->GetReturnType(), input.children.size() > 2 ? NtzType() : target);
 	auto result = SparkTryCast(b, std::move(e), target, input.children.size() > 2);
+	if (!keeps_nullability) {
+		result = NullableValue(b, std::move(result));
+	}
 	// a plain TIMESTAMP marked NTZ: from_json / from_csv build their TIMESTAMP_NTZ fields with it; a TRY_CAST the user
 	// wrote (the grammar passes 'ntz') has the TIMESTAMP_NTZ type, like CAST
 	bool produced = ntz_target && input.children[2]->GetReturnType().id() == LogicalTypeId::VARCHAR;
