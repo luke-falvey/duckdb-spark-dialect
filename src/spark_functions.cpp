@@ -13718,16 +13718,35 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		// BooleanEquality (TypeCoercion): a BOOLEAN compared with a literal 0 / 1 is rewritten before Spark names the
 		// column: (b = 0) is (NOT b), (b = 1) is b, (b <=> 0) is ((b IS NOT NULL) AND (NOT b)), (b <=> 1) is
 		// ((b IS NOT NULL) AND b), with the literal on either side (the parser, not knowing b's type, named the comparison)
-		if (computed && (name.find(" = ") != string::npos || name.find(" <=> ") != string::npos)) {
+		// (a computed item, or the column itself when binding already rewrote b = 1 to b)
+		if (name.find(" = ") != string::npos || name.find(" <=> ") != string::npos) {
 			std::set<string> boolean_columns;
+			auto plain = [](const string &text) {
+				return !text.empty() && text.find_first_of(" ()") == string::npos;
+			};
 			std::function<void(const Expression &)> find = [&](const Expression &node) {
 				if (node.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-				    node.GetReturnType().id() == LogicalTypeId::BOOLEAN && !node.GetAlias().GetIdentifierName().empty()) {
+				    node.GetReturnType().id() == LogicalTypeId::BOOLEAN && plain(node.GetAlias().GetIdentifierName())) {
 					boolean_columns.insert(node.GetAlias().GetIdentifierName());
 				}
 				ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
 			};
 			find(*projection->expressions[i]);
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			    expr.GetReturnType().id() == LogicalTypeId::BOOLEAN && name.size() > 2 && name.front() == '(' &&
+			    name.back() == ')') {
+				// the whole item is the column: (x = 1) / (1 = x) named before the rewrite
+				auto inner = name.substr(1, name.size() - 2);
+				for (auto literal : {"1", "1.0"}) {
+					auto suffix = string(" = ") + literal, prefix = string(literal) + " = ";
+					if (StringUtil::EndsWith(inner, suffix) && plain(inner.substr(0, inner.size() - suffix.size()))) {
+						boolean_columns.insert(inner.substr(0, inner.size() - suffix.size()));
+					}
+					if (StringUtil::StartsWith(inner, prefix) && plain(inner.substr(prefix.size()))) {
+						boolean_columns.insert(inner.substr(prefix.size()));
+					}
+				}
+			}
 			auto renamed = name;
 			for (auto &column : boolean_columns) {
 				for (auto literal : {"0", "1", "0.0", "1.0"}) {
