@@ -76,6 +76,7 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/expression/expression_barrier.hpp"
@@ -11664,6 +11665,12 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		}
 		return SparkNullable(inner, sources);
 	}
+	if (string(key) == "make_timestamp") {
+		// DuckDB's make_timestamp(micros): the epoch-microseconds form the dialect builds (MillisToTimestamp,
+		// SecondsToTimestamp: NullIntolerant, nullable when the child is); any other arity stands for Spark's make_timestamp,
+		// nullable without ANSI
+		return children.size() != 1 || SparkNullable(*children[0], sources);
+	}
 	if (StringUtil::StartsWith(key, "kernel:spark_date_to_timestamp")) {
 		// Cast(date, timestamp) is not force-nullable, Cast(date, timestamp_ntz) is (Cast.scala:339-357)
 		return children.empty() || IsNtzType(func.GetReturnType()) || SparkNullable(*children[0], sources);
@@ -18138,6 +18145,42 @@ static void StripNullTestOperandMarkers(LogicalOperator &op) {
 	}
 }
 
+//! ReplaceExceptWithAntiJoin / ReplaceIntersectWithSemiJoin, then NullPropagation and PruneFilters: a distinct
+//! EXCEPT / INTERSECT joins on `l_i <=> r_i`; where a column's left value is the NULL literal and its right value is
+//! not nullable, `NULL <=> r` is IsNull(r), false, the right side an empty relation, never evaluated (EXCEPT is its
+//! left side, INTERSECT empty; live 3.5.10, seed 9143). ALL keeps both (a Union and an Aggregate in Spark)
+static bool IsNullLiteral(const Expression &expr) {
+	const Expression *e = &expr;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       e->Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
+static void NullSetOperandPlan(unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		NullSetOperandPlan(child);
+	}
+	if ((op->type != LogicalOperatorType::LOGICAL_EXCEPT && op->type != LogicalOperatorType::LOGICAL_INTERSECT) ||
+	    op->children.size() != 2 || op->Cast<LogicalSetOperation>().setop_all) {
+		return;
+	}
+	auto &left = *op->children[0];
+	auto &right = *op->children[1];
+	if (left.type != LogicalOperatorType::LOGICAL_PROJECTION || right.type != LogicalOperatorType::LOGICAL_PROJECTION ||
+	    left.expressions.size() != right.expressions.size()) {
+		return;
+	}
+	for (idx_t i = 0; i < left.expressions.size(); i++) {
+		if (IsNullLiteral(*left.expressions[i]) && !right.expressions[i]->IsVolatile() &&
+		    !SparkNullable(*right.expressions[i], nullptr)) {
+			op->children[1] = make_uniq<LogicalEmptyResult>(std::move(op->children[1]));
+			return;
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -18238,6 +18281,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan, true);
 	PropagateInstants(b, *plan);
+	NullSetOperandPlan(plan);
 	NullGuardPlan(input.context, *plan);
 	{
 		unordered_map<idx_t, LogicalOperator *> definitions;
