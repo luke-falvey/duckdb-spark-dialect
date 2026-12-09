@@ -9950,21 +9950,23 @@ unique_ptr<BoundAggregateExpression> NestedMaxMin(Builder &b, const string &name
 	return binder.BindAggregateFunction(*core, std::move(children), filter ? std::move(*filter) : nullptr, aggregate_type);
 }
 
-//! max_by / min_by (arg_max_null / arg_min_null) with an array / struct ordering key: the same function over the key's
-//! order key
+//! max_by / min_by (and arg_max / arg_min / arg_max_null / arg_min_null) with an array / struct ordering key: the same
+//! function over the key's order key
 unique_ptr<BoundAggregateExpression> NestedArgMaxMin(Builder &b, const string &name, const Expression &value,
                                                      const Expression &ordering, unique_ptr<Expression> *filter,
                                                      AggregateType aggregate_type) {
-	// the bound arg_max_null / arg_min_null carry the names max_by / min_by
-	string target = name == "max_by" ? "arg_max_null" : name == "min_by" ? "arg_min_null" : name;
-	if ((target != "arg_max_null" && target != "arg_min_null" && target != "arg_max" && target != "arg_min") ||
+	// the dialect's max_by / min_by (BindByAggregate, the same set again over the order key) or DuckDB's
+	// arg_max / arg_min / arg_max_null / arg_min_null
+	bool by = name == "max_by" || name == "min_by";
+	if ((!by && name != "arg_max_null" && name != "arg_min_null" && name != "arg_max" && name != "arg_min") ||
 	    !NeedsOrderKey(Normalize(ordering.GetReturnType()))) {
 		return nullptr;
 	}
 	auto key = MakeOrderKey(b, ordering.Copy());
 	vector<LogicalType> types {value.GetReturnType(), key->GetReturnType()};
 	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
-	    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(target)),
+	    b.context,
+	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(by ? SPARK_SCHEMA : DEFAULT_SCHEMA), Identifier(name)),
 	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
 	auto core = entry->functions.GetFunctionByArguments(b.context, types);
 	vector<ExprP> children;
@@ -15606,7 +15608,7 @@ static bool SparkUpdateFragments(const BoundAggregateExpression &aggregate, vect
 		}
 		return true;
 	}
-	if (args.size() == 2 && (name == "arg_max_null" || name == "arg_min_null")) {
+	if (args.size() == 2 && (name == "max_by" || name == "min_by")) {
 		// MaxBy / MinBy (value, ordering): CaseWhen(And(IsNull(ext), IsNull(o)) ...) and Greatest / Least(ext, o)
 		if (!mutable_type(args[0]->GetReturnType()) || !mutable_type(args[1]->GetReturnType())) {
 			return false;
@@ -30052,26 +30054,27 @@ static unique_ptr<FunctionData> BindBoolAggregate(BindAggregateFunctionInput &in
 }
 
 //! Validate the original key before DuckDB normalizes intervals or encodes nested keys.
-//! Bind the same arg_*_null aggregate as the macro, retaining its bind data and casts.
+//! Spark's MaxBy / MinBy (SparkMaxMinBy, spark_aggregates.cpp): arg_max_null / arg_min_null's NULL handling and key
+//! ordering, but the later of tied orderings wins. The bound function keeps the name max_by / min_by (and this set's
+//! qualification), so a plan copied by serialization binds it here again; a nested key is wrapped in its order key
+//! after binding (NestedArgMaxMin).
 static unique_ptr<FunctionData> BindByAggregate(BindAggregateFunctionInput &input) {
 	auto &context = input.GetClientContext();
 	auto &function = input.GetBoundFunction();
 	auto &args = input.GetArguments();
-	auto name = function.GetName().GetIdentifierName();
-	auto &key = args[1]->GetReturnType();
+	auto name = function.GetName();
 	if (InStrictDialect(context)) {
-		CheckByKey(name, key);
+		CheckByKey(name.GetIdentifierName(), args[1]->GetReturnType());
 	}
-	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
-	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
-	                           Identifier(name == "max_by" ? "arg_max_null" : "arg_min_null")),
-	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
-	auto core = entry->functions.GetFunctionByArguments(context, {args[0]->GetReturnType(), key});
-	FunctionBinder binder(context);
-	auto bound = binder.BindAggregateFunction(*core, std::move(args), nullptr, AggregateType::NON_DISTINCT);
-	function = bound->Function();
-	args = std::move(bound->GetChildrenMutable());
-	return std::move(bound->BindInfoMutable());
+	if (args[0]->GetReturnType().id() == LogicalTypeId::UNKNOWN || args[1]->GetReturnType().id() == LogicalTypeId::UNKNOWN) {
+		throw ParameterNotResolvedException();
+	}
+	// (arg_max_null pushes the key's collation too)
+	ExpressionBinder::PushCollation(context, args[1], args[1]->GetReturnType());
+	function.ReplaceImplementation(
+	    SparkMaxMinBy(name.GetIdentifierName() == "max_by", args[0]->GetReturnType(), args[1]->GetReturnType()));
+	function.SetName(std::move(name));
+	return nullptr;
 }
 
 //! The third input of a frameless offset window expects TypeCollection(input.dataType, NullType),
