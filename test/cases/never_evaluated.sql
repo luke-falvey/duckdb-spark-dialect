@@ -499,3 +499,7 @@ SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DOUBLE) AS FLOAT) = CAST(coalesce(
 SELECT isnull(try_add(CAST(coalesce(k, 0) AS DOUBLE), 1.0D) = CAST(coalesce(id, 0) + 2147483647 AS DOUBLE)) FROM ne_t;
 
 SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DECIMAL(10,2)) AS DECIMAL(13,2)) = CAST(coalesce(id, 0) + 2147483647 AS DECIMAL(13,2))) FROM ne_t;
+
+-- nvl2 is If(IsNotNull(a), b, c): a user's null test, so the out-of-range item of an array constructor is not nullable
+-- there under ANSI (computeNullabilityFromArray) and nvl2 takes b (P7, live 3.5.10)
+SELECT id, nvl2(array(id, 2)[5], 'y', 'n') FROM ne_t;
