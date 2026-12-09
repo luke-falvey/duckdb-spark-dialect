@@ -19774,13 +19774,25 @@ ExprP BindSubscript(FunctionBindExpressionInput &input) {
 ExprP BindSchemaOfInput(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "schema_of_input", 2, 2);
 	auto type = Normalize(input.children[0]->GetReturnType());
-	if (!InStrictDialect(input.context) || type.id() == LogicalTypeId::VARCHAR || IsNull(type)) {
+	if (!InStrictDialect(input.context)) {
 		return Arg(input, 0);
 	}
 	if (input.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		throw BinderException("schema_of_input expects a constant kind");
 	}
 	auto kind = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+	if (type.id() == LogicalTypeId::VARCHAR || IsNull(type)) {
+		// a foldable NULL string (NULL, CAST(NULL AS STRING), with or without options) is UNEXPECTED_NULL too
+		Value value;
+		auto &child = *input.children[0];
+		if (child.IsFoldable() && !child.HasParameter() && !child.HasSubquery() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, child, value) && value.IsNull()) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"schema_of_%s\" due to data "
+			                      "type mismatch: The %s must not be null.",
+			                      kind, kind);
+		}
+		return Arg(input, 0);
+	}
 	if (!input.children[0]->IsFoldable()) {
 		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"schema_of_%s\" due to data "
 		                      "type mismatch: the input %s should be a foldable \"%s\" expression.",
