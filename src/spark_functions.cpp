@@ -12672,10 +12672,42 @@ bool SetOpHasMap(const LogicalType &type) {
 	}
 }
 
+//! Whether DuckDB has no cast from `source` to `target` (its default cast for the pair raises "Unimplemented type for
+//! cast" on the first non-NULL row), also for an element, key, value or field of a nested type
+bool DuckCastUnimplemented(ClientContext &context, const LogicalType &source, const LogicalType &target) {
+	if (source == target || IsNull(Normalize(source))) {
+		return false;
+	}
+	if (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) {
+		return DuckCastUnimplemented(context, ListType::GetChildType(source), ListType::GetChildType(target));
+	}
+	if (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP) {
+		return DuckCastUnimplemented(context, MapType::KeyType(source), MapType::KeyType(target)) ||
+		       DuckCastUnimplemented(context, MapType::ValueType(source), MapType::ValueType(target));
+	}
+	if (source.id() == LogicalTypeId::STRUCT && target.id() == LogicalTypeId::STRUCT &&
+	    StructType::GetChildCount(source) == StructType::GetChildCount(target)) {
+		for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
+			if (DuckCastUnimplemented(context, StructType::GetChildType(source, i), StructType::GetChildType(target, i))) {
+				return true;
+			}
+		}
+		return false;
+	}
+	try {
+		GetCastFunctionInput get_input(context);
+		return CastFunctionSet::Get(context).GetCastFunction(source, target, get_input).IsNullCast();
+	} catch (std::exception &) {
+		return true;
+	}
+}
+
 //! UNION / EXCEPT / INTERSECT: Spark widens each column of the inputs to a common type (left to right, as Spark's
 //! nested binary set operations) and rejects the query at analysis when there is none and the types are not equal up
-//! to field names (DuckDB picks a type and fails, or not, when it casts the rows)
-void StrictSetOperationTypes(LogicalOperator &op, bool ansi) {
+//! to field names (DuckDB picks a type and fails, or not, when it casts the rows). The lenient dialect (`context` set)
+//! raises Spark's error only for a column DuckDB cannot cast to the type it chose (INT with TIMESTAMP, BOOLEAN with
+//! DATE, ...), where it would otherwise fail with "Unimplemented type for cast"; a column DuckDB can cast stays lenient.
+void StrictSetOperationTypes(LogicalOperator &op, bool ansi, optional_ptr<ClientContext> context = nullptr) {
 	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_EXCEPT &&
 	    op.type != LogicalOperatorType::LOGICAL_INTERSECT) {
 		return;
@@ -12688,7 +12720,22 @@ void StrictSetOperationTypes(LogicalOperator &op, bool ansi) {
 	                                                             : "INTERSECT";
 	op.children[0]->ResolveOperatorTypes();
 	auto columns = op.children[0]->types.size();
+	if (context) {
+		op.ResolveOperatorTypes();
+	}
 	for (idx_t column = 0; column < columns; column++) {
+		if (context) {
+			bool fails = false;
+			for (idx_t i = 0; i < op.children.size() && !fails && column < op.types.size(); i++) {
+				op.children[i]->ResolveOperatorTypes();
+				if (column < op.children[i]->types.size()) {
+					fails = DuckCastUnimplemented(*context, SetOpInputType(*op.children[i], column), op.types[column]);
+				}
+			}
+			if (!fails) {
+				continue;
+			}
+		}
 		auto current = SetOpInputType(*op.children[0], column);
 		for (idx_t i = 1; i < op.children.size(); i++) {
 			auto &child = *op.children[i];
@@ -13873,6 +13920,8 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 		InSubqueryIntervalFamilies(op);
 		StrictCoercionChecks(b, op, ansi);
 		StrictSetOperationTypes(op, ansi);
+	} else {
+		StrictSetOperationTypes(op, ansi, b.context);
 	}
 	InlineTableTypes(op, strict);
 	InlineTableEvaluation(b.context, op);
