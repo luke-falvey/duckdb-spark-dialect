@@ -2358,6 +2358,27 @@ void NextDayTextKernel(DataChunk &args, ExpressionState &state, Vector &result) 
 	    });
 }
 
+//! last_day(d): DateTimeUtils.getLastDayOfMonth adds the days left in the month as a Java int, unchecked, so in July
+//! 5881580 (the last month of Spark's int range) it wraps to a date in -5877641 (live 3.5.10: last_day of
+//! date_from_unix_date(2147483647) is -5877641-07-12, unix_date -2147483629). DuckDB's last_day raised Date out of
+//! range there (differential seed 9149). A wrapped day DuckDB cannot hold (its infinities) stays that error
+void LastDayKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<date_t, date_t>(args.data[0], result, args.size(), [](date_t d) {
+		if (!d.IsFinite()) {
+			return d;
+		}
+		int32_t year, month, day;
+		Date::Convert(d, year, month, day);
+		auto last = int64_t(d.days) + (Date::MonthDays(year, month) - day);
+		auto wrapped = int32_t(uint32_t(uint64_t(last)));
+		date_t out(wrapped);
+		if (!out.IsFinite() || wrapped == NumericLimits<int32_t>::Minimum()) {
+			throw OutOfRangeException("Date out of range");
+		}
+		return out;
+	});
+}
+
 //! months_between(t1, t2, roundOff) following Spark's DateTimeUtils.monthsBetween. The time of day is the seconds
 //! elapsed since the local midnight (micros - daysToMicros(date, zone)): on a day the session zone changes its offset
 //! that is the wall clock less the change, the optional `shift1` / `shift2` (seconds; 0 in a UTC session)
@@ -2498,6 +2519,8 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 	                                       LogicalType::TIMESTAMP, MakeTimestampCheckedKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("next_day_text"), {LogicalType::DATE, LogicalType::VARCHAR},
 	                                       LogicalType::DATE, NextDayTextKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("last_day_impl"), {LogicalType::DATE}, LogicalType::DATE,
+	                                       LastDayKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("months_between_impl"),
 	                                       {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::BOOLEAN},
 	                                       LogicalType::DOUBLE, MonthsBetweenKernel));
