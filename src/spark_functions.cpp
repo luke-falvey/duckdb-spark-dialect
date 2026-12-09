@@ -18111,6 +18111,33 @@ static void LazyCoalescePlan(Builder &b, LogicalOperator &op, int64_t &serial) {
 	});
 }
 
+//! spark_null_test_operand(x) -> x, everywhere in the plan
+static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { StripNullTestOperandMarker(child); });
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &func = expr->Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	if (kernel && StringUtil::StartsWith(kernel->key, "spark_null_test_operand(") && func.GetChildren().size() == 1) {
+		auto alias = expr->GetAlias();
+		expr = std::move(func.GetChildrenMutable()[0]);
+		if (!alias.empty()) {
+			expr->SetAlias(alias);
+		}
+	}
+}
+
+static void StripNullTestOperandMarkers(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		StripNullTestOperandMarker(*expr);
+	});
+	for (auto &child : op.children) {
+		StripNullTestOperandMarkers(*child);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -18228,6 +18255,8 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		int64_t serial = 0;
 		LazyCoalescePlan(lazy, *plan, serial);
 	}
+	// the user's null-test markers (BindNullTestOperand) have served the passes above
+	StripNullTestOperandMarkers(*plan);
 }
 
 //===----------------------------------------------------------------------===//
@@ -26461,6 +26490,27 @@ void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types,
 	}
 }
 
+//! list_extract(<column reference>, spark_ansi_index(...)): an ANSI subscript of an array read from a column
+bool IsColumnAnsiItem(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	if (func.Function().GetName().GetIdentifierName() != "list_extract" || func.GetChildren().size() != 2 ||
+	    func.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+	    func.GetChildren()[1]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &index = func.GetChildren()[1]->Cast<BoundFunctionExpression>();
+	auto kernel = index.BindInfo() ? dynamic_cast<const SparkKernelData *>(index.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index(");
+}
+
+//! a marker's statistics: its value's
+unique_ptr<BaseStatistics> PassThroughStatistics(ClientContext &, FunctionStatisticsInput &input) {
+	return input.child_stats[0].ToUnique();
+}
+
 //! null_test_operand(x): the operand of a user's IS [NOT] NULL / isnull / isnotnull, unchanged, except that an
 //! out-of-range literal item of the array constructor (spark_null_item) is not nullable there: Spark's NullPropagation
 //! folds isnotnull(array(k, ti)[3]) to true before SimplifyExtractValueOps makes the item NULL
@@ -26479,6 +26529,16 @@ ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
 		// an item of array() / array(NULL) at a literal index out of range under ANSI: not nullable, so the user's
 		// IS [NOT] NULL folds without evaluating it (seed 9132: WHERE array(NULL)[2] IS NULL is false)
 		return b.Constant(Value::BOOLEAN(true));
+	}
+	if (IsColumnAnsiItem(*value)) {
+		// list_extract(<column>, spark_ansi_index(...)): an ANSI item of an array that is a column here (a derived
+		// table's array(...), which a plan pass can inline). Marked spark_null_test_operand, so that the pass can tell
+		// the user's null test from the dialect's own guards; the marker is stripped at the end of SparkPreOptimize
+		auto type = value->GetReturnType();
+		ScalarFunction marker(Identifier("spark_null_test_operand"), {type}, type, NullItemKernel);
+		marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		marker.SetStatisticsCallback(PassThroughStatistics);
+		return b.Kernel(marker, std::move(value));
 	}
 	return value;
 }
