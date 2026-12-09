@@ -40,3 +40,17 @@ SELECT count(array_insert(ai, 0, x)) FROM VALUES (array(1), CAST(NULL AS INT)) A
 SELECT count(DISTINCT array_insert(ai, 0, 1)) FROM VALUES (array(1)) AS t(ai);
 
 SELECT count(array_insert(ai, 1, 1)) FROM VALUES (array(1)) AS t(ai);
+
+-- ResolveInlineTables reads a row's analyzed nullability: an If / CaseWhen with a NULL branch is nullable whatever its
+-- condition (review), so the column is nullable and count's argument is evaluated
+SELECT count(array_insert(ai, 0, 1)) FROM VALUES (if(true, array(1), NULL)), (array(2)) AS t(ai);
+
+SELECT count(array_insert(ai, 0, 1)) FROM VALUES (CASE WHEN true THEN array(1) END), (array(2)) AS t(ai);
+
+SELECT count(array_insert(ai, 0, 1)) FROM VALUES (nvl2(1, array(1), NULL)), (array(2)) AS t(ai);
+
+SELECT count(array_insert(ai, 0, 1)) FROM VALUES (if(false, NULL, array(1))), (array(2)) AS t(ai);
+
+SELECT count(array_insert(ai, 0, 1)) FROM VALUES (array(1)), (if(true, array(2), NULL)) AS t(ai);
+
+SELECT count(array_insert(ai, 0, 1)) FROM VALUES (nullif(array(1), array(2))) AS t(ai);

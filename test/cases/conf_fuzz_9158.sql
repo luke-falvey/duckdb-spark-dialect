@@ -119,3 +119,29 @@ SELECT id, (if(ch IS NULL, 1, 2) % 0) / regexp_extract((ch || 100), '([a-z]+)', 
 SELECT id, (pmod(if(ch IS NULL, 1, 2), 0)) / regexp_extract((ch || 100), '([a-z]+)', 5) FROM s58e_t ORDER BY id;
 
 SELECT id, right('abcdef', CAST(id AS INT) - 2), right('abcdef', -id), right(ch, id) FROM s58e_t ORDER BY id;
+
+-- Review of the push's whitelist: a DuckDB call a dialect macro applies (unix_date's d - DATE'1970-01-01',
+-- date_from_unix_date's DATE'1970-01-01' + n, date_trunc's upper of the unit) is not a Spark expression Spark pushes
+-- into, so the raising condition stays; lcase / ucase (Lower / Upper) and a struct field (GetStructField) are.
+
+-- @setup
+CREATE TABLE s58f_t (s STRING, ai ARRAY<INT>, x INT, d DATE, ts TIMESTAMP) USING parquet;
+
+-- @setup
+INSERT INTO s58f_t VALUES ('a', array(1), 1, DATE'2020-01-01', TIMESTAMP'2020-01-01 10:00:00');
+
+SELECT unix_date(if(regexp_extract(s, '(a)', 5) = '', DATE'2020-01-01', DATE'2020-01-02')) * 0 FROM s58f_t;
+
+SELECT unix_date(if(regexp_extract(s, '(a)', 5) = '', DATE'2020-01-01', DATE'2020-01-02')) > 0 FROM s58f_t;
+
+SELECT year(date_from_unix_date(if(regexp_extract(s, '(a)', 5) = '', 0, 1))) FROM s58f_t;
+
+SELECT date_trunc(if(regexp_extract(s, '(a)', 5) = '', 'year', 'YEAR'), ts) FROM s58f_t;
+
+SELECT lcase(if(regexp_extract(s, '(a)', 5) = '', 'a', 'A')) FROM s58f_t;
+
+SELECT ucase(if(regexp_extract(s, '(a)', 5) = '', 'a', 'A')) FROM s58f_t;
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', named_struct('a', 1, 'b', 1), named_struct('a', 1, 'b', 2)).a FROM s58f_t;
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', 1, 2) * 0 FROM s58f_t;

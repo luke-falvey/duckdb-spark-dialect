@@ -139,7 +139,7 @@ const SparkMacro SPARK_MACROS[] = {
                   "(s, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), CAST(l AS BIGINT))"},
     {"substring_index", "(s, d, c) AS " S "substring_index_impl(" S "as_string(s), " S "as_string(d), CAST(c AS BIGINT))"},
     // base64: spaces are skipped (not after the padding); other characters outside the alphabet are malformed
-    {"to_binary", "(s) AS unhex(" S "check_hex(s)), (s, f) AS CASE lower(f) WHEN 'hex' THEN unhex(" S "check_hex(s)) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
+    {"to_binary", "(s) AS unhex(" S "check_hex(s)), (s, f) AS CASE lower(" S "as_string(f)) WHEN 'hex' THEN unhex(" S "check_hex(s)) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
     {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, " S "as_string_constant(f)))"},
     // Java's MIME decoder skips characters outside the base64 alphabet (whitespace, line breaks)
     {"unbase64", "(s) AS " S "unbase64_text(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
@@ -277,7 +277,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"date_trunc",
      "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
      "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
-     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(f)], " S "as_timestamp_gap(t))"},
+     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(" S "as_string(f))], " S "as_timestamp_gap(t))"},
     {"date_part", "(f, t) AS " S "date_part_value(f, t)"},
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
     // `extract`(f, t), the function form called by its quoted name (EXTRACT(...) is SpExtractCall / ExtractExpression)

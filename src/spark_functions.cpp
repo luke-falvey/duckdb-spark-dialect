@@ -12205,10 +12205,19 @@ void FoldCountNullTestsPlan(LogicalOperator &plan) {
 	}
 }
 
-//! A VALUES row's value Spark declares not nullable: ResolveInlineTables' attribute is nullable where a row's
+//! A VALUES row's value Spark declares not nullable: ResolveInlineTables' attribute is nullable where a row's analyzed
 //! expression is (rows.exists(_(i).nullable)); array(1) is a constructor call here, not a constant
 static bool NonNullConstant(const Expression &expr) {
-	return expr.IsFoldable() && !expr.IsVolatile() && !ContainsSubquery(expr) && !SparkNullable(expr, nullptr);
+	// (at analysis, before SimplifyConditionals: an If / CaseWhen with a NULL branch is nullable whatever its condition,
+	// so only a non-NULL literal or a constructor, under casts)
+	const Expression *e = &expr;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return !e->Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	return IsSparkConstructor(*e) && !ContainsSubquery(*e) && !e->IsVolatile();
 }
 
 //! The columns Spark declares not nullable from the plan's shape: a VALUES column whose every row is a non-nullable
@@ -18971,12 +18980,12 @@ static bool SparkPushableCall(const BoundFunctionExpression &func) {
 	    "kernel:spark_double_decimal@@", "kernel:spark_java_float_text", "kernel:spark_java_decimal_text",
 	    "kernel:spark_to_string@@", "kernel:spark_string_to_binary", "kernel:spark_integral_to_binary",
 	    // String2StringExpression (Upper, Lower), Ascii, Chr, Length
-	    "upper", "lower", "ascii", "char_impl", "length",
+	    "upper", "lower", "ucase", "lcase", "ascii", "char_impl", "length",
 	    // GetDateField, LastDay
 	    "year", "quarter", "month", "day", "dayofmonth", "dayofweek", "isodow", "dayofyear", "weekofyear",
 	    "last_day_impl",
-	    // ExtractValue (GetStructField)
-	    "struct_extract"};
+	    // (ExtractValue's GetStructField is struct_extract(s, 'name'), with BINARY)
+	};
 	static const unordered_set<string> BINARY = {
 	    // BinaryArithmetic
 	    "+", "-", "*", "/", "%", "&", "|", "xor", "kernel:spark_integral_op", "kernel:spark_integral_try_op",
@@ -18991,9 +19000,20 @@ static bool SparkPushableCall(const BoundFunctionExpression &func) {
 	    // StringPredicate, StringRegexExpression
 	    "contains", "starts_with", "ends_with", "regexp_matches", "~~", "!~~", "~~*", "like_escape",
 	    // AddMonths, DateAdd, DateSub, DateAddInterval, TimeAdd
-	    "date_add_days", "date_sub_days", "date_plus_interval", "kernel:spark_utc_add_day_time"};
+	    "date_add_days", "date_sub_days", "date_plus_interval", "kernel:spark_utc_add_day_time",
+	    // ExtractValue (GetStructField): the field name is the second argument
+	    "struct_extract"};
 	auto key = SparkNullabilityKey(func);
 	auto arity = func.GetChildren().size();
+	if (key == "+" || key == "-" || key == "*" || key == "/" || key == "%") {
+		// Spark's arithmetic on numbers; a DuckDB + / - over a DATE comes from a macro (unix_date's d - DATE'1970-01-01',
+		// date_from_unix_date's DATE'1970-01-01' + n), not from Spark's date arithmetic (date_add_days, ...)
+		for (auto &child : func.GetChildren()) {
+			if (!child->GetReturnType().IsNumeric()) {
+				return false;
+			}
+		}
+	}
 	return (arity == 1 && UNARY.count(key)) || (arity == 2 && BINARY.count(key));
 }
 
