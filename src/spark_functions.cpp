@@ -26051,9 +26051,13 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 		case ExpressionClass::BOUND_LAMBDA_REF:
 		case ExpressionClass::BOUND_AGGREGATE:
 		case ExpressionClass::BOUND_WINDOW:
+		case ExpressionClass::BOUND_SUBQUERY: // (EXISTS / IN / a scalar subquery over a relation: not foldable)
 			return true;
 		default:
 			break;
+		}
+		if (ContainsHigherOrderFunction(e) || ContainsEltIndexError(e)) {
+			return true; // never folded by Spark
 		}
 		bool found = false;
 		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { found = found || reads_row(child); });
