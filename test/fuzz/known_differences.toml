@@ -269,3 +269,43 @@ false (Spark expert reasoning, live 3.5.10: count(try_cast(date_from_unix_date(b
 VALUES (123456789012L) is 1; the constant IS NULL is false; over a column IS NULL is true). Plan-shaped, so the dialect
 counts and tests the NULL it returns (0, true). Fuzz seed 9021; Spark-side note in upstream_drafts.md."""
 example = "SELECT count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) FROM VALUES (123456789012L) AS t(bi)"
+
+[[difference]]
+signature = "duck_error|*CAST_OVERFLOW*"
+sql = '''(?is)\bisnull\s*\(\s*string\s*\('''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9123): string(x) of a non-nullable x (equal_null) is not
+nullable, so NullPropagation folds isnull(string(...)) to false and the overflowing ANSI cast inside is never evaluated;
+the dialect's string() binds through a form its nullability table does not read yet, so it computes the cast and raises
+CAST_OVERFLOW (post-sign-off; p3b)."""
+example = "SELECT x FROM (SELECT CAST('12345678901234567890' AS DECIMAL(38,0)) AS d, id AS x FROM range(2)) WHERE isnull(string(equal_null(CAST(d AS SMALLINT), x)))"
+
+[[difference]]
+signature = "duck_error|*INVALID_ARRAY_INDEX*"
+sql = '''(?i)\barray\s*\(\s*\)\s*\['''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9126): a subscript of the empty literal
+array() (ARRAY<VOID>) is VOID, and the analyzer replaces it by a NULL literal where it is coerced (a CASE branch), so
+Spark never evaluates the out-of-range index; the dialect evaluates it and raises INVALID_ARRAY_INDEX (post-sign-off;
+p3b)."""
+example = "SELECT id, CASE WHEN id >= 0 THEN array()[2] ELSE 'a' END AS c FROM range(2)"
+
+[[difference]]
+signature = "duck_error|*INVALID_ARRAY_INDEX*"
+sql = '''(?is)<=>\s*nullif\s*\('''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126): nullif(a, b) is If(a = b, NULL, a); a foldable
+`c <=> If(p, NULL, 'lit')` has both branches foldable, so PushFoldableIntoBranches and SimplifyConditionals fold it to a
+constant and the subscript in p (ast[0] of an empty array) is never evaluated; the dialect evaluates it and raises
+INVALID_ARRAY_INDEX (post-sign-off; p3b)."""
+example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS ast FROM range(2)) WHERE chr(-2147483648) <=> nullif(' x ', ast[0])"
+
+[[difference]]
+signature = "duck_error|*REGEX_GROUP_INDEX*"
+sql = '''(?is)\bHAVING\b.*\bcollect_list\s*\(.*\bregexp_extract\s*\(.*\bIS\s+NOT\s+NULL\b'''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126): HAVING sort_array(collect_list(...)) IS NOT NULL:
+collect_list is not nullable, so NullPropagation folds the HAVING to true, the aggregate is pruned and the invalid
+regexp_extract group index inside it is never evaluated; the dialect computes the aggregate and raises REGEX_GROUP_INDEX
+(the non-nullable-aggregate fold; post-sign-off, p3b / 4b)."""
+example = "SELECT id % 2 AS b FROM range(4) GROUP BY id % 2 HAVING sort_array(collect_list(regexp_extract(concat('ab', CAST(id AS STRING)), '([a-z]+)', -1))) IS NOT NULL"
