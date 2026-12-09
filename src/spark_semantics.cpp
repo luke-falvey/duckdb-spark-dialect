@@ -7360,7 +7360,7 @@ void StrictRangeRuntimeReplaceableRef(TableRef &ref, idx_t depth) {
 	    "datepart",     "extract",      "regexp_count",  "left",           "right",     "bitmap_count",
 	    "bitmap_bucket_number", "bitmap_bit_position"};
 	// (the parser's forms: coalesce_value, if_value, case_when)
-	static const unordered_set<string> CONDITIONAL = {"coalesce", "coalesce_value", "if", "if_value", "iff",
+	static const unordered_set<string> CONDITIONAL = {"coalesce", "coalesce_value", "if", "if_value",
 	                                                  "case_when", "when"};
 	std::function<int(const ParsedExpression &)> reaches = [&](const ParsedExpression &expr) -> int {
 		// 1: reaches one, 0: does not, -1: under a conditional (not told)

@@ -4080,11 +4080,24 @@ bool WrittenMinusBeforeNumber(const ParsedExpression &expr) {
 		if (StringUtil::CharacterIsSpace(source[offset])) {
 			offset++;
 		} else if (source.compare(offset, 2, "/*") == 0) {
-			auto end = source.find("*/", offset + 2);
-			offset = end == string::npos ? source.size() : end + 2;
+			// a bracketed comment nests in Spark's lexer: /* a /* b */ c */
+			idx_t depth = 0;
+			do {
+				if (source.compare(offset, 2, "/*") == 0) {
+					depth++;
+					offset += 2;
+				} else if (source.compare(offset, 2, "*/") == 0) {
+					depth--;
+					offset += 2;
+				} else {
+					offset++;
+				}
+			} while (depth > 0 && offset < source.size());
 		} else if (source.compare(offset, 2, "--") == 0) {
-			auto end = source.find('\n', offset);
-			offset = end == string::npos ? source.size() : end + 1;
+			// a line comment ends at \n or \r
+			while (offset < source.size() && source[offset] != '\n' && source[offset] != '\r') {
+				offset++;
+			}
 		} else {
 			break;
 		}
