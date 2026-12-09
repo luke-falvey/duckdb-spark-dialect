@@ -28622,7 +28622,10 @@ void TruncDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+void RegisterSparkTestHooks(ExtensionLoader &loader);
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
+	RegisterSparkTestHooks(loader);
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
 	auto lag = LagFun::GetFunction(), lead = LeadFun::GetFunction();
@@ -29257,6 +29260,85 @@ bool SparkParseIntervalRangeString(const string &text, int start, int end, inter
 
 unique_ptr<Expression> SparkBinaryOfCastString(ClientContext &context, unique_ptr<Expression> &e) {
 	return BinaryOfCastString(context, e);
+}
+
+//===----------------------------------------------------------------------===//
+// Test hooks (registered only with SPARK_DIALECT_TEST_HOOKS set when the extension loads): assert the nullability
+// model row by row against live Spark's schema.nullable (test/test_spark_nullable.py)
+//===----------------------------------------------------------------------===//
+namespace {
+
+//! The shape of a bound expression: its node kinds and function / kernel names, column references as #, constants as
+//! lit or null, to `depth` levels
+string BoundKey(const Expression &expr, idx_t depth) {
+	string head;
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_REF:
+		return "#";
+	case ExpressionClass::BOUND_CONSTANT:
+		return expr.Cast<BoundConstantExpression>().GetValue().IsNull() ? "null" : "lit";
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		head = func.Function().GetName().GetIdentifierName();
+		if (BoundCastExpression::IsCast(expr)) {
+			head = StringUtil::Format("%s:%s", BoundCastExpression::IsTryCast(func) ? "try_cast" : "cast",
+			                          expr.GetReturnType().ToString());
+		} else if (head == "spark_kernel" && func.BindInfo()) {
+			if (auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get())) {
+				head = "kernel:" + kernel->key.substr(0, kernel->key.find('('));
+			}
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_AGGREGATE:
+		head = "agg:" + expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
+		break;
+	default:
+		head = ExpressionTypeToString(expr.GetExpressionType());
+		break;
+	}
+	if (depth == 0) {
+		return head;
+	}
+	vector<string> children;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		children.push_back(BoundKey(child, depth - 1));
+	});
+	return children.empty() ? head : head + "(" + StringUtil::Join(children, ",") + ")";
+}
+
+ExprP BindTestNullable(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "spark_test_nullable", 1, 1);
+	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(!NonNullableExpression(*input.children[0])));
+}
+
+ExprP BindTestNotNull(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "spark_test_not_null", 1, 1);
+	Builder b(input.context);
+	return MarkNotNullable(b, Arg(input, 0));
+}
+
+ExprP BindTestBoundKey(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "spark_test_bound_key", 1, 1);
+	return make_uniq<BoundConstantExpression>(Value(BoundKey(*input.children[0], 4)));
+}
+
+} // namespace
+
+void RegisterSparkTestHooks(ExtensionLoader &loader) {
+	if (!getenv("SPARK_DIALECT_TEST_HOOKS")) {
+		return;
+	}
+	auto hook = [&](const char *name, const LogicalType &result, function_bind_expression_t bind) {
+		ScalarFunction function(Identifier(name), {LogicalType::ANY}, result, NotExecutable);
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		function.SetBindExpressionCallback(bind);
+		loader.RegisterFunction(function);
+	};
+	hook("spark_test_nullable", LogicalType::BOOLEAN, BindTestNullable);
+	hook("spark_test_not_null", LogicalType::ANY, BindTestNotNull);
+	hook("spark_test_bound_key", LogicalType::VARCHAR, BindTestBoundKey);
 }
 
 ExprP SparkConstructorItem(ClientContext &context, ExprP base, ExprP index) {
