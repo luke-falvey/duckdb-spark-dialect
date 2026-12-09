@@ -1334,6 +1334,7 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			value = SparkCall("check_arg", std::move(check));
 		}
 		if (literal == "NULL" || literal == "UNKNOWN") {
+			value = SparkCall("null_test_operand", std::move(value));
 			return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
 			                                            : ExpressionType::OPERATOR_IS_NULL,
 			                                     std::move(value));
@@ -5961,7 +5962,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate",
+			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "null_test_operand",
 			                                               "json_tuple_arg"};
 			if (name == "as_string" && WrittenReflectName(func, out)) {
 				return true;
@@ -9640,7 +9641,7 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 		static const unordered_set<string> WRAPPERS = {
 		    "as_sum_operand",   "check_arg",      "as_string",     "as_text_or_binary",   "as_int",
 		    "as_double_param",  "as_binary",      "narrow_int",    "binary_collated",     "concat_ws_arg",
-		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg"};
+		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg", "null_test_operand"};
 		// the operators the parser writes as functions of the spark schema (BinaryOperator, comparisons, unary minus),
 		// by Spark's pretty names: Spark's arithmetic and comparisons are no function calls
 		static const unordered_map<string, string> OPERATORS = {

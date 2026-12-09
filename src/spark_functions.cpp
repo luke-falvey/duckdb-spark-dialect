@@ -10747,6 +10747,11 @@ void NotNullableMarkerKernel(DataChunk &args, ExpressionState &, Vector &result)
 	result.Reference(args.data[0]);
 }
 
+//! spark_null_item(value): `value` (a NULL), tagged for null_test_operand (see BindSubscriptImpl)
+void NullItemKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
 //! the stand-in of a spark_not_nullable marker, or nullptr
 const Expression *NotNullableStandIn(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
@@ -20901,22 +20906,13 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 				auto position = value.GetValue<int32_t>();
 				if (position < 0 || position >= size) {
 					// (Spark declares it not nullable under ANSI, computeNullabilityFromArray: isnotnull(array(k, ti)[3])
-					// is true, NullPropagation running first; the value is NULL)
+					// is true, NullPropagation running first; the value is NULL). Tagged spark_null_item: a user's
+					// IS [NOT] NULL reads it as not nullable (null_test_operand), the dialect's own guards (an ANSI
+					// cast's input check) see the NULL it is
 					auto element = ListType::GetChildType(type);
-					ExprP null_value = make_uniq<BoundConstantExpression>(Value(element));
-					Value stand_in = NonNullValueOf(element);
-					if (stand_in.IsNull()) {
-						auto cast = Value::INTEGER(0).DefaultTryCastAs(element);
-						stand_in = cast ? *cast : Value(element);
-					}
-					if (stand_in.IsNull() || stand_in.type() != element) {
-						return null_value;
-					}
-					ScalarFunction marker(Identifier("spark_not_nullable"), {element, element}, element,
-					                      NotNullableMarkerKernel);
-					marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-					marker.SetFallible();
-					return b.Kernel(marker, std::move(null_value), make_uniq<BoundConstantExpression>(stand_in));
+					ScalarFunction tag(Identifier("spark_null_item"), {element}, element, NullItemKernel);
+					tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+					return b.Kernel(tag, make_uniq<BoundConstantExpression>(Value(element)));
 				}
 			}
 		}
@@ -24392,6 +24388,23 @@ void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types,
 	}
 }
 
+//! null_test_operand(x): the operand of a user's IS [NOT] NULL / isnull / isnotnull, unchanged, except that an
+//! out-of-range literal item of the array constructor (spark_null_item) is not nullable there: Spark's NullPropagation
+//! folds isnotnull(array(k, ti)[3]) to true before SimplifyExtractValueOps makes the item NULL
+ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "null_test_operand", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	if (value->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = value->Cast<BoundFunctionExpression>();
+		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_null_item(") && func.GetChildren().size() == 1) {
+			return MarkNotNullable(b, func.GetChildren()[0]->Copy());
+		}
+	}
+	return value;
+}
+
 //! case_when(cond1, value1, cond2, value2, ..., else)
 template <bool IS_IF>
 ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
@@ -27504,6 +27517,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"join_condition", BindJoinCondition},
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},
+	    {"null_test_operand", BindNullTestOperand},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
 	    {"pad_text_or_binary", BindPadTextOrBinary},
