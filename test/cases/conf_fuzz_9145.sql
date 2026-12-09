@@ -127,3 +127,15 @@ SELECT id, if(map_contains_key(map(if(id > 5, ch, NULL), id), ch), 1 + 1, 2) FRO
 
 -- values that differ: the condition is evaluated (NULL_MAP_KEY)
 SELECT id, if(map_contains_key(map(if(id > 5, ch, NULL), id), ch), isnull(ch), false) FROM cf_t ORDER BY id;
+
+-- (engine review) not the same value: intervals compare field by field (1 month is not 30 days), nested too
+SELECT id, CAST(if(id > 0, make_interval(0, 1), make_interval(0, 0, 0, 30)) AS STRING) FROM cf_t ORDER BY id;
+
+SELECT id, CAST(if(id > 0, array(make_interval(0, 1)), array(make_interval(0, 0, 0, 30))) AS STRING) FROM cf_t ORDER BY id;
+
+-- what Spark never folds (an elt, a higher-order function) is not a folded value: the condition is evaluated
+SELECT id, if(CAST(ch AS INT) > 0, elt(1, 'a', 'b'), 'a') FROM cf_t ORDER BY id;
+
+SELECT id, if(CAST(ch AS INT) > 0, transform(array(1), x -> x), array(1)) FROM cf_t ORDER BY id;
+
+SELECT id, if(CAST(ch AS INT) > 0, 1 + 1, 2) FROM cf_t ORDER BY id;

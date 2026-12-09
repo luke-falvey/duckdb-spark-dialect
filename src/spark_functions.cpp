@@ -16045,15 +16045,19 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		bool else_null = else_expr && folds_to_null(*else_expr);
 		// two values ConstantFolding makes the same literal are the same value too (if(c, isnull(CAST(X'' AS
 		// STRING)), false) is if(c, false, false): seed 9142, the condition never evaluated)
+		// (not what Spark never folds: an elt, a higher-order function)
 		auto fold = [&](const Expression &value, Value &result) {
 			return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
+			       !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
 			       ExpressionExecutor::TryEvaluateScalar(context, value, result);
 		};
 		Value else_value;
 		bool else_folds = else_expr && !else_null && fold(*else_expr, else_value) && !else_value.IsNull();
 		auto same_constant = [&](const Expression &value) {
 			Value result;
-			return else_folds && value.GetReturnType() == else_expr->GetReturnType() && fold(value, result) &&
+			// (not an interval anywhere in the type: Value equality reads 1 month as 30 days)
+			return else_folds && value.GetReturnType() == else_expr->GetReturnType() &&
+			       !TypeVisitor::Contains(else_value.type(), LogicalTypeId::INTERVAL) && fold(value, result) &&
 			       !result.IsNull() && result.type() == else_value.type() && result == else_value;
 		};
 		for (auto &check : case_expr.CaseChecks()) {
