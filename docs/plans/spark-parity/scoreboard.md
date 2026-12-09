@@ -31,12 +31,12 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 85217 | 6005 | 1297 | 0 | 166 | 0 |
-| `spark_strict` | 92516 | 0 | 0 | 0 | 169 | 0 |
+| `spark` | 85222 | 6005 | 1297 | 0 | 166 | 0 |
+| `spark_strict` | 92521 | 0 | 0 | 0 | 169 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (gate, `names-open`) | 48584 of 48586 statements (2 differ) | 100.0% |
+| generated column names equal to Spark's (gate, `names-open`) | 48589 of 48591 statements (2 differ) | 100.0% |
 | `spark_strict` error class agreement (gate, `error-class-*`) | 41865 of 41881 cases (16 disagree) | 100.0% |
 | `spark_strict` SQLSTATE agreement (gate) | 41872 of 41881 cases (9 disagree) | 100.0% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
