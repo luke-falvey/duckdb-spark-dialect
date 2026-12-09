@@ -16557,6 +16557,427 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// LazyColumnsPlan: Spark's CollapseProject / InlineCTE inline a deterministic projection column into its one use
+// (PushProjectionThroughLimit / Union, PushPredicateThroughNonJoin and ExtractWindowExpressions move the consumer
+// past a Limit, UNION ALL, a Filter, a Window; whole-stage codegen defers a column read once all the same), so a
+// column that can raise is evaluated only where its use is reached: a CASE / IF branch, a coalesce argument after the
+// first, the right side of AND / OR, a concat argument after a NULL, the right side of a NULL-intolerant binary
+// operator (Spark expert, live 3.5.10). The dialect's projection computes it for every row. Here such a column is
+// guarded where it is computed: CASE WHEN <its use is reached> THEN x END, the condition taken from the consumer and
+// written over the producer's own expressions. Not past an Aggregate, DISTINCT, UNION, Sort, Join or Generate, a
+// nondeterministic CTE read twice or a projection over VALUES data (ConvertToLocalRelation evaluates it whole); not
+// for a column read twice in one list or anywhere but a projection.
+//===----------------------------------------------------------------------===//
+struct LazyColumnsState {
+	//! bindings that pass another one on: a column reference of a projection, a CTE reference's columns, UNION ALL
+	map<pair<idx_t, idx_t>, vector<pair<idx_t, idx_t>>> aliases;
+	unordered_map<idx_t, LogicalProjection *> projections;
+	unordered_map<idx_t, LogicalOperator *> ctes;
+	unordered_map<idx_t, idx_t> cte_references;
+};
+
+static pair<idx_t, idx_t> LazyKey(const ColumnBinding &binding) {
+	return make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex());
+}
+
+static void LazyCollect(LogicalOperator &op, LazyColumnsState &state) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && !op.children.empty()) {
+		state.ctes[op.Cast<LogicalMaterializedCTE>().table_index.index] = op.children[0].get();
+	}
+	for (auto &child : op.children) {
+		LazyCollect(*child, state);
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = op.Cast<LogicalProjection>();
+		state.projections[projection.table_index.index] = &projection;
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			auto &expr = *projection.expressions[i];
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			    expr.Cast<BoundColumnRefExpression>().Depth() == 0) {
+				state.aliases[make_pair(idx_t(projection.table_index.index), i)].push_back(
+				    LazyKey(expr.Cast<BoundColumnRefExpression>().Binding()));
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_CTE_REF: {
+		auto &ref = op.Cast<LogicalCTERef>();
+		state.cte_references[ref.cte_index.index]++;
+		auto entry = state.ctes.find(ref.cte_index.index);
+		if (entry != state.ctes.end()) {
+			auto bindings = entry->second->GetColumnBindings();
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				state.aliases[make_pair(idx_t(ref.table_index.index), i)].push_back(LazyKey(bindings[i]));
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_UNION: {
+		auto &setop = op.Cast<LogicalSetOperation>();
+		if (!setop.setop_all) {
+			break;
+		}
+		for (auto &child : op.children) {
+			auto bindings = child->GetColumnBindings();
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				state.aliases[make_pair(idx_t(setop.table_index.index), i)].push_back(LazyKey(bindings[i]));
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+//! the producer columns a binding reads (through the aliases)
+static void LazyOrigins(LazyColumnsState &state, pair<idx_t, idx_t> key, set<pair<idx_t, idx_t>> &out, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	auto alias = state.aliases.find(key);
+	if (alias != state.aliases.end()) {
+		for (auto &next : alias->second) {
+			LazyOrigins(state, next, out, depth + 1);
+		}
+		return;
+	}
+	out.insert(key);
+}
+
+//! the column of `producer` a binding passes on, or -1
+static int64_t LazyResolve(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_t producer, idx_t depth) {
+	if (depth > 64) {
+		return -1;
+	}
+	if (key.first == producer) {
+		return int64_t(key.second);
+	}
+	auto alias = state.aliases.find(key);
+	if (alias == state.aliases.end()) {
+		return -1;
+	}
+	for (auto &next : alias->second) {
+		auto column = LazyResolve(state, next, producer, depth + 1);
+		if (column >= 0) {
+			return column;
+		}
+	}
+	return -1;
+}
+
+//! the consumer reaches the producer through operators Spark collapses across (or defers through)
+static bool LazyPath(LazyColumnsState &state, LogicalOperator &op, idx_t producer, idx_t depth) {
+	if (depth > 64) {
+		return false;
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+		if (op.Cast<LogicalProjection>().table_index.index == producer) {
+			return true;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		break;
+	case LogicalOperatorType::LOGICAL_UNION:
+		if (!op.Cast<LogicalSetOperation>().setop_all) {
+			return false;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_CTE_REF: {
+		// InlineCTE: a CTE read once, or a deterministic one
+		auto &ref = op.Cast<LogicalCTERef>();
+		auto definition = state.ctes.find(ref.cte_index.index);
+		if (definition == state.ctes.end() ||
+		    (state.cte_references[ref.cte_index.index] > 1 && PlanIsNondeterministic(*definition->second))) {
+			return false;
+		}
+		return LazyPath(state, *definition->second, producer, depth + 1);
+	}
+	default:
+		return false;
+	}
+	for (auto &child : op.children) {
+		if (LazyPath(state, *child, producer, depth + 1)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static ExprP LazyNotTrue(const Expression &condition) {
+	auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
+	coalesce->GetChildrenMutable().push_back(condition.Copy());
+	coalesce->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+	auto result = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+	result->GetChildrenMutable().push_back(std::move(coalesce));
+	return std::move(result);
+}
+
+static ExprP LazyTrue(const Expression &condition) {
+	auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
+	coalesce->GetChildrenMutable().push_back(condition.Copy());
+	coalesce->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+	return std::move(coalesce);
+}
+
+static ExprP LazyNullTest(const Expression &operand, bool is_null) {
+	auto result = make_uniq<BoundOperatorExpression>(
+	    is_null ? ExpressionType::OPERATOR_IS_NULL : ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+	result->GetChildrenMutable().push_back(operand.Copy());
+	return std::move(result);
+}
+
+//! a binary operator whose generated code skips its right side after a NULL left side (nullSafeCodeGen)
+static bool LazyBinaryOperator(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	if (func.GetChildren().size() != 2 || func.Function().GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING) {
+		return false;
+	}
+	static const unordered_set<string> OPERATORS = {"=", "<>", "!=", "<", ">", "<=", ">=", "||", "+", "-", "*", "/", "%"};
+	auto name = func.Function().GetName().GetIdentifierName();
+	if (OPERATORS.count(name)) {
+		return true;
+	}
+	if (name != "spark_kernel" || !func.BindInfo()) {
+		return false;
+	}
+	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
+	return kernel && (StringUtil::StartsWith(kernel->key, "spark_integral_op(") ||
+	                  StringUtil::StartsWith(kernel->key, "spark_divide(") ||
+	                  StringUtil::StartsWith(kernel->key, "spark_remainder("));
+}
+
+//! the conditions under which `target` (a node of `expr`) is evaluated; false when it is not found or under a lambda
+static bool LazyConditions(const Expression &expr, const Expression *target, vector<ExprP> &conditions) {
+	if (&expr == target) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		return false;
+	}
+	auto size = conditions.size();
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		for (auto &check : case_expr.CaseChecks()) {
+			if (LazyConditions(*check.when_expr, target, conditions)) {
+				return true;
+			}
+			conditions.push_back(LazyTrue(*check.when_expr));
+			if (LazyConditions(*check.then_expr, target, conditions)) {
+				return true;
+			}
+			conditions.back() = LazyNotTrue(*check.when_expr);
+		}
+		if (case_expr.ElseExpression() && LazyConditions(*case_expr.ElseExpression(), target, conditions)) {
+			return true;
+		}
+		conditions.resize(size);
+		return false;
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (LazyConditions(*child, target, conditions)) {
+				return true;
+			}
+			conditions.push_back(LazyNullTest(*child, true));
+		}
+		conditions.resize(size);
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+		bool is_and = expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND;
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (LazyConditions(*child, target, conditions)) {
+				return true;
+			}
+			if (is_and) {
+				// the next one is evaluated where this one is TRUE or NULL
+				auto either = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+				either->GetChildrenMutable().push_back(LazyNullTest(*child, true));
+				either->GetChildrenMutable().push_back(child->Copy());
+				conditions.push_back(std::move(either));
+			} else {
+				conditions.push_back(LazyNotTrue(*child));
+			}
+		}
+		conditions.resize(size);
+		return false;
+	}
+	if (LazyBinaryOperator(expr)) {
+		auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
+		if (LazyConditions(*children[0], target, conditions)) {
+			return true;
+		}
+		conditions.push_back(LazyNullTest(*children[0], false));
+		if (LazyConditions(*children[1], target, conditions)) {
+			return true;
+		}
+		conditions.resize(size);
+		return false;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && LazyConditions(child, target, conditions)) {
+			found = true;
+		}
+	});
+	if (!found) {
+		conditions.resize(size);
+	}
+	return found;
+}
+
+//! a consumer's condition written over the producer's expressions; nullptr where a column is not one of them
+static ExprP LazyOverProducer(LazyColumnsState &state, const Expression &expr, LogicalProjection &producer) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		if (ref.Depth() != 0) {
+			return nullptr;
+		}
+		auto column = LazyResolve(state, LazyKey(ref.Binding()), producer.table_index.index, 0);
+		if (column < 0 || idx_t(column) >= producer.expressions.size() ||
+		    IsSparkNondeterministic(*producer.expressions[column])) {
+			return nullptr;
+		}
+		return producer.expressions[column]->Copy();
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA || IsSparkNondeterministic(expr)) {
+		return nullptr;
+	}
+	auto copy = expr.Copy();
+	bool ok = true;
+	ExpressionIterator::EnumerateChildren(*copy, [&](ExprP &child) {
+		if (!ok) {
+			return;
+		}
+		auto replaced = LazyOverProducer(state, *child, producer);
+		if (!replaced) {
+			ok = false;
+			return;
+		}
+		child = std::move(replaced);
+	});
+	return ok ? std::move(copy) : nullptr;
+}
+
+struct LazyUse {
+	LogicalOperator *op;
+	const Expression *root;
+	const Expression *node;
+};
+
+static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_t, idx_t>, vector<LazyUse>> &uses) {
+	for (auto &child : op.children) {
+		LazyUses(*child, state, uses);
+	}
+	bool projection = op.type == LogicalOperatorType::LOGICAL_PROJECTION;
+	for (auto &expr : op.expressions) {
+		if (projection && expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			continue; // passes the column on (an alias)
+		}
+		const Expression *root = expr.get();
+		std::function<void(const Expression &)> visit = [&](const Expression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = e.Cast<BoundColumnRefExpression>();
+				if (ref.Depth() == 0) {
+					set<pair<idx_t, idx_t>> origins;
+					LazyOrigins(state, LazyKey(ref.Binding()), origins, 0);
+					for (auto &origin : origins) {
+						uses[origin].push_back(LazyUse {&op, root, &e});
+					}
+				}
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(e, visit);
+		};
+		visit(*expr);
+	}
+}
+
+static void LazyColumnsPlan(LogicalOperator &plan) {
+	LazyColumnsState state;
+	LazyCollect(plan, state);
+	map<pair<idx_t, idx_t>, vector<LazyUse>> uses;
+	LazyUses(plan, state, uses);
+	for (auto &entry : state.projections) {
+		auto &producer = *entry.second;
+		if (producer.children.empty() || OverLocalRelation(*producer.children[0])) {
+			continue;
+		}
+		for (idx_t column = 0; column < producer.expressions.size(); column++) {
+			auto &expr = producer.expressions[column];
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF ||
+			    expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT || IsSparkNondeterministic(*expr) ||
+			    ContainsSubquery(*expr) || !SubtreeCanThrow(*expr)) {
+				continue;
+			}
+			auto found = uses.find(make_pair(idx_t(producer.table_index.index), column));
+			if (found == uses.end()) {
+				continue;
+			}
+			// one use per consumer, in a projection Spark collapses into (or defers in), at a lazy position
+			unordered_map<LogicalOperator *, idx_t> per_consumer;
+			bool lazy = true;
+			for (auto &use : found->second) {
+				if (++per_consumer[use.op] > 1 || use.op->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+					lazy = false;
+					break;
+				}
+			}
+			vector<ExprP> guards;
+			for (idx_t i = 0; lazy && i < found->second.size(); i++) {
+				auto &use = found->second[i];
+				bool path = false;
+				for (auto &child : use.op->children) {
+					path = path || LazyPath(state, *child, producer.table_index.index, 0);
+				}
+				vector<ExprP> conditions;
+				if (!path || !LazyConditions(*use.root, use.node, conditions) || conditions.empty()) {
+					lazy = false;
+					break;
+				}
+				ExprP guard;
+				for (auto &condition : conditions) {
+					auto over = LazyOverProducer(state, *condition, producer);
+					if (!over || SubtreeCanThrow(*over)) {
+						lazy = false;
+						break;
+					}
+					guard = guard ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(guard),
+					                                                    std::move(over))
+					              : std::move(over);
+				}
+				if (lazy) {
+					guards.push_back(std::move(guard));
+				}
+			}
+			if (!lazy || guards.empty()) {
+				continue;
+			}
+			auto when = std::move(guards[0]);
+			for (idx_t i = 1; i < guards.size(); i++) {
+				when = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(when),
+				                                             std::move(guards[i]));
+			}
+			auto alias = expr->GetAlias();
+			auto type = expr->GetReturnType();
+			auto guarded = make_uniq<BoundCaseExpression>(std::move(when), std::move(expr),
+			                                              make_uniq<BoundConstantExpression>(Value(type)));
+			guarded->SetAlias(alias);
+			expr = std::move(guarded);
+		}
+	}
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
@@ -17384,6 +17805,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		unordered_map<idx_t, vector<idx_t>> cte_nulls;
 		NullColumnsPlan(input.context, *plan, nulls, cte_nulls);
 	}
+	LazyColumnsPlan(*plan);
 	NullPropagationPlan(input.context, *plan);
 	FilteredAggregateInputsPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {

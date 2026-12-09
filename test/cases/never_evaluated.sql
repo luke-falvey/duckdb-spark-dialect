@@ -411,3 +411,74 @@ SELECT ascii(array('a', 'b')[-1]) FROM ne_t;
 SELECT count(*) FROM ne_t a JOIN ne_t b ON true WHERE (a.k = b.k AND a.id > 0) OR (a.k = b.k AND 1 / b.k > 0);
 
 SELECT count(*) FROM ne_t WHERE (id < 0 AND element_at(ai, 5) > 0) OR 1 / id > 0;
+
+-- ===== CollapseProject / InlineCTE: a derived table or CTE column Spark inlines into a lazy position of its one use is
+-- evaluated only where that position is reached (Spark expert, live 3.5.10): CASE / IF branches, coalesce after its
+-- first argument, the right side of AND / OR, concat after a NULL, elt's unselected arguments, the right side of a
+-- NULL-intolerant operator after a NULL. x raises NULL_MAP_KEY on the NULL g row; e raises under ANSI only
+
+-- (x read twice in one select list is evaluated for every row)
+SELECT id, CASE WHEN id > 5 THEN x END, if(g IS NULL, 'n', x) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, coalesce(CAST(id AS STRING), x) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, if(g IS NULL, 'n', x) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, id > 5 AND x = 'a' FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, id > 0 OR x = 'a' FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, nullif(g, g) || x FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, id > 5 AND x = 'a', id > 0 OR x = 'a' FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, nullif(id, id) + length(x) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, elt(1, g, x) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, CASE WHEN id > 5 THEN e END FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) SELECT id, CASE WHEN id > 5 THEN x END FROM c ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) SELECT id, CASE WHEN id > 5 THEN x END FROM c UNION ALL SELECT id, CASE WHEN id < 0 THEN x END FROM c;
+
+SELECT id, CASE WHEN id > 5 THEN x END FROM (SELECT id, x FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d0 WHERE id > 0) d ORDER BY id;
+
+SELECT id, CASE WHEN id > 5 THEN x END FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d WHERE id > 0 ORDER BY id;
+
+SELECT id, CASE WHEN id > 5 THEN x END FROM (SELECT * FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d0 LIMIT 10) d ORDER BY id;
+
+SELECT id, CASE WHEN id > 5 THEN x END FROM (SELECT id, CAST(map(g, 1) AS STRING) AS x FROM ne_t UNION ALL SELECT id, CAST(map(g, 1) AS STRING) FROM ne_t) d ORDER BY id;
+
+SELECT id, CASE WHEN id > 5 THEN x END, row_number() OVER (ORDER BY id) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+-- seed 9137: x read only through y || x where y is NULL on every row (default conf; elt(-1, ...) raises under ANSI)
+
+WITH c AS (SELECT id, map_filter(map(g, 3L), (k, v) -> v > 0)['a'] AS x, nullif(g, g) AS y FROM ne_t) SELECT id, try_cast((y || x) AS BOOLEAN) FROM c ORDER BY id;
+
+-- F3: the array constructor is inlined into its constant-index item, declared not nullable under ANSI
+
+SELECT a[5] IS NULL FROM (SELECT array(NULL) AS a FROM ne_t);
+
+SELECT a[5] IS NULL, a[1] IS NULL FROM (SELECT array(id) AS a FROM ne_t);
+
+-- where Spark evaluates the column for every row that reaches it: a strict use, two uses, an aggregate, DISTINCT,
+-- ORDER BY or a generator in between, a nondeterministic CTE read twice
+
+SELECT id, x FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, length(x) + nullif(id, id) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, CASE WHEN id > 5 THEN x END, CASE WHEN id > 5 THEN x || 'z' END FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT max(CASE WHEN id > 5 THEN x END) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d;
+
+SELECT id, CASE WHEN id > 5 THEN x END FROM (SELECT DISTINCT id, CAST(map(g, 1) AS STRING) AS x FROM ne_t) d ORDER BY id;
+
+SELECT id, CASE WHEN id > 5 THEN x END FROM (SELECT id, CAST(map(g, 1) AS STRING) AS x FROM ne_t ORDER BY id) d;
+
+SELECT id, CASE WHEN id > 5 THEN x END, c FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d LATERAL VIEW explode(array(1)) AS c ORDER BY id;
+
+WITH c AS (SELECT id, CAST(map(g, 1) AS STRING) AS x, rand() AS r FROM ne_t) SELECT a.id, CASE WHEN a.id > 5 THEN a.x END FROM c a JOIN c b ON a.id = b.id ORDER BY a.id;
+
+SELECT id, CASE WHEN id > 5 THEN e END FROM (SELECT id, element_at(ai, 5) AS e FROM ne_t GROUP BY id, ai) d ORDER BY id;
