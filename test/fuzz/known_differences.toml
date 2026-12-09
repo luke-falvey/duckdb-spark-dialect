@@ -45,10 +45,11 @@ example = "SELECT regexp_count('😀', '(a|b)*')"
 
 [[difference]]
 signature = "mismatch|*"
-sql = 'CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)'
+sql = '(?i)(CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)|\bstring\(\s*(\w+\.)?bin\s*\))'
 reason = """A BINARY cast to STRING whose bytes are not valid UTF-8: Spark's UTF8String keeps the bytes, DuckDB's VARCHAR must
 be valid UTF-8, so the dialect replaces each malformed byte with U+FFFD and different malformed values become equal
-strings (comparisons, DISTINCT, GROUP BY, EXCEPT / INTERSECT, and string functions of the text). hex, length,
+strings (comparisons, DISTINCT, GROUP BY, UNION / EXCEPT / INTERSECT, and string functions of the text), through
+CAST, TRY_CAST or string(bin) alike. hex, length,
 octet_length, bit_length, md5, sha1, sha2, crc32, base64, hash, xxhash64 and a cast back to BINARY of the cast read the
 original bytes and match Spark, also through CASE / IF / COALESCE branches, except in an argument that holds an IN /
 EXISTS subquery (bound once through invoke(lambda), whose body sees a reference). Upstream U25
@@ -135,6 +136,18 @@ raised. A subquery predicate, join, UNION, aggregate or a Sort in a subquery blo
 for a given plan (codegen, AQE and partitions do not matter). The dialect always builds the map, as Spark does over a
 VALUES table (Spark expert, live 3.5.10)."""
 example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) WHERE k IN (SELECT 1 UNION ALL SELECT 2)"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?i)\bWHERE\b.*\bmap_contains_key\s*\(\s*map\s*\('
+reason = """Plan-dependent in Spark 3.5.10: InferFiltersFromConstraints adds isnotnull(a) for every attribute a filter
+conjunct reaches through NullIntolerant expressions (ArrayContains, which map_contains_key is), and puts those inferred
+predicates first: `Filter (isnotnull(vc) AND array_contains(map_keys(map(concat(0, ch), b)), vc))`. A row whose lookup
+column is NULL is dropped before its map is built, so a NULL key in that row raises nothing; the same map_contains_key
+in a projection, or map_keys(map(...)), raises NULL_MAP_KEY (live 3.5.10, ConvertToLocalRelation excluded). The dialect
+does not infer Spark's isnotnull constraints and builds the map for every row the filter sees (differential seeds
+9019 / 9020)."""
+example = "SELECT id FROM VALUES (1, 'a', 'x'), (2, NULL, NULL) AS v(id, ch, vc) CROSS JOIN (SELECT 1) WHERE map_contains_key(map(0 || ch, true), vc)"
 
 [[difference]]
 signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
@@ -233,3 +246,15 @@ PushFoldableIntoBranches, NullPropagation / ConstantFolding, ReplaceNullWithFals
 PruneFilters (an empty relation: slice(array(1, 2, 3), 0, 2) never runs); the dialect evaluates the condition (Spark
 expert, live 3.5.10; seed 9022; coordinator ruling: not emulated)."""
 example = "SELECT id FROM range(3) WHERE contains(CASE WHEN arrays_overlap(slice(array(1, 2, 3), 0, 2), array(id)) THEN try_cast((100 IS NULL) AS STRING) END, ('a,b' || 0))"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?is)(\bcount\s*\(|\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b|\bis(not)?null\s*\().*\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\)|\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\).*\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b'
+reason = """A Spark 3.5.10 nullability defect: Cast(DATE -> TIMESTAMP / TIMESTAMP_NTZ).nullable is false (Cast.canNullSafeCast
+counts it as safe), but a day whose midnight's microseconds pass a LONG makes daysToMicros overflow: the CAST raises
+"long overflow" and TRY_CAST is NULL while it is declared non-nullable. The optimizer then trusts the declaration:
+count(try_cast(d AS TIMESTAMP)) becomes count(1) and counts the NULL row, and a constant try_cast(...) IS NULL folds to
+false (Spark expert reasoning, live 3.5.10: count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) over
+VALUES (123456789012L) is 1; the constant IS NULL is false; over a column IS NULL is true). Plan-shaped, so the dialect
+counts and tests the NULL it returns (0, true). Fuzz seed 9021; Spark-side note in upstream_drafts.md."""
+example = "SELECT count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) FROM VALUES (123456789012L) AS t(bi)"
