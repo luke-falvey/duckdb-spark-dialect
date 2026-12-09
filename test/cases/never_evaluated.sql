@@ -722,7 +722,8 @@ SELECT id, CASE WHEN id > 50 THEN a[5] END FROM (SELECT id, rand() AS r, array(i
 -- ===== A CTE / derived column used lazily in an outer WHERE (conf-fuzz 9154-4) =====
 -- PushPredicateThroughNonJoin moves a Filter below a deterministic Project with the aliases replaced (Optimizer.scala
 -- 1744, replaceAlias), so x is inlined into the condition: evaluated only where the condition reaches it. FilterExec
--- evaluates the conjuncts in order and stops at the first that is not true. Not pushed (x evaluated for every row):
+-- evaluates the conjuncts in order and stops at the first that is not true (the dialect does not narrow x by the earlier
+-- conjuncts: it evaluates x on more rows, never on fewer). Not pushed (x evaluated for every row):
 -- across a LIMIT or a window, over a non-deterministic projection, or where x is also selected (live 3.5.10)
 WITH c AS (SELECT id, pmod(1, id - id) AS x, CASE WHEN id > 5 THEN g END AS y FROM ne_t) SELECT id FROM c WHERE CAST(y || x AS BOOLEAN) OR id > 2 ORDER BY id;
 
@@ -765,3 +766,8 @@ SELECT b.id FROM ne_t b LEFT JOIN (SELECT id, g, CAST(map(g, 1) AS STRING) AS x 
 SELECT b.id FROM ne_t b LEFT JOIN (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a ON a.id = b.id WHERE coalesce(a.g || a.x, 'n') <> 'q' ORDER BY b.id;
 
 SELECT k, count(*) FROM (SELECT id, k, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) d WHERE (g || x) IS NOT NULL GROUP BY k ORDER BY k;
+
+-- a join of two references of one CTE, one of them through a LIMIT: the guard reads its own row only (engine review)
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM (SELECT * FROM c LIMIT 10) a JOIN c b ON a.id < b.id WHERE a.id > 0 AND (b.g || b.x) IS NOT NULL ORDER BY 1, 2;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM (SELECT * FROM c LIMIT 10) a JOIN c b ON a.id < b.id WHERE (b.g || b.x) IS NOT NULL OR a.id > 1 ORDER BY 1, 2;
