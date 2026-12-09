@@ -441,3 +441,7 @@ CREATE OR REPLACE TEMPORARY VIEW ne_inn AS SELECT * FROM VALUES (1), (2) AS s(k)
 SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a), (SELECT 1 AS one) o);
 
 SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a));
+
+SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT v.id, v.g, lpad(v.vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc), (SELECT true AS one) o) x;
+
+SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a), (SELECT true AS one) o);
