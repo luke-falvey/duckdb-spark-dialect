@@ -439,6 +439,11 @@ unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input,
 //! holds a fallible subexpression occurring twice or more, counted as EquivalentExpressions counts (pass a root once per
 //! occurrence, e.g. an average's input twice: Average.updateExpressions uses its child twice)
 unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const Expression *> &roots);
+//! array(...)[index] as the dialect binds it written inline, under the current conf and tags included: `base` is the
+//! bound array constructor (list_value(...), or the constant list array() / array(NULL) folds to), `index` the bound
+//! user index (no spark_ansi_index wrapping). For passes that inline an array constructor into a subscript.
+unique_ptr<Expression> SparkConstructorItem(ClientContext &context, unique_ptr<Expression> base,
+                                            unique_ptr<Expression> index);
 //! Spark's Expression.nullable == false (an allow-list): the one nullability table of the dialect's rules
 bool SparkNonNullable(const Expression &expr);
 

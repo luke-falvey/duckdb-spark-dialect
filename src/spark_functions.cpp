@@ -22114,10 +22114,8 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 }
 
 //! `checked`: under ANSI an index out of bounds is INVALID_ARRAY_INDEX ([]); get() is NULL whatever the setting
-ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
-	Builder b(input.context);
-	auto base = Arg(input, 0);
-	auto index = Arg(input, 1);
+ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checked) {
+	Builder b(context);
 	auto type = Normalize(base->GetReturnType());
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		// 0-based; out of range (including negative) is NULL
@@ -22133,7 +22131,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 			if (!value.IsNull()) {
 				auto position = value.GetValue<int32_t>();
 				if (position < 0 || position >= size) {
-					if (!AnsiEnabled(input.context)) {
+					if (!AnsiEnabled(context)) {
 						// (without ANSI the item is nullable: a plain NULL, which NullPropagation folds onwards:
 						// map_contains_key(map(ch, 0), array(g, s)[2]) is NULL, the map never built; seed 9131)
 						return b.NullOf(ListType::GetChildType(type));
@@ -22150,7 +22148,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 			}
 		}
 		auto idx = b.Cast(std::move(index), LogicalType::BIGINT);
-		if (checked && AnsiEnabled(input.context)) {
+		if (checked && AnsiEnabled(context)) {
 			// GetArrayItem.nullable with failOnError: over a literal array (CreateArray) a constant index out of range
 			// is not nullable (it raises), so count(array(1, 7)[5]) is count(1) under ANSI (live 3.5.10)
 			Value constant_index;
@@ -22158,7 +22156,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 			    base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 			    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
 			    idx->IsFoldable() && !idx->IsVolatile() &&
-			    ExpressionExecutor::TryEvaluateScalar(input.context, *idx, constant_index) && !constant_index.IsNull() &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *idx, constant_index) && !constant_index.IsNull() &&
 			    (constant_index.GetValue<int64_t>() < 0 ||
 			     constant_index.GetValue<int64_t>() >=
 			         int64_t(base->Cast<BoundFunctionExpression>().GetChildren().size()));
@@ -22181,7 +22179,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 		auto index_type = Normalize(index->GetReturnType());
 		if (IsNull(key_type)) {
 			// map(): Spark's key type is VOID, only a NULL key is accepted
-			if (!IsNull(index_type) && InStrictDialect(input.context)) {
+			if (!IsNull(index_type) && InStrictDialect(context)) {
 				throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the map lookup due to "
 				                      "data type mismatch: Parameter 2 requires the \"VOID\" type, however the key has "
 				                      "the type \"%s\".",
@@ -22202,7 +22200,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 		return b.Call("struct_extract", std::move(base), std::move(index));
 	}
 	if (IsNull(type)) {
-		if (InStrictDialect(input.context)) {
+		if (InStrictDialect(context)) {
 			throw BinderException("[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"NULL\". Need a "
 			                      "complex type [STRUCT, ARRAY, MAP] but got \"VOID\".");
 		}
@@ -22211,22 +22209,34 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 	throw BinderException("[] is not supported for %s", SparkTypeName(type));
 }
 
+ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
+	auto base = Arg(input, 0);
+	auto index = Arg(input, 1);
+	return SubscriptItem(input.context, std::move(base), std::move(index), checked);
+}
+
 ExprP BindSubscript(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "[]", 2, 2);
 	return BindSubscriptImpl(input, true);
 }
 
+ExprP TagVoidItem(ClientContext &context, ExprP result);
+
 //! void_subscript(array(NULL, ...), i): the grammar's subscript of the literal array() / array(NULL, ...); its ANSI
 //! item is marked spark_void_item (see VoidItemOutOfRange)
 ExprP BindVoidSubscript(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "[]", 2, 2);
-	auto result = BindSubscriptImpl(input, true);
-	if (!AnsiEnabled(input.context) || !IsNull(result->GetReturnType()) ||
+	return TagVoidItem(input.context, BindSubscriptImpl(input, true));
+}
+
+//! The ANSI item of the literal array() / array(NULL, ...), marked spark_void_item (see VoidItemOutOfRange)
+ExprP TagVoidItem(ClientContext &context, ExprP result) {
+	if (!AnsiEnabled(context) || !IsNull(result->GetReturnType()) ||
 	    result->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
 	    result->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "list_extract") {
 		return result;
 	}
-	Builder b(input.context);
+	Builder b(context);
 	auto type = result->GetReturnType();
 	ScalarFunction tag(Identifier("spark_void_item"), {type}, type, NullItemKernel);
 	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
@@ -29247,6 +29257,19 @@ bool SparkParseIntervalRangeString(const string &text, int start, int end, inter
 
 unique_ptr<Expression> SparkBinaryOfCastString(ClientContext &context, unique_ptr<Expression> &e) {
 	return BinaryOfCastString(context, e);
+}
+
+ExprP SparkConstructorItem(ClientContext &context, ExprP base, ExprP index) {
+	if (index->GetReturnType().id() == LogicalTypeId::INTEGER_LITERAL) {
+		index = BoundCastExpression::AddCastToType(context, std::move(index),
+		                                           IntegerLiteral::GetType(index->GetReturnType()));
+	}
+	auto type = base->GetReturnType();
+	bool void_items = (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) &&
+	                  IsNull(ListType::GetChildType(type));
+	auto result = SubscriptItem(context, std::move(base), std::move(index), true);
+	// the grammar writes the literal array() / array(NULL, ...) subscript as void_subscript (BindVoidSubscript)
+	return void_items ? TagVoidItem(context, std::move(result)) : std::move(result);
 }
 
 bool SparkNonNullable(const Expression &expr) {
