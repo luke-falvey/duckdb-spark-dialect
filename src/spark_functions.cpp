@@ -7933,7 +7933,9 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 			if (entry != VOID_AS_NULL.end()) {
 				auto type = entry->second == LogicalTypeId::LIST ? LogicalType::LIST(LogicalType::INTEGER)
 				                                                 : LogicalType(entry->second);
+				auto alias = arg.GetAlias();
 				input.children[0] = make_uniq<BoundConstantExpression>(Value(type));
+				input.children[0]->SetAlias(alias);
 			}
 		}
 	}
@@ -12312,10 +12314,16 @@ static void CountOfConstructorPlanImpl(ClientContext &context, LogicalOperator &
 	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row, &nonnull); });
 }
 
-void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
+//! The VALUES columns Spark declares not nullable, read before NullPropagation and SimplifyConditionals rewrite the
+//! rows (ResolveInlineTables reads the analyzed rows: if(true, array(1), NULL) is nullable)
+NonNullColumns ValuesNonNullColumns(LogicalOperator &op) {
 	NonNullColumns nonnull;
 	unordered_map<idx_t, vector<bool>> ctes;
 	CollectNonNullColumns(op, nonnull, ctes);
+	return nonnull;
+}
+
+void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op, const NonNullColumns &nonnull) {
 	CountOfConstructorPlanImpl(context, op, nonnull);
 }
 
@@ -20191,6 +20199,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CalendarDistinctPlan(*plan);
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
+	auto values_nonnull = ValuesNonNullColumns(*plan);
 	// NullPropagation and SimplifyConditionals' equal branches, before ConstantFolding raises what they remove; before
 	// FilteredAggregateInputsPlan, whose CASE WHEN filter THEN arg END would hide a non-nullable argument from it
 	{
@@ -20230,7 +20239,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StrictInSubqueryOverAggregate(probe_state, *plan);
 	}
 	ScalarSubqueryErrorPlan(*plan);
-	CountOfConstructorPlan(input.context, *plan);
+	CountOfConstructorPlan(input.context, *plan, values_nonnull);
 	FoldCountNullTestsPlan(*plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);

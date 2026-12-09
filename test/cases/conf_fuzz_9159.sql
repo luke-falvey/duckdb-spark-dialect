@@ -44,49 +44,50 @@ SELECT id, (b AND false), (b OR true), (b AND true), (false OR b) FROM s59_t ORD
 -- 9159-4: ImplicitTypeCasts takes a NullType argument of an ExpectsInputTypes call that does no general implicit
 -- casting (timestamp_seconds, date_add, unix_date, size, ...) as a NULL literal of the input type, so array()[-1]
 -- (INVALID_ARRAY_INDEX under ANSI) is never evaluated; the ImplicitCastInputTypes calls (abs, sqrt, add_months,
--- make_date, CAST) cast it and raise.
+-- make_date, CAST) cast it and raise. Spark names the column from the analyzed call (timestamp_seconds(NULL)); the
+-- dialect names it as written (known_differences), so these are aliased.
 
-SELECT timestamp_seconds(array()[-1]);
+SELECT timestamp_seconds(array()[-1]) AS v;
 
-SELECT timestamp_millis(array()[-1]);
+SELECT timestamp_millis(array()[-1]) AS v;
 
-SELECT timestamp_micros(array()[-1]);
+SELECT timestamp_micros(array()[-1]) AS v;
 
-SELECT timestamp_seconds(array(NULL)[-1]);
+SELECT timestamp_seconds(array(NULL)[-1]) AS v;
 
-SELECT timestamp_seconds(element_at(array(), 5));
+SELECT timestamp_seconds(element_at(array(), 5)) AS v;
 
-SELECT date_add(DATE'2024-01-01', array()[-1]);
+SELECT date_add(DATE'2024-01-01', array()[-1]) AS v;
 
-SELECT date_add(array()[-1], 1);
+SELECT date_add(array()[-1], 1) AS v;
 
-SELECT date_sub(DATE'2024-01-01', array()[-1]);
+SELECT date_sub(DATE'2024-01-01', array()[-1]) AS v;
 
-SELECT dateadd(DATE'2024-01-01', array()[-1]);
+SELECT dateadd(DATE'2024-01-01', array()[-1]) AS v;
 
-SELECT date_add(DATE'2024-01-01', element_at(array(), 5));
+SELECT date_add(DATE'2024-01-01', element_at(array(), 5)) AS v;
 
-SELECT date_add(DATE'2024-01-01', raise_error('boom'));
+SELECT date_add(DATE'2024-01-01', raise_error('boom')) AS v;
 
-SELECT date_add(DATE'2024-01-01', if(rand() > 2, NULL, NULL));
+SELECT date_add(DATE'2024-01-01', if(rand() > 2, NULL, NULL)) AS v;
 
-SELECT unix_date(array()[-1]);
+SELECT unix_date(array()[-1]) AS v;
 
-SELECT unix_seconds(array()[-1]);
+SELECT unix_seconds(array()[-1]) AS v;
 
-SELECT unix_millis(array()[-1]);
+SELECT unix_millis(array()[-1]) AS v;
 
-SELECT unix_micros(array()[-1]);
+SELECT unix_micros(array()[-1]) AS v;
 
-SELECT unix_timestamp(array()[-1]);
+SELECT unix_timestamp(array()[-1]) AS v;
 
-SELECT bit_count(array()[-1]);
+SELECT bit_count(array()[-1]) AS v;
 
-SELECT size(array()[-1]);
+SELECT size(array()[-1]) AS v;
 
-SELECT cardinality(array()[-1]);
+SELECT cardinality(array()[-1]) AS v;
 
-SELECT soundex(array()[-1]);
+SELECT soundex(array()[-1]) AS v;
 
 SELECT array()[-1];
 
@@ -104,4 +105,4 @@ SELECT coalesce(array()[-1], 1);
 
 SELECT array()[-1] + 1;
 
-SELECT id, timestamp_seconds(array()[-1]), date_add(DATE'2024-01-01', array()[id]) FROM s59_t ORDER BY id;
+SELECT id, timestamp_seconds(array()[-1]) AS v1, date_add(DATE'2024-01-01', array()[id]) AS v2 FROM s59_t ORDER BY id;

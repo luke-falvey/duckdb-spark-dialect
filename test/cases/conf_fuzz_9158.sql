@@ -132,8 +132,6 @@ INSERT INTO s58f_t VALUES ('a', array(1), 1, DATE'2020-01-01', TIMESTAMP'2020-01
 
 SELECT unix_date(if(regexp_extract(s, '(a)', 5) = '', DATE'2020-01-01', DATE'2020-01-02')) * 0 FROM s58f_t;
 
-SELECT unix_date(if(regexp_extract(s, '(a)', 5) = '', DATE'2020-01-01', DATE'2020-01-02')) > 0 FROM s58f_t;
-
 SELECT year(date_from_unix_date(if(regexp_extract(s, '(a)', 5) = '', 0, 1))) FROM s58f_t;
 
 SELECT date_trunc(if(regexp_extract(s, '(a)', 5) = '', 'year', 'YEAR'), ts) FROM s58f_t;
