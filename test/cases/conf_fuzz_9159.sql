@@ -106,3 +106,30 @@ SELECT coalesce(array()[-1], 1);
 SELECT array()[-1] + 1;
 
 SELECT id, timestamp_seconds(array()[-1]) AS v1, date_add(DATE'2024-01-01', array()[id]) AS v2 FROM s59_t ORDER BY id;
+
+-- Review: BooleanSimplification sees a literal only where ConstantFolding made one, never a Nondeterministic call
+-- (spark_partition_id(), input_file_name()); a macro's own test of the argument (get_json_object's starts_with,
+-- regexp_substr's / regexp_instr's regexp_matches) is not a call Spark pushes into; Like is pushed into (its escape
+-- character is not a child); ToTimestamp's format is a StringType input too.
+
+-- @setup
+CREATE TABLE s59b_t (s STRING, b BOOLEAN, j STRING) USING parquet;
+
+-- @setup
+INSERT INTO s59b_t VALUES ('a', true, '{"x": 1}');
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', false, b AND spark_partition_id() > 5) FROM s59b_t;
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', false, b AND input_file_name() = 'x') FROM s59b_t;
+
+SELECT get_json_object(j, if(regexp_extract(s, '(a)', 5) = '', 'x', 'y')) FROM s59b_t;
+
+SELECT regexp_substr(if(regexp_extract(s, '(a)', 5) = '', 'a', 'b'), 'z') FROM s59b_t;
+
+SELECT regexp_instr(if(regexp_extract(s, '(a)', 5) = '', 'a', 'b'), 'z') FROM s59b_t;
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', 'a', 'b') LIKE 'z' FROM s59b_t;
+
+SELECT unix_timestamp(s, raise_error('boom')) AS v FROM s59b_t;
+
+SELECT to_unix_timestamp(s, raise_error('boom')) AS v FROM s59b_t;

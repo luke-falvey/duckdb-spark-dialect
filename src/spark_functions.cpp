@@ -7924,6 +7924,7 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		    {"unix_seconds:0", LogicalTypeId::TIMESTAMP},    {"unix_millis:0", LogicalTypeId::TIMESTAMP},
 		    {"unix_micros:0", LogicalTypeId::TIMESTAMP},     {"unix_timestamp:0", LogicalTypeId::VARCHAR},
 		    {"to_unix_timestamp:0", LogicalTypeId::VARCHAR}, {"bit_count:0", LogicalTypeId::INTEGER},
+		    {"unix_timestamp:1", LogicalTypeId::VARCHAR},   {"to_unix_timestamp:1", LogicalTypeId::VARCHAR},
 		    {"soundex:0", LogicalTypeId::VARCHAR},           {"size:0", LogicalTypeId::LIST},
 		    {"cardinality:0", LogicalTypeId::LIST}};
 		auto &arg = *input.children[0];
@@ -16970,7 +16971,9 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			for (auto &child : children) {
 				simplify_boolean(child);
 				Value literal;
-				bool folds = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
+				// (not what Spark never folds: a Nondeterministic call such as spark_partition_id(), input_file_name())
+				bool folds = child->IsFoldable() && !child->IsVolatile() && !SparkIsNondeterministic(*child) &&
+				             !ContainsSubquery(*child) &&
 				             !ContainsHigherOrderFunction(*child) && !ContainsEltIndexError(*child) &&
 				             ExpressionExecutor::TryEvaluateScalar(context, *child, literal) && !literal.IsNull();
 				if (folds) {
@@ -19021,6 +19024,10 @@ static bool SparkPushableCall(const BoundFunctionExpression &func) {
 				return false;
 			}
 		}
+	}
+	// (Like's escape character is not a child in Spark: like_escape / ilike_escape(s, p, escape))
+	if (arity == 3 && (key == "like_escape" || key == "ilike_escape")) {
+		return true;
 	}
 	return (arity == 1 && UNARY.count(key)) || (arity == 2 && BINARY.count(key));
 }
