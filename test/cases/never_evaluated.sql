@@ -718,3 +718,154 @@ SELECT a[5] IS NULL FROM (SELECT id, array(id, 2) AS a FROM ne_t ORDER BY id) d;
 SELECT id, CASE WHEN id > 50 THEN a[5] END FROM (SELECT id, array(id, 2) AS a FROM ne_t) d WHERE rand() > -1 ORDER BY id;
 
 SELECT id, CASE WHEN id > 50 THEN a[5] END FROM (SELECT id, rand() AS r, array(id, 2) AS a FROM ne_t) d WHERE id > 0 ORDER BY id;
+
+-- a lookup in a constant map with a NULL key: Spark's ConstantFolding builds the map at planning (NULL_MAP_KEY, over no rows too)
+SELECT id, map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END) FROM range(3);
+
+SELECT id, map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END) IS NULL FROM range(3);
+
+SELECT id, element_at(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END) FROM range(3);
+
+SELECT id, try_element_at(map(NULL, 1), CAST(id AS STRING)) FROM range(0);
+
+SELECT id, map(CAST(NULL AS STRING), 1)[CASE WHEN false THEN CAST(id AS STRING) END] FROM range(3);
+
+SELECT id, map_contains_key(map(NULL, 1), 'a') FROM range(0);
+
+SELECT id FROM range(0) WHERE map_contains_key(map_from_arrays(array(CAST(NULL AS STRING)), array(1)), CAST(id AS STRING));
+
+-- under a non-foldable conditional the failure is deferred, and the lookup folds away first
+SELECT id, if(map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END), 1, 2) FROM range(3);
+
+SELECT id, coalesce(map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END), false) FROM range(3);
+
+-- a NULL literal lookup: NullPropagation first
+SELECT id, map_contains_key(map(NULL, 1), NULL) FROM range(3);
+
+SELECT id, map_contains_key(map(NULL, 1), CAST(NULL AS STRING)) FROM range(3);
+
+-- the failure deferred under a conditional that stays: per row, as Spark
+SELECT id, if(id > 0, map_contains_key(map(NULL, 1), CAST(id AS STRING)), false) FROM range(3);
+
+SELECT id, if(id > 5, map_contains_key(map(NULL, 1), CAST(id AS STRING)), false) FROM range(3);
+
+SELECT id, coalesce(CASE WHEN id > 0 THEN true END, map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(3);
+
+SELECT id, map_contains_key(map('a', 1), CAST(id AS STRING)), map('a', 1)['a'], element_at(map(1, 'x'), 1) FROM range(2);
+
+SELECT id, map_contains_key(map(NULL, id), 'a') FROM range(0);
+
+SELECT id, map_contains_key(map(NULL, id), 'a') FROM range(2);
+
+-- NULL_MAP_KEY at planning follows ConstantFolding: pruned columns, LIMIT 0 and a decided And / Or are not folded; aggregates, joins and sorts are
+SELECT id FROM (SELECT id, map_contains_key(map(NULL, 1), 'a') AS x FROM range(3));
+
+SELECT count(*) FROM (SELECT id, element_at(map(NULL, 1), CAST(id AS STRING)) AS x FROM range(3));
+
+SELECT id, map_contains_key(map(NULL, 1), CAST(id AS STRING)) FROM range(3) LIMIT 0;
+
+SELECT id, false AND map_contains_key(map(NULL, 1), 'a') FROM range(3);
+
+SELECT id, true OR map_contains_key(map(NULL, 1), 'a') FROM range(3);
+
+SELECT id, map_contains_key(map(NULL, 1), 'a') OR true FROM range(3);
+
+SELECT id, id < 0 AND map_contains_key(map(NULL, 1), 'a') FROM range(3);
+
+SELECT id, CASE WHEN false THEN map_contains_key(map(CAST(NULL AS STRING), 1), 'a') END FROM range(3);
+
+SELECT id, coalesce(true, element_at(map(CAST(NULL AS STRING), 1), 'a') > 0) FROM range(3);
+
+SELECT id, true IN (true, map_contains_key(map(CAST(NULL AS STRING), 1), 'a')) FROM range(3);
+
+SELECT id, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(0) GROUP BY id;
+
+SELECT max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(0);
+
+SELECT a.id FROM range(0) a JOIN range(0) b ON a.id = b.id AND map_contains_key(map(NULL, 1), CAST(b.id AS STRING));
+
+SELECT id FROM range(3) ORDER BY map_contains_key(map(NULL, 1), CAST(id AS STRING));
+
+SELECT id FROM range(0) WHERE false AND map_contains_key(map(NULL, 1), CAST(id AS STRING));
+
+SELECT 1 FROM (SELECT map_contains_key(map(NULL, 1), 'a') FROM range(3));
+
+SELECT id, if(true, map_contains_key(map(NULL, 1), 'a'), false) FROM range(0);
+
+SELECT id, coalesce(NULL, map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(0);
+
+-- an And / Or inside a foldable operand short-circuits; an aggregate's or a window's column nothing reads is pruned first
+SELECT id, id > 0 AND (true OR map_contains_key(map(NULL, 1), 'a')) FROM range(3);
+
+SELECT id FROM range(3) WHERE id > 0 AND (true OR map_contains_key(map(NULL, 1), 'a'));
+
+SELECT id, id > 0 OR (false AND map_contains_key(map(NULL, 1), 'a')) FROM range(3);
+
+SELECT id FROM range(3) WHERE (false AND map_contains_key(map(NULL, 1), 'a')) OR id > 0;
+
+SELECT id FROM range(3) WHERE id > 0 AND NOT (true OR map_contains_key(map(NULL, 1), 'a'));
+
+SELECT count(*) FROM (SELECT id, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) m FROM range(3) GROUP BY id);
+
+SELECT id FROM (SELECT id, sum(id) s, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) m FROM range(3) GROUP BY id) WHERE s >= 0;
+
+SELECT id, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) OVER () w FROM range(0);
+
+-- ===== A CTE / derived column used lazily in an outer WHERE (conf-fuzz 9154-4) =====
+-- PushPredicateThroughNonJoin moves a Filter below a deterministic Project with the aliases replaced (Optimizer.scala
+-- 1744, replaceAlias), so x is inlined into the condition: evaluated only where the condition reaches it. FilterExec
+-- evaluates the conjuncts in order and stops at the first that is not true (the dialect does not narrow x by the earlier
+-- conjuncts: it evaluates x on more rows, never on fewer). Not pushed (x evaluated for every row):
+-- across a LIMIT or a window, over a non-deterministic projection, or where x is also selected (live 3.5.10)
+WITH c AS (SELECT id, pmod(1, id - id) AS x, CASE WHEN id > 5 THEN g END AS y FROM ne_t) SELECT id FROM c WHERE CAST(y || x AS BOOLEAN) OR id > 2 ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE (g || x) IS NOT NULL OR id > 2 ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE g IS NOT NULL AND x IS NOT NULL ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE x IS NOT NULL AND g IS NOT NULL ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE CASE WHEN g IS NULL THEN false ELSE x = '{x=1}' END ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE rand() > -1 AND (g || x) IS NOT NULL ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id, x FROM c WHERE (g || x) IS NOT NULL OR id > 2 ORDER BY id;
+
+WITH c AS (SELECT id, g, rand() AS r, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE (g || x) IS NOT NULL ORDER BY id;
+
+WITH c AS (SELECT id, g, rand() AS r, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id, r > -1 FROM c WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t LIMIT 10) d WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id, rn FROM (SELECT id, g, x, row_number() OVER (ORDER BY id) AS rn FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) c) d WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t ORDER BY id) d WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t UNION ALL SELECT 9, 'z', 'q') u WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t WHERE id > 0) d WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT k, count(*) FROM (SELECT id, k, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) d GROUP BY k HAVING max(g || x) IS NOT NULL ORDER BY k;
+
+SELECT a.id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a JOIN ne_t b ON a.id = b.id WHERE (a.g || a.x) IS NOT NULL ORDER BY a.id;
+
+SELECT a.id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a LEFT JOIN ne_t b ON a.id = b.id WHERE (a.g || a.x) IS NOT NULL ORDER BY a.id;
+
+SELECT a.id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a JOIN ne_t b ON a.id = b.id WHERE (a.g || a.x) IS NOT NULL OR b.k > 100 ORDER BY a.id;
+
+SELECT b.id FROM ne_t b LEFT JOIN (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a ON a.id = b.id WHERE (a.g || a.x) IS NOT NULL ORDER BY b.id;
+
+SELECT b.id FROM ne_t b LEFT JOIN (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a ON a.id = b.id WHERE coalesce(a.g || a.x, 'n') <> 'q' ORDER BY b.id;
+
+SELECT k, count(*) FROM (SELECT id, k, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) d WHERE (g || x) IS NOT NULL GROUP BY k ORDER BY k;
+
+-- a join of two references of one CTE, one of them through a LIMIT: the guard reads its own row only (engine review)
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM (SELECT * FROM c LIMIT 10) a JOIN c b ON a.id < b.id WHERE a.id > 0 AND (b.g || b.x) IS NOT NULL ORDER BY 1, 2;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM (SELECT * FROM c LIMIT 10) a JOIN c b ON a.id < b.id WHERE (b.g || b.x) IS NOT NULL OR a.id > 1 ORDER BY 1, 2;
+
+-- an outer join's null-supplying side is taken only for a conjunct over that side alone that rejects NULL: a conjunct
+-- over the preserved side does not make the join inner (engine review)
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM c a LEFT JOIN c b ON a.id = b.id + 100 WHERE a.id > 0 AND (b.id IS NULL OR b.x = '{x=1}') ORDER BY 1, 2;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT a.id, b.id FROM c a LEFT JOIN c b ON a.id = b.id WHERE a.id > 0 AND (b.g || b.x) IS NOT NULL ORDER BY 1, 2;

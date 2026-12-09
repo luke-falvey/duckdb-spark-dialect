@@ -1345,6 +1345,367 @@ AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type) {
 
 namespace {
 
+//===--------------------------------------------------------------------===//
+// max_by / min_by: Spark's MaxBy / MinBy (MaxByAndMinBy.scala). The buffer (value, extremumOrdering) keeps the old
+// value only when its ordering is strictly better (MaxBy: old > new, MinBy: old < new), so a later row with an equal
+// ordering replaces it; a merge lets the right buffer win a tie. A NULL ordering skips the row; a NULL value with the
+// extreme ordering is returned. DuckDB's arg_max_null / arg_min_null keep the first of equal orderings. The key
+// comparisons are those arg_max_null used: DuckDB's comparison operators for the types it compared typed (NaN is the
+// greatest, -0.0 equals 0.0), a sort key for the others (nested, INTERVAL, TIME WITH TIME ZONE, ...), so only ties
+// change. The value is kept as its bytes (fixed-size types), as a string in the arena, or as a sort key (nested).
+//===--------------------------------------------------------------------===//
+enum class ByValueKind : uint8_t { FIXED, STRING, SORT_KEY };
+
+template <class T>
+struct ByTypedKey {
+	using TYPE = T;
+	static constexpr bool IS_STRING = false;
+	static constexpr bool SORT_KEY = false;
+};
+struct ByStringKey {
+	using TYPE = string_t;
+	static constexpr bool IS_STRING = true;
+	static constexpr bool SORT_KEY = false;
+};
+struct BySortKey {
+	using TYPE = string_t;
+	static constexpr bool IS_STRING = true;
+	static constexpr bool SORT_KEY = true;
+};
+
+template <class K>
+struct SparkByState {
+	K ext;
+	//! the value: its bytes (FIXED) or a string_t (STRING / SORT_KEY)
+	data_t value[sizeof(string_t)];
+	//! arena allocation sizes of a non-inlined ordering / value string (reused when overwriting)
+	uint32_t ext_alloc;
+	uint32_t value_alloc;
+	bool has_ext;
+	bool value_valid;
+};
+
+//! Copies a string into the state's arena allocation, reusing it when large enough
+inline void ByAssignString(string_t &target, uint32_t &alloc, const string_t &input, ArenaAllocator &arena) {
+	if (input.IsInlined()) {
+		target = input;
+		alloc = 0;
+		return;
+	}
+	auto len = UnsafeNumericCast<uint32_t>(input.GetSize());
+	char *ptr;
+	if (alloc >= len) {
+		ptr = target.GetDataWriteable();
+	} else {
+		alloc = UnsafeNumericCast<uint32_t>(NextPowerOfTwo(len));
+		ptr = char_ptr_cast(arena.Allocate(alloc));
+	}
+	memcpy(ptr, input.GetData(), len);
+	target = string_t(ptr, len);
+}
+
+inline string_t ByLoadString(const data_t *bytes) {
+	string_t result;
+	memcpy(static_cast<void *>(&result), bytes, sizeof(string_t));
+	return result;
+}
+
+inline void ByStoreString(data_t *bytes, const string_t &value) {
+	memcpy(bytes, static_cast<const void *>(&value), sizeof(string_t));
+}
+
+template <bool MAX, class KEY, ByValueKind VALUE>
+struct SparkByOperation {
+	using K = typename KEY::TYPE;
+	using STATE = SparkByState<K>;
+	static constexpr OrderType ORDER = MAX ? OrderType::DESCENDING : OrderType::ASCENDING;
+
+	//! Spark's predicate(old, new): the old ordering is strictly better, so the buffer keeps its value
+	static inline bool Better(const K &old_key, const K &new_key) {
+		if constexpr (KEY::SORT_KEY) {
+			// the sort key's direction encodes max / min
+			return LessThan::Operation(old_key, new_key);
+		}
+		return MAX ? GreaterThan::Operation(old_key, new_key) : LessThan::Operation(old_key, new_key);
+	}
+
+	static inline void AssignExt(STATE &state, const K &key, ArenaAllocator &arena) {
+		if constexpr (KEY::IS_STRING) {
+			// equal orderings need no copy (Greatest / Least keep either)
+			if (!state.has_ext || Better(key, state.ext)) {
+				ByAssignString(reinterpret_cast<string_t &>(state.ext), state.ext_alloc,
+				               reinterpret_cast<const string_t &>(key), arena);
+			}
+		} else {
+			state.ext = key;
+		}
+		state.has_ext = true;
+	}
+
+	static inline void AssignValueString(STATE &state, const string_t &value, ArenaAllocator &arena) {
+		auto current = ByLoadString(state.value);
+		ByAssignString(current, state.value_alloc, value, arena);
+		ByStoreString(state.value, current);
+	}
+
+	//! The rows of a chunk in order; WIDTH: the byte width of a FIXED value
+	template <idx_t WIDTH>
+	static void UpdateRows(Vector &value, const UnifiedVectorFormat &vdata, const UnifiedVectorFormat &kdata,
+	                       const UnifiedVectorFormat &sdata, AggregateInputData &aggr_input, idx_t count) {
+		auto keys = UnifiedVectorFormat::GetData<K>(kdata);
+		auto states = UnifiedVectorFormat::GetData<STATE *>(sdata);
+		// SORT_KEY values: the rows whose value a state takes, encoded once the chunk is decided (in row order, so a
+		// state that takes several values ends with the last)
+		SelectionVector assign_sel;
+		idx_t assign_count = 0;
+		STATE *last_state = nullptr;
+		if constexpr (VALUE == ByValueKind::SORT_KEY) {
+			assign_sel.Initialize(count);
+		}
+		for (idx_t i = 0; i < count; i++) {
+			const auto kidx = kdata.sel->get_index(i);
+			if (!kdata.validity.RowIsValid(kidx)) {
+				continue;
+			}
+			auto &state = *states[sdata.sel->get_index(i)];
+			const auto &key = keys[kidx];
+			if (state.has_ext && Better(state.ext, key)) {
+				continue;
+			}
+			AssignExt(state, key, aggr_input.allocator);
+			const auto vidx = vdata.sel->get_index(i);
+			state.value_valid = vdata.validity.RowIsValid(vidx);
+			if (!state.value_valid) {
+				continue;
+			}
+			if constexpr (VALUE == ByValueKind::FIXED) {
+				memcpy(state.value, vdata.data + vidx * WIDTH, WIDTH);
+			} else if constexpr (VALUE == ByValueKind::STRING) {
+				AssignValueString(state, UnifiedVectorFormat::GetData<string_t>(vdata)[vidx], aggr_input.allocator);
+			} else {
+				if (&state == last_state) {
+					// the state's previous value in this chunk is superseded
+					assign_count--;
+				}
+				assign_sel.set_index(assign_count++, i);
+				last_state = &state;
+			}
+		}
+		if constexpr (VALUE != ByValueKind::SORT_KEY) {
+			return;
+		}
+		if (assign_count == 0) {
+			return;
+		}
+		Vector sliced(value, assign_sel, assign_count);
+		Vector value_keys(LogicalType::BLOB, assign_count);
+		CreateSortKeyHelpers::CreateSortKey(sliced, assign_count,
+		                                    OrderModifiers(OrderType::ASCENDING, OrderByNullType::NULLS_LAST), value_keys);
+		UnifiedVectorFormat value_key_data;
+		value_keys.ToUnifiedFormat(value_key_data);
+		auto value_key_values = UnifiedVectorFormat::GetData<string_t>(value_key_data);
+		for (idx_t j = 0; j < assign_count; j++) {
+			auto &state = *states[sdata.sel->get_index(assign_sel.get_index(j))];
+			AssignValueString(state, value_key_values[value_key_data.sel->get_index(j)], aggr_input.allocator);
+		}
+	}
+
+	static void Update(Vector inputs[], AggregateInputData &aggr_input, idx_t, Vector &state_vector, idx_t count) {
+		auto &value = inputs[0];
+		auto &by = inputs[1];
+		UnifiedVectorFormat vdata;
+		value.ToUnifiedFormat(vdata);
+		UnifiedVectorFormat kdata;
+		Vector sort_keys(LogicalType::BLOB, KEY::SORT_KEY ? count : 0);
+		if constexpr (KEY::SORT_KEY) {
+			CreateSortKeyHelpers::CreateSortKeyWithValidity(by, sort_keys, OrderModifiers(ORDER, OrderByNullType::NULLS_LAST),
+			                                                count);
+			sort_keys.ToUnifiedFormat(kdata);
+		} else {
+			by.ToUnifiedFormat(kdata);
+		}
+		UnifiedVectorFormat sdata;
+		state_vector.ToUnifiedFormat(sdata);
+		if constexpr (VALUE != ByValueKind::FIXED) {
+			UpdateRows<0>(value, vdata, kdata, sdata, aggr_input, count);
+		} else {
+			switch (GetTypeIdSize(value.GetType().InternalType())) {
+			case 1:
+				return UpdateRows<1>(value, vdata, kdata, sdata, aggr_input, count);
+			case 2:
+				return UpdateRows<2>(value, vdata, kdata, sdata, aggr_input, count);
+			case 4:
+				return UpdateRows<4>(value, vdata, kdata, sdata, aggr_input, count);
+			case 8:
+				return UpdateRows<8>(value, vdata, kdata, sdata, aggr_input, count);
+			case 16:
+				return UpdateRows<16>(value, vdata, kdata, sdata, aggr_input, count);
+			default:
+				throw InternalException("max_by / min_by: unexpected value width");
+			}
+		}
+	}
+
+	//! Merge(left = target, right = source): the right buffer wins a tie
+	template <class S, class OP>
+	static void Combine(const S &source, S &target, AggregateInputData &aggr_input) {
+		if (!source.has_ext || (target.has_ext && Better(target.ext, source.ext))) {
+			return;
+		}
+		AssignExt(target, source.ext, aggr_input.allocator);
+		target.value_valid = source.value_valid;
+		if (!source.value_valid) {
+			return;
+		}
+		if constexpr (VALUE == ByValueKind::FIXED) {
+			memcpy(target.value, source.value, sizeof(target.value));
+		} else {
+			AssignValueString(target, ByLoadString(source.value), aggr_input.allocator);
+		}
+	}
+
+	static inline void FinalizeState(STATE &state, AggregateFinalizeData &finalize_data, data_ptr_t fixed_data,
+	                                 idx_t width) {
+		if (!state.has_ext || !state.value_valid) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		auto &result = finalize_data.result;
+		if constexpr (VALUE == ByValueKind::FIXED) {
+			memcpy(fixed_data + finalize_data.result_idx * width, state.value, width);
+		} else if constexpr (VALUE == ByValueKind::STRING) {
+			FlatVector::GetDataMutable<string_t>(result)[finalize_data.result_idx] =
+			    StringVector::AddStringOrBlob(result, ByLoadString(state.value));
+		} else {
+			CreateSortKeyHelpers::DecodeSortKey(ByLoadString(state.value), result, finalize_data.result_idx,
+			                                    OrderModifiers(OrderType::ASCENDING, OrderByNullType::NULLS_LAST));
+		}
+	}
+
+	//! AggregateExecutor::VoidFinalize, with the value width read once
+	static void Finalize(Vector &states, AggregateFinalizeInputData &finalize_input, Vector &result, idx_t count,
+	                     idx_t offset) {
+		const idx_t width = VALUE == ByValueKind::FIXED ? GetTypeIdSize(result.GetType().InternalType()) : 0;
+		if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+			result.SetVectorType(VectorType::CONSTANT_VECTOR);
+			FlatVector::SetSize(result, count);
+			AggregateFinalizeData finalize_data(result, finalize_input, count);
+			FinalizeState(**ConstantVector::GetData<STATE *>(states), finalize_data,
+			              VALUE == ByValueKind::FIXED ? FlatVector::GetDataMutable(result) : nullptr, width);
+			return;
+		}
+		D_ASSERT(states.GetVectorType() == VectorType::FLAT_VECTOR);
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		auto sdata = FlatVector::GetData<STATE *>(states);
+		auto fixed_data = VALUE == ByValueKind::FIXED ? FlatVector::GetDataMutable(result) : nullptr;
+		AggregateFinalizeData finalize_data(result, finalize_input);
+		for (idx_t i = 0; i < count; i++) {
+			finalize_data.result_idx = i + offset;
+			FinalizeState(*sdata[i], finalize_data, fixed_data, width);
+		}
+	}
+
+	static bool IgnoreNull() {
+		return false;
+	}
+};
+
+//! No state export (get_state_type), like the dialect's other aggregates: a GROUP BY with max_by / min_by does not
+//! spill its arena states (AggregateStateSpilling needs every aggregate to export). With export, the radix finalize
+//! would combine spilled states after the in-memory ones, so a tie could go to an earlier row even single-threaded;
+//! Spark's partition merge decides ties by partition order the same way.
+template <bool MAX, class KEY, ByValueKind VALUE>
+AggregateFunction SparkMaxMinByFunction(const LogicalType &value_type, const LogicalType &key_type) {
+	using OP = SparkByOperation<MAX, KEY, VALUE>;
+	using STATE = typename OP::STATE;
+	AggregateFunction function(Identifier(MAX ? "max_by" : "min_by"), {value_type, key_type}, value_type,
+	                           AggregateFunction::StateSize<STATE>, AggregateFunction::StateInitialize<STATE, OP>,
+	                           OP::Update, AggregateFunction::StateCombine<STATE, OP>,
+	                           OP::Finalize, nullptr, nullptr);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	// (order dependent, DuckDB's default and arg_max_null's: the window segment tree then combines a frame's states
+	// left to right, so the later of tied rows wins there too)
+	function.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
+	return function;
+}
+
+template <bool MAX, class KEY>
+AggregateFunction SparkMaxMinByValue(const LogicalType &value_type, const LogicalType &key_type) {
+	auto physical = value_type.InternalType();
+	if (physical == PhysicalType::VARCHAR) {
+		return SparkMaxMinByFunction<MAX, KEY, ByValueKind::STRING>(value_type, key_type);
+	}
+	if (!value_type.IsNested() && TypeIsConstantSize(physical) && GetTypeIdSize(physical) <= sizeof(string_t)) {
+		return SparkMaxMinByFunction<MAX, KEY, ByValueKind::FIXED>(value_type, key_type);
+	}
+	return SparkMaxMinByFunction<MAX, KEY, ByValueKind::SORT_KEY>(value_type, key_type);
+}
+
+template <bool MAX>
+AggregateFunction SparkMaxMinByKey(const LogicalType &value_type, const LogicalType &key_type) {
+	// typed comparison where DuckDB's operators order like the sort key arg_max_null used (and like Spark)
+	switch (key_type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		return SparkMaxMinByValue<MAX, ByTypedKey<bool>>(value_type, key_type);
+	case LogicalTypeId::TINYINT:
+		return SparkMaxMinByValue<MAX, ByTypedKey<int8_t>>(value_type, key_type);
+	case LogicalTypeId::SMALLINT:
+		return SparkMaxMinByValue<MAX, ByTypedKey<int16_t>>(value_type, key_type);
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::DATE:
+		return SparkMaxMinByValue<MAX, ByTypedKey<int32_t>>(value_type, key_type);
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return SparkMaxMinByValue<MAX, ByTypedKey<int64_t>>(value_type, key_type);
+	case LogicalTypeId::HUGEINT:
+		return SparkMaxMinByValue<MAX, ByTypedKey<hugeint_t>>(value_type, key_type);
+	case LogicalTypeId::UTINYINT:
+		return SparkMaxMinByValue<MAX, ByTypedKey<uint8_t>>(value_type, key_type);
+	case LogicalTypeId::USMALLINT:
+		return SparkMaxMinByValue<MAX, ByTypedKey<uint16_t>>(value_type, key_type);
+	case LogicalTypeId::UINTEGER:
+		return SparkMaxMinByValue<MAX, ByTypedKey<uint32_t>>(value_type, key_type);
+	case LogicalTypeId::UBIGINT:
+		return SparkMaxMinByValue<MAX, ByTypedKey<uint64_t>>(value_type, key_type);
+	case LogicalTypeId::UHUGEINT:
+		return SparkMaxMinByValue<MAX, ByTypedKey<uhugeint_t>>(value_type, key_type);
+	case LogicalTypeId::FLOAT:
+		return SparkMaxMinByValue<MAX, ByTypedKey<float>>(value_type, key_type);
+	case LogicalTypeId::DOUBLE:
+		return SparkMaxMinByValue<MAX, ByTypedKey<double>>(value_type, key_type);
+	case LogicalTypeId::DECIMAL:
+		switch (key_type.InternalType()) {
+		case PhysicalType::INT16:
+			return SparkMaxMinByValue<MAX, ByTypedKey<int16_t>>(value_type, key_type);
+		case PhysicalType::INT32:
+			return SparkMaxMinByValue<MAX, ByTypedKey<int32_t>>(value_type, key_type);
+		case PhysicalType::INT64:
+			return SparkMaxMinByValue<MAX, ByTypedKey<int64_t>>(value_type, key_type);
+		default:
+			return SparkMaxMinByValue<MAX, ByTypedKey<hugeint_t>>(value_type, key_type);
+		}
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+		return SparkMaxMinByValue<MAX, ByStringKey>(value_type, key_type);
+	default:
+		return SparkMaxMinByValue<MAX, BySortKey>(value_type, key_type);
+	}
+}
+
+} // namespace
+
+//! The dialect's max_by / min_by (spark_functions.cpp, BindByAggregate / NestedArgMaxMin)
+AggregateFunction SparkMaxMinBy(bool max, const LogicalType &value_type, const LogicalType &key_type) {
+	return max ? SparkMaxMinByKey<true>(value_type, key_type) : SparkMaxMinByKey<false>(value_type, key_type);
+}
+
+namespace {
+
 // Spark's CentralMomentAgg, Covariance and PearsonCorrelation as aggregates of the dialect (OVER, DISTINCT and FILTER
 // work). The states and the update, merge and evaluate formulas are Spark's (doubles throughout), so the results match
 // Spark's rounding. A result Spark divides by zero for (one row for the sample statistics, a zero second moment for

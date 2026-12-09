@@ -12285,9 +12285,9 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 		return;
 	}
 	if (window) {
-		// Lenient windows keep the native binder. Strict windows check the bound key or explicit default.
-		if (strict && (name == "min_by" || name == "max_by" ||
-		               ((name == "lag" || name == "lead") && args.size() == 3))) {
+		// min_by / max_by: the dialect's in both dialects (Spark's ties and NULL values; the strict one checks the bound
+		// key). Lenient lag / lead keep the native binder; strict ones check the explicit default.
+		if (name == "min_by" || name == "max_by" || (strict && (name == "lag" || name == "lead") && args.size() == 3)) {
 			expr->Cast<WindowExpression>().SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
 			                                                Identifier(name));
 		}

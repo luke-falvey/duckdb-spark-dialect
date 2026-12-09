@@ -437,3 +437,10 @@ reason = "plan-dependent (rule D7): a fallible CTE column read once on the probe
 file = "never_evaluated.sql"
 config = "ansi.enabled=true"
 sql = 'SELECT r2\.id AS j, r1\.x AS x FROM c r1 JOIN c r2 ON r1\.id \+ 1 = r2\.id UNION ALL SELECT id AS j, .k. AS x FROM c WHERE id > 100'
+
+[[xfail]]
+id = "statistics-pruned-fallible-subtree"
+reason = "DuckDB's statistics propagation proves a subtree empty and prunes a fallible column Spark evaluates (conf-fuzz 9154-4 follow-up, live 3.5.10). Under ANSI the checked addition in the LEFT join key (b.id + 100) carries range statistics: b.id + 100 in [101, 103] against a.id in [1, 3] cannot match, so the propagator replaces the join's b side with an empty result. RemoveUnusedColumns then drops the CTE column x = CAST(map(g, 1) AS STRING), which is never computed. Spark's optimizer does no data-statistics pruning: b's Project computes x below the join (the join stays LEFT: no conjunct over b alone rejects NULL) and raises NULL_MAP_KEY. With ANSI off the plain + has no range statistics and both raise. Identical on round 21 (before LazyColumnsPlan). Not emulated: it would take a barrier on the statistics pass for every subtree holding a fallible column; owner-approved expected failure (9 Dec), coordinator ruling"
+file = "never_evaluated.sql"
+config = "ansi.enabled=true"
+sql = 'FROM c a LEFT JOIN c b ON a\.id = b\.id \+ 100 WHERE a\.id > 0 AND \(b\.id IS NULL OR b\.x = .\{x=1\}.\)'
