@@ -77,21 +77,29 @@ class Differential:
 
     def set_conf(self, assignment):
         """Apply a `{key: value}` assignment of Spark settings in Spark and in both dialects (--conf-fuzz)."""
-        for key, value in assignment.items():
+        def apply(key, value):
             self.spark.set_conf(key, value)
             for runner in (self.lenient, self.strict):
                 if runner:
                     r = runner.run(f"SET {key} = {value}")
                     if not r.ok:
                         raise SystemExit(f"cannot set {key}={value} in the dialect: {r.error}")
-        self.conf = dict(assignment)
-        if "spark.sql.session.timeZone" in assignment or getattr(self, "zone_was_set", False):
+        zone = "spark.sql.session.timeZone"
+        if zone in assignment:
+            apply(zone, assignment[zone])
+        if zone in assignment or getattr(self, "zone_was_set", False):
             # Spark's views keep the settings of their creation (the dialect expands them with the current ones:
-            # xfail view-captures-settings): create the fuzz tables again under the new time zone
+            # xfail view-captures-settings): create the fuzz tables again under the new time zone, before the other
+            # settings, as when no time zone is drawn (under spark.sql.legacy.interval.enabled their INTERVAL YEAR TO
+            # MONTH column cannot be built: CAST of a CalendarInterval)
             self.spark.setup(self.setup_sql)
             for runner in (self.lenient, self.strict):
                 if runner:
                     runner.setup(self.setup_sql)
+        for key, value in assignment.items():
+            if key != zone:
+                apply(key, value)
+        self.conf = dict(assignment)
 
     def reset_conf(self):
         self.zone_was_set = "spark.sql.session.timeZone" in getattr(self, "conf", {})
