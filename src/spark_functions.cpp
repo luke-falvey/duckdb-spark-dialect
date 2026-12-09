@@ -17847,7 +17847,29 @@ static void FactorOrConjuncts(unique_ptr<Expression> &expr) {
 	expr->SetAlias(alias);
 }
 
-static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &groups) {
+//! Spark's ConstantFolding before the guards: a foldable, deterministic subexpression that evaluates without error is
+//! its value (`l_quantity <= 1 + 10` under ANSI), so it no longer counts as able to raise and does not make the Or or
+//! the conjunct around it guarded (a guard hides pushable conjuncts from DuckDB: TPC-H q19). One that fails is left as
+//! it is (Spark raises where it is evaluated, ConstantFolding's conditional branches aside).
+static void FoldSucceedingConstants(ClientContext &context, unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return;
+	}
+	if (expr->IsFoldable() && !expr->IsVolatile() && !expr->HasParameter() && !expr->HasSubquery() &&
+	    !expr->GetReturnType().HasAlias() && SubtreeCanThrow(*expr)) {
+		Value value;
+		if (ExpressionExecutor::TryEvaluateScalar(context, *expr, value) && value.type() == expr->GetReturnType()) {
+			auto alias = expr->GetAlias();
+			expr = make_uniq<BoundConstantExpression>(std::move(value));
+			expr->SetAlias(alias);
+			return;
+		}
+	}
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { FoldSucceedingConstants(context, child); });
+}
+
+static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups) {
 	static const unordered_set<idx_t> NONE;
 	bool restricted = op.type == LogicalOperatorType::LOGICAL_FILTER ||
 	                  op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
@@ -17872,17 +17894,78 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
 		// (not a filter over VALUES data, which ConvertToLocalRelation evaluates as written, unfactored)
+		// the factored common conjuncts become conjuncts of the filter of their own, so a join key or a pushable column
+		// filter stays outside the guard of the Or after them. DuckDB does not keep a filter's conjunct order
+		// (FilterCombiner::GenerateFilters emits its non-comparison conjuncts before the comparisons), so a split-off
+		// conjunct that can raise is evaluated only where the ones before it hold: CASE WHEN COALESCE(c1 AND ..., true)
+		// THEN x END (Spark's And: a NULL left operand evaluates the right one)
+		Builder b(context);
+		vector<unique_ptr<Expression>> conjuncts;
 		for (auto &expr : op.expressions) {
+			FoldSucceedingConstants(context, expr);
 			FactorOrConjuncts(expr);
+			vector<unique_ptr<Expression>> parts;
+			parts.push_back(std::move(expr));
+			LogicalFilter::SplitPredicates(parts);
+			vector<unique_ptr<Expression>> before;
+			bool volatile_before = false;
+			for (auto &part : parts) {
+				auto original = part->Copy();
+				if (!before.empty() && !volatile_before && SubtreeCanThrow(*part)) {
+					// only the conjuncts before it over the part's own tables (or fewer): Spark's PushPredicateThroughJoin
+					// moves a part over one side of a join below it, away from a conjunct that is the join key (which as
+					// a guard would make the part a residual join condition, evaluated per matched pair)
+					unique_ptr<Expression> condition;
+					{
+						unordered_set<idx_t> part_tables;
+						bool part_known = CollectTables(*part, part_tables, unsafe);
+						for (auto &prior : before) {
+							unordered_set<idx_t> prior_tables;
+							bool prior_known = CollectTables(*prior, prior_tables, unsafe);
+							bool within = true;
+							if (part_known && prior_known) {
+								for (auto table : prior_tables) {
+									if (!part_tables.count(table)) {
+										within = false;
+										break;
+									}
+								}
+							}
+							if (!within) {
+								continue;
+							}
+							condition = condition
+							                ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+							                                                        std::move(condition), prior->Copy())
+							                : prior->Copy();
+						}
+					}
+					if (!condition) {
+						volatile_before = volatile_before || original->IsVolatile();
+						before.push_back(std::move(original));
+						conjuncts.push_back(std::move(part));
+						continue;
+					}
+					vector<unique_ptr<Expression>> options;
+					options.push_back(std::move(condition));
+					options.push_back(b.Constant(Value::BOOLEAN(true)));
+					part = b.Case(b.Coalesce(std::move(options)), std::move(part), b.NullOf(LogicalType::BOOLEAN));
+				}
+				volatile_before = volatile_before || original->IsVolatile();
+				before.push_back(std::move(original));
+				conjuncts.push_back(std::move(part));
+			}
 		}
+		op.expressions = std::move(conjuncts);
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		NullGuardExpression(*expr, restricted, unsafe, eager, op.type == LogicalOperatorType::LOGICAL_FILTER);
 	});
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
-		// a filter's conjunct keeps no row that is NULL: `x = CASE WHEN g THEN e END` there is `g AND x = e` (DuckDB's
-		// AND evaluates its next operand on the rows the ones before it pass, and keeps that order when an operand
-		// can raise), cheaper and still a plain comparison
+		// a filter's conjunct keeps no row that is NULL: `x = CASE WHEN g THEN e END` there is `g AND x = e`, cheaper
+		// and still a plain comparison. (Order: g is a COALESCE / NOT, which FilterCombiner::GenerateFilters emits
+		// among its non-comparison conjuncts, before the comparisons; ExpressionHeuristics and AdaptiveFilter keep a
+		// fallible filter's order)
 		for (auto &conjunct : op.expressions) {
 			if (conjunct->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
 			    !BoundComparisonExpression::IsComparison(*conjunct)) {
@@ -17900,14 +17983,14 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 		}
 	}
 	for (auto &child : op.children) {
-		NullGuardOperators(*child, groups);
+		NullGuardOperators(context, *child, groups);
 	}
 }
 
-static void NullGuardPlan(LogicalOperator &op) {
+static void NullGuardPlan(ClientContext &context, LogicalOperator &op) {
 	unordered_set<idx_t> groups;
 	CollectAggregateGroups(op, groups);
-	NullGuardOperators(op, groups);
+	NullGuardOperators(context, op, groups);
 }
 
 //! After DuckDB's optimizer: a guard whose condition the statistics folded (`x IS NOT NULL` of a column without NULLs)
@@ -18128,7 +18211,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan, true);
 	PropagateInstants(b, *plan);
-	NullGuardPlan(*plan);
+	NullGuardPlan(input.context, *plan);
 	{
 		unordered_map<idx_t, LogicalOperator *> definitions;
 		unordered_map<idx_t, idx_t> references;
