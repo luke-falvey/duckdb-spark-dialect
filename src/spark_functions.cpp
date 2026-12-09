@@ -17548,22 +17548,49 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
 		// (not a filter over VALUES data, which ConvertToLocalRelation evaluates as written, unfactored)
+		// the factored common conjuncts become conjuncts of the filter of their own, so a join key or a pushable column
+		// filter stays outside the guard of the Or after them. DuckDB does not keep a filter's conjunct order
+		// (FilterCombiner::GenerateFilters emits its non-comparison conjuncts before the comparisons), so a split-off
+		// conjunct that can raise is evaluated only where the ones before it hold: CASE WHEN COALESCE(c1 AND ..., true)
+		// THEN x END (Spark's And: a NULL left operand evaluates the right one)
+		Builder b(context);
+		vector<unique_ptr<Expression>> conjuncts;
 		for (auto &expr : op.expressions) {
 			FoldSucceedingConstants(context, expr);
 			FactorOrConjuncts(expr);
+			vector<unique_ptr<Expression>> parts;
+			parts.push_back(std::move(expr));
+			LogicalFilter::SplitPredicates(parts);
+			vector<unique_ptr<Expression>> before;
+			bool volatile_before = false;
+			for (auto &part : parts) {
+				auto original = part->Copy();
+				if (!before.empty() && !volatile_before && SubtreeCanThrow(*part)) {
+					unique_ptr<Expression> condition = before[0]->Copy();
+					for (idx_t i = 1; i < before.size(); i++) {
+						condition = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+						                                                  std::move(condition), before[i]->Copy());
+					}
+					vector<unique_ptr<Expression>> options;
+					options.push_back(std::move(condition));
+					options.push_back(b.Constant(Value::BOOLEAN(true)));
+					part = b.Case(b.Coalesce(std::move(options)), std::move(part), b.NullOf(LogicalType::BOOLEAN));
+				}
+				volatile_before = volatile_before || original->IsVolatile();
+				before.push_back(std::move(original));
+				conjuncts.push_back(std::move(part));
+			}
 		}
-		// the factored common conjuncts are conjuncts of the filter of their own (DuckDB's AND keeps the order of a
-		// filter's conjuncts when one can raise): a join key or a pushable column filter stays outside the guard of the
-		// Or that follows them
-		LogicalFilter::SplitPredicates(op.expressions);
+		op.expressions = std::move(conjuncts);
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		NullGuardExpression(*expr, restricted, unsafe, eager, op.type == LogicalOperatorType::LOGICAL_FILTER);
 	});
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
-		// a filter's conjunct keeps no row that is NULL: `x = CASE WHEN g THEN e END` there is `g AND x = e` (DuckDB's
-		// AND evaluates its next operand on the rows the ones before it pass, and keeps that order when an operand
-		// can raise), cheaper and still a plain comparison
+		// a filter's conjunct keeps no row that is NULL: `x = CASE WHEN g THEN e END` there is `g AND x = e`, cheaper
+		// and still a plain comparison. (Order: g is a COALESCE / NOT, which FilterCombiner::GenerateFilters emits
+		// among its non-comparison conjuncts, before the comparisons; ExpressionHeuristics and AdaptiveFilter keep a
+		// fallible filter's order)
 		for (auto &conjunct : op.expressions) {
 			if (conjunct->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
 			    !BoundComparisonExpression::IsComparison(*conjunct)) {

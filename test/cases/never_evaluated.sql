@@ -526,3 +526,12 @@ SELECT CAST(1e40D AS DECIMAL(10,0)) IS NULL;
 -- is false the Or, whose element_at raises under ANSI, is never evaluated; a constant that folds without error
 -- (100 + 0) makes nothing guarded (round 20, live 3.5.10)
 SELECT id FROM ne_t WHERE (id > 100 + 0 AND element_at(ai, 5) > 0) OR (id > 100 + 0 AND k = 7);
+
+-- the factored common conjunct is not pushed to the scan (abs(id) = 6, id % 7 = 6, a join of columns): the Or that can
+-- raise is still evaluated only where it holds, though DuckDB's FilterCombiner emits it first (round 20 review, live
+-- 3.5.10)
+SELECT id FROM ne_t WHERE (abs(id) = 6 AND element_at(ai, 5) > 0) OR (abs(id) = 6 AND k = 3);
+
+SELECT id FROM ne_t WHERE (id % 7 = 6 AND element_at(ai, 5) > 0) OR (id % 7 = 6 AND k = 3);
+
+SELECT a.id FROM ne_t a, ne_t b WHERE (a.k * 2 = b.id * 5 AND element_at(a.ai, 5) > 0) OR (a.k * 2 = b.id * 5 AND b.k = 7);
