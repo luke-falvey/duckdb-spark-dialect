@@ -124,6 +124,14 @@ CHECKS = [
       for ansi in ("false", "true") for op in ("cast", "try_cast")
       for seconds, micros in ((9223372036854, 9223372036854000000), (9223372036855, None))
       for error in (ansi == "true" and op == "cast" and micros is None,)),
+    # enforceReservedKeywords rejects a reserved word taken as a name, not one in its grammatical place
+    ("reserved_keywords_grammatical_places", None, ("script",
+     ["set spark.sql.ansi.enabled=true", "set spark.sql.ansi.enforceReservedKeywords=true"],
+     "select count(distinct x), count(all x), sum(all x) from (select all x from values (1) t(x) union all "
+     "select x from values (2) t(x) intersect distinct select 2 except all select 3) as s"), [[2, 2, 3]]),
+    ("reserved_keyword_alias_rejected", None, ("script",
+     ["set spark.sql.ansi.enabled=true", "set spark.sql.ansi.enforceReservedKeywords=true"],
+     "select 1 as all"), ("error", "[PARSE_SYNTAX_ERROR] Syntax error at or near 'all'")),
     ("timestamp_reserved_micros_stored", None, ("script",
      ["create table offsets using parquet as select interval 1 microsecond as d, interval 1 month as m"],
      "select (cast(-9223372036855L as timestamp) + d) is null, "
