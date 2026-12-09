@@ -256,7 +256,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"hour", "(t) AS CAST(hour(" S "as_timestamp(t)) AS INTEGER)"},
     {"minute", "(t) AS CAST(minute(" S "as_timestamp(t)) AS INTEGER)"},
     {"second", "(t) AS CAST(second(" S "as_timestamp(t)) AS INTEGER)"},
-    {"last_day", "(d) AS last_day(" S "as_date(d))"},
+    {"last_day", "(d) AS " S "last_day_impl(" S "as_date(d))"},
     {"next_day", "(d, w) AS " S "next_day_text(" S "as_date(d), " S "as_string(w))"},
     {"months_between", "(a, b) AS " S "months_between_zoned(" S "as_timestamp(a), " S "as_timestamp(b), true), "
                        "(a, b, r) AS " S "months_between_zoned(" S "as_timestamp(a), " S "as_timestamp(b), r)"},

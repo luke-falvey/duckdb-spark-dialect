@@ -76,6 +76,7 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/expression/expression_barrier.hpp"
@@ -11664,6 +11665,12 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		}
 		return SparkNullable(inner, sources);
 	}
+	if (string(key) == "make_timestamp") {
+		// DuckDB's make_timestamp(micros): the epoch-microseconds form the dialect builds (MillisToTimestamp,
+		// SecondsToTimestamp: NullIntolerant, nullable when the child is); any other arity stands for Spark's make_timestamp,
+		// nullable without ANSI
+		return children.size() != 1 || SparkNullable(*children[0], sources);
+	}
 	if (StringUtil::StartsWith(key, "kernel:spark_date_to_timestamp")) {
 		// Cast(date, timestamp) is not force-nullable, Cast(date, timestamp_ntz) is (Cast.scala:339-357)
 		return children.empty() || IsNtzType(func.GetReturnType()) || SparkNullable(*children[0], sources);
@@ -18129,6 +18136,69 @@ static void LazyCoalescePlan(Builder &b, LogicalOperator &op, int64_t &serial) {
 	});
 }
 
+//! spark_null_test_operand(x) -> x, everywhere in the plan
+static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { StripNullTestOperandMarker(child); });
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &func = expr->Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	if (kernel && StringUtil::StartsWith(kernel->key, "spark_null_test_operand(") && func.GetChildren().size() == 1) {
+		auto alias = expr->GetAlias();
+		expr = std::move(func.GetChildrenMutable()[0]);
+		if (!alias.empty()) {
+			expr->SetAlias(alias);
+		}
+	}
+}
+
+static void StripNullTestOperandMarkers(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		StripNullTestOperandMarker(*expr);
+	});
+	for (auto &child : op.children) {
+		StripNullTestOperandMarkers(*child);
+	}
+}
+
+//! ReplaceExceptWithAntiJoin / ReplaceIntersectWithSemiJoin, then NullPropagation and PruneFilters: a distinct
+//! EXCEPT / INTERSECT joins on `l_i <=> r_i`; where a column's left value is the NULL literal and its right value is
+//! not nullable, `NULL <=> r` is IsNull(r), false, the right side an empty relation, never evaluated (EXCEPT is its
+//! left side, INTERSECT empty; live 3.5.10, seed 9143). ALL keeps both (a Union and an Aggregate in Spark)
+static bool IsNullLiteral(const Expression &expr) {
+	const Expression *e = &expr;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       e->Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
+static void NullSetOperandPlan(unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		NullSetOperandPlan(child);
+	}
+	if ((op->type != LogicalOperatorType::LOGICAL_EXCEPT && op->type != LogicalOperatorType::LOGICAL_INTERSECT) ||
+	    op->children.size() != 2 || op->Cast<LogicalSetOperation>().setop_all) {
+		return;
+	}
+	auto &left = *op->children[0];
+	auto &right = *op->children[1];
+	if (left.type != LogicalOperatorType::LOGICAL_PROJECTION || right.type != LogicalOperatorType::LOGICAL_PROJECTION ||
+	    left.expressions.size() != right.expressions.size()) {
+		return;
+	}
+	for (idx_t i = 0; i < left.expressions.size(); i++) {
+		if (IsNullLiteral(*left.expressions[i]) && !right.expressions[i]->IsVolatile() &&
+		    !SparkNullable(*right.expressions[i], nullptr)) {
+			op->children[1] = make_uniq<LogicalEmptyResult>(std::move(op->children[1]));
+			return;
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -18229,6 +18299,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan, true);
 	PropagateInstants(b, *plan);
+	NullSetOperandPlan(plan);
 	NullGuardPlan(input.context, *plan);
 	{
 		unordered_map<idx_t, LogicalOperator *> definitions;
@@ -18246,6 +18317,8 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		int64_t serial = 0;
 		LazyCoalescePlan(lazy, *plan, serial);
 	}
+	// the user's null-test markers (BindNullTestOperand) have served the passes above
+	StripNullTestOperandMarkers(*plan);
 }
 
 //===----------------------------------------------------------------------===//
@@ -26479,6 +26552,27 @@ void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types,
 	}
 }
 
+//! list_extract(<column reference>, spark_ansi_index(...)): an ANSI subscript of an array read from a column
+bool IsColumnAnsiItem(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	if (func.Function().GetName().GetIdentifierName() != "list_extract" || func.GetChildren().size() != 2 ||
+	    func.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+	    func.GetChildren()[1]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &index = func.GetChildren()[1]->Cast<BoundFunctionExpression>();
+	auto kernel = index.BindInfo() ? dynamic_cast<const SparkKernelData *>(index.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index(");
+}
+
+//! a marker's statistics: its value's
+unique_ptr<BaseStatistics> PassThroughStatistics(ClientContext &, FunctionStatisticsInput &input) {
+	return input.child_stats[0].ToUnique();
+}
+
 //! null_test_operand(x): the operand of a user's IS [NOT] NULL / isnull / isnotnull, unchanged, except that an
 //! out-of-range literal item of the array constructor (spark_null_item) is not nullable there: Spark's NullPropagation
 //! folds isnotnull(array(k, ti)[3]) to true before SimplifyExtractValueOps makes the item NULL
@@ -26497,6 +26591,16 @@ ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
 		// an item of array() / array(NULL) at a literal index out of range under ANSI: not nullable, so the user's
 		// IS [NOT] NULL folds without evaluating it (seed 9132: WHERE array(NULL)[2] IS NULL is false)
 		return b.Constant(Value::BOOLEAN(true));
+	}
+	if (IsColumnAnsiItem(*value)) {
+		// list_extract(<column>, spark_ansi_index(...)): an ANSI item of an array that is a column here (a derived
+		// table's array(...), which a plan pass can inline). Marked spark_null_test_operand, so that the pass can tell
+		// the user's null test from the dialect's own guards; the marker is stripped at the end of SparkPreOptimize
+		auto type = value->GetReturnType();
+		ScalarFunction marker(Identifier("spark_null_test_operand"), {type}, type, NullItemKernel);
+		marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		marker.SetStatisticsCallback(PassThroughStatistics);
+		return b.Kernel(marker, std::move(value));
 	}
 	return value;
 }
