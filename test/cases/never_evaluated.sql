@@ -596,3 +596,40 @@ SELECT id, map_contains_key(map('a', 1), CAST(id AS STRING)), map('a', 1)['a'], 
 SELECT id, map_contains_key(map(NULL, id), 'a') FROM range(0);
 
 SELECT id, map_contains_key(map(NULL, id), 'a') FROM range(2);
+
+-- NULL_MAP_KEY at planning follows ConstantFolding: pruned columns, LIMIT 0 and a decided And / Or are not folded; aggregates, joins and sorts are
+SELECT id FROM (SELECT id, map_contains_key(map(NULL, 1), 'a') AS x FROM range(3));
+
+SELECT count(*) FROM (SELECT id, element_at(map(NULL, 1), CAST(id AS STRING)) AS x FROM range(3));
+
+SELECT id, map_contains_key(map(NULL, 1), CAST(id AS STRING)) FROM range(3) LIMIT 0;
+
+SELECT id, false AND map_contains_key(map(NULL, 1), 'a') FROM range(3);
+
+SELECT id, true OR map_contains_key(map(NULL, 1), 'a') FROM range(3);
+
+SELECT id, map_contains_key(map(NULL, 1), 'a') OR true FROM range(3);
+
+SELECT id, id < 0 AND map_contains_key(map(NULL, 1), 'a') FROM range(3);
+
+SELECT id, CASE WHEN false THEN map_contains_key(map(CAST(NULL AS STRING), 1), 'a') END FROM range(3);
+
+SELECT id, coalesce(true, element_at(map(CAST(NULL AS STRING), 1), 'a') > 0) FROM range(3);
+
+SELECT id, true IN (true, map_contains_key(map(CAST(NULL AS STRING), 1), 'a')) FROM range(3);
+
+SELECT id, max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(0) GROUP BY id;
+
+SELECT max(map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(0);
+
+SELECT a.id FROM range(0) a JOIN range(0) b ON a.id = b.id AND map_contains_key(map(NULL, 1), CAST(b.id AS STRING));
+
+SELECT id FROM range(3) ORDER BY map_contains_key(map(NULL, 1), CAST(id AS STRING));
+
+SELECT id FROM range(0) WHERE false AND map_contains_key(map(NULL, 1), CAST(id AS STRING));
+
+SELECT 1 FROM (SELECT map_contains_key(map(NULL, 1), 'a') FROM range(3));
+
+SELECT id, if(true, map_contains_key(map(NULL, 1), 'a'), false) FROM range(0);
+
+SELECT id, coalesce(NULL, map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(0);
