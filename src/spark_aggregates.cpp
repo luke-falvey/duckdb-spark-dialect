@@ -1606,6 +1606,10 @@ struct SparkByOperation {
 	}
 };
 
+//! No state export (get_state_type), like the dialect's other aggregates: a GROUP BY with max_by / min_by does not
+//! spill its arena states (AggregateStateSpilling needs every aggregate to export). With export, the radix finalize
+//! would combine spilled states after the in-memory ones, so a tie could go to an earlier row even single-threaded;
+//! Spark's partition merge decides ties by partition order the same way.
 template <bool MAX, class KEY, ByValueKind VALUE>
 AggregateFunction SparkMaxMinByFunction(const LogicalType &value_type, const LogicalType &key_type) {
 	using OP = SparkByOperation<MAX, KEY, VALUE>;
