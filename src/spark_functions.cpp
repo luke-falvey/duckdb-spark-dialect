@@ -6487,14 +6487,39 @@ ExprP BinaryOfCastString(ClientContext &context, ExprP &e) {
 
 void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result);
 
-//! a DOUBLE as Java's Double.toString (1.0E-7 too: DuckDB's decimal cast reads the exponent); NULL for NaN and the infinities (Decimal(d) fails)
-static void DoubleDecimalTextKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	UnaryExecutor::Execute<double, string_t>(args.data[0], result, args.size(), [&](double value) -> optional<string_t> {
-		if (!std::isfinite(value)) {
-			return optional<string_t>();
-		}
-		return StringVector::AddString(result, jdk::JavaDoubleToString(value, false)); // DuckDB reads its exponent
-	});
+//! Spark's Decimal(d) at `scale`: BigDecimal(Double.toString(d)) (FloatingDecimal's digits, jdk_floating_decimal.hpp)
+//! moved to the scale with HALF_UP, as the unscaled value of a DECIMAL(38, scale); NULL for NaN / infinity / more than 38
+//! digits. Built from the digits directly: DuckDB's VARCHAR -> DECIMAL cast of the exponent text is NULL for a
+//! DECIMAL(p, p) and truncates instead of rounding past the INT32 width (engine review)
+static bool SparkDoubleToUnscaled(double value, int32_t scale, hugeint_t &out) {
+	if (!std::isfinite(value)) {
+		return false;
+	}
+	if (value == 0) {
+		out = hugeint_t(0);
+		return true;
+	}
+	bool negative = value < 0;
+	string digits;
+	int exponent;
+	jdk::FloatingDecimalDigits(negative ? -value : value, false, digits, exponent);
+	// value = 0.d1 d2 ... dn * 10^exponent; the unscaled value keeps the first exponent + scale digits
+	int64_t keep = int64_t(exponent) + scale;
+	if (keep > 38) {
+		return false;
+	}
+	hugeint_t unscaled(0);
+	for (int64_t i = 0; i < keep; i++) {
+		unscaled = unscaled * hugeint_t(10) + hugeint_t(i < int64_t(digits.size()) ? digits[i] - '0' : 0);
+	}
+	if (keep >= 0 && keep < int64_t(digits.size()) && digits[keep] >= '5') {
+		unscaled += hugeint_t(1); // HALF_UP on the first dropped digit
+	}
+	if (unscaled >= Hugeint::POWERS_OF_TEN[38]) {
+		return false;
+	}
+	out = negative ? -unscaled : unscaled;
+	return true;
 }
 
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
@@ -6588,10 +6613,22 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			// target's precision with HALF_UP; NaN / infinity / too wide are NULL. Not the double's binary expansion:
 			// CAST(128.92D AS DECIMAL(30, 15)) is 128.920000000000000, so to_char(128.92D, '999.99') fits (P8,
 			// conf-fuzz seed 9131; live 3.5.10)
-			auto text = b.Kernel(ScalarFunction(Identifier("spark_double_decimal_text"), {LogicalType::DOUBLE},
-			                                    LogicalType::VARCHAR, DoubleDecimalTextKernel),
-			                     b.Cast(std::move(e), LogicalType::DOUBLE));
-			return b.Cast(std::move(text), target, true);
+			auto scale = int32_t(DecimalType::GetScale(target));
+			auto wide = LogicalType::DECIMAL(38, uint8_t(scale));
+			ScalarFunction convert(Identifier("spark_double_decimal@@" + to_string(scale)), {LogicalType::DOUBLE}, wide,
+			                       [scale](DataChunk &args, ExpressionState &, Vector &result) {
+				                       UnaryExecutor::Execute<double, hugeint_t>(
+				                           args.data[0], result, args.size(), [&](double value) -> optional<hugeint_t> {
+					                           hugeint_t unscaled;
+					                           if (!SparkDoubleToUnscaled(value, scale, unscaled)) {
+						                           return optional<hugeint_t>();
+					                           }
+					                           return unscaled;
+				                           });
+			                       });
+			auto wide_value = b.Kernel(convert, b.Cast(std::move(e), LogicalType::DOUBLE));
+			// to the target width: the same scale, NULL when it does not fit
+			return target == wide ? std::move(wide_value) : b.Cast(std::move(wide_value), target, true);
 		}
 		if (IsString(source)) {
 			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
