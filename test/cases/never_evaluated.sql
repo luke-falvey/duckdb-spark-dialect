@@ -191,3 +191,12 @@ SELECT id, nvl(vc, array()[-1]), nvl(vc, array(NULL)[1]), CASE WHEN k > 5 THEN v
 
 SELECT k, count_if(startswith(array(NULL)[1], g)) FROM ne_t GROUP BY k ORDER BY k;
 
+
+-- ===== IsNull of regexp_extract over non-nullable arguments is false before ConstantFolding would raise (conf fuzz seed
+-- 9125, ANSI off; the dialect's macro guards its arguments with a CASE) =====
+SELECT k, bool_and(isnull(regexp_extract('a', '([a-z]+)', 5))) FROM ne_t GROUP BY k ORDER BY k;
+
+SELECT id FROM ne_t WHERE regexp_extract('0', '', 5) IS NULL;
+
+-- a bare one is folded and raises
+SELECT regexp_extract('a', '([a-z]+)', 5) FROM ne_t;
