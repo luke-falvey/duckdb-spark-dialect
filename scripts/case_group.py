@@ -43,7 +43,7 @@ CONFIGS = {  # workstream D: the files each configuration reruns (plan section 8
              "types-args": ["c6_function_args"],
              "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "c14_equality_ordering"],
              "base": ["operators", "literals_types", "functions_examples", "functions_examples_math", "queries", "ddl_dml",
-                      "never_evaluated"],
+                      "never_evaluated", "aggregate_filter_hoisting"],
              # Spark's suite runs the PostgreSQL-derived inputs with ANSI on (and spark.sql.legacy.interval.enabled):
              # the ANSI half of that configuration (the goldens are recorded without the interval setting)
              "corpus": ["postgreSQL__*", "udf__postgreSQL__*"]},

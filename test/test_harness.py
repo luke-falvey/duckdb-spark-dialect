@@ -510,6 +510,29 @@ def test_instants_nested():
     assert instants([[("ts", datetime.datetime(1, 1, 1))]], ["timestamp"], la) == [[("ts", datetime.datetime(1, 1, 1, 7, 52, 58))]]
 
 
+def test_instants_after_9999_follow_dst():
+    """After year 9999 the zone's last rules still apply DST (java.time extrapolates them), not the winter offset of
+    9999-12-30: the expected instants are live Spark 3.5.10's unix_micros of the same wall clocks."""
+    import zoneinfo
+    from harness import instants, OutOfRange, days_from_civil
+
+    def wall(y, mo, d, h, mi, s):
+        return OutOfRange("ts_micros", ((days_from_civil(y, mo, d) * 86400) + h * 3600 + mi * 60 + s) * 1_000_000)
+
+    cases = {
+        "America/Los_Angeles": [(wall(10002, 1, 15, 12, 0, 0), 253466740800000000),
+                                (wall(10002, 7, 15, 12, 0, 0), 253482375600000000),
+                                (wall(10002, 3, 31, 23, 59, 59), 253473260399000000)],
+        "Australia/Sydney": [(wall(10002, 1, 15, 12, 0, 0), 253466672400000000),
+                             (wall(10002, 7, 15, 12, 0, 0), 253482314400000000),
+                             (wall(10002, 3, 31, 23, 59, 59), 253473195599000000)],
+    }
+    for zone, pairs in cases.items():
+        tz = zoneinfo.ZoneInfo(zone)
+        for w, expected in pairs:
+            assert tuple(instants([[w]], ["timestamp"], tz)[0][0]) == ("ts_micros", expected), (zone, w)
+
+
 @pytest.mark.parametrize("sql, expected", [
     ("SELECT x FROM t ORDER BY 1", True),
     ("SELECT x, y FROM t ORDER BY 2 DESC, 1", True),

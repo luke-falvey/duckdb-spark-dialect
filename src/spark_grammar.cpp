@@ -12549,12 +12549,22 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 				continue;
 			}
 			if (auto error = FindSparkNullArgumentError(name, args.size(), position)) {
+				// the call as Spark prints it; DuckDB's text would show the dialect's internal rewrites (map_ctor)
+				string shown;
+				if (!SparkNameText(expr, shown)) {
+					shown = func.ToString();
+				}
 				throw BinderException("[%s] Cannot resolve \"%s\" due to data type mismatch: Parameter %llu of %s does "
 				                      "not accept an untyped NULL.",
-				                      error, func.ToString(), (unsigned long long)position + 1, name);
+				                      error, shown, (unsigned long long)position + 1, name);
 			}
 		}
 		return;
+	}
+	// the call as Spark prints it; DuckDB's text would show the dialect's internal rewrites (map_ctor, "array")
+	string shown;
+	if (!SparkNameText(expr, shown)) {
+		shown = func.ToString();
 	}
 	for (auto &rule : entry->second) {
 		auto position = rule.first;
@@ -12565,18 +12575,18 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 			if (error == "NULL_TYPE") {
 				throw BinderException("[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"%s\" due to data type mismatch: "
 				                      "Null typed values cannot be used as arguments of `%s`.",
-				                      func.ToString(), name);
+				                      shown, name);
 			}
 			if (error == "ARRAY_FUNCTION_DIFF_TYPES") {
 				throw BinderException("[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] Cannot resolve \"%s\" due to data "
 				                      "type mismatch: Input to `%s` should have been \"ARRAY\" followed by a value with "
 				                      "same element type, but it's [\"VOID\", ...].",
-				                      func.ToString(), name);
+				                      shown, name);
 			}
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
 			                      "mismatch: Parameter %llu requires the \"%s\" type, however NULL has the type "
 			                      "\"VOID\".",
-			                      func.ToString(), (unsigned long long)position, position == 0 ? "ARRAY" : "INT");
+			                      shown, (unsigned long long)position, position == 0 ? "ARRAY" : "INT");
 		}
 	}
 }

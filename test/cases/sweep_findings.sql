@@ -128,3 +128,13 @@ SELECT named_struct(uuid(), 1);
 SELECT named_struct((SELECT 'a'), 1);
 
 SELECT named_struct(lower(NULL), 1);
+
+-- ===== regexp_replace: the position must be foldable (RegExpReplace.checkInputDataTypes, NON_FOLDABLE_INPUT; args_sweep
+-- seed 9122). A column or a scalar subquery is rejected, a constant expression is not. The lenient dialect accepts it =====
+SELECT regexp_replace('100-200', '(\\d+)', 'num', x) FROM VALUES (-128Y), (2), (NULL), (-128Y) AS t(x);
+
+SELECT regexp_replace('100-200', '(\\d+)', 'num', (SELECT 2));
+
+SELECT regexp_replace('100-200', '(\\d+)', 'num', 1 + 1);
+
+SELECT regexp_replace(s, '(\\d+)', 'num', 2) FROM VALUES ('100-200') AS t(s);
