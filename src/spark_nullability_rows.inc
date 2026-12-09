@@ -65,6 +65,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_negate", SparkNullRule::CHILDREN, "UnaryMinus"},
     {"kernel:spark_negate_exact", SparkNullRule::CHILDREN, "UnaryMinus (ANSI)"},
     {"kernel:spark_string_to_binary", SparkNullRule::CHILDREN, "Cast(string, binary)"},
+    {"last_day_impl", SparkNullRule::CHILDREN, "LastDay (with Spark's int wrap in July 5881580)"},
     {"lcase", SparkNullRule::CHILDREN, "Lower"},
     {"levenshtein_impl", SparkNullRule::CHILDREN, "Levenshtein"},
     {"like_escape", SparkNullRule::CHILDREN, "Like"},

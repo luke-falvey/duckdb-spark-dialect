@@ -47,7 +47,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"nullif", "(a, b) AS " S "case_when(" S "cmp_eq(a, b), NULL, a)"},
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
     // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
-    {"nvl2", "(a, b, c) AS " S "case_when(" S "null_test_operand(a) IS NOT NULL, b, c)"},
+    // Nvl2 is If(IsNotNull(a), b, c): SimplifyConditionals keeps b when b and c are equal values (-0.0D / 0.0D)
+    {"nvl2", "(a, b, c) AS " S "if_value(" S "null_test_operand(a) IS NOT NULL, b, c)"},
     {"isnull", "(a) AS " S "null_test_operand(a) IS NULL"},
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN true END)"},
@@ -257,7 +258,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"hour", "(t) AS CAST(hour(" S "as_timestamp(t)) AS INTEGER)"},
     {"minute", "(t) AS CAST(minute(" S "as_timestamp(t)) AS INTEGER)"},
     {"second", "(t) AS CAST(second(" S "as_timestamp(t)) AS INTEGER)"},
-    {"last_day", "(d) AS last_day(" S "as_date(d))"},
+    {"last_day", "(d) AS " S "last_day_impl(" S "as_date(d))"},
     {"next_day", "(d, w) AS " S "next_day_text(" S "as_date(d), " S "as_string(w))"},
     {"months_between", "(a, b) AS " S "months_between_zoned(" S "as_timestamp(a), " S "as_timestamp(b), true), "
                        "(a, b, r) AS " S "months_between_zoned(" S "as_timestamp(a), " S "as_timestamp(b), r)"},

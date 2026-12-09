@@ -83,6 +83,7 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_negate` | CHILDREN | UnaryMinus | UnaryMinus arithmetic.scala:46 |
 | `kernel:spark_negate_exact` | CHILDREN | UnaryMinus (ANSI) | UnaryMinus arithmetic.scala:46 |
 | `kernel:spark_string_to_binary` | CHILDREN | Cast(string, binary) | Cast Cast.scala:449 |
+| `last_day_impl` | CHILDREN | LastDay | LastDay datetimeExpressions.scala:1469 |
 | `lcase` | CHILDREN | Lower | Lower stringExpressions.scala:474 |
 | `levenshtein_impl` | CHILDREN | Levenshtein | Levenshtein stringExpressions.scala:2154 |
 | `like_escape` | CHILDREN | Like | Like regexpExpressions.scala:125 |
