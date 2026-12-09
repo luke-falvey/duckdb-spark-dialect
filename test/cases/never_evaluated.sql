@@ -579,3 +579,104 @@ SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALU
 SELECT x.id, map_contains_key(map(x.g, 1), x.y) FROM (SELECT v.id, v.g, lpad(v.vc, 5, NULL) AS y FROM VALUES (1, CAST(NULL AS STRING), 'a') AS v(id, g, vc), (SELECT true AS one) o) x;
 
 SELECT x IN (SELECT k FROM ne_inn) FROM (SELECT CAST(NULL AS INT) AS x FROM VALUES (1) AS v(a), (SELECT true AS one) o);
+
+-- ===== SparkNullable (round 18): one model of Spark's nullability (src/spark_nullability_rows.inc), per rule family; a
+-- non-nullable first argument cuts the coalesce (NullPropagation), so the foldable fallback (raising under ANSI) is never evaluated (live 3.5.10) =====
+
+SELECT coalesce(upper(coalesce(g, 'x')), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(lpad(trim(coalesce(g, 'x')), 4, '-'), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(substr(coalesce(vc, 'abc'), 2), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(coalesce(k, 0) * 2 + 1, CAST('bad' AS INT)) FROM ne_t;
+
+SELECT coalesce(CAST(coalesce(k, 0) AS BIGINT), CAST(CAST('bad' AS INT) AS BIGINT)) FROM ne_t;
+
+SELECT coalesce(try_cast(coalesce(k, 0) AS BIGINT), CAST(CAST('bad' AS INT) AS BIGINT)) FROM ne_t;
+
+SELECT coalesce(CAST(coalesce(vc, 'x') AS INT), CAST('bad' AS INT)) FROM ne_t;
+
+SELECT coalesce(try_add(coalesce(k, 0), 1), CAST('bad' AS INT)) FROM ne_t;
+
+SELECT coalesce(split_part(coalesce(g, 'x'), ',', 1), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(nvl2(coalesce(g, 'x'), 'a', vc), CAST(CAST('bad' AS INT) AS STRING)) FROM ne_t;
+
+SELECT coalesce(coalesce(k, 0) = 1, CAST(CAST('bad' AS INT) AS BOOLEAN)) FROM ne_t;
+
+SELECT coalesce(coalesce(k, 0) <=> id, CAST(CAST('bad' AS INT) AS BOOLEAN)) FROM ne_t;
+
+SELECT coalesce(id IN (1, 2), CAST(CAST('bad' AS INT) AS BOOLEAN)) FROM ne_t;
+
+SELECT isnull(split_part('a,b', ',', 0)) FROM ne_t;
+
+SELECT (element_at(array(1, 2), 0) + 1) IS NOT NULL FROM ne_t;
+
+-- SparkNullable review cases (live 3.5.10): a user's raise_error is a nullable value (RaiseError.nullable); a CASE whose
+-- always-true branch follows another keeps no ELSE (nullable); DATE <-> TIMESTAMP_NTZ coercion is force-nullable; a TRY
+-- cast that is not an up-cast, and try_add over DOUBLE, are nullable: each is evaluated, as in Spark
+SELECT isnull(CASE WHEN id > 5 THEN 1 ELSE raise_error('boom') END) FROM ne_t;
+
+SELECT count(if(id > 5, 1, raise_error('boom'))) FROM ne_t;
+
+SELECT coalesce(CASE WHEN CAST(coalesce(g, 'x') || 'x' AS INT) > 0 THEN 1 WHEN true THEN 2 END, 0) FROM ne_t;
+
+SELECT isnull((date_add(DATE'2020-01-01', coalesce(id, 0)) = TIMESTAMP_NTZ'2020-01-02 00:00:00') AND (coalesce(id, 0) + 2147483647 > 0)) FROM ne_t;
+
+SELECT isnull(try_cast(array(coalesce(g, 'x')) AS ARRAY<INT>) = array(coalesce(id, 0) + 2147483647)) FROM ne_t;
+
+SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DECIMAL(10,2)) AS DECIMAL(12,1)) = CAST(coalesce(id, 0) + 2147483647 AS DECIMAL(12,1))) FROM ne_t;
+
+SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DOUBLE) AS FLOAT) = CAST(coalesce(id, 0) + 2147483647 AS FLOAT)) FROM ne_t;
+
+SELECT isnull(try_add(CAST(coalesce(k, 0) AS DOUBLE), 1.0D) = CAST(coalesce(id, 0) + 2147483647 AS DOUBLE)) FROM ne_t;
+
+SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DECIMAL(10,2)) AS DECIMAL(13,2)) = CAST(coalesce(id, 0) + 2147483647 AS DECIMAL(13,2))) FROM ne_t;
+
+-- nvl2 is If(IsNotNull(a), b, c): a user's null test, so the out-of-range item of an array constructor is not nullable
+-- there under ANSI (computeNullabilityFromArray) and nvl2 takes b (P7, live 3.5.10)
+SELECT id, nvl2(array(id, 2)[5], 'y', 'n') FROM ne_t;
+
+-- SparkNullable re-review (live 3.5.10): DATE -> TIMESTAMP_NTZ coercion in COALESCE / nvl is force-nullable (evaluated,
+-- raises under ANSI); plain casts of a non-nullable value keep it (Cast.nullable, both modes: folded)
+SELECT isnull(coalesce(element_at(array(current_date()), coalesce(id, 0) + 5), CAST(NULL AS TIMESTAMP_NTZ))) FROM ne_t;
+
+SELECT isnull(nvl(element_at(array(current_date()), coalesce(id, 0) + 5), CAST(NULL AS TIMESTAMP_NTZ))) FROM ne_t;
+
+SELECT isnull(CAST(element_at(array(1.5D), coalesce(id, 0) + 5) AS FLOAT)) FROM ne_t;
+
+SELECT count(CAST(element_at(array(1.5D), coalesce(id, 0) + 5) AS FLOAT)) FROM ne_t;
+
+SELECT isnull(CAST(element_at(array(array(1)), coalesce(id, 0) + 5) AS ARRAY<BIGINT>)) FROM ne_t;
+
+-- a plain cast of a literal that comes out NULL (non-ANSI: bound as a TRY_CAST) is nullable; ANSI raises (re-review N1,
+-- live 3.5.10)
+SELECT coalesce(CAST(1e40D AS DECIMAL(10,0)), 7);
+
+SELECT CAST(1e40D AS DECIMAL(10,0)) IS NULL;
+
+-- BooleanSimplification's common conjunct of an Or is a conjunct of the filter of its own (it stays pushable): where it
+-- is false the Or, whose element_at raises under ANSI, is never evaluated; a constant that folds without error
+-- (100 + 0) makes nothing guarded (round 20, live 3.5.10)
+SELECT id FROM ne_t WHERE (id > 100 + 0 AND element_at(ai, 5) > 0) OR (id > 100 + 0 AND k = 7);
+
+-- the factored common conjunct is not pushed to the scan (abs(id) = 6, id % 7 = 6, a join of columns): the Or that can
+-- raise is still evaluated only where it holds, though DuckDB's FilterCombiner emits it first (round 20 review, live
+-- 3.5.10)
+SELECT id FROM ne_t WHERE (abs(id) = 6 AND element_at(ai, 5) > 0) OR (abs(id) = 6 AND k = 3);
+
+SELECT id FROM ne_t WHERE (id % 7 = 6 AND element_at(ai, 5) > 0) OR (id % 7 = 6 AND k = 3);
+
+SELECT a.id FROM ne_t a, ne_t b WHERE (a.k * 2 = b.id * 5 AND element_at(a.ai, 5) > 0) OR (a.k * 2 = b.id * 5 AND b.k = 7);
+
+-- a factored common conjunct that is a join key (a.k * 2 = b.id * 5) does not guard an Or over one side
+-- (PushPredicateThroughJoin moves the Or below the join, where it is evaluated for every row of that side; round 20
+-- review, live 3.5.10)
+SELECT a.id FROM ne_t a, ne_t b WHERE (a.k * 2 = b.id * 5 AND element_at(a.ai, 5) > 0) OR (a.k * 2 = b.id * 5 AND a.k = 7);
+
+-- the user's null test of an inlined constructor item below the root (an nvl2, a CASE condition, an OR in WHERE):
+-- under ANSI the item is not nullable, so NullPropagation folds the test and the item is never evaluated (live 3.5.10)
+SELECT id, CASE WHEN a[5] IS NULL THEN 'n' ELSE 'y' END, nvl2(a[5], 1, 0) + 1 FROM (SELECT id, array(id, 2) AS a FROM ne_t) d ORDER BY id;
+
+SELECT count(*) FROM (SELECT id, array(id, 2) AS a FROM ne_t) d WHERE a[5] IS NOT NULL OR id < 0;

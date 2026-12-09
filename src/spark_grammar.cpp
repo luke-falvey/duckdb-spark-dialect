@@ -1918,6 +1918,37 @@ ExprPtr TransformSubstrFrom(PEGTransformer &t, ParseResult &pr) {
 	return SparkCall("substring", std::move(args));
 }
 
+//! SpExtractCall <- 'EXTRACT' '(' List(Expression)? ')': Spark's function form extract(field, source), any expression
+//! as the field. It is an alternative of SpecialFunctionExpression after DuckDB's ExtractExpression, so EXTRACT(field
+//! FROM source) keeps its rule, and only an unqualified EXTRACT in expression position reaches it: a relation named
+//! extract and main.extract(...) do not, and `extract`(...), a function name, is the macro extract (the same
+//! date_part). Two arguments are date_part(field, source), named extract(field FROM source) (SparkFunctionNameText);
+//! another count is the call extract(...), which RewriteFunction rejects with Spark's WRONG_NUM_ARGS
+bool CheckFoldableArguments(ParsedExpression &expr);
+
+template <bool STRICT = false>
+ExprPtr TransformExtractCall(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	vector<ExprPtr> args;
+	if (HasOptional(list.GetChild(2))) {
+		for (auto &item : ListItems(OptionalValue(list.GetChild(2)))) {
+			args.push_back(Expr(t, item.get()));
+		}
+	}
+	auto name = args.size() == 2 ? "date_part" : "extract";
+	auto result = make_uniq<FunctionExpression>(Identifier(name), std::move(args));
+	if (pr.GetOffset().IsValid()) {
+		// at the EXTRACT token, like DuckDB's ExtractExpression: the column name reads the call from there
+		result->SetQueryLocation(pr.GetLocation());
+	}
+	if (STRICT && result->GetArguments().size() == 2) {
+		// spark_strict: a field Spark does not fold (nullif('day', 'day'), a column) fails analysis, as for a call of
+		// date_part (StrictFunctionCallPost, which SpecialFunctionExpression does not go through)
+		CheckFoldableArguments(*result);
+	}
+	return std::move(result);
+}
+
 //! int(x), string(x), date(x), ...: shorthand casts
 ExprPtr TransformCastFunction(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
@@ -2609,6 +2640,13 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	if (!qname.Schema().empty() || !qname.Catalog().empty()) {
 		return expr;
+	}
+	if (name == "extract" && func.GetArguments().size() != 2) {
+		// extract(...) with another number of arguments than (field, source) (SpExtractCall or `extract`(...))
+		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `extract` requires 2 parameters but the actual "
+		                      "number is %llu. Please, refer to "
+		                      "'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix.",
+		                      (unsigned long long)func.GetArguments().size());
 	}
 	if (name == "size" || name == "cardinality") {
 		if (auto folded = FoldSizeOfConstructor(func, name)) {
@@ -3550,7 +3588,7 @@ bool SparkFunctionNamedAsCalled(const string &name) {
 	    "grouping", "grouping_id", "cast", "try_cast", "json_tuple", "explode", "explode_outer", "posexplode",
 	    "posexplode_outer", "inline", "inline_outer", "stack", "window", "session_window", "map_filter", "map_zip_with",
 	    "transform_keys", "transform_values", "array_sort", "sum", "avg", "try_sum", "try_avg", "listagg",
-	    "string_agg", "extract", "timestampadd", "timestampdiff", "session_user"};
+	    "string_agg", "timestampadd", "timestampdiff", "session_user"};
 	return IsSparkFunction(name) && !excluded.count(name);
 }
 
@@ -3783,14 +3821,19 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	if (renamed != RENAMED.end()) {
 		name = renamed->second;
 	}
-	if (name == "date_part" && parts.size() == 2 && StringUtil::CIEquals(WrittenToken(func), "extract") &&
-	    WrittenToken(func, 1) == "(") {
+	if (parts.size() == 2 &&
+	    (name == "extract" || (name == "date_part" && StringUtil::CIEquals(WrittenToken(func), "extract")))) {
 		// extract(field FROM source), which DuckDB transforms to date_part: Extract's sql, with the field as written
 		auto field = WrittenToken(func, 2);
-		if (!field.empty()) {
+		if (name == "date_part" && WrittenToken(func, 1) == "(" && !field.empty() &&
+		    StringUtil::CIEquals(WrittenToken(func, 3), "FROM")) {
 			out = "extract(" + field + " FROM " + parts[1] + ")";
 			return true;
 		}
+		// extract(expr, source), the function form (SpExtractCall, or `extract`(expr, source) through the macro):
+		// Extract's sql spells the field expression
+		out = "extract(" + parts[0] + " FROM " + parts[1] + ")";
+		return true;
 	}
 	if (name == "datepart" && parts.size() == 2) {
 		// DatePart's sql: datepart(field FROM source)
@@ -9151,8 +9194,8 @@ void HavingWithoutGroupByAsWhere(SelectNode &select) {
 //! parse tree, the terminals concatenated without white space, keywords and number literals upper-cased. Spark keeps
 //! the case of a keyword its grammar takes as an identifier or a function name (year + 1 -> year+1, if(...), array(...))
 //! and upper-cases the syntax (CASE, IN, IS NULL, OVER, DISTINCT, AS, types, interval and datetime units) and the
-//! function forms with a rule of their own (CAST, STRUCT, EXTRACT, SUBSTRING(... FROM ...), LEFT, FIRST, ...): Spark
-//! expert and live pyspark 3.5.10. This is that rule over the item's source text.
+//! function forms with a rule of their own (CAST, STRUCT, EXTRACT(... FROM ...), SUBSTRING(... FROM ...), LEFT, FIRST,
+//! ...): Spark expert and live pyspark 3.5.10. This is that rule over the item's source text.
 string SparkStableAlias(const string &text) {
 	static const unordered_set<string> SYNTAX = {
 	    "AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE", "IN", "LIKE", "ILIKE", "RLIKE", "REGEXP", "BETWEEN",
@@ -9168,7 +9211,7 @@ string SparkStableAlias(const string &text) {
 	    "BOOLEAN", "TINYINT", "BYTE", "SMALLINT", "SHORT", "INT", "INTEGER", "BIGINT", "LONG", "FLOAT", "REAL", "DOUBLE",
 	    "DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "STRING", "CHAR", "CHARACTER", "VARCHAR", "BINARY",
 	    "DECIMAL", "DEC", "NUMERIC", "VOID", "INTERVAL", "ARRAY", "MAP", "STRUCT"};
-	static const unordered_set<string> OWN_RULE = {"CAST", "TRY_CAST", "STRUCT", "EXTRACT", "OVERLAY", "LEFT", "RIGHT",
+	static const unordered_set<string> OWN_RULE = {"CAST", "TRY_CAST", "STRUCT", "OVERLAY", "LEFT", "RIGHT",
 	                                               "PERCENTILE_CONT", "PERCENTILE_DISC"};
 	static const unordered_set<string> UNIT_FUNCTIONS = {"TIMESTAMPADD", "DATEADD", "DATE_ADD", "TIMESTAMPDIFF",
 	                                                     "DATEDIFF", "DATE_DIFF"};
@@ -9300,7 +9343,13 @@ string SparkStableAlias(const string &text) {
 				if (word == "CAST" || word == "TRY_CAST") {
 					cast_spans.emplace_back(k + 1, close);
 				}
+			} else if (word == "EXTRACT") {
+				// EXTRACT(field FROM source) has a rule of its own, the FROM right after the field; extract(field, source)
+				// is a function call, also with a FROM further in (extract('year', CASE WHEN a IS DISTINCT FROM b ...))
+				up[k] = k + 3 < tokens.size() && tokens[k + 3].kind == 'w' &&
+				        StringUtil::CIEquals(tokens[k + 3].text, "FROM");
 			} else if (word == "SUBSTRING" || word == "SUBSTR") {
+				// the FROM forms have a rule of their own
 				up[k] = has_top_level(k + 1, {"FROM"}, false);
 			} else if (word == "POSITION") {
 				up[k] = has_top_level(k + 1, {"IN"}, false);
@@ -13988,6 +14037,8 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubstrFrom <- ('SUBSTR' / 'SUBSTRING') '(' SpExpression 'FROM' SpExpression SpSubstrFor? ')'",
 	     ExprProcess<TransformSubstrFrom>},
 	    {"SpSubstrFor <- 'FOR' SpExpression", nullptr},
+	    // an alternative of SpecialFunctionExpression (see ApplyGrammarChanges), after ExtractExpression
+	    {"SpExtractCall <- 'EXTRACT' '(' List(Expression)? ')'", ExprProcess<TransformExtractCall<false>>},
 	    // each form includes the closing parenthesis, so position(1 IN (1, 2), 'x') falls back to the comma form
 	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs)", ExprProcess<TransformPosition>},
 	    {"SpPositionNot <- 'POSITION' '(' SpNotPrefix SpAndTail* SpOrTail* SpPositionArg* ')'",
@@ -14064,7 +14115,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	for (auto name : {"SpExpression", "SpPredicated", "SpNotPrefix", "SpUnaryOp", "SpArrayCtor", "SpMapCtor",
 	                  "SpStructCtor", "SpExistsQuery", "SpExistsFunction", "SpPosition", "SpPositionNot", "SpKeywordFunction",
-	                  "SpCastFunction", "SpSubstrFrom"}) {
+	                  "SpCastFunction", "SpSubstrFrom", "SpExtractCall"}) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}
 	// position(...) has one parse: SpPosition. A second alternative that also starts at 'POSITION' '(' (DuckDB's
@@ -14104,11 +14155,19 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	if (strict) {
 		g.ReplaceRule("SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'",
 		              ExprProcess<TransformExistsFunction<true>>);
+		g.ReplaceRule("SpExtractCall <- 'EXTRACT' '(' List(Expression)? ')'", ExprProcess<TransformExtractCall<true>>);
 		HookRule<ExprPtr, TrimCallArguments<StrictFunctionCallPost>, StrictFunctionCallPre>(g, "FunctionExpression");
 	} else {
 		HookRule<ExprPtr, TrimCallArguments<FunctionCallPost>, FunctionCallPre>(g, "FunctionExpression");
 	}
 	HookRule<ExprPtr, TrimCallPost, TrimCallPre>(g, "TrimExpression");
+	// extract(field, source), Spark's function form: tried after DuckDB's EXTRACT(field FROM source), and like it a
+	// special function (FunctionCallPost below applies to both)
+	g.AddChoice("SpecialFunctionExpression", "SpExtractCall");
+	// Spark's EXTRACT(field FROM source) takes an identifier as the field, not a string literal (DuckDB's
+	// ExtractStringArgument): EXTRACT('year' FROM d) is PARSE_SYNTAX_ERROR at FROM, as SpExtractCall then fails there
+	g.ReplaceRule("ExtractArgument <- ExtractDatePartArgument / ExtractIdentifierArgument",
+	              g.GetRule("ExtractArgument")->transform_process);
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<WindowBoundaryExpression, FrameExpressionPost>(g, "FrameExpression");

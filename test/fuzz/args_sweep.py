@@ -430,7 +430,10 @@ def main():
             rel = compare.rel_diff_of(kind, s, duck)
             if rel is not None:
                 rec["max_rel_diff"] = rel
-            k = compare.is_known(rec["signature"], known, rec["sql"], rel)
+            absd = compare.abs_diff_of(kind, s, duck)
+            if absd is not None:
+                rec["max_abs_diff"] = absd
+            k = compare.is_known(rec["signature"], known, rec["sql"], rel, abs_diff=absd)
             rec["known"] = bool(k)
             counts[("known:" if k else "") + kind] += 1
             findings.append(rec)
