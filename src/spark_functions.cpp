@@ -16573,6 +16573,8 @@ struct LazyColumnsState {
 	//! bindings that pass another one on: a column reference of a projection, a CTE reference's columns, UNION ALL
 	map<pair<idx_t, idx_t>, vector<pair<idx_t, idx_t>>> aliases;
 	unordered_map<idx_t, LogicalProjection *> projections;
+	//! the projections in plan post-order (a producer before its consumers): the guards do not depend on hash order
+	vector<LogicalProjection *> order;
 	unordered_map<idx_t, LogicalOperator *> ctes;
 	unordered_map<idx_t, idx_t> cte_references;
 };
@@ -16592,6 +16594,7 @@ static void LazyCollect(LogicalOperator &op, LazyColumnsState &state) {
 	case LogicalOperatorType::LOGICAL_PROJECTION: {
 		auto &projection = op.Cast<LogicalProjection>();
 		state.projections[projection.table_index.index] = &projection;
+		state.order.push_back(&projection);
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			auto &expr = *projection.expressions[i];
 			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
@@ -16632,25 +16635,31 @@ static void LazyCollect(LogicalOperator &op, LazyColumnsState &state) {
 	}
 }
 
-//! the producer columns a binding reads (through the aliases)
-static void LazyOrigins(LazyColumnsState &state, pair<idx_t, idx_t> key, set<pair<idx_t, idx_t>> &out, idx_t depth) {
-	if (depth > 64) {
+//! the producer columns a binding reads (through the aliases, a DAG: each binding is visited once)
+static void LazyOrigins(LazyColumnsState &state, pair<idx_t, idx_t> key, set<pair<idx_t, idx_t>> &out,
+                        set<pair<idx_t, idx_t>> &visited) {
+	if (!visited.insert(key).second) {
 		return;
 	}
 	auto alias = state.aliases.find(key);
 	if (alias != state.aliases.end()) {
 		for (auto &next : alias->second) {
-			LazyOrigins(state, next, out, depth + 1);
+			LazyOrigins(state, next, out, visited);
 		}
 		return;
 	}
 	out.insert(key);
 }
 
+static void LazyOrigins(LazyColumnsState &state, pair<idx_t, idx_t> key, set<pair<idx_t, idx_t>> &out) {
+	set<pair<idx_t, idx_t>> visited;
+	LazyOrigins(state, key, out, visited);
+}
+
 //! the column of `producer` a binding passes on, or -1
 static int64_t LazyResolve(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_t producer, idx_t depth) {
-	if (depth > 64) {
-		return -1;
+	if (depth > 4096) {
+		return -1; // (not resolved: the use is not made lazy)
 	}
 	if (key.first == producer) {
 		return int64_t(key.second);
@@ -16670,7 +16679,7 @@ static int64_t LazyResolve(LazyColumnsState &state, pair<idx_t, idx_t> key, idx_
 
 //! the consumer reaches the producer through operators Spark collapses across (or defers through)
 static bool LazyPath(LazyColumnsState &state, LogicalOperator &op, idx_t producer, idx_t depth) {
-	if (depth > 64) {
+	if (depth > 4096) {
 		return false;
 	}
 	switch (op.type) {
@@ -16682,8 +16691,10 @@ static bool LazyPath(LazyColumnsState &state, LogicalOperator &op, idx_t produce
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_LIMIT:
 	case LogicalOperatorType::LOGICAL_WINDOW:
-	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 		break;
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		// its columns are its body's (children[1]); the definition is reached through a CTE reference only
+		return op.children.size() == 2 && LazyPath(state, *op.children[1], producer, depth + 1);
 	case LogicalOperatorType::LOGICAL_UNION:
 		if (!op.Cast<LogicalSetOperation>().setop_all) {
 			return false;
@@ -16939,7 +16950,7 @@ static void LazyStrictUses(LazyColumnsState &state, LogicalOperator &op,
                            map<pair<idx_t, idx_t>, vector<LazyUse>> &uses) {
 	for (auto &binding : op.GetColumnBindings()) {
 		set<pair<idx_t, idx_t>> origins;
-		LazyOrigins(state, LazyKey(binding), origins, 0);
+		LazyOrigins(state, LazyKey(binding), origins);
 		for (auto &origin : origins) {
 			uses[origin].push_back(LazyUse {nullptr, nullptr, nullptr});
 		}
@@ -16982,19 +16993,30 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 		break;
 	}
 	bool projection = op.type == LogicalOperatorType::LOGICAL_PROJECTION;
-	for (auto &expr : op.expressions) {
-		if (projection && expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			continue; // passes the column on (an alias)
+	unordered_set<const Expression *> aliases;
+	if (projection) {
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				aliases.insert(expr.get()); // passes the column on
+			}
 		}
-		const Expression *root = expr.get();
+	}
+	// every expression list of the operator (ORDER BY orders, GROUP BY groups, join conditions, DISTINCT targets)
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *slot) {
+		auto &expr = *slot;
+		if (aliases.count(expr.get())) {
+			return;
+		}
+		// a use outside a projection's list is strict: no root to search a lazy position in
+		const Expression *root = projection ? expr.get() : nullptr;
 		std::function<void(const Expression &)> visit = [&](const Expression &e) {
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				auto &ref = e.Cast<BoundColumnRefExpression>();
 				if (ref.Depth() == 0) {
 					set<pair<idx_t, idx_t>> origins;
-					LazyOrigins(state, LazyKey(ref.Binding()), origins, 0);
+					LazyOrigins(state, LazyKey(ref.Binding()), origins);
 					for (auto &origin : origins) {
-						uses[origin].push_back(LazyUse {&op, root, &e});
+						uses[origin].push_back(root ? LazyUse {&op, root, &e} : LazyUse {nullptr, nullptr, nullptr});
 					}
 				}
 				return;
@@ -17002,7 +17024,7 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 			ExpressionIterator::EnumerateChildren(e, visit);
 		};
 		visit(*expr);
-	}
+	});
 }
 
 static void LazyColumnsPlan(LogicalOperator &plan) {
@@ -17012,8 +17034,8 @@ static void LazyColumnsPlan(LogicalOperator &plan) {
 	LazyUses(plan, state, uses);
 	// the statement's result
 	LazyStrictUses(state, plan, uses);
-	for (auto &entry : state.projections) {
-		auto &producer = *entry.second;
+	for (auto producer_ptr : state.order) {
+		auto &producer = *producer_ptr;
 		if (producer.children.empty() || OverLocalRelation(*producer.children[0])) {
 			continue;
 		}
