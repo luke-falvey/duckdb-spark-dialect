@@ -100,7 +100,7 @@ example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L),
 
 [[difference]]
 signature = "mismatch|*"
-sql = '(?i)CAST\(\s*[\w.\s&|^+*%-]+?\s+AS\s+FLOAT\s*\)'
+sql = '(?i)CAST\(\s*\(?[\w.\s&|^+*%-]+?\)?\s+AS\s+FLOAT\s*\)'
 reason = """A column or integer expression cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5),
 nanvl(CAST(2147483647 & i AS FLOAT), db): conf-fuzz seed 9123): Spark's SimplifyCasts folds
 Cast(Cast(int, FLOAT), DOUBLE) into Cast(int, DOUBLE), because Cast.canUpCast(INT, FLOAT) holds by numeric precedence,
