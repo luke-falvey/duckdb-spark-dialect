@@ -105,3 +105,14 @@ SELECT count(array_insert(CASE 7 WHEN x THEN array(x, NULL) ELSE array(x, y) END
 SELECT count(array_insert(a, 0, 5)) FROM VALUES (array(1)), (CAST(NULL AS ARRAY<INT>)) AS v(a) CROSS JOIN (SELECT 1);
 
 SELECT array_insert(array(x, y), 0, 5) FROM VALUES (1, 2) AS v(x, y) CROSS JOIN (SELECT 1);
+
+-- slice over a non-nullable array with constant start / length is not nullable either (Slice: its children's
+-- nullability): count(slice(array(0, k), 0, 0)) is count(1) and the start-0 error never fires; over a nullable array
+-- column it does (differential seed 9143)
+SELECT count(slice(array(x, y), 0, 0)) FROM VALUES (1, 2), (3, 4) AS v(x, y) CROSS JOIN (SELECT 1) GROUP BY x;
+
+SELECT count(slice(array(x, y), 1, -1)) FROM VALUES (1, 2), (3, 4) AS v(x, y) CROSS JOIN (SELECT 1);
+
+SELECT count(slice(a, 0, 0)) FROM VALUES (array(1)), (CAST(NULL AS ARRAY<INT>)) AS v(a) CROSS JOIN (SELECT 1);
+
+SELECT slice(array(x, y), 0, 0) FROM VALUES (1, 2) AS v(x, y) CROSS JOIN (SELECT 1);
