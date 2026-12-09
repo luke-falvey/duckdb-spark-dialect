@@ -800,10 +800,17 @@ def instants(rows, spark_types, zone):
         if v[0] == "ts":
             wall = v[1]
             micros = (wall - epoch) // dt.timedelta(microseconds=1)
-        else:  # ts_micros: outside Python's range; the offset at the nearest representable time (the local mean time
-            # before 0001, the zone's last rules after 9999)
-            wall = dt.datetime(1, 1, 2) if v[1] < 0 else dt.datetime(9999, 12, 30)
+        elif v[1] < 0:  # ts_micros before 0001: the local mean time
+            wall = dt.datetime(1, 1, 2)
             micros = v[1]
+        else:  # ts_micros after 9999: the zone's last rules recur yearly (java.time ZoneRules extrapolates them), and
+            # 400 Gregorian years (146097 days) repeat the dates and weekdays, so the offset is the one of the same
+            # wall clock 400 * k years earlier (not the winter offset of 9999-12-30: DST applies after 9999 too)
+            micros = v[1]
+            cycle = 146097 * 86400 * 1_000_000
+            limit = (dt.datetime(9999, 12, 30) - epoch) // dt.timedelta(microseconds=1)
+            shifted = micros - cycle * ((micros - limit) // cycle + 1)
+            wall = epoch + dt.timedelta(microseconds=shifted)
         offset = wall.replace(tzinfo=zone).utcoffset()
         return normalize(OutOfRange("ts_micros", micros - offset // dt.timedelta(microseconds=1)))
 

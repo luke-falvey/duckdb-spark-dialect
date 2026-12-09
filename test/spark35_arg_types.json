@@ -31237,6 +31237,14 @@
      }
     }
    }
+  },
+  "constant": {
+   "4": {
+    "3": {
+     "error": "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+     "kind": "foldable"
+    }
+   }
   }
  },
  "regexp_substr": {
