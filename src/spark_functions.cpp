@@ -26042,8 +26042,26 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 		result->CaseChecksMutable().push_back(std::move(check));
 	}
 	result->ElseMutable() = SparkImplicitCast(b, std::move(args.back()), type);
-	if (IS_IF && SparkEqualFoldedValues(input.context, *result->CaseChecks()[0].then_expr, *result->ElseExpression()) &&
-	    !SparkIsNondeterministic(*result->CaseChecks()[0].when_expr)) {
+	// (only where the condition reads a row: one ConstantFolding can evaluate, a constant, a parameter, current_date(),
+	// makes Spark evaluate the whole If first, so if(false, -0.0D, 0.0D) is 0.0)
+	std::function<bool(const Expression &)> reads_row = [&](const Expression &e) -> bool {
+		switch (e.GetExpressionClass()) {
+		case ExpressionClass::BOUND_COLUMN_REF:
+		case ExpressionClass::BOUND_REF:
+		case ExpressionClass::BOUND_LAMBDA_REF:
+		case ExpressionClass::BOUND_AGGREGATE:
+		case ExpressionClass::BOUND_WINDOW:
+			return true;
+		default:
+			break;
+		}
+		bool found = false;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { found = found || reads_row(child); });
+		return found;
+	};
+	if (IS_IF && reads_row(*result->CaseChecks()[0].when_expr) &&
+	    !SparkIsNondeterministic(*result->CaseChecks()[0].when_expr) &&
+	    SparkEqualFoldedValues(input.context, *result->CaseChecks()[0].then_expr, *result->ElseExpression())) {
 		// SimplifyConditionals: If(c, t, f) with t semanticEquals f (after ConstantFolding; a deterministic c) is t,
 		// where CaseWhen keeps its else. Literal equality reads -0.0 as 0.0, nested too, so if(c, -0.0D, 0.0D) is -0.0
 		// on every row (live 3.5.10) and CASE WHEN c THEN -0.0D ELSE 0.0D END is 0.0. The ELSE becomes the THEN: the

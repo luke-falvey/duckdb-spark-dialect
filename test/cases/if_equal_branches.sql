@@ -47,3 +47,17 @@ SELECT id, CAST(if(rand(1) > 2, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDE
 SELECT id, CAST(if(id > 0, -0.0D, 1.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
 
 SELECT id, CAST(if(id > 0, make_interval(0, 1), make_interval(0, 0, 0, 30)) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+-- ===== a condition ConstantFolding evaluates: the whole If is folded first (its false value) =====
+SELECT CAST(if(false, -0.0D, 0.0D) AS STRING), CAST(if(1 > 2, -0.0D, 0.0D) AS STRING), CAST(if(NULL, -0.0D, 0.0D) AS STRING);
+
+SELECT id, CAST(if(false, -0.0D, 0.0D) AS STRING), CAST(nvl2(NULL, -0.0D, 0.0D) AS STRING), CAST(nvl2(CAST(NULL AS INT), -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+SELECT CAST(transform(array(1), x -> if(false, -0.0D, 0.0D))[0] AS STRING);
+
+SELECT id, CAST(if(hour(TIMESTAMP'2024-01-01 05:00:00') = 5, -0.0D, 0.0D) AS STRING), CAST(if(hour(TIMESTAMP'2024-01-01 05:00:00') = 6, -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+SELECT id, CAST(if(current_date() < DATE'2000-01-01', -0.0D, 0.0D) AS STRING) FROM range(2) t(id) ORDER BY id;
+
+-- a lambda's own condition reads its variable: not folded first
+SELECT CAST(transform(array(1, 0), x -> if(x > 0, -0.0D, 0.0D)) AS STRING);
