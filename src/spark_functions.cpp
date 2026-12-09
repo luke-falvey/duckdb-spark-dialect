@@ -10664,6 +10664,27 @@ void CharVarcharAsStringPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharVarcharAsString(*expr); });
 }
 
+Value NonNullValueOf(const LogicalType &type);
+
+//! A non-NULL value of `type` for a count to read in place of a value Spark declares not nullable; NULL if none
+Value NonNullStandIn(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::STRUCT:
+		return NonNullValueOf(type);
+	default:
+		break;
+	}
+	for (auto &candidate : {Value::INTEGER(1), Value("1"), Value("2000-01-01"), Value::BOOLEAN(true)}) {
+		auto result = candidate.DefaultTryCastAs(type);
+		if (result && !result->IsNull()) {
+			return *result;
+		}
+	}
+	return Value(type);
+}
+
 //! spark_not_nullable(value, stand_in): `value`, which Spark declares not nullable (ElementAt over a literal array,
 //! see BindElementAt); `stand_in` is a non-NULL value of its type that count() reads instead (CountOfConstructorPlan)
 void NotNullableMarkerKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -10685,6 +10706,34 @@ const Expression *NotNullableStandIn(const Expression &expr) {
 		return nullptr;
 	}
 	return func.GetChildren().back().get();
+}
+
+//! array(e1, e2, ...) (CreateArray) whose elements Spark declares not nullable (its containsNull is false)
+bool NonNullableExpression(const Expression &expr, const vector<const Expression *> *sources);
+bool IsListValueOfNonNullable(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "list_value") {
+		return false;
+	}
+	for (auto &element : expr.Cast<BoundFunctionExpression>().GetChildren()) {
+		if (!NonNullableExpression(*element, nullptr)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! `value` under the spark_not_nullable marker (Spark declares it not nullable); unchanged when its type has no stand-in
+ExprP MarkNotNullable(Builder &b, ExprP value) {
+	auto stand_in = NonNullStandIn(value->GetReturnType());
+	if (stand_in.IsNull()) {
+		return value;
+	}
+	auto type = value->GetReturnType();
+	ScalarFunction marker(Identifier("spark_not_nullable"), {type, type}, type, NotNullableMarkerKernel);
+	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	marker.SetFallible();
+	return b.Kernel(marker, std::move(value), make_uniq<BoundConstantExpression>(stand_in));
 }
 
 //! Spark's map(k1, v1, ...) (CreateMap): DuckDB's map over two list_value calls (or constant lists), the keys possibly
@@ -10831,6 +10880,21 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		if (auto stand_in = NotNullableStandIn(*(*children)[0])) {
 			(*children)[0] = stand_in->Copy();
 			return;
+		}
+		// any other value Spark declares not nullable (SparkNonNullable: hash(...), CAST(map(...) AS STRING)) is
+		// counted without being evaluated too
+		auto &child = (*children)[0];
+		if (child->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT && NonNullableExpression(*child)) {
+			auto value = NonNullStandIn(child->GetReturnType());
+			if (!value.IsNull()) {
+				auto type = child->GetReturnType();
+				ExprP constant = make_uniq<BoundConstantExpression>(value);
+				if (constant->GetReturnType() != type) {
+					constant = BoundCastExpression::AddCastToType(context, std::move(constant), type);
+				}
+				child = std::move(constant);
+				return;
+			}
 		}
 		if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 			return;
@@ -20207,11 +20271,25 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 		// 0-based; out of range (including negative) is NULL
 		auto idx = b.Cast(std::move(index), LogicalType::BIGINT);
 		if (checked && AnsiEnabled(input.context)) {
+			// GetArrayItem.nullable with failOnError: over a literal array (CreateArray) a constant index out of range
+			// is not nullable (it raises), so count(array(1, 7)[5]) is count(1) under ANSI (live 3.5.10)
+			Value constant_index;
+			bool not_nullable =
+			    base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
+			    idx->IsFoldable() && !idx->IsVolatile() &&
+			    ExpressionExecutor::TryEvaluateScalar(input.context, *idx, constant_index) && !constant_index.IsNull() &&
+			    (constant_index.GetValue<int64_t>() < 0 ||
+			     constant_index.GetValue<int64_t>() >=
+			         int64_t(base->Cast<BoundFunctionExpression>().GetChildren().size()));
+			// any other index (a column too) with elements that are not nullable (arrayContainsNull is false)
+			not_nullable = not_nullable || IsListValueOfNonNullable(*base);
 			ScalarFunction check(Identifier("spark_ansi_index"), {LogicalType::BIGINT, LogicalType::BIGINT},
 			                     LogicalType::BIGINT, AnsiIndexKernel);
 			check.SetFallible();
 			auto checked = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
-			return b.Call("list_extract", std::move(base), std::move(checked));
+			auto result = b.Call("list_extract", std::move(base), std::move(checked));
+			return not_nullable ? MarkNotNullable(b, std::move(result)) : std::move(result);
 		}
 		auto one_based = b.Kernel(ScalarFunction(Identifier("spark_index"), {LogicalType::BIGINT}, LogicalType::BIGINT,
 		                                         SparkIndexKernel),
@@ -23220,34 +23298,29 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 		// ElementAt.nullable (computeNullabilityFromArray): over a literal array (CreateArray) with a constant index 0,
 		// fewer than its elements, Spark declares the result not nullable, so count(element_at(array(1, 7), 0)) is
 		// count(1) and never evaluates it (NullPropagation; differential seed 9018). Marked for CountOfConstructorPlan
-		Value zero_index;
-		bool not_nullable = sources.empty() && base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-		                    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
-		                        "list_value" &&
-		                    !base->Cast<BoundFunctionExpression>().GetChildren().empty() && idx->IsFoldable() &&
-		                    !idx->IsVolatile() && ExpressionExecutor::TryEvaluateScalar(input.context, *idx, zero_index) &&
-		                    !zero_index.IsNull() && zero_index.GetValue<int64_t>() == 0;
-		Value stand_in;
-		if (not_nullable) {
-			// a non-NULL value of the element type for the count to see instead
-			not_nullable = false;
-			for (auto &element : base->Cast<BoundFunctionExpression>().GetChildren()) {
-				if (element->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-				    !element->Cast<BoundConstantExpression>().GetValue().IsNull()) {
-					stand_in = element->Cast<BoundConstantExpression>().GetValue();
-					not_nullable = true;
-					break;
-				}
-			}
+		// ElementAt.nullable (computeNullabilityFromArray) over a literal array (CreateArray) with a constant index: not
+		// nullable for the index 0 (it raises), and with failOnError (ANSI element_at, not try_element_at) for an index
+		// beyond either end, so count(element_at(array(1, 7), 0)) is count(1) and never evaluates it (NullPropagation;
+		// differential seed 9018; live 3.5.10). Marked for SparkNonNullable / CountOfConstructorPlan
+		Value constant_ordinal;
+		bool not_nullable = false;
+		if (sources.empty() && base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
+		    !base->Cast<BoundFunctionExpression>().GetChildren().empty() && idx->IsFoldable() && !idx->IsVolatile() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *idx, constant_ordinal) && !constant_ordinal.IsNull()) {
+			auto n = constant_ordinal.GetValue<int64_t>();
+			auto length = int64_t(base->Cast<BoundFunctionExpression>().GetChildren().size());
+			not_nullable = n == 0 || (ansi && (n > length || n < -length));
+		}
+		if (!not_nullable && ansi && sources.empty() && IsListValueOfNonNullable(*base)) {
+			// with failOnError any other index (a column too) is nullable only if the array's elements are
+			// (arrayContainsNull): count(element_at(array(1, 7), x)) is count(1) under ANSI
+			not_nullable = true;
 		}
 		idx = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
 		auto result = guarded(b.Call("list_extract", std::move(base), std::move(idx)));
-		if (not_nullable && stand_in.type() == result->GetReturnType()) {
-			ScalarFunction marker(Identifier("spark_not_nullable"), {result->GetReturnType(), result->GetReturnType()},
-			                      result->GetReturnType(), NotNullableMarkerKernel);
-			marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-			marker.SetFallible();
-			result = b.Kernel(marker, std::move(result), make_uniq<BoundConstantExpression>(stand_in));
+		if (not_nullable) {
+			result = MarkNotNullable(b, std::move(result));
 		}
 		return result;
 	}

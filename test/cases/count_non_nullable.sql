@@ -65,3 +65,25 @@ SELECT count(element_at(array(1, 7), x - x)) FROM VALUES (1), (2) AS v(x) CROSS 
 SELECT element_at(array(1, 7), 0) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
 
 SELECT count(element_at(array(1, 7), 5)), count(element_at(array(1, NULL), 2)), count(element_at(array(1, 7), -1)) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
+
+-- Under ANSI (failOnError) element_at / [] over a literal array with a constant index beyond its ends is not nullable
+-- either (it raises), whatever the elements: count is count(1) (live 3.5.10). try_element_at stays nullable
+-- @set spark.sql.ansi.enabled=true
+SELECT count(element_at(array(1, 7), 5)), count(element_at(array(1, 7), -3)), count(element_at(array(1, NULL), 5)) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT count(element_at(array(x, 7), 5)), count(array(1, 7)[5]), count(array(1, 7)[-1]) FROM VALUES (1), (NULL) AS v(x) CROSS JOIN (SELECT 1);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT count(try_element_at(array(1, 7), 5)) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT element_at(array(1, 7), 5) FROM VALUES (1), (2) AS v(x) CROSS JOIN (SELECT 1);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT count(element_at(array(1, 7), x)) FROM VALUES (5), (2) AS v(x) CROSS JOIN (SELECT 1);
+
+-- other values Spark declares not nullable are counted without being evaluated: hash(...), a cast of a map to STRING
+SELECT count(hash(element_at(a, 0))), count(CAST(map(s, 1) AS STRING)) FROM VALUES (array(1), CAST(NULL AS STRING)), (array(2), 'a') AS v(a, s) CROSS JOIN (SELECT 1);
+
+SELECT count(try_cast(map(s, 1) AS STRING)) FROM VALUES (CAST(NULL AS STRING)) AS v(s) CROSS JOIN (SELECT 1);
