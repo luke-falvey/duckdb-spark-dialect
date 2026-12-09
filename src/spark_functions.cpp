@@ -17110,9 +17110,117 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 	});
 }
 
-static void LazyColumnsPlan(LogicalOperator &plan) {
+//! CollapseProject inlines a cheap constructor column into its extractions (isCheap: CreateArray with at most one
+//! non-cheap access), so array(...)[<INT literal>] out of range over a derived table's or CTE's array column is
+//! SimplifyExtractValueOps' item: NULL, declared not nullable under ANSI (F3: a[5] IS NULL is false). Such an
+//! extraction is rebuilt as written inline (SparkConstructorItem); only where the item does not read the
+//! constructor's elements (an out-of-range index), an in-range one reads them and stays as it is.
+static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		LazyConstructorItems(context, state, *child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.children.size() != 1) {
+		return;
+	}
+	unordered_set<const Expression *> items;
+	std::function<void(ExprP &)> visit = [&](ExprP &expr) {
+		ExpressionIterator::EnumerateChildren(*expr, visit);
+		if (expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
+		    expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+			// NullPropagation: IsNull / IsNotNull of a non-nullable item is a constant (the item never evaluated)
+			auto &operand = expr->Cast<BoundOperatorExpression>().GetChildren();
+			auto null_item = [](const Expression &e) {
+				// spark_null_item: an out-of-range item under ANSI, declared not nullable (a user's null test)
+				if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+					return false;
+				}
+				auto &f = e.Cast<BoundFunctionExpression>();
+				auto kernel = f.BindInfo() ? dynamic_cast<const SparkKernelData *>(f.BindInfo().get()) : nullptr;
+				return kernel && StringUtil::StartsWith(kernel->key, "spark_null_item(");
+			};
+			if (operand.size() == 1 && items.count(operand[0].get()) &&
+			    (SparkNonNullable(*operand[0]) || null_item(*operand[0]))) {
+				auto alias = expr->GetAlias();
+				expr = make_uniq<BoundConstantExpression>(
+				    Value::BOOLEAN(expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL));
+				expr->SetAlias(alias);
+			}
+			return;
+		}
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return;
+		}
+		auto &func = expr->Cast<BoundFunctionExpression>();
+		auto &children = func.GetChildren();
+		if (func.Function().GetName().GetIdentifierName() != "list_extract" || children.size() != 2 ||
+		    children[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    children[1]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return;
+		}
+		// the user's index: spark_ansi_index(CAST(i AS BIGINT), len) / spark_index(CAST(i AS BIGINT))
+		auto &position = children[1]->Cast<BoundFunctionExpression>();
+		auto kernel = position.BindInfo() ? dynamic_cast<const SparkKernelData *>(position.BindInfo().get()) : nullptr;
+		if (!kernel || position.GetChildren().empty() ||
+		    !(StringUtil::StartsWith(kernel->key, "spark_ansi_index(") ||
+		      StringUtil::StartsWith(kernel->key, "spark_index("))) {
+			return;
+		}
+		const Expression *index = position.GetChildren()[0].get();
+		if (BoundCastExpression::IsCast(*index)) {
+			index = &BoundCastExpression::Child(index->Cast<BoundFunctionExpression>());
+		}
+		if (index->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+		    index->GetReturnType().id() != LogicalTypeId::INTEGER) {
+			return;
+		}
+		// the array column's producer, along a single chain
+		auto key = LazyKey(children[0]->Cast<BoundColumnRefExpression>().Binding());
+		set<pair<idx_t, idx_t>> origins;
+		LazyOrigins(state, key, origins);
+		if (origins.size() != 1) {
+			return;
+		}
+		auto producer_entry = state.projections.find(origins.begin()->first);
+		if (producer_entry == state.projections.end()) {
+			return;
+		}
+		auto &producer = *producer_entry->second;
+		auto column = origins.begin()->second;
+		auto routes = LazyRoutes(state, key, producer.table_index.index);
+		if (column >= producer.expressions.size() || routes.size() != 1 || producer.children.empty() ||
+		    OverLocalRelation(*producer.children[0]) ||
+		    !LazyPath(state, *op.children[0], producer.table_index.index, routes[0], 0)) {
+			return;
+		}
+		auto &constructor = *producer.expressions[column];
+		bool is_constructor =
+		    (constructor.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		     constructor.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value") ||
+		    (constructor.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		     constructor.GetReturnType().id() == LogicalTypeId::LIST);
+		if (!is_constructor || IsSparkNondeterministic(constructor)) {
+			return;
+		}
+		auto item = SparkConstructorItem(context, constructor.Copy(), index->Copy());
+		bool reads = false;
+		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(*item,
+		                                                               [&](const BoundColumnRefExpression &) { reads = true; });
+		if (reads || item->GetReturnType() != expr->GetReturnType()) {
+			return;
+		}
+		item->SetAlias(expr->GetAlias());
+		items.insert(item.get());
+		expr = std::move(item);
+	};
+	for (auto &expr : op.expressions) {
+		visit(expr);
+	}
+}
+
+static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 	LazyColumnsState state;
 	LazyCollect(plan, state);
+	LazyConstructorItems(context, state, plan);
 	map<pair<idx_t, idx_t>, vector<LazyUse>> uses;
 	LazyUses(plan, state, uses);
 	// the statement's result
@@ -18022,7 +18130,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		unordered_map<idx_t, vector<idx_t>> cte_nulls;
 		NullColumnsPlan(input.context, *plan, nulls, cte_nulls);
 	}
-	LazyColumnsPlan(*plan);
+	LazyColumnsPlan(input.context, *plan);
 	NullPropagationPlan(input.context, *plan);
 	FilteredAggregateInputsPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
