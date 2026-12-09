@@ -341,3 +341,13 @@ SELECT coalesce(coalesce(array('a')[5], g), 'z') FROM ne_t;
 SELECT nvl(nvl(array('a')[5], g), g) FROM ne_t;
 
 SELECT coalesce(upper(coalesce(array('a')[5], g)), 'z') FROM ne_t;
+
+-- only an item of the literal array() / array(NULL, ...) is not nullable: other VOID arrays are not CreateArray, their
+-- out-of-range item is nullable and IsNull of it is evaluated (round 16; live 3.5.10)
+SELECT array_repeat(NULL, 3)[5] IS NULL FROM ne_t;
+
+SELECT flatten(array(array(NULL)))[5] IS NULL FROM ne_t;
+
+SELECT (CASE WHEN true THEN array(NULL) END)[5] IS NULL FROM ne_t;
+
+SELECT id, array(NULL, NULL)[5] IS NOT NULL, array(NULL)[0] IS NULL, array(NULL)[0], array()[-1] IS NULL FROM ne_t ORDER BY id;

@@ -11117,8 +11117,19 @@ bool IsSparkConstructor(const Expression &expr) {
 //! a literal index out of range under ANSI (the spark_ansi_index check): Spark's GetArrayItem over a CreateArray with a
 //! literal ordinal out of range is not nullable under ANSI (computeNullabilityFromArray), so NullPropagation folds
 //! IsNull of it to false (seed 9132)
-bool VoidItemOutOfRange(const Expression &expr) {
-	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !IsNull(expr.GetReturnType())) {
+bool VoidItemOutOfRange(const Expression &tagged) {
+	// only the literal's item, tagged spark_void_item by BindVoidSubscript: other VOID arrays (array_repeat(NULL, 3),
+	// flatten(array(array(NULL))), a CASE) are nullable items Spark evaluates (live 3.5.10: they raise)
+	if (tagged.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !IsNull(tagged.GetReturnType())) {
+		return false;
+	}
+	auto &tag = tagged.Cast<BoundFunctionExpression>();
+	auto tag_kernel = tag.BindInfo() ? dynamic_cast<const SparkKernelData *>(tag.BindInfo().get()) : nullptr;
+	if (!tag_kernel || !StringUtil::StartsWith(tag_kernel->key, "spark_void_item(") || tag.GetChildren().size() != 1) {
+		return false;
+	}
+	auto &expr = *tag.GetChildren()[0];
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
 	auto &func = expr.Cast<BoundFunctionExpression>();
@@ -11130,10 +11141,7 @@ bool VoidItemOutOfRange(const Expression &expr) {
 	int64_t size;
 	if (base.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 	    !base.Cast<BoundConstantExpression>().GetValue().IsNull()) {
-		// array() and array(NULL, ...) reach here folded to a constant (the subscript's argument coercion folds its
-		// base), as do other VOID-array expressions (array_repeat(NULL, n), flatten(array(array(NULL))), a CASE),
-		// whose item Spark declares nullable and evaluates: those are read as the constructor too, a documented
-		// difference (known_differences.md)
+		// (array() and array(NULL, ...) reach here folded to a constant list)
 		size = int64_t(ListValue::GetChildren(base.Cast<BoundConstantExpression>().GetValue()).size());
 	} else if (base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 	           base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value") {
@@ -21804,6 +21812,24 @@ ExprP BindSubscript(FunctionBindExpressionInput &input) {
 	return BindSubscriptImpl(input, true);
 }
 
+//! void_subscript(array(NULL, ...), i): the grammar's subscript of the literal array() / array(NULL, ...); its ANSI
+//! item is marked spark_void_item (see VoidItemOutOfRange)
+ExprP BindVoidSubscript(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "[]", 2, 2);
+	auto result = BindSubscriptImpl(input, true);
+	if (!AnsiEnabled(input.context) || !IsNull(result->GetReturnType()) ||
+	    result->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    result->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "list_extract") {
+		return result;
+	}
+	Builder b(input.context);
+	auto type = result->GetReturnType();
+	ScalarFunction tag(Identifier("spark_void_item"), {type}, type, NullItemKernel);
+	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	tag.SetFallible();
+	return b.Kernel(tag, std::move(result));
+}
+
 //! schema_of_input(value, 'json' | 'csv'): the value of schema_of_json / schema_of_csv. In spark_strict a value that is
 //! not a string follows Spark 3.5.10: a column is NON_FOLDABLE_INPUT, a foldable NULL UNEXPECTED_NULL, and any other
 //! foldable value the unclassified ClassCastException of checkInputDataTypes, which evaluates the child as a UTF8String
@@ -28383,6 +28409,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"concat_op", BindConcat},
 	    {"concat", BindConcat},
 	    {"subscript", BindSubscript},
+	    {"void_subscript", BindVoidSubscript},
 	    {"get_value", BindGet},
 	    {"schema_of_input", BindSchemaOfInput},
 	    {"get_field", BindGetField},
