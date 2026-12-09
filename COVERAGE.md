@@ -80,7 +80,7 @@ functions_examples.sql                       PASS=746  LENIENT=0  PHASE=0  FAIL=
 functions_examples_math.sql                  PASS=122  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_differential_findings.sql               PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_formats_json.sql                        PASS=63  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-fuzz_regressions.sql                         PASS=110  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+fuzz_regressions.sql                         PASS=113  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_sweep_findings.sql                      PASS=63  LENIENT=1  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
 generated_name_coercion.sql[ansi.enabled=false] PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_name_coercion.sql[ansi.enabled=true] PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -124,6 +124,12 @@ lag_lead_offset_types.sql[ansi.enabled=false] PASS=10  LENIENT=12  PHASE=1  FAIL
 lag_lead_offset_types.sql[ansi.enabled=true] PASS=10  LENIENT=12  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 lambda_result_tuples.sql[ansi.enabled=false] PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lambda_result_tuples.sql[ansi.enabled=true]  PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=+05-30] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=-05-00] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=UTC+5] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=GMT+05-30] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=Asia-Kolkata] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=America-Los_Angeles] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lenient_d11.sql                              PASS=18  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 limitations.sql                              PASS=233  LENIENT=6  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
 literals_types.sql                           PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -132,10 +138,14 @@ macro_arguments.sql                          PASS=76  LENIENT=0  PHASE=0  FAIL=0
 macro_lambda_capture.sql                     PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 map_null_key.sql                             PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 moment_partition_layout.sql                  PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+months_between_dst_days.sql[session.timeZone=America-Los_Angeles] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+months_between_dst_days.sql[session.timeZone=America-Santiago] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+months_between_dst_days.sql[session.timeZone=UTC] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+months_between_dst_days.sql[session.timeZone=+05-30] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 months_between_values.sql                    PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 nested_cast_leaves.sql                       PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 nested_constructs.sql                        PASS=11  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-never_evaluated.sql                          PASS=57  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+never_evaluated.sql                          PASS=63  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 non_spark.sql                                PASS=23  LENIENT=59  PHASE=21  FAIL=0  XFAIL=2  XPASS=0
 ntz_identity.sql[session.timeZone=UTC_ansi.enabled=false] PASS=63  LENIENT=8  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ntz_identity.sql[session.timeZone=UTC_ansi.enabled=true] PASS=63  LENIENT=8  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -315,8 +325,8 @@ settings__legacy_histogramNumericPropagateInputType.sql[legacy.histogramNumericP
 settings__legacy_histogramNumericPropagateInputType.sql[legacy.histogramNumericPropagateInputType=false] PASS=26  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_integerGroupingId.sql[legacy.integerGroupingId=false] PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_integerGroupingId.sql[legacy.integerGroupingId=true] PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_interval_enabled.sql[legacy.interval.enabled=false] PASS=30  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_interval_enabled.sql[legacy.interval.enabled=true] PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_interval_enabled.sql[legacy.interval.enabled=false] PASS=33  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_interval_enabled.sql[legacy.interval.enabled=true] PASS=36  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_keepPartitionSpecAsStringLiteral.sql[legacy.keepPartitionSpecAsStringLiteral=false] PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_keepPartitionSpecAsStringLiteral.sql[legacy.keepPartitionSpecAsStringLiteral=true] PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_literal_pickMinimumPrecision.sql[legacy.literal.pickMinimumPrecision=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -749,7 +759,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=84313  LENIENT=6248  PHASE=1498  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=84352  LENIENT=6248  PHASE=1498  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -827,7 +837,7 @@ functions_examples.sql                       PASS=746  LENIENT=0  PHASE=0  FAIL=
 functions_examples_math.sql                  PASS=122  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_differential_findings.sql               PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_formats_json.sql                        PASS=63  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-fuzz_regressions.sql                         PASS=110  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+fuzz_regressions.sql                         PASS=113  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_sweep_findings.sql                      PASS=66  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_name_coercion.sql[ansi.enabled=false] PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_name_coercion.sql[ansi.enabled=true] PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -871,6 +881,12 @@ lag_lead_offset_types.sql[ansi.enabled=false] PASS=23  LENIENT=0  PHASE=0  FAIL=
 lag_lead_offset_types.sql[ansi.enabled=true] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lambda_result_tuples.sql[ansi.enabled=false] PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lambda_result_tuples.sql[ansi.enabled=true]  PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=+05-30] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=-05-00] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=UTC+5] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=GMT+05-30] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=Asia-Kolkata] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+legacy_format_offset_zones.sql[session.timeZone=America-Los_Angeles] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lenient_d11.sql                              PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 limitations.sql                              PASS=241  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 literals_types.sql                           PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -879,10 +895,14 @@ macro_arguments.sql                          PASS=76  LENIENT=0  PHASE=0  FAIL=0
 macro_lambda_capture.sql                     PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 map_null_key.sql                             PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 moment_partition_layout.sql                  PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+months_between_dst_days.sql[session.timeZone=America-Los_Angeles] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+months_between_dst_days.sql[session.timeZone=America-Santiago] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+months_between_dst_days.sql[session.timeZone=UTC] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+months_between_dst_days.sql[session.timeZone=+05-30] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 months_between_values.sql                    PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 nested_cast_leaves.sql                       PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 nested_constructs.sql                        PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-never_evaluated.sql                          PASS=57  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+never_evaluated.sql                          PASS=63  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 non_spark.sql                                PASS=103  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 ntz_identity.sql[session.timeZone=UTC_ansi.enabled=false] PASS=71  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ntz_identity.sql[session.timeZone=UTC_ansi.enabled=true] PASS=71  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1062,8 +1082,8 @@ settings__legacy_histogramNumericPropagateInputType.sql[legacy.histogramNumericP
 settings__legacy_histogramNumericPropagateInputType.sql[legacy.histogramNumericPropagateInputType=false] PASS=26  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_integerGroupingId.sql[legacy.integerGroupingId=false] PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_integerGroupingId.sql[legacy.integerGroupingId=true] PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_interval_enabled.sql[legacy.interval.enabled=false] PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_interval_enabled.sql[legacy.interval.enabled=true] PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_interval_enabled.sql[legacy.interval.enabled=false] PASS=36  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_interval_enabled.sql[legacy.interval.enabled=true] PASS=36  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_keepPartitionSpecAsStringLiteral.sql[legacy.keepPartitionSpecAsStringLiteral=false] PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_keepPartitionSpecAsStringLiteral.sql[legacy.keepPartitionSpecAsStringLiteral=true] PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_literal_pickMinimumPrecision.sql[legacy.literal.pickMinimumPrecision=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1496,7 +1516,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=92056  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=92095  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1516,13 +1536,13 @@ TOTAL                                        PASS=92056  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48205 of 48207 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 48242 of 48244 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 41786 of 41802 compared cases (100.0%): every case where Spark and the dialect both raise an error; 936 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 41788 of 41804 compared cases (100.0%): every case where Spark and the dialect both raise an error; 936 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 41793 of 41802 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 41795 of 41804 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
@@ -1568,7 +1588,7 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `spark.sql.legacy.fromDayTimeString.enabled` | semantic | 2 | emulated | 90 | 90 | 0 |
 | `spark.sql.legacy.histogramNumericPropagateInputType` | semantic | 2 | emulated | 52 | 52 | 0 |
 | `spark.sql.legacy.integerGroupingId` | semantic | 2 | emulated | 32 | 32 | 0 |
-| `spark.sql.legacy.interval.enabled` | semantic | 3 | emulated | 66 | 66 | 0 |
+| `spark.sql.legacy.interval.enabled` | semantic | 3 | emulated | 72 | 72 | 0 |
 | `spark.sql.legacy.keepPartitionSpecAsStringLiteral` | semantic | 3 | emulated | 16 | 16 | 0 |
 | `spark.sql.legacy.literal.pickMinimumPrecision` | semantic | 2 | emulated | 44 | 44 | 0 |
 | `spark.sql.legacy.lpadRpadAlwaysReturnString` | semantic | 2 | emulated | 36 | 36 | 0 |
