@@ -168,7 +168,12 @@ def main():
               "(DuckDB USING binding). `SELECT k, id FROM t a JOIN u USING (k) JOIN t c USING (id)` is "
               "[AMBIGUOUS_REFERENCE] `k` in Spark (a.k, the first USING's key, and c.k, an ordinary column of the "
               "right side); both dialects merge DuckDB's USING names and return k = 10. Lenient (the dialect answers "
-              "where Spark rejects), not gated."]
+              "where Spark rejects), not gated.",
+              "- Under `spark.sql.legacy.timeParserPolicy=LEGACY`, `date_format` / `from_unixtime` with a session zone "
+              "spelled `UTC+h` / `UT+h` depend on Spark's JVM. On JDK 17 (CI's, which records the goldens), "
+              "java.util.TimeZone does not know the id java.time gives it (`UTC+05:00`) and falls back to GMT, so "
+              "SimpleDateFormat prints the UTC wall clock. JDK 21 reads it as +05:00. The dialect follows JDK 17 "
+              "(`test/cases/legacy_format_offset_zones.sql`)."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():
