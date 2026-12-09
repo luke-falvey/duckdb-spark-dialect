@@ -39,7 +39,7 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `regexp_extract` | CHILDREN | RegExpExtract | RegExpExtract regexpExpressions.scala:803 |
 | `regexp_extract_index` | CHILDREN | RegExpExtract | RegExpExtract regexpExpressions.scala:803 |
 | `regex_pattern_arg` | CHILDREN | RegExpExtract (its pattern) | RegExpExtract regexpExpressions.scala:803 |
-| `regex_group_check` | ALWAYS | RegExpExtract's group index check (raises or passes) | RegExpExtract regexpExpressions.scala:803 |
+| `regex_group_check` | GUARD | RegExpExtract's group index check (raises or passes) | RegExpExtract regexpExpressions.scala:803 |
 | `greatest` | ANY | Greatest | Greatest arithmetic.scala:1303 |
 | `least` | ANY | Least | Least arithmetic.scala:1215 |
 | `shiftleft_impl` | CHILDREN | ShiftLeft | ShiftLeft mathExpressions.scala:1301 |
@@ -74,12 +74,9 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_cast_error@@` | CHILDREN | Cast (ANSI overflow check: raises) | Cast Cast.scala:449 |
 | `kernel:spark_comparator_sort` | CHILDREN | ArraySort | ArraySort higherOrderFunctions.scala:388 |
 | `kernel:spark_date_to_timestamp` | CHILDREN | Cast(date, timestamp) | Cast Cast.scala:449 |
-| `kernel:spark_double_to_float` | CHILDREN | Cast(double, float) | Cast Cast.scala:449 |
-| `kernel:spark_instant_value` | CHILDREN | SecondsToTimestamp / MillisToTimestamp / MicrosToTimestamp | SecondsToTimestamp datetimeExpressions.scala:596; MillisToTimestamp datetimeExpressions.scala:662; MicrosToTimestamp datetimeExpressions.scala:684 |
-| `kernel:spark_integral_seconds_to_timestamp` | CHILDREN | Cast(integral, timestamp) | Cast Cast.scala:449 |
+| `kernel:spark_instant_value` | CUSTOM | SecondsToTimestamp / MillisToTimestamp / MicrosToTimestamp | SecondsToTimestamp datetimeExpressions.scala:596; MillisToTimestamp datetimeExpressions.scala:662; MicrosToTimestamp datetimeExpressions.scala:684 |
 | `kernel:spark_negate` | CHILDREN | UnaryMinus | UnaryMinus arithmetic.scala:46 |
 | `kernel:spark_negate_exact` | CHILDREN | UnaryMinus (ANSI) | UnaryMinus arithmetic.scala:46 |
-| `kernel:spark_nested_convert@@` | CHILDREN | Cast(nested types) | Cast Cast.scala:449 |
 | `kernel:spark_string_to_binary` | CHILDREN | Cast(string, binary) | Cast Cast.scala:449 |
 | `lcase` | CHILDREN | Lower | Lower stringExpressions.scala:474 |
 | `levenshtein_impl` | CHILDREN | Levenshtein | Levenshtein stringExpressions.scala:2154 |
@@ -213,7 +210,7 @@ The model evaluates where Spark's optimizer folds; never wrong in the other dire
 | `bitmap_construct_agg` | ansi, default | `bitmap_from_positions` |
 | `bitmap_or_agg` | ansi, default | `bitmap_or_list` |
 | `btrim` | ansi, default | `trim` |
-| `cast` | ansi, default | `CASE`, `kernel:spark_ansi_null_check`, `kernel:spark_cast_error@@1_BIGINT_INTEGER`, `kernel:spark_cast_error@@1_INTEGER_SMALLINT`, `kernel:spark_cast_error@@1_INTEGER_TINYINT`, `kernel:spark_narrow`, `kernel:spark_to_string@@`, `kernel:spark_to_string@@plain`, `try_cast:BIGINT`, `try_cast:BOOLEAN`, `try_cast:DATE`, `try_cast:DOUBLE`, `try_cast:INTEGER` |
+| `cast` | ansi, default | `CASE`, `kernel:spark_ansi_null_check`, `kernel:spark_cast_error@@1_BIGINT_INTEGER`, `kernel:spark_cast_error@@1_INTEGER_SMALLINT`, `kernel:spark_cast_error@@1_INTEGER_TINYINT`, `kernel:spark_double_to_float`, `kernel:spark_integral_seconds_to_timestamp`, `kernel:spark_narrow`, `kernel:spark_nested_convert@@CASE  WHEN `, `kernel:spark_nested_convert@@CAST`, `kernel:spark_nested_convert@@spark_kernel`, `kernel:spark_to_string@@`, `kernel:spark_to_string@@plain`, `try_cast:BIGINT`, `try_cast:BOOLEAN`, `try_cast:DATE`, `try_cast:DOUBLE`, `try_cast:INTEGER` |
 | `char_length` | ansi, default | `cast:INTEGER` |
 | `character_length` | ansi, default | `cast:INTEGER` |
 | `collect_set` | ansi, default | `#` |

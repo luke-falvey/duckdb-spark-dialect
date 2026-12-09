@@ -11211,6 +11211,8 @@ enum class SparkNullRule : uint8_t {
 	CHILDREN, // nullable when an argument is (NullIntolerant and most others: children.exists(_.nullable))
 	ANY,      // nullable when every argument is (Coalesce, Greatest, Least: children.forall(_.nullable))
 	FIRST,    // nullable when the first argument is (ConcatWs: the separator; FormatString: the format)
+	GUARD,    // the dialect's argument check (raises or passes its first argument): nullable, so that IsNotNull of it is
+	          // never folded away, but a CASE condition IS NOT NULL of it over non-nullable arguments passes
 	CUSTOM    // decided in SparkNullableCall
 };
 
@@ -11312,7 +11314,7 @@ int SparkConditionTruth(const Expression &cond, const vector<const Expression *>
 			// folded away and the check still raises
 			auto &check = operand.Cast<BoundFunctionExpression>();
 			auto row = SparkNullabilityRows().find(SparkNullabilityKey(check));
-			if (row != SparkNullabilityRows().end() && StringUtil::Contains(row->second->spark, "check")) {
+			if (row != SparkNullabilityRows().end() && row->second->rule == SparkNullRule::GUARD) {
 				not_null = !check.GetChildren().empty();
 				for (auto &child : check.GetChildren()) {
 					not_null = not_null && !SparkNullable(*child, sources);
@@ -11334,6 +11336,9 @@ bool SparkNullableCase(const BoundCaseExpression &case_expr, const vector<const 
 	auto value_nullable = [&](const Expression &value) {
 		return !IsErrorCall(value) && SparkNullable(value, sources);
 	};
+	// a branch that is always taken after one that may not be ends the CASE without an ELSE (SimplifyConditionals
+	// keeps CaseWhen(h :+ t.head, None), optimizer/expressions.scala:587-591): nullable
+	bool unknown_before = false;
 	for (auto &check : case_expr.CaseChecks()) {
 		auto truth = SparkConditionTruth(*check.when_expr, sources);
 		if (truth == 0) {
@@ -11343,21 +11348,176 @@ bool SparkNullableCase(const BoundCaseExpression &case_expr, const vector<const 
 			return true;
 		}
 		if (truth == 1) {
-			return false;
+			return unknown_before;
 		}
+		unknown_before = true;
 	}
 	return !case_expr.ElseExpression() || value_nullable(*case_expr.ElseExpression());
 }
 
-//! Cast.canUpCast (Cast.scala) for the types a TRY cast meets: NULL, to STRING, a numeric widening
-//! (Byte < Short < Int < Long < Float < Double, an integral or decimal into a wider decimal), DATE to TIMESTAMP;
-//! anything else is read as not an up-cast (nullable)
-bool SparkCanUpCast(const LogicalType &from, const LogicalType &to) {
-	if (from.id() == LogicalTypeId::SQLNULL || from == to || to.id() == LogicalTypeId::VARCHAR) {
+enum class SparkTypeKind : uint8_t {
+	VOID,
+	STRING,
+	BINARY,
+	BOOLEAN,
+	INTEGRAL,
+	FRACTIONAL,
+	DECIMAL,
+	DATE,
+	TIMESTAMP,
+	TIMESTAMP_NTZ,
+	CALENDAR_INTERVAL,
+	ANSI_INTERVAL,
+	OTHER
+};
+
+SparkTypeKind SparkKindOf(const LogicalType &type_p) {
+	if (IsNtzType(type_p)) {
+		return SparkTypeKind::TIMESTAMP_NTZ;
+	}
+	int start, end;
+	if (SparkIntervalRange(type_p, start, end)) {
+		return SparkTypeKind::ANSI_INTERVAL;
+	}
+	auto type = Normalize(type_p);
+	switch (type.id()) {
+	case LogicalTypeId::SQLNULL:
+		return SparkTypeKind::VOID;
+	case LogicalTypeId::VARCHAR:
+		return SparkTypeKind::STRING;
+	case LogicalTypeId::BLOB:
+		return SparkTypeKind::BINARY;
+	case LogicalTypeId::BOOLEAN:
+		return SparkTypeKind::BOOLEAN;
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+		return SparkTypeKind::INTEGRAL;
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+		return SparkTypeKind::FRACTIONAL;
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+		return SparkTypeKind::DECIMAL;
+	case LogicalTypeId::DATE:
+		return SparkTypeKind::DATE;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_NS:
+		return SparkTypeKind::TIMESTAMP;
+	case LogicalTypeId::INTERVAL:
+		return SparkTypeKind::CALENDAR_INTERVAL;
+	default:
+		return SparkTypeKind::OTHER;
+	}
+}
+
+//! (precision, scale) of a decimal or integral type as Spark's DecimalType.forType has it; false for other types
+bool SparkDecimalShape(const LogicalType &type_p, int &precision, int &scale) {
+	auto type = Normalize(type_p);
+	scale = 0;
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		precision = 3;
+		return true;
+	case LogicalTypeId::SMALLINT:
+		precision = 5;
+		return true;
+	case LogicalTypeId::INTEGER:
+		precision = 10;
+		return true;
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+		precision = 20;
+		return true;
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+		precision = 38;
+		return true;
+	case LogicalTypeId::DECIMAL:
+		precision = DecimalType::GetWidth(type);
+		scale = DecimalType::GetScale(type);
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! Cast.canNullSafeCastToDecimal (Cast.scala:325-332)
+bool CanNullSafeCastToDecimal(const LogicalType &from, const LogicalType &to) {
+	int to_p, to_s, from_p, from_s;
+	SparkDecimalShape(to, to_p, to_s);
+	auto kind = SparkKindOf(from);
+	if (kind == SparkTypeKind::BOOLEAN) {
+		return to_p - to_s >= 1; // to.isWiderThan(DecimalType.BooleanDecimal = (1, 0))
+	}
+	if ((kind == SparkTypeKind::INTEGRAL || kind == SparkTypeKind::DECIMAL) && SparkDecimalShape(from, from_p, from_s)) {
+		// DecimalType.isWiderThan (an integral as DecimalType.forType); then a decimal that only loses scale
+		if (to_p - to_s >= from_p - from_s && to_s >= from_s) {
+			return true;
+		}
+		return kind == SparkTypeKind::DECIMAL && to_p - to_s > from_p - from_s;
+	}
+	return false;
+}
+
+//! Cast.forceNullable (Cast.scala:339-357), the first matching rule; TIMESTAMP_NTZ is its own type (DATE <-> NTZ is
+//! nullable, only DATE <-> TIMESTAMP is not)
+bool SparkModelForceNullable(const LogicalType &from, const LogicalType &to) {
+	auto f = SparkKindOf(from), t = SparkKindOf(to);
+	if (f == SparkTypeKind::VOID || Normalize(from) == Normalize(to)) {
+		return false;
+	}
+	if (f == SparkTypeKind::STRING) {
+		return t != SparkTypeKind::BINARY;
+	}
+	if (t == SparkTypeKind::STRING) {
+		return false;
+	}
+	if (f == SparkTypeKind::FRACTIONAL && t == SparkTypeKind::TIMESTAMP) {
 		return true;
 	}
-	auto rank = [](const LogicalType &type) {
-		switch (type.id()) {
+	if (t == SparkTypeKind::DATE) {
+		return f != SparkTypeKind::TIMESTAMP;
+	}
+	if (f == SparkTypeKind::DATE) {
+		return t != SparkTypeKind::TIMESTAMP;
+	}
+	if (t == SparkTypeKind::CALENDAR_INTERVAL) {
+		return true;
+	}
+	if (t == SparkTypeKind::DECIMAL && !CanNullSafeCastToDecimal(from, to)) {
+		return true;
+	}
+	return f == SparkTypeKind::FRACTIONAL && t == SparkTypeKind::INTEGRAL;
+}
+
+//! DecimalType.isWiderThan (DecimalType.scala:72-74): at least as many integer digits and at least the same scale (an
+//! integral as DecimalType.forType)
+bool SparkDecimalWiderThan(const LogicalType &to, const LogicalType &from) {
+	int to_p, to_s, from_p, from_s;
+	return SparkDecimalShape(to, to_p, to_s) && SparkDecimalShape(from, from_p, from_s) &&
+	       to_p - to_s >= from_p - from_s && to_s >= from_s;
+}
+
+//! Cast.canUpCast (UpCastRule.scala:40-49) for the types a TRY cast meets: NULL; an atomic type to STRING; a numeric
+//! widening (Byte < Short < Int < Long < Float < Double); an integral or decimal into a wider decimal (isWiderThan);
+//! DATE to TIMESTAMP. Anything else is read as not an up-cast (nullable)
+bool SparkCanUpCast(const LogicalType &from, const LogicalType &to) {
+	auto f = SparkKindOf(from), t = SparkKindOf(to);
+	if (f == SparkTypeKind::VOID || Normalize(from) == Normalize(to)) {
+		return true;
+	}
+	if (t == SparkTypeKind::STRING) {
+		return f != SparkTypeKind::OTHER;
+	}
+	auto rank = [](const LogicalType &type_p) {
+		switch (Normalize(type_p).id()) {
 		case LogicalTypeId::TINYINT:
 			return 1;
 		case LogicalTypeId::SMALLINT:
@@ -11377,11 +11537,10 @@ bool SparkCanUpCast(const LogicalType &from, const LogicalType &to) {
 	if (rank(from) && rank(to)) {
 		return rank(from) <= rank(to);
 	}
-	if (to.id() == LogicalTypeId::DECIMAL && (rank(from) && rank(from) <= 4 || from.id() == LogicalTypeId::DECIMAL)) {
-		return !SparkCastForceNullable(from, to);
+	if (t == SparkTypeKind::DECIMAL && (f == SparkTypeKind::INTEGRAL || f == SparkTypeKind::DECIMAL)) {
+		return SparkDecimalWiderThan(to, from);
 	}
-	return from.id() == LogicalTypeId::DATE &&
-	       (to.id() == LogicalTypeId::TIMESTAMP || to.id() == LogicalTypeId::TIMESTAMP_TZ);
+	return f == SparkTypeKind::DATE && t == SparkTypeKind::TIMESTAMP;
 }
 
 bool SparkNullableCast(const BoundFunctionExpression &cast, const vector<const Expression *> *sources) {
@@ -11391,21 +11550,30 @@ bool SparkNullableCast(const BoundFunctionExpression &cast, const vector<const E
 	if (BoundCastExpression::IsTryCast(cast)) {
 		// Cast.nullable for TRY (Cast.scala:514-524): (String, Binary) and an up-cast keep the child's nullability,
 		// (Decimal, Integral) and any other cast are nullable
-		auto f = Normalize(from), t = Normalize(to);
-		bool keeps = (f.id() == LogicalTypeId::VARCHAR && t.id() == LogicalTypeId::BLOB) || SparkCanUpCast(f, t);
+		bool keeps = (SparkKindOf(from) == SparkTypeKind::STRING && SparkKindOf(to) == SparkTypeKind::BINARY) ||
+		             SparkCanUpCast(from, to);
 		return !keeps || SparkNullable(child, sources);
 	}
 	if (child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && !cast.CanThrow()) {
 		// ConstantFolding: a cast of a non-NULL literal that cannot fail is a non-NULL literal
 		return child.Cast<BoundConstantExpression>().GetValue().IsNull();
 	}
-	return SparkNullable(child, sources) || SparkCastForceNullable(from, to);
+	return SparkNullable(child, sources) || SparkModelForceNullable(from, to);
 }
 
 bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabilityRow &row,
                        const vector<const Expression *> *sources) {
 	auto &children = func.GetChildren();
 	auto &key = row.key;
+	if (StringUtil::StartsWith(key, "kernel:spark_instant_value")) {
+		// SecondsToTimestamp / MillisToTimestamp / MicrosToTimestamp: nullable for a FLOAT / DOUBLE input (NaN,
+		// infinity), otherwise when the child is (datetimeExpressions.scala:603-606)
+		if (children.empty()) {
+			return true;
+		}
+		auto id = Normalize(children[0]->GetReturnType()).id();
+		return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE || SparkNullable(*children[0], sources);
+	}
 	if (StringUtil::StartsWith(key, "kernel:spark_void_item")) {
 		// GetArrayItem over array() / array(NULL, ...) at a literal index out of range under ANSI
 		return !VoidItemOutOfRange(func);
@@ -11548,6 +11716,7 @@ bool SparkNullable(const Expression &expr, const vector<const Expression *> *sou
 	auto &children = func.GetChildren();
 	switch (row->second->rule) {
 	case SparkNullRule::ALWAYS:
+	case SparkNullRule::GUARD:
 		return true;
 	case SparkNullRule::NEVER:
 		return false;
@@ -19104,14 +19273,22 @@ ExprP BindSubtractBase(FunctionBindExpressionInput &input) {
 ExprP BindMultiply(FunctionBindExpressionInput &input) {
 	return BindAddSubMul<MulOp, CheckedMulOp, false>(input, "*");
 }
+ExprP NullableValue(Builder &b, ExprP value);
+
 ExprP BindTryAdd(FunctionBindExpressionInput &input) {
-	return BindNtzAddSub<AddOp, CheckedAddOp, true>(input, "+");
+	// TryAdd / TrySubtract / TryMultiply: Add(.., TRY) or TryEval(..), nullable for every type
+	Builder b(input.context);
+	return NullableValue(b, BindNtzAddSub<AddOp, CheckedAddOp, true>(input, "+"));
 }
 ExprP BindTrySubtract(FunctionBindExpressionInput &input) {
-	return BindNtzAddSub<SubOp, CheckedSubOp, true>(input, "-");
+	// TryAdd / TrySubtract / TryMultiply: Add(.., TRY) or TryEval(..), nullable for every type
+	Builder b(input.context);
+	return NullableValue(b, BindNtzAddSub<SubOp, CheckedSubOp, true>(input, "-"));
 }
 ExprP BindTryMultiply(FunctionBindExpressionInput &input) {
-	return BindAddSubMul<MulOp, CheckedMulOp, true>(input, "*");
+	// TryAdd / TrySubtract / TryMultiply: Add(.., TRY) or TryEval(..), nullable for every type
+	Builder b(input.context);
+	return NullableValue(b, BindAddSubMul<MulOp, CheckedMulOp, true>(input, "*"));
 }
 
 //! Spark decimal division result type: DecimalPrecision rules with allowPrecisionLoss = true
@@ -22350,17 +22527,22 @@ ExprP TagVoidItem(ClientContext &context, ExprP result) {
 	return b.Kernel(tag, std::move(result));
 }
 
+//! `value` under the spark_nullable_value tag: Spark declares it nullable whatever its inputs (SparkNullable's row is
+//! ALWAYS), though the dialect may compute it never NULL or raise instead
+ExprP NullableValue(Builder &b, ExprP value) {
+	auto type = value->GetReturnType();
+	ScalarFunction tag(Identifier("spark_nullable_value"), {type}, type, NullItemKernel);
+	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	return b.Kernel(tag, std::move(value));
+}
+
 //! spark_nullable_value(value): `value`, which Spark declares nullable although the dialect computes it so that it is
 //! never NULL (split_part's default '' for an index out of range, where Spark's ElementAt is nullable): SparkNullable's
 //! row for it is ALWAYS, so a user's IS [NOT] NULL of it is evaluated as in Spark
 ExprP BindNullableValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "spark_nullable_value", 1, 1);
 	Builder b(input.context);
-	auto value = Arg(input, 0);
-	auto type = value->GetReturnType();
-	ScalarFunction tag(Identifier("spark_nullable_value"), {type}, type, NullItemKernel);
-	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	return b.Kernel(tag, std::move(value));
+	return NullableValue(b, Arg(input, 0));
 }
 
 //! schema_of_input(value, 'json' | 'csv'): the value of schema_of_json / schema_of_csv. In spark_strict a value that is
@@ -28200,7 +28382,9 @@ ExprP BindRaiseError(FunctionBindExpressionInput &input) {
 	vector<ExprP> options;
 	options.push_back(std::move(message));
 	options.push_back(b.Constant(Value("")));
-	return b.Call("error", b.Coalesce(std::move(options)));
+	// RaiseError is nullable (misc.scala:74-80): a user's raise_error in a CASE branch is a value the CASE may return,
+	// unlike the dialect's own error(...) calls, which stand for the function raising (SparkNullableCase)
+	return NullableValue(b, b.Call("error", b.Coalesce(std::move(options))));
 }
 
 } // namespace

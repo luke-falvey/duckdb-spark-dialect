@@ -478,3 +478,24 @@ SELECT coalesce(id IN (1, 2), CAST(CAST('bad' AS INT) AS BOOLEAN)) FROM ne_t;
 SELECT isnull(split_part('a,b', ',', 0)) FROM ne_t;
 
 SELECT (element_at(array(1, 2), 0) + 1) IS NOT NULL FROM ne_t;
+
+-- SparkNullable review cases (live 3.5.10): a user's raise_error is a nullable value (RaiseError.nullable); a CASE whose
+-- always-true branch follows another keeps no ELSE (nullable); DATE <-> TIMESTAMP_NTZ coercion is force-nullable; a TRY
+-- cast that is not an up-cast, and try_add over DOUBLE, are nullable: each is evaluated, as in Spark
+SELECT isnull(CASE WHEN id > 5 THEN 1 ELSE raise_error('boom') END) FROM ne_t;
+
+SELECT count(if(id > 5, 1, raise_error('boom'))) FROM ne_t;
+
+SELECT coalesce(CASE WHEN CAST(coalesce(g, 'x') || 'x' AS INT) > 0 THEN 1 WHEN true THEN 2 END, 0) FROM ne_t;
+
+SELECT isnull((date_add(DATE'2020-01-01', coalesce(id, 0)) = TIMESTAMP_NTZ'2020-01-02 00:00:00') AND (coalesce(id, 0) + 2147483647 > 0)) FROM ne_t;
+
+SELECT isnull(try_cast(array(coalesce(g, 'x')) AS ARRAY<INT>) = array(coalesce(id, 0) + 2147483647)) FROM ne_t;
+
+SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DECIMAL(10,2)) AS DECIMAL(12,1)) = CAST(coalesce(id, 0) + 2147483647 AS DECIMAL(12,1))) FROM ne_t;
+
+SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DOUBLE) AS FLOAT) = CAST(coalesce(id, 0) + 2147483647 AS FLOAT)) FROM ne_t;
+
+SELECT isnull(try_add(CAST(coalesce(k, 0) AS DOUBLE), 1.0D) = CAST(coalesce(id, 0) + 2147483647 AS DOUBLE)) FROM ne_t;
+
+SELECT isnull(try_cast(CAST(coalesce(k, 0) AS DECIMAL(10,2)) AS DECIMAL(13,2)) = CAST(coalesce(id, 0) + 2147483647 AS DECIMAL(13,2))) FROM ne_t;
