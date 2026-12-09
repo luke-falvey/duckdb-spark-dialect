@@ -44,6 +44,9 @@
 #include "pdqsort.h"
 
 namespace duckdb {
+
+//! (spark_functions.cpp) a DOUBLE cast of a function's implementation, which the SimplifyCasts emulation leaves alone
+unique_ptr<Expression> MarkInternalCast(unique_ptr<Expression> expr);
 string SparkTypeDisplayName(const LogicalType &type); // spark_functions.cpp: Spark's name of a type
 
 namespace {
@@ -1068,8 +1071,9 @@ unique_ptr<FunctionData> BindCastToDouble(BindAggregateFunctionInput &input) {
 	auto &function = input.GetBoundFunction();
 	// Spark's implicit cast: a string that is not a number is NULL (non-ANSI); under ANSI it is an error
 	bool try_cast = !SparkAnsiEnabled(input.GetClientContext());
-	input.GetArguments()[0] = BoundCastExpression::AddCastToType(
-	    input.GetClientContext(), std::move(input.GetArguments()[0]), LogicalType::DOUBLE, try_cast);
+	// (Sum / Average widen inside their update expressions, no Cast in Spark's plan)
+	input.GetArguments()[0] = MarkInternalCast(BoundCastExpression::AddCastToType(
+	    input.GetClientContext(), std::move(input.GetArguments()[0]), LogicalType::DOUBLE, try_cast));
 	function.ReplaceImplementation(IS_SUM ? MakeDoubleSum() : MakeDoubleAvg());
 	function.SetName(Identifier(IS_SUM ? "spark_sum" : "spark_avg"));
 	function.GetArguments()[0] = LogicalType::DOUBLE;
@@ -2100,8 +2104,10 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 			                      "however the argument has the type \"%s\".",
 			                      name, type_name);
 		}
+		// (Percentile reads the value as a double at run time: no Cast in Spark's plan)
 		args[0] = is_string ? StringAsDouble(context, std::move(args[0]))
-		                    : BoundCastExpression::AddCastToType(context, std::move(args[0]), LogicalType::DOUBLE);
+		                    : MarkInternalCast(BoundCastExpression::AddCastToType(context, std::move(args[0]),
+		                                                                          LogicalType::DOUBLE));
 		type = LogicalType::DOUBLE;
 	}
 	vector<double> percentages;

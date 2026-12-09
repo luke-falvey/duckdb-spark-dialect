@@ -96,3 +96,29 @@ SELECT CAST(i AS FLOAT) + db FROM scv WHERE db = (SELECT 0D);
 SELECT CAST(i AS FLOAT) + (SELECT 0D) FROM scv;
 
 SELECT pow(CAST(i AS FLOAT), 5) FROM (SELECT CAST(id AS INT) + 2147483646 AS i FROM range(1, 2));
+
+-- ===== a function's own DOUBLE widening is no Cast in Spark's plan: the FLOAT value is kept =====
+SELECT i % f, CAST(i AS FLOAT) % f, i % 1.5F, mod(i, f), pmod(i, f) FROM scp;
+
+SELECT avg(CAST(i AS FLOAT)), sum(CAST(i AS FLOAT)), try_sum(CAST(i AS FLOAT)), try_avg(CAST(i AS FLOAT)) FROM scp;
+
+SELECT sum(CAST(i AS FLOAT)) OVER () FROM scp;
+
+SELECT percentile(CAST(i AS FLOAT), 0.5), median(CAST(i AS FLOAT)) FROM scp;
+
+SELECT format_number(CAST(i AS FLOAT), 1), round(CAST(i AS FLOAT), 1), nanvl(CAST(i AS FLOAT), f), sort_array(array(CAST(i AS FLOAT))) FROM scp;
+
+-- ===== Spark's coercion casts to DOUBLE (ImplicitTypeCasts, Division, function inputs): dropped =====
+SELECT sqrt(CAST(i AS FLOAT)), ceil(CAST(i AS FLOAT)), floor(CAST(bi AS FLOAT)) FROM scp;
+
+SELECT CAST(i AS FLOAT) / 1, CAST(i AS FLOAT) / CAST(1 AS FLOAT), CAST(i AS FLOAT) * 1 FROM scp;
+
+SELECT CAST(i AS FLOAT) = db + 2147483647, CAST(i AS FLOAT) + CAST(1 AS DOUBLE) FROM scp;
+
+SELECT sum(CAST(CAST(i AS FLOAT) AS DOUBLE)) OVER (), stddev_pop(CAST(i AS FLOAT)) FROM scp;
+
+SELECT a.i FROM scp a JOIN scp b ON CAST(CAST(a.i AS FLOAT) AS DOUBLE) = b.db + 2147483647;
+
+SELECT CAST(CAST(i AS FLOAT) AS DOUBLE) g, count(*) FROM scp GROUP BY 1;
+
+SELECT (SELECT max(CAST(CAST(b.i AS FLOAT) AS DOUBLE)) FROM scp b WHERE b.i = a.i) FROM scp a;

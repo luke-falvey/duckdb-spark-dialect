@@ -194,6 +194,17 @@ bool SparkIsAggregateName(const string &name);
 bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 
 
+//! A DOUBLE cast the dialect adds inside a function's implementation (Spark's plan has no Cast there): tagged by its
+//! alias, so that the SimplifyCasts emulation (FloatUpCastPlan) leaves Cast(Cast(int, FLOAT), DOUBLE) alone
+static constexpr const char *SPARK_INTERNAL_CAST = "__spark_internal_cast";
+
+unique_ptr<Expression> MarkInternalCast(unique_ptr<Expression> expr) {
+	if (BoundCastExpression::IsCast(*expr)) {
+		expr->SetAlias(Identifier(SPARK_INTERNAL_CAST));
+	}
+	return expr;
+}
+
 namespace {
 
 using ExprP = unique_ptr<Expression>;
@@ -19111,7 +19122,8 @@ static void CollapseFloatUpCasts(UpCastState &state, unique_ptr<Expression> &exp
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		CollapseFloatUpCasts(state, child, scope);
 	});
-	if (!BoundCastExpression::IsCast(*expr) || expr->GetReturnType().id() != LogicalTypeId::DOUBLE) {
+	if (!BoundCastExpression::IsCast(*expr) || expr->GetReturnType().id() != LogicalTypeId::DOUBLE ||
+	    expr->GetAlias().GetIdentifierName() == SPARK_INTERNAL_CAST) {
 		return;
 	}
 	auto &outer = expr->Cast<BoundFunctionExpression>();
@@ -21108,9 +21120,11 @@ ExprP BindRemainderImpl(FunctionBindExpressionInput &input) {
 			left = b.Cast(std::move(left), LogicalType::FLOAT);
 			right = b.Cast(std::move(right), LogicalType::FLOAT);
 		}
+		// (the kernel's own DOUBLE widening, no Cast in Spark's plan: SimplifyCasts never sees it)
 		auto result = b.Kernel(ScalarFunction(Identifier("spark_remainder"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 		                                      LogicalType::DOUBLE, DoubleRemainderKernel),
-		                       b.Cast(std::move(left), LogicalType::DOUBLE), b.Cast(std::move(right), LogicalType::DOUBLE));
+		                       MarkInternalCast(b.Cast(std::move(left), LogicalType::DOUBLE)),
+		                       MarkInternalCast(b.Cast(std::move(right), LogicalType::DOUBLE)));
 		return stays_float ? b.Cast(std::move(result), LogicalType::FLOAT) : std::move(result);
 	}
 	// integers mixed with decimals; anything else (intervals, ...) is a type error as in Spark
@@ -27587,6 +27601,12 @@ bool IsHofResult(const Expression &expr) {
 	return kernel && StringUtil::StartsWith(kernel->key, "spark_hof_result(");
 }
 
+//! internal_double(x): CAST(x AS DOUBLE) inside a macro's implementation (format_number), no Cast in Spark's plan
+ExprP BindInternalDouble(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "internal_double", 1, 1);
+	return MarkInternalCast(BoundCastExpression::AddCastToType(input.context, Arg(input, 0), LogicalType::DOUBLE));
+}
+
 ExprP BindHofResult(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "hof_result", 1, 1);
 	Builder b(input.context);
@@ -30796,6 +30816,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"null_test_operand", BindNullTestOperand},
 	    {"hof_null_guard", BindHofNullGuard},
 	    {"hof_result", BindHofResult},
+	    {"internal_double", BindInternalDouble},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
 	    {"pad_text_or_binary", BindPadTextOrBinary},
