@@ -30,6 +30,8 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_not_null_item` | NEVER | ElementAt over CreateArray at a constant index (computeNullabilityFromArray) | ElementAt collectionOperations.scala:2302; CreateArray complexTypeCreator.scala:62 |
 | `kernel:spark_void_item` | CUSTOM | GetArrayItem over CreateArray of NULLs (computeNullabilityFromArray, ANSI) | GetArrayItem complexTypeExtractors.scala:236; CreateArray complexTypeCreator.scala:62 |
 | `kernel:spark_nullable_value` | ALWAYS | ElementAt (SplitPart's replacement: nullable, its default '' aside) | ElementAt collectionOperations.scala:2302; SplitPart stringExpressions.scala:3147 |
+| `kernel:spark_null_test_operand` | CHILDREN | the user's null-test operand marker (an identity) | — |
+| `kernel:spark_null_map_key_lookup` | CHILDREN | a lookup in a constant map with a NULL key (an identity; NullMapKeyLookupPlan) | — |
 | `kernel:spark_size` | NEVER | Size, legacySizeOfNull (ANSI off, spark.sql.legacy.sizeOfNull=true) | Size collectionOperations.scala:110 |
 | `kernel:spark_size_ansi` | CHILDREN | Size (ANSI on, or spark.sql.legacy.sizeOfNull=false) | Size collectionOperations.scala:110 |
 | `list_concat` | ANY | the dialect's array_insert body (DuckDB's list_concat skips a NULL list) | — |
@@ -40,6 +42,7 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `printf_impl` | FIRST | FormatString (the format) | FormatString stringExpressions.scala:1670 |
 | `regexp_extract` | CHILDREN | RegExpExtract | RegExpExtract regexpExpressions.scala:803 |
 | `regexp_extract_index` | CHILDREN | RegExpExtract | RegExpExtract regexpExpressions.scala:803 |
+| `regexp_extract_row` | CHILDREN | RegExpExtract (a group index that is not a constant: '' when nothing matches) | RegExpExtract regexpExpressions.scala:803 |
 | `regex_pattern_arg` | CHILDREN | RegExpExtract (its pattern) | RegExpExtract regexpExpressions.scala:803 |
 | `regex_group_check` | GUARD | RegExpExtract's group index check (raises or passes) | RegExpExtract regexpExpressions.scala:803 |
 | `greatest` | ANY | Greatest | Greatest arithmetic.scala:1303 |
@@ -95,6 +98,7 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `power` | CHILDREN | Pow | Pow mathExpressions.scala:1276 |
 | `regexp_replace_java` | CHILDREN | RegExpReplace | RegExpReplace regexpExpressions.scala:590 |
 | `repeat` | CHILDREN | StringRepeat | StringRepeat stringExpressions.scala:1822 |
+| `repeat_checked` | CHILDREN | StringRepeat / StringSpace (with the JVM array size limits: raises) | StringRepeat stringExpressions.scala:1822; StringSpace stringExpressions.scala:1856 |
 | `replace` | CHILDREN | StringReplace | StringReplace stringExpressions.scala:688 |
 | `reverse` | CHILDREN | Reverse | Reverse collectionOperations.scala:1222 |
 | `right` | CHILDREN | Right (Substring) | Right stringExpressions.scala:1966; Substring stringExpressions.scala:1911 |
@@ -128,6 +132,8 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_double_to_float` | CHILDREN | Cast(double, float) | Cast Cast.scala:449 |
 | `kernel:spark_integral_seconds_to_timestamp` | CHILDREN | Cast(integral, timestamp) | Cast Cast.scala:449 |
 | `kernel:spark_nested_convert@@` | CHILDREN | Cast(nested types) | Cast Cast.scala:449 |
+| `make_timestamp` | CUSTOM | MillisToTimestamp / MicrosToTimestamp (the one-argument epoch form) | MillisToTimestamp datetimeExpressions.scala:662; MicrosToTimestamp datetimeExpressions.scala:684 |
+| `timezone` | CHILDREN | the dialect's time-zone conversion of a timestamp (FromUTCTimestamp / ToUTCTimestamp, NullIntolerant) | FromUTCTimestamp datetimeExpressions.scala:1807; ToUTCTimestamp datetimeExpressions.scala:1841 |
 | `kernel:spark_to_string@@` | CUSTOM | Cast(_, StringType) | Cast Cast.scala:449 |
 | `invoke` | CUSTOM | the dialect's evaluate-once wrapper: its lambda over the arguments | — |
 | `error` | CUSTOM | ArrayInsert's index-0 branch (the dialect's raise) | ArrayInsert collectionOperations.scala:4713 |

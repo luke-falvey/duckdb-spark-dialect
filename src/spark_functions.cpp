@@ -18118,6 +18118,42 @@ static void LazyCoalescePlan(Builder &b, LogicalOperator &op, int64_t &serial) {
 	});
 }
 
+//! The marks of BindMapContainsKey: one outside a non-foldable conditional (CASE, COALESCE) raises NULL_MAP_KEY, as
+//! Spark's ConstantFolding does at planning (over no rows too); one inside is its value (a failure there is deferred,
+//! and Spark's later rewrites decide, as the dialect's folds do)
+static void NullMapKeyLookupExpression(unique_ptr<Expression> &expr, bool conditional) {
+	bool below = conditional || ((expr->GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	                              expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	                             !expr->IsFoldable());
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { NullMapKeyLookupExpression(child, below); });
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &func = expr->Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	if (!kernel || !StringUtil::StartsWith(kernel->key, "spark_null_map_key_lookup(") || func.GetChildren().size() != 1) {
+		return;
+	}
+	if (!conditional) {
+		throw InvalidInputException("[NULL_MAP_KEY] Cannot use null as map key.");
+	}
+	auto alias = expr->GetAlias();
+	expr = std::move(func.GetChildrenMutable()[0]);
+	if (!alias.empty()) {
+		expr->SetAlias(alias);
+	}
+}
+
+static void NullMapKeyLookupPlan(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		NullMapKeyLookupExpression(*expr, false);
+	});
+	for (auto &child : op.children) {
+		NullMapKeyLookupPlan(*child);
+	}
+}
+
 //! spark_null_test_operand(x) -> x, everywhere in the plan
 static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 	ExpressionIterator::EnumerateChildren(*expr,
@@ -18182,6 +18218,8 @@ static void NullSetOperandPlan(unique_ptr<LogicalOperator> &op) {
 }
 
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	// first, before any fold makes a marked lookup NULL (Spark's ConstantFolding runs before SimplifyConditionals)
+	NullMapKeyLookupPlan(*plan);
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
 	// spark.sql.legacy.createHiveTableByDefault=false: CREATE TABLE without USING is a data source table
@@ -23037,9 +23075,13 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
 	return SubscriptItem(input.context, std::move(base), std::move(index), checked);
 }
 
+bool IsNullKeyMapLookup(FunctionBindExpressionInput &input);
+ExprP MarkNullMapKeyLookup(FunctionBindExpressionInput &input, bool null_key_map, ExprP result);
+
 ExprP BindSubscript(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "[]", 2, 2);
-	return BindSubscriptImpl(input, true);
+	bool null_key_map = IsNullKeyMapLookup(input);
+	return MarkNullMapKeyLookup(input, null_key_map, BindSubscriptImpl(input, true));
 }
 
 ExprP TagVoidItem(ClientContext &context, ExprP result);
@@ -26011,7 +26053,17 @@ ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources) {
 
 //! Both functions use ElementAt's input types; TRY changes only out-of-bounds handling.
 template <bool TRY>
+ExprP BindElementAtImpl(FunctionBindExpressionInput &input);
+
+template <bool TRY>
 ExprP BindElementAt(FunctionBindExpressionInput &input) {
+	CheckArgs(input, TRY ? "try_element_at" : "element_at", 2, 2);
+	bool null_key_map = IsNullKeyMapLookup(input);
+	return MarkNullMapKeyLookup(input, null_key_map, BindElementAtImpl<TRY>(input));
+}
+
+template <bool TRY>
+ExprP BindElementAtImpl(FunctionBindExpressionInput &input) {
 	auto name = TRY ? "try_element_at" : "element_at";
 	CheckArgs(input, name, 2, 2);
 	Builder b(input.context);
@@ -27504,7 +27556,80 @@ bool LegacyMembershipKeyCanOverflow(const LogicalType &source, const LogicalType
 
 //! MapContainsKey checks findWiderTypeWithoutStringPromotionForTwo even under ANSI.
 //! GetMapValue (the subscript) and ElementAt have different input type rules.
+ExprP BindMapContainsKeyImpl(FunctionBindExpressionInput &input);
+
+//! A constant map with a NULL key: Spark's ConstantFolding builds it (CreateMap.eval raises NULL_MAP_KEY) at planning,
+//! before SimplifyConditionals could make the lookup NULL, unless the call sits under a non-foldable If / CASE /
+//! COALESCE / NaNvl (ConstantFolding's isConditionalBranch) or its lookup is a NULL literal (NullPropagation runs first;
+//! live 3.5.10). The call is marked here; NullMapKeyLookupPlan raises or strips the mark
+//! Spark's foldable: no column, parameter or lambda input and deterministic (the map builder's key check is VOLATILE
+//! only for the dialect's optimizer, see IsMapKeyCheckKernel)
+static bool SparkFoldableInput(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_REF:
+	case ExpressionClass::BOUND_PARAMETER:
+	case ExpressionClass::BOUND_LAMBDA_REF:
+	case ExpressionClass::BOUND_SUBQUERY:
+	case ExpressionClass::BOUND_DEFAULT:
+		return false;
+	default:
+		break;
+	}
+	bool foldable = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		foldable = foldable && SparkFoldableInput(child);
+	});
+	return foldable;
+}
+
+static bool ConstantMapHasNullKey(ClientContext &context, const Expression &map) {
+	if (map.GetReturnType().id() != LogicalTypeId::MAP || !SparkFoldableInput(map) || SparkIsNondeterministic(map)) {
+		return false;
+	}
+	try {
+		ExpressionExecutor::EvaluateScalar(context, map);
+	} catch (std::exception &ex) {
+		// the map's builder (BindMapFromArraysImpl and siblings) raises NULL_MAP_KEY; other failures keep their own path
+		ErrorData error(ex);
+		return StringUtil::Contains(error.RawMessage(), "[NULL_MAP_KEY]");
+	}
+	return false;
+}
+
+static bool IsNullLiteralChain(const Expression &expr) {
+	const Expression *e = &expr;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       e->Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
+//! map_contains_key / element_at / try_element_at / [] of input.children (map, key) bound to `result`
+ExprP MarkNullMapKeyLookup(FunctionBindExpressionInput &input, bool null_key_map, ExprP result) {
+	if (!null_key_map) {
+		return result;
+	}
+	Builder b(input.context);
+	auto type = result->GetReturnType();
+	ScalarFunction marker(Identifier("spark_null_map_key_lookup"), {type}, type, IdentityKernel);
+	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	return b.Kernel(marker, std::move(result));
+}
+
+bool IsNullKeyMapLookup(FunctionBindExpressionInput &input) {
+	return input.children.size() == 2 && ConstantMapHasNullKey(input.context, *input.children[0]) &&
+	       !IsNullLiteralChain(*input.children[1]);
+}
+
 ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "map_contains_key", 2, 2);
+	bool null_key_map = IsNullKeyMapLookup(input);
+	return MarkNullMapKeyLookup(input, null_key_map, BindMapContainsKeyImpl(input));
+}
+
+ExprP BindMapContainsKeyImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "map_contains_key", 2, 2);
 	Builder b(input.context);
 	auto map = Arg(input, 0);

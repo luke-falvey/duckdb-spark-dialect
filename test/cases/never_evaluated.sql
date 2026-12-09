@@ -558,3 +558,41 @@ SELECT NULL INTERSECT SELECT timestamp_millis(xxhash64(0 || g || 7)) FROM ne_t;
 SELECT NULL EXCEPT ALL SELECT timestamp_millis(xxhash64(0 || g || 7)) FROM ne_t;
 
 SELECT NULL MINUS SELECT timestamp_millis(xxhash64(0 || g || 7) + k) FROM ne_t;
+
+-- a lookup in a constant map with a NULL key: Spark's ConstantFolding builds the map at planning (NULL_MAP_KEY, over no rows too)
+SELECT id, map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END) FROM range(3);
+
+SELECT id, map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END) IS NULL FROM range(3);
+
+SELECT id, element_at(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END) FROM range(3);
+
+SELECT id, try_element_at(map(NULL, 1), CAST(id AS STRING)) FROM range(0);
+
+SELECT id, map(CAST(NULL AS STRING), 1)[CASE WHEN false THEN CAST(id AS STRING) END] FROM range(3);
+
+SELECT id, map_contains_key(map(NULL, 1), 'a') FROM range(0);
+
+SELECT id FROM range(0) WHERE map_contains_key(map_from_arrays(array(CAST(NULL AS STRING)), array(1)), CAST(id AS STRING));
+
+-- under a non-foldable conditional the failure is deferred, and the lookup folds away first
+SELECT id, if(map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END), 1, 2) FROM range(3);
+
+SELECT id, coalesce(map_contains_key(map(NULL, 1), CASE WHEN false THEN CAST(id AS STRING) END), false) FROM range(3);
+
+-- a NULL literal lookup: NullPropagation first
+SELECT id, map_contains_key(map(NULL, 1), NULL) FROM range(3);
+
+SELECT id, map_contains_key(map(NULL, 1), CAST(NULL AS STRING)) FROM range(3);
+
+-- the failure deferred under a conditional that stays: per row, as Spark
+SELECT id, if(id > 0, map_contains_key(map(NULL, 1), CAST(id AS STRING)), false) FROM range(3);
+
+SELECT id, if(id > 5, map_contains_key(map(NULL, 1), CAST(id AS STRING)), false) FROM range(3);
+
+SELECT id, coalesce(CASE WHEN id > 0 THEN true END, map_contains_key(map(NULL, 1), CAST(id AS STRING))) FROM range(3);
+
+SELECT id, map_contains_key(map('a', 1), CAST(id AS STRING)), map('a', 1)['a'], element_at(map(1, 'x'), 1) FROM range(2);
+
+SELECT id, map_contains_key(map(NULL, id), 'a') FROM range(0);
+
+SELECT id, map_contains_key(map(NULL, id), 'a') FROM range(2);
