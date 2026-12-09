@@ -28,3 +28,20 @@ SELECT id FROM cf53_t WHERE CASE WHEN a IN (0, id, id div bi) THEN 0.1D = k END 
 
 -- not in a projection: there the value is NULL or false per row and the condition is evaluated
 SELECT id, CASE WHEN a IN (0, id, id div bi) THEN 0.1D = k END FROM cf53_t ORDER BY id;
+
+-- ===== an IN list item ConstantFolding makes NULL (size(NULL) is NULL under ANSI): NOT IN is never true =====
+SELECT id FROM cf53_t WHERE a NOT IN (size(CAST(NULL AS ARRAY<INT>)), id, id div bi) ORDER BY id;
+
+SELECT id FROM cf53_t WHERE CASE WHEN a NOT IN (size(CAST(NULL AS ARRAY<INT>)), id, id div bi) THEN true END ORDER BY id;
+
+SELECT id FROM cf53_t WHERE CASE WHEN a NOT IN (NULL, id, id div bi) THEN true END ORDER BY id;
+
+SELECT id FROM cf53_t WHERE CASE WHEN isnan(a) THEN true WHEN a NOT IN (size(CAST(NULL AS ARRAY<INT>)), id, id div bi) THEN 0.1D = log10(k) END ORDER BY id;
+
+-- count_if evaluates its predicate (Count(NullIf(p, false))): raises under ANSI
+SELECT count_if(a NOT IN (NULL, id, id div bi)) FROM cf53_t;
+
+-- ===== branch values ReplaceNullWithFalseInPredicate makes false (engine review) =====
+SELECT id FROM cf53_t WHERE CASE WHEN a IN (0, id, id div bi) THEN NOT (k IN (1, NULL)) END ORDER BY id;
+
+SELECT id FROM cf53_t WHERE CASE WHEN a IN (0, id, id div bi) THEN CASE WHEN id > 0 THEN 0.1D = k END END ORDER BY id;
