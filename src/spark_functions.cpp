@@ -15514,8 +15514,60 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	}
 }
 
+//! ConstantFolding folds the children of a conditional (CASE / IF's branches and conditions, COALESCE's arguments)
+//! without raising (isConditionalBranch), then SimplifyExtractValueOps rewrites an out-of-range literal item of the
+//! array constructor to NULL, also under ANSI: nvl(vc, array(NULL)[1]) is vc, never raising. Outside a conditional
+//! the constant item is folded first and raises (array(0, 1)[5]).
+static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expression> &expr, bool conditional) {
+	if (conditional && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr->Cast<BoundFunctionExpression>();
+		if (func.Function().GetName().GetIdentifierName() == "list_extract" && func.GetChildren().size() == 2 &&
+		    func.GetChildren()[0]->IsFoldable() && !func.GetChildren()[0]->IsVolatile() &&
+		    func.GetChildren()[1]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &index = func.GetChildren()[1]->Cast<BoundFunctionExpression>();
+			auto kernel = index.BindInfo() ? dynamic_cast<const SparkKernelData *>(index.BindInfo().get()) : nullptr;
+			Value list, position;
+			if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index") && !index.GetChildren().empty() &&
+			    index.GetChildren()[0]->IsFoldable() &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *func.GetChildren()[0], list) && !list.IsNull() &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *index.GetChildren()[0], position) &&
+			    !position.IsNull()) {
+				auto size = static_cast<int64_t>(ListValue::GetChildren(list).size());
+				auto i = position.GetValue<int64_t>();
+				if (i < 0 || i >= size) {
+					auto alias = expr->GetAlias();
+					expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+					expr->SetAlias(alias);
+					return;
+				}
+			}
+		}
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+			NullConditionalConstantItems(context, child, true);
+		});
+		return;
+	}
+	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		for (idx_t i = 0; i < children.size(); i++) {
+			NullConditionalConstantItems(context, children[i], conditional || i > 0);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		NullConditionalConstantItems(context, child, conditional);
+	});
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	bool in_values = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET;
+	if (AnsiEnabled(context)) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			NullConditionalConstantItems(context, *expr, false);
+		});
+	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		NullPropagationExpression(context, *expr, in_values);
 	});

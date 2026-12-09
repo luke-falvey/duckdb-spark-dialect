@@ -183,3 +183,11 @@ SELECT id, isnotnull(array(id, k)[3]), isnull(array(id, k)[-1]) FROM ne_t ORDER 
 -- ===== Pmod's r + n wraps (Java int / long arithmetic), no ANSI overflow (conf fuzz seed 9129) =====
 SELECT id, pmod(-5, -2147483648), pmod(k - 7, -2147483648), pmod(CAST(id AS BIGINT) - 9, -9223372036854775808L), pmod(5, -3)
 FROM ne_t ORDER BY id;
+
+-- ===== an out-of-range constant item in a conditional is NULL: ConstantFolding keeps the branch, SimplifyExtractValueOps
+-- makes it NULL (conf fuzz seed 9129); outside one it is folded and raises under ANSI =====
+SELECT id, nvl(vc, array()[-1]), nvl(vc, array(NULL)[1]), CASE WHEN k > 5 THEN vc NOT IN ('%', array(NULL)[1]) END,
+  if(k > 5, upper(array(NULL)[1]), 'x') FROM ne_t ORDER BY id;
+
+SELECT k, count_if(startswith(array(NULL)[1], g)) FROM ne_t GROUP BY k ORDER BY k;
+
