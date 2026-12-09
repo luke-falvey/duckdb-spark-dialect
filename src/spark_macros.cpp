@@ -320,9 +320,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_except_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda __l_x: list_position(" S "binary_collated(list_transform(b, lambda __l_y: " S "zero_key(__l_y))), " S "binary_collated(" S "zero_key(__l_x))) IS NULL) END"},
     {"arrays_overlap_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
                        "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
-    {"array_union", "(a, b) AS " S "array_union_typed(" S "array_widen(a, b, 'array_union'), " S "array_widen(b, a, 'array_union'))"},
-    {"array_intersect", "(a, b) AS " S "array_intersect_typed(" S "array_widen(a, b, 'array_intersect'), " S "array_widen(b, a, 'array_intersect'))"},
-    {"array_except", "(a, b) AS " S "array_except_typed(" S "array_widen(a, b, 'array_except'), " S "array_widen(b, a, 'array_except'))"},
+    {"array_union", "(a, b) AS invoke(lambda __l_sa, __l_sb: " S "array_union_typed(" S "array_widen(__l_sa, __l_sb, 'array_union'), " S "array_widen(__l_sb, __l_sa, 'array_union')), a, b)"},
+    {"array_intersect", "(a, b) AS invoke(lambda __l_sa, __l_sb: " S "array_intersect_typed(" S "array_widen(__l_sa, __l_sb, 'array_intersect'), " S "array_widen(__l_sb, __l_sa, 'array_intersect')), a, b)"},
+    {"array_except", "(a, b) AS invoke(lambda __l_sa, __l_sb: " S "array_except_typed(" S "array_widen(__l_sa, __l_sb, 'array_except'), " S "array_widen(__l_sb, __l_sa, 'array_except')), a, b)"},
     {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d), "
                    "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d, r)"},
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
@@ -335,8 +335,11 @@ const SparkMacro SPARK_MACROS[] = {
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
     {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), 'ASC'), lambda __l_e: struct_extract(__l_e, 'v')) END"},
     {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda __l_e: struct_extract(__l_e, 'v')) END"},
-    {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap'))"},
-    {"array_insert", "(a, p, v) AS " S "array_insert_impl(" S "elem_array(a, v), CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, " S "elem_value(v, a))"},
+    {"arrays_overlap", "(a, b) AS invoke(lambda __l_sa, __l_sb: " S "arrays_overlap_typed(" S "array_widen(__l_sa, __l_sb, 'arrays_overlap'), " S "array_widen(__l_sb, __l_sa, 'arrays_overlap')), a, b)"},
+    // invoke(lambda ...) binds each argument once: array_insert_impl reads its array and position about ten times, so
+    // array_insert nested in its own argument (or under array_intersect / arrays_overlap) would bind 10^depth copies
+    // (conf fuzz seed 9153: a 3.9s plan; test/fuzz/parse_budget.py)
+    {"array_insert", "(a, p, v) AS invoke(lambda __l_ia, __l_ip, __l_iv: " S "array_insert_impl(" S "elem_array(__l_ia, __l_iv), CASE WHEN __l_ip < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN __l_ip - 1 ELSE __l_ip END, " S "elem_value(__l_iv, __l_ia)), a, p, v)"},
     {"array_insert_impl",
      "(a, p, v) AS CASE WHEN a IS NULL OR p IS NULL THEN NULL "
      // Spark's array size limit. The padding lengths are capped too: constant folding evaluates every branch
