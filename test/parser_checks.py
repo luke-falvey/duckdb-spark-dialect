@@ -391,7 +391,8 @@ CHECKS = [
     ("by_orderability_window_null_winner", None,
      "select max_by(v, k) over () from values (1, 1), (null, 2) as t(v, k)", [[None], [None]], ["spark_strict"]),
     ("by_orderability_lenient_window_null_winner", None,
-     "select max_by(v, k) over () from values (1, 1), (null, 2) as t(v, k)", [[1], [1]], ["spark"]),
+     # Spark's MaxMinBy returns the NULL value of the extreme row, also in a window (live 3.5.10: NULL, NULL)
+     "select max_by(v, k) over () from values (1, 1), (null, 2) as t(v, k)", [[None], [None]], ["spark"]),
     ("by_orderability_lenient", None,
      "select max_by(v, array(map(1, k))), min_by(v, make_interval(k)) from values ('x', 2), ('y', 1) as t(v, k)",
      [["x", "y"]], ["spark"]),
