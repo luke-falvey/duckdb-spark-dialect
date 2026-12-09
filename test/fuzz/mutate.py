@@ -417,9 +417,9 @@ def main():
         counts.update(c)
 
     summary = triage.summarize(findings, counts, title=f"mutate seed={args.seed} budget={args.budget}")
-    (out_dir / "summary.md").write_text(summary)
     print(summary)
     serious = [f for f in findings if f["kind"] in ("crash", "internal")]
+    triage.report_gate(out_dir, summary, serious, title="Gate-failing findings (crash, sanitizer report, internal error)")
     sys.exit(1 if serious else 0)
 
 

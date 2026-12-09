@@ -211,3 +211,43 @@ SELECT id, CAST(array(k, id)[3] AS STRING), CAST(array(k, id)[3] AS DOUBLE), CAS
 SELECT elt(5, g, '0') FROM ne_t WHERE k IN (SELECT k FROM ne_t WHERE k IS NULL);
 
 SELECT elt(5, g, '0') FROM ne_t WHERE false;
+
+-- ===== a binary arithmetic's right side is not evaluated where its left side is NULL, and an ANSI cast error's input
+-- read twice is one subexpression to Spark's CSE (conf fuzz seed 9128) =====
+SELECT id, map(g, 1)['zz'] * CAST(g AS INT), map(g, 1)['zz'] * conv(if(k > 1, 'abc', vc), '10', '16') FROM ne_t ORDER BY id;
+
+-- ===== an aggregate's FILTER gates its input: a number cast to BOOLEAN reads it once (seed 9128) =====
+SELECT k, min(CASE WHEN CAST(CAST(vc AS INT) AS BOOLEAN) THEN id END) FILTER (WHERE arrays_overlap(ai, CAST(NULL AS ARRAY<INT>)))
+FROM ne_t GROUP BY k ORDER BY k;
+
+-- ===== COALESCE (and nanvl) evaluate a later argument only where the earlier ones are NULL (NaN); DuckDB's CSE must not
+-- hoist a repeated subexpression out of it (seeds 9128 / 9129) =====
+SELECT id, nanvl(CAST(k AS DOUBLE), CAST(vc AS INT)), coalesce(id, CAST(g AS INT) + CAST(g AS INT)),
+  coalesce(k, CAST(vc AS INT) || 'x'), coalesce(id, CAST(g AS INT) * 2), coalesce(k, CAST(g AS INT) * 2) FROM ne_t ORDER BY id;
+
+-- ===== ReplaceNullWithFalseInPredicate: NOT IN with a NULL in its list is false in a filter, never evaluated (seed 9129) =====
+SELECT id FROM ne_t WHERE CAST(vc AS INT) NOT IN (NULL, 1);
+
+SELECT id FROM ne_t WHERE CAST(g AS INT) NOT IN (NULL, 1) OR id > 2;
+
+SELECT id, 1 NOT IN (NULL, 2) FROM ne_t ORDER BY id;
+
+-- ===== COALESCE's first argument is a conditional branch too: a constant item out of range of a folded CASE is NULL,
+-- of the array constructor not (seed 9129) =====
+SELECT id, coalesce(CASE WHEN true THEN array('a', 'b') END[2], g) FROM ne_t ORDER BY id;
+
+SELECT id FROM ne_t WHERE endswith(g, coalesce(CASE WHEN true THEN array('a', 'b') WHEN CAST(NULL AS BOOLEAN) THEN array() END[2], vc)) OR id > 2;
+
+SELECT coalesce(array('a', 'b')[2], g) FROM ne_t;
+
+-- only a predicate is rewritten: a NOT IN that is a value (a join comparison's operand) or a CASE the user wrote keeps
+-- its NULL (engine review of seed 9129's fix)
+SELECT count(*) FROM ne_t a JOIN ne_t b ON (a.id NOT IN (NULL, 1)) <=> (b.k > 1);
+
+SELECT count(*) FROM ne_t WHERE NOT (CASE WHEN id > 2 THEN false ELSE id IN (NULL, 1) END);
+
+SELECT count(*) FROM ne_t WHERE NOT if(id > 2, false, id IN (NULL, 1));
+
+SELECT count(*) FROM ne_t a LEFT ANTI JOIN ne_t b ON a.id = b.id AND NOT if(a.id > 2, false, b.id IN (NULL, 1));
+
+SELECT count(*) FROM ne_t a JOIN ne_t b ON a.id = b.id AND CAST(b.vc AS INT) NOT IN (NULL, 1);

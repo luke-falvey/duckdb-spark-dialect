@@ -82,6 +82,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/planner/table_binding.hpp"
@@ -8257,6 +8258,14 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 		if (IsString(source)) {
 			return RaiseCastError(b, std::move(result), std::move(copy), SparkCastError::INVALID_INPUT);
 		}
+		if ((IsIntegral(source) && IsFloating(target)) ||
+		    ((IsIntegral(source) || IsFloating(source) || IsDecimal(source)) &&
+		     target.id() == LogicalTypeId::BOOLEAN)) {
+			// a number always converts to BOOLEAN, an integral one to FLOAT / DOUBLE: no check, so the input is read
+			// once (two reads of a fallible input count as a subexpression Spark evaluates first, and DuckDB's CSE
+			// hoists them out of a later COALESCE argument)
+			return result;
+		}
 		vector<ExprP> inputs;
 		inputs.push_back(std::move(copy));
 		return AnsiNullCheck(b, std::move(result), std::move(inputs));
@@ -15853,9 +15862,26 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 		return;
 	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// a COALESCE that is not foldable folds all its arguments as conditional branches, the first one too, unless
+		// NullPropagation truncates it there first: an out-of-range item of the array constructor is not nullable
+		// under ANSI, so coalesce(array(NULL)[1], vc) keeps only it and raises, while
+		// coalesce(CASE WHEN true THEN array('a', 'b') END[2], y) is y (seed 9129)
 		auto &children = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		bool first_conditional = false;
+		if (!expr->IsFoldable() && !children.empty() &&
+		    children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &first = children[0]->Cast<BoundFunctionExpression>();
+			if (first.Function().GetName().GetIdentifierName() == "list_extract" && !first.GetChildren().empty()) {
+				// an item of the array constructor out of range is bound marked not nullable (BindSubscriptImpl), so a
+				// bare list_extract here has another base: a CASE (or a constant it folded to) is nullable
+				auto &base = *first.GetChildren()[0];
+				first_conditional =
+				    !(base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				      base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value");
+			}
+		}
 		for (idx_t i = 0; i < children.size(); i++) {
-			NullConditionalConstantItems(context, children[i], conditional || i > 0);
+			NullConditionalConstantItems(context, children[i], conditional || i > 0 || first_conditional);
 		}
 		return;
 	}
@@ -15864,7 +15890,79 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 	});
 }
 
+//! An IN whose value or list holds a NULL literal (as bound: x IN (...), or its CASE WHEN x IS NULL ... ELSE x IN END)
+static bool InWithNullLiteral(const Expression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
+		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (IsNullConstant(*child)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// only OrderedIn's shape: WHEN x IS NULL THEN NULL, WHEN x = item THEN true ..., ELSE the IN (a CASE the user
+		// wrote can be false where NOT of it is true)
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		auto &checks = case_expr.CaseChecks();
+		if (!case_expr.ElseExpression() || case_expr.ElseExpression()->GetExpressionType() != ExpressionType::COMPARE_IN ||
+		    checks.empty() || checks[0].when_expr->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL ||
+		    !IsNullConstant(*checks[0].then_expr)) {
+			return false;
+		}
+		for (idx_t i = 1; i < checks.size(); i++) {
+			auto &then_expr = *checks[i].then_expr;
+			if (then_expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+			    then_expr.Cast<BoundConstantExpression>().GetValue() != Value::BOOLEAN(true)) {
+				return false;
+			}
+		}
+		return InWithNullLiteral(*case_expr.ElseExpression());
+	}
+	return false;
+}
+
+//! ReplaceNullWithFalseInPredicate: in a filter or join condition (through AND / OR), NOT (v IN (..., NULL, ...))
+//! is never true, so it is false and the IN is never evaluated (seed 9129: x NOT IN (NULL, pmod(.., i)) raises no
+//! DIVIDE_BY_ZERO); not in a projection, where it is NULL or false per row
+static void FalseForNotInWithNull(unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+	    expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+		for (auto &child : expr->Cast<BoundConjunctionExpression>().GetChildrenMutable()) {
+			FalseForNotInWithNull(child);
+		}
+		return;
+	}
+	if (expr->GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
+		if (children.size() == 1 && InWithNullLiteral(*children[0])) {
+			auto alias = expr->GetAlias();
+			expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+			expr->SetAlias(alias);
+		}
+	}
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		for (auto &expr : op.expressions) {
+			FalseForNotInWithNull(expr);
+		}
+	} else if ((op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	            op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) &&
+	           op.Cast<LogicalJoin>().join_type != JoinType::MARK) {
+		// only a predicate: a comparison condition's operands are values ((x NOT IN (NULL, 1)) <=> y), and a MARK
+		// join's condition yields the mark's NULL
+		if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+			FalseForNotInWithNull(op.Cast<LogicalAnyJoin>().condition);
+		} else {
+			for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
+				if (!cond.IsComparison()) {
+					FalseForNotInWithNull(cond.JoinExpressionReference());
+				}
+			}
+		}
+	}
 	bool in_values = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET;
 	if (AnsiEnabled(context)) {
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
@@ -16254,6 +16352,16 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 	    expr.Cast<BoundFunctionExpression>().Function().HasBindLambdaCallback()) {
 		return;
 	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// an ANSI cast's error check reads its input a second time, for the message: one Cast in Spark, whose input
+		// is no repeated subexpression (CAST(conv(vc, '10', '16') AS BIGINT) under m['zz'] + ... stays guarded)
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_cast_error") && !func.GetChildren().empty()) {
+			CseCount(*func.GetChildren()[0], counts);
+			return;
+		}
+	}
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CseCount(child, counts); });
 }
 
@@ -16449,6 +16557,91 @@ void SparkPostOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperato
 	NullGuardCleanupPlan(*plan);
 }
 
+//! LazyCoalescePlan: DuckDB's CSE optimizer (CommonSubExpressionOptimizer::CountExpressions) counts every argument of
+//! a COALESCE as evaluated, so a node that occurs twice in a projection or an aggregate is computed below it for every
+//! row even where it sits in an argument after the first, which COALESCE evaluates only on the rows still NULL. A
+//! node that can raise then raises on rows Spark never evaluates it on: nanvl(si, CAST(s AS INT)), or
+//! coalesce(bin, x || CAST(y AS INT)) with its null guard's copies (upstream bug, DuckDB 2.0.1). Such an argument is
+//! evaluated through invoke(lambda, inputs...) instead: CSE does not look into a lambda, and COALESCE still evaluates
+//! it lazily. Counted as DuckDB counts (leaves, lambdas, aggregates, volatile nodes and TRY's inputs are not), only
+//! more often: a first occurrence in a short-circuited branch is counted too.
+void CaptureGuardedInputs(ExprP &expr, vector<ExprP> &sources);
+
+static void DuckDBCseCount(const Expression &expr, CseCounts &counts, bool inside_try) {
+	if (CseLeaf(expr) || expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		return;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE && !expr.IsVolatile() && !inside_try) {
+		counts.Add(expr);
+	}
+	inside_try = inside_try || expr.GetExpressionType() == ExpressionType::OPERATOR_TRY;
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { DuckDBCseCount(child, counts, inside_try); });
+}
+
+static bool HoistedFallible(const Expression &expr, CseCounts &counts) {
+	if (CseLeaf(expr) || expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		return false;
+	}
+	if (counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
+		return true;
+	}
+	bool result = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		result = result || HoistedFallible(child, counts);
+	});
+	return result;
+}
+
+static void LazyCoalesceArguments(Builder &b, ExprP &expr, CseCounts &counts, int64_t &serial) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA ||
+	    (!CseLeaf(*expr) && counts.CountOf(*expr) >= 2)) {
+		// a repeat is hoisted whole and not looked into (PerformCSEReplacement): the COALESCEs in it stay as they are,
+		// so that two equal ones are still computed once
+		return;
+	}
+	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		for (idx_t i = 0; i < children.size(); i++) {
+			if (i > 0 && HoistedFallible(*children[i], counts)) {
+				vector<ExprP> sources;
+				CaptureGuardedInputs(children[i], sources);
+				// an unused serial number: two equal arguments wrapped are not equal invoke nodes for CSE to hoist
+				sources.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(serial++)));
+				children[i] = InvokeBoundValues(b, std::move(children[i]), std::move(sources));
+				continue;
+			}
+			LazyCoalesceArguments(b, children[i], counts, serial);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { LazyCoalesceArguments(b, child, counts, serial); });
+}
+
+static void LazyCoalescePlan(Builder &b, LogicalOperator &op, int64_t &serial) {
+	for (auto &child : op.children) {
+		LazyCoalescePlan(b, *child, serial);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION &&
+	    op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	bool any_coalesce = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
+		ExpressionIterator::VisitExpression<BoundOperatorExpression>(**expr, [&](const BoundOperatorExpression &e) {
+			any_coalesce = any_coalesce || e.GetExpressionType() == ExpressionType::OPERATOR_COALESCE;
+		});
+	});
+	if (!any_coalesce) {
+		return;
+	}
+	CseCounts counts;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { DuckDBCseCount(**expr, counts, false); });
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
+		LazyCoalesceArguments(b, *expr, counts, serial);
+	});
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -16554,6 +16747,12 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (!HasInsert(*plan)) {
 		// the rewrites above can build a comparison's narrowing decimal cast again (an IN list item: CASE WHEN dl0 > d)
 		SparkDecimalNarrowingPlan(input.context, *plan, SparkAnsiEnabled(input.context), true);
+	}
+	{
+		// last: the arguments it wraps are out of reach of the passes above (a lambda has no children to visit)
+		Builder lazy(input.context);
+		int64_t serial = 0;
+		LazyCoalescePlan(lazy, *plan, serial);
 	}
 }
 

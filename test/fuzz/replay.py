@@ -101,10 +101,17 @@ def run_with_headroom(sql, dialect, headroom_kb, timeout, stack_kb=None):
 
 def run_example(entry, spark, lenient, strict):
     """Spark's, the lenient and the strict result of an entry's example, under the entry's optional `conf` table
-    (set in Spark and in both dialects for this example only). A setting a dialect rejects is a ValueError."""
+    (set in Spark and in both dialects for this example only) and `spark_conf` table (Spark only). A setting a dialect
+    rejects is a ValueError."""
     conf = {k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in (entry.get("conf") or {}).items()}
-    applied = []
+    # `spark_conf`: settings for Spark alone while replaying the example (the plan the fuzzers' Spark runs with, e.g.
+    # spark.sql.optimizer.excludedRules without ConvertToLocalRelation); never used to match findings
+    spark_only = {k: str(v) for k, v in (entry.get("spark_conf") or {}).items()}
+    applied, spark_applied = [], []
     try:
+        for key, value in spark_only.items():
+            spark_applied.append(key)
+            spark.set_conf(key, value)
         for key, value in conf.items():
             applied.append(key)
             spark.set_conf(key, value)
@@ -115,6 +122,8 @@ def run_example(entry, spark, lenient, strict):
         sql = entry["example"]
         return spark.run(sql), lenient.run(sql), strict.run(sql)
     finally:
+        for key in spark_applied:
+            spark.unset_conf(key)
         for key in applied:
             spark.unset_conf(key)
             for runner in (lenient, strict):
