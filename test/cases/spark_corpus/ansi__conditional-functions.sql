@@ -5,7 +5,6 @@
 -- @setup
 CREATE TABLE conditional_t USING PARQUET AS SELECT c1, c2 FROM VALUES(1d, 0),(2d, 1),(null, 1),(CAST('NaN' AS DOUBLE), 0) AS t(c1, c2);
 
--- @xfail coalesce-cse-eager DuckDB's common subexpression elimination hoists c1/c2, repeated in the lazy argument of COALESCE (nanvl, coalesce, nvl), out of it, so it is evaluated for every row (DIVIDE_BY_ZERO); Spark evaluates it only where needed
 SELECT nanvl(c2, c1/c2 + c1/c2) FROM conditional_t;
 
 SELECT nanvl(c2, 1/0) FROM conditional_t;
