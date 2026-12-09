@@ -45,8 +45,8 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 37,
-      "ids": 18,
+      "entries": 39,
+      "ids": 19,
       "cases": 120,
       "by_id": {
         "central-moment-partitions": 2,
@@ -58,6 +58,7 @@
         "float-signed-zero-ties": 4,
         "histogram-numeric-partitions": 9,
         "parquet-file-statistics": 7,
+        "plan-dependent-join-deferral": 0,
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
@@ -81,24 +82,24 @@
     }
   },
   "xfail": {
-    "entries": 58,
-    "ids": 24,
+    "entries": 60,
+    "ids": 25,
     "cases": 201
   },
   "run": {
     "spark": {
-      "PASS": 85289,
+      "PASS": 85369,
       "LENIENT": 6005,
       "PHASE": 1297,
-      "FAIL": 0,
+      "FAIL": 1,
       "XFAIL": 166,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 92588,
+      "PASS": 92668,
       "LENIENT": 0,
       "PHASE": 0,
-      "FAIL": 0,
+      "FAIL": 1,
       "XFAIL": 169,
       "XPASS": 0
     }
@@ -109,18 +110,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 48637,
-    "match": 48635,
+    "compared": 48693,
+    "match": 48691,
     "differ": 2
   },
   "error_class": {
-    "compared": 41902,
-    "agree": 41886,
+    "compared": 41926,
+    "agree": 41910,
     "disagree": 16
   },
   "sqlstate": {
-    "compared": 41902,
-    "agree": 41893,
+    "compared": 41926,
+    "agree": 41917,
     "disagree": 9
   },
   "corpus": {
