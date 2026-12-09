@@ -289,13 +289,3 @@ reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126): nullif(a, 
 constant and the subscript in p (ast[0] of an empty array) is never evaluated; the dialect evaluates it and raises
 INVALID_ARRAY_INDEX (post-sign-off; p3b)."""
 example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS ast FROM range(2)) WHERE chr(-2147483648) <=> nullif(' x ', ast[0])"
-
-[[difference]]
-signature = "duck_error|*CAST_INVALID_INPUT*"
-sql = '''(?is)\b(CAST|try_cast)\s*\(\s*array\s*\([^()]*(\([^()]*\))?[^()]*\)\s*\[\s*-?\d+\s*\]\s*AS\b'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9129; a regression of p3b's d2579fb6, fix
-next round): an out-of-range subscript of an array constructor with a non-constant element folds to NULL in Spark
-(SimplifyExtractValueOps), so CAST(array(x, 1)[-1] AS BOOLEAN) is NULL; in the dialect the folded NULL carries a
-not-nullable marker and the ANSI cast's own input check raises CAST_INVALID_INPUT."""
-example = "SELECT id FROM (SELECT id, named_struct('a', CAST(id AS INT)) AS st FROM range(2)) WHERE CAST(array(st.a, 1)[-1] AS BOOLEAN)"
