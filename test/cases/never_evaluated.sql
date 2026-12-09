@@ -718,3 +718,50 @@ SELECT a[5] IS NULL FROM (SELECT id, array(id, 2) AS a FROM ne_t ORDER BY id) d;
 SELECT id, CASE WHEN id > 50 THEN a[5] END FROM (SELECT id, array(id, 2) AS a FROM ne_t) d WHERE rand() > -1 ORDER BY id;
 
 SELECT id, CASE WHEN id > 50 THEN a[5] END FROM (SELECT id, rand() AS r, array(id, 2) AS a FROM ne_t) d WHERE id > 0 ORDER BY id;
+
+-- ===== A CTE / derived column used lazily in an outer WHERE (conf-fuzz 9154-4) =====
+-- PushPredicateThroughNonJoin moves a Filter below a deterministic Project with the aliases replaced (Optimizer.scala
+-- 1744, replaceAlias), so x is inlined into the condition: evaluated only where the condition reaches it. FilterExec
+-- evaluates the conjuncts in order and stops at the first that is not true. Not pushed (x evaluated for every row):
+-- across a LIMIT or a window, over a non-deterministic projection, or where x is also selected (live 3.5.10)
+WITH c AS (SELECT id, pmod(1, id - id) AS x, CASE WHEN id > 5 THEN g END AS y FROM ne_t) SELECT id FROM c WHERE CAST(y || x AS BOOLEAN) OR id > 2 ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE (g || x) IS NOT NULL OR id > 2 ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE g IS NOT NULL AND x IS NOT NULL ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE x IS NOT NULL AND g IS NOT NULL ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE CASE WHEN g IS NULL THEN false ELSE x = '{x=1}' END ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE rand() > -1 AND (g || x) IS NOT NULL ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id, x FROM c WHERE (g || x) IS NOT NULL OR id > 2 ORDER BY id;
+
+WITH c AS (SELECT id, g, rand() AS r, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id FROM c WHERE (g || x) IS NOT NULL ORDER BY id;
+
+WITH c AS (SELECT id, g, rand() AS r, CAST(map(g, 1) AS STRING) AS x FROM ne_t) SELECT id, r > -1 FROM c WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t LIMIT 10) d WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id, rn FROM (SELECT id, g, x, row_number() OVER (ORDER BY id) AS rn FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) c) d WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t ORDER BY id) d WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t UNION ALL SELECT 9, 'z', 'q') u WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t WHERE id > 0) d WHERE (g || x) IS NOT NULL ORDER BY id;
+
+SELECT k, count(*) FROM (SELECT id, k, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) d GROUP BY k HAVING max(g || x) IS NOT NULL ORDER BY k;
+
+SELECT a.id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a JOIN ne_t b ON a.id = b.id WHERE (a.g || a.x) IS NOT NULL ORDER BY a.id;
+
+SELECT a.id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a LEFT JOIN ne_t b ON a.id = b.id WHERE (a.g || a.x) IS NOT NULL ORDER BY a.id;
+
+SELECT a.id FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a JOIN ne_t b ON a.id = b.id WHERE (a.g || a.x) IS NOT NULL OR b.k > 100 ORDER BY a.id;
+
+SELECT b.id FROM ne_t b LEFT JOIN (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a ON a.id = b.id WHERE (a.g || a.x) IS NOT NULL ORDER BY b.id;
+
+SELECT b.id FROM ne_t b LEFT JOIN (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) a ON a.id = b.id WHERE coalesce(a.g || a.x, 'n') <> 'q' ORDER BY b.id;
+
+SELECT k, count(*) FROM (SELECT id, k, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) d WHERE (g || x) IS NOT NULL GROUP BY k ORDER BY k;
