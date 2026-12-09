@@ -134,7 +134,11 @@ def main():
               "(AnsiTypeCoercion widens `coalesce(tn, '')` to TIMESTAMP_NTZ). A STRING with a year-month interval, and "
               "`interval - STRING`, are rejected in every shape, in both dialects too. spark_strict does not emulate the "
               "timing (coordinator ruling, rule D7 option c); the fuzzers' findings of this shape are a known difference "
-              "(`test/fuzz/known_differences.toml`).",
+              "(`test/fuzz/known_differences.toml`). The same timing with a DATE or TIMESTAMP on the other side "
+              "(SubtractDates / DateAdd / DateSub): `g - coalesce(NULL, dt)` and `coalesce(NULL, g) - dt` (g STRING, dt "
+              "DATE) are UNEXPECTED_INPUT_TYPE in Spark, `g - dt`, `g - coalesce(dt, dt)` and `g - CAST(dt AS DATE)` "
+              "are not (the NULL's implicit cast makes coalesce resolve in the coercion pass; conf fuzz seed 9127); "
+              "both dialects subtract, not emulated either.",
               "- A chained JOIN ... USING whose key several relations on the left expose: deterministic in Spark; "
               "emulation deferred (DuckDB USING binding). Spark's commonNaturalJoinProcessing takes the first attribute "
               "of the left output with the key's name and keeps the others as ordinary columns: "
