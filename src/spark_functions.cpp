@@ -12175,17 +12175,14 @@ void FoldCountNullTestsPlan(LogicalOperator &plan) {
 	}
 }
 
+//! A VALUES row's value Spark declares not nullable: ResolveInlineTables' attribute is nullable where a row's
+//! expression is (rows.exists(_(i).nullable)); array(1) is a constructor call here, not a constant
 static bool NonNullConstant(const Expression &expr) {
-	const Expression *e = &expr;
-	while (BoundCastExpression::IsCast(*e)) {
-		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
-	}
-	return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-	       !e->Cast<BoundConstantExpression>().GetValue().IsNull();
+	return expr.IsFoldable() && !expr.IsVolatile() && !ContainsSubquery(expr) && !SparkNullable(expr, nullptr);
 }
 
-//! The columns Spark declares not nullable from the plan's shape: a VALUES column whose every row is a non-NULL
-//! constant (a LocalRelation's attribute is nullable only where a row is NULL), carried through projections that are
+//! The columns Spark declares not nullable from the plan's shape: a VALUES column whose every row is a non-nullable
+//! foldable value (a LocalRelation's attribute is nullable only where a row is), carried through projections that are
 //! plain column references and through CTE references; the null-supplying side of an outer join is not
 static void CollectNonNullColumns(LogicalOperator &op, NonNullColumns &nonnull,
                                   unordered_map<idx_t, vector<bool>> &ctes) {
