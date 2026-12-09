@@ -103,11 +103,11 @@ example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L),
 [[difference]]
 signature = "mismatch|*avg|value:float"
 sql = '\b\d{16,}'
-reason = """avg / try_avg of BIGINT values past 2^53 sum in DOUBLE, so the result depends on the order of the partial sums,
-which in Spark follows the partitioning: SELECT try_avg(col) FROM VALUES (MAX), (MIN), (3) is 1.0 on local[1] and on
-DuckDB (rows summed in order) but 0.0 on local[2] (the oracle), where the partial sums are MAX and MIN + 3 = MIN in
-DOUBLE (live 3.5.10, 2026-12-09; args_sweep seed 9131). Not a dialect fix: Spark's own answer changes with the core
-count. Only literals of 16 or more digits reach it."""
+reason = """Plan-dependent (D7). avg / try_avg of BIGINT values past 2^53 sum in DOUBLE, so the result depends on the
+order of the partial sums, which in Spark follows the partitioning. SELECT try_avg(col) FROM VALUES (MAX), (MIN), (3):
+Spark local[1] 1.0, Spark local[2] (the oracle) 0.0, DuckDB 1.0 (rows summed in order). On local[2] the partial sums
+are MAX and MIN + 3 = MIN in DOUBLE (live 3.5.10, 2026-12-09; args_sweep seed 9131). Spark's own answer changes with
+the core count, so DuckDB cannot follow it. Only literals of 16 or more digits reach it."""
 example = "SELECT try_avg ( col ) FROM VALUES ( 9223372036854775807L ) , ( -9223372036854775808L ) , ( 3 ) AS tab ( col )"
 
 [[difference]]
