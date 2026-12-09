@@ -17501,7 +17501,29 @@ static void FactorOrConjuncts(unique_ptr<Expression> &expr) {
 	expr->SetAlias(alias);
 }
 
-static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &groups) {
+//! Spark's ConstantFolding before the guards: a foldable, deterministic subexpression that evaluates without error is
+//! its value (`l_quantity <= 1 + 10` under ANSI), so it no longer counts as able to raise and does not make the Or or
+//! the conjunct around it guarded (a guard hides pushable conjuncts from DuckDB: TPC-H q19). One that fails is left as
+//! it is (Spark raises where it is evaluated, ConstantFolding's conditional branches aside).
+static void FoldSucceedingConstants(ClientContext &context, unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return;
+	}
+	if (expr->IsFoldable() && !expr->IsVolatile() && !expr->HasParameter() && !expr->HasSubquery() &&
+	    !expr->GetReturnType().HasAlias() && SubtreeCanThrow(*expr)) {
+		Value value;
+		if (ExpressionExecutor::TryEvaluateScalar(context, *expr, value) && value.type() == expr->GetReturnType()) {
+			auto alias = expr->GetAlias();
+			expr = make_uniq<BoundConstantExpression>(std::move(value));
+			expr->SetAlias(alias);
+			return;
+		}
+	}
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { FoldSucceedingConstants(context, child); });
+}
+
+static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups) {
 	static const unordered_set<idx_t> NONE;
 	bool restricted = op.type == LogicalOperatorType::LOGICAL_FILTER ||
 	                  op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
@@ -17527,8 +17549,13 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
 		// (not a filter over VALUES data, which ConvertToLocalRelation evaluates as written, unfactored)
 		for (auto &expr : op.expressions) {
+			FoldSucceedingConstants(context, expr);
 			FactorOrConjuncts(expr);
 		}
+		// the factored common conjuncts are conjuncts of the filter of their own (DuckDB's AND keeps the order of a
+		// filter's conjuncts when one can raise): a join key or a pushable column filter stays outside the guard of the
+		// Or that follows them
+		LogicalFilter::SplitPredicates(op.expressions);
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		NullGuardExpression(*expr, restricted, unsafe, eager, op.type == LogicalOperatorType::LOGICAL_FILTER);
@@ -17554,14 +17581,14 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 		}
 	}
 	for (auto &child : op.children) {
-		NullGuardOperators(*child, groups);
+		NullGuardOperators(context, *child, groups);
 	}
 }
 
-static void NullGuardPlan(LogicalOperator &op) {
+static void NullGuardPlan(ClientContext &context, LogicalOperator &op) {
 	unordered_set<idx_t> groups;
 	CollectAggregateGroups(op, groups);
-	NullGuardOperators(op, groups);
+	NullGuardOperators(context, op, groups);
 }
 
 //! After DuckDB's optimizer: a guard whose condition the statistics folded (`x IS NOT NULL` of a column without NULLs)
@@ -17782,7 +17809,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan, true);
 	PropagateInstants(b, *plan);
-	NullGuardPlan(*plan);
+	NullGuardPlan(input.context, *plan);
 	{
 		unordered_map<idx_t, LogicalOperator *> definitions;
 		unordered_map<idx_t, idx_t> references;

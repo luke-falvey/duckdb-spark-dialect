@@ -521,3 +521,8 @@ SELECT isnull(CAST(element_at(array(array(1)), coalesce(id, 0) + 5) AS ARRAY<BIG
 SELECT coalesce(CAST(1e40D AS DECIMAL(10,0)), 7);
 
 SELECT CAST(1e40D AS DECIMAL(10,0)) IS NULL;
+
+-- BooleanSimplification's common conjunct of an Or is a conjunct of the filter of its own (it stays pushable): where it
+-- is false the Or, whose element_at raises under ANSI, is never evaluated; a constant that folds without error
+-- (100 + 0) makes nothing guarded (round 20, live 3.5.10)
+SELECT id FROM ne_t WHERE (id > 100 + 0 AND element_at(ai, 5) > 0) OR (id > 100 + 0 AND k = 7);
