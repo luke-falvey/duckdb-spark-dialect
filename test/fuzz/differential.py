@@ -257,9 +257,9 @@ def main():
     ok_rate = counts["spark_ok"] / max(1, counts["queries"])
     summary = triage.summarize(findings, counts, title=f"differential seed={args.seed} budget={args.budget} "
                                f"(Spark accepted {ok_rate:.0%})")
-    (out_dir / "summary.md").write_text(summary)
     print("\n".join(summary.splitlines()[:60]))
     failing = [f for f in findings if f["kind"] in compare.FAILING and not f["known"]]
+    triage.report_gate(out_dir, summary, failing)
     print(f"failing findings: {len(failing)} in {len({f['signature'] for f in failing})} signatures; "
           f"Spark accepted {ok_rate:.0%} of generated queries")
     sys.exit(1 if failing else 0)

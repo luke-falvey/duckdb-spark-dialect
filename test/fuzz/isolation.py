@@ -170,8 +170,8 @@ def main():
         plain.close()
         loaded.close()
     summary = triage.summarize(findings, counts, title=f"isolation seed={args.seed} files={used}")
-    (out_dir / "summary.md").write_text(summary)
     print("\n".join(summary.splitlines()[:50]))
+    triage.report_gate(out_dir, summary, findings, title="Gate-failing findings (isolation: every difference)")
     sys.exit(1 if findings else 0)
 
 
