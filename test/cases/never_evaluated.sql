@@ -462,10 +462,20 @@ SELECT a[5] IS NULL FROM (SELECT array(NULL) AS a FROM ne_t);
 
 SELECT a[5] IS NULL, a[1] IS NULL FROM (SELECT array(id) AS a FROM ne_t);
 
+-- the same fallible node in two columns read through concat: subexpression elimination evaluates it for every row
+-- (EquivalentExpressions counts concat's inputs); under CASE branches it does not
+SELECT id, y || x, y || x2 FROM (SELECT id, g, nullif(g, g) AS y, CAST(map(g, 1) AS STRING) AS x, CAST(map(g, 1) AS STRING) || 'q' AS x2 FROM ne_t) d ORDER BY id;
+
+SELECT id, CASE WHEN id > 5 THEN x END, CASE WHEN id > 5 THEN x2 END FROM (SELECT id, g, nullif(g, g) AS y, CAST(map(g, 1) AS STRING) AS x, CAST(map(g, 1) AS STRING) || 'q' AS x2 FROM ne_t) d ORDER BY id;
+
 -- where Spark evaluates the column for every row that reaches it: a strict use, two uses, an aggregate, DISTINCT,
 -- ORDER BY or a generator in between, a nondeterministic CTE read twice
 
 SELECT id, x FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
+
+SELECT id, x, CASE WHEN id > 5 THEN x END FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) d ORDER BY id;
+
+SELECT id, nullif(g, g) || x, nullif(g, g) || x FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x FROM ne_t) d ORDER BY id;
 
 SELECT id, length(x) + nullif(id, id) FROM (SELECT id, g, CAST(map(g, 1) AS STRING) AS x, element_at(ai, 5) AS e FROM ne_t) d ORDER BY id;
 
