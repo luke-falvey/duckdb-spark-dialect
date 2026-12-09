@@ -11406,8 +11406,13 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 		std::function<void(const Expression &)> scan = [&](const Expression &e) {
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 				auto &value = e.Cast<BoundConstantExpression>().GetValue();
-				index_zero = index_zero || (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
-				                            StringUtil::StartsWith(value.ToString(), "[INVALID_INDEX_OF_ZERO]"));
+				// array_insert's index 0, slice's start 0 / negative length (Slice is nullable only as its children
+				// are: count(slice(array(0, k), 0, 0)) is count(1), differential seed 9143)
+				index_zero = index_zero ||
+				             (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
+				              (StringUtil::StartsWith(value.ToString(), "[INVALID_INDEX_OF_ZERO]") ||
+				               StringUtil::StartsWith(value.ToString(), "Unexpected value for start in function slice") ||
+				               StringUtil::StartsWith(value.ToString(), "Unexpected value for length in function slice")));
 			}
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 			    e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "len" &&
