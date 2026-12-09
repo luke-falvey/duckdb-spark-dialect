@@ -48,13 +48,13 @@ const SparkMacro SPARK_MACROS[] = {
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
     // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
     {"nvl2", "(a, b, c) AS " S "case_when(a IS NOT NULL, b, c)"},
-    {"isnull", "(a) AS a IS NULL"},
+    {"isnull", "(a) AS " S "null_test_operand(a) IS NULL"},
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN 1 END)"},
     {"isnan", "(a) AS coalesce(isnan(" S "as_double(a)), false)"},
     {"flatten", "(a) AS CASE WHEN list_bool_or(list_transform(" S "flatten_input(a), lambda __l_x: __l_x IS NULL)) THEN NULL ELSE flatten(a) END"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
-    {"isnotnull", "(a) AS a IS NOT NULL"},
+    {"isnotnull", "(a) AS " S "null_test_operand(a) IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
     // b is evaluated only where a is NaN, like in Spark: coalesce evaluates its second argument only where the first is
     // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)

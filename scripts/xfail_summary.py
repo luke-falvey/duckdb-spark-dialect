@@ -123,6 +123,11 @@ def main():
               "FormatString folds to false; written inline the dialect folds it too); "
               "timestamp_millis(element_at(array(), 1)) (the analyzer's ImplicitTypeCasts replaces a NullType argument "
               "of an ExpectsInputTypes function by a NULL literal).",
+              "- Deterministic in Spark; emulation deferred: under ANSI, an elt whose choices are all constant with an "
+              "out-of-range constant index over no rows (`SELECT elt(5, 'a', 'b') FROM t WHERE false`) is empty in Spark "
+              "(live 3.5.10: the plan is pruned to an empty relation before ConstantFolding evaluates the Elt), and the "
+              "dialect raises INVALID_ARRAY_INDEX when it folds the constant call. An elt with a column choice is "
+              "evaluated per row, as in Spark (`test/cases/never_evaluated.sql`).",
               "- A STRING operand of `+` / `-` with a day-time interval that Spark 3.5 resolves inside its type-coercion "
               "pass is rejected there (UNEXPECTED_INPUT_TYPE, the operand shown as DOUBLE), and both dialects accept "
               "it (the string read as a timestamp, then the interval added). The cause is the order of Spark's analyzer "
