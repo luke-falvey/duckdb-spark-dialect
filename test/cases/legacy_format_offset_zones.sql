@@ -1,9 +1,10 @@
 -- date_format / from_unixtime under spark.sql.legacy.timeParserPolicy=LEGACY print through SimpleDateFormat over the
 -- hybrid calendar: the instant is rebased by the days the local date's fields move (Julian before 1582-10-15, the
--- skipped days 1582-10-05 .. 14 landing on 1582-10-15). For a session zone written as an offset (+05:30, -05:00,
--- UTC+5) Spark takes that shift from the UTC date instead, so a local time whose UTC date is the day before (or
--- after) a calendar change prints a day off: 1582-10-15 00:00 at +05:30 is 'Sat Oct 16 1582'. GMT+05:30 and region
--- zones rebase by the local date. (conf-fuzz seed 9128, P2c)
+-- skipped days 1582-10-05 .. 14 landing on 1582-10-15). For a session zone written as a bare offset (+05:30, -05:00)
+-- Spark takes that shift from the UTC date instead, so a local time whose UTC date is the day before (or after) a
+-- calendar change prints a day off: 1582-10-15 00:00 at +05:30 is 'Sat Oct 16 1582'. GMT+05:30 and region zones
+-- rebase by the local date. UTC+5: java.util.TimeZone on JDK 17 does not know the id and uses GMT, so the UTC wall
+-- clock prints (JDK 21 reads it as +05:00). (conf-fuzz seed 9128, P2c)
 -- @config spark.sql.legacy.timeParserPolicy=LEGACY
 -- @matrix spark.sql.session.timeZone=+05:30,-05:00,UTC+5,GMT+05:30,Asia/Kolkata,America/Los_Angeles
 

@@ -930,12 +930,15 @@ void JulianFromEpochDay(int64_t epoch_day, int32_t &year, int32_t &month, int32_
 	year = int32_t(d - 4800 + m / 10);
 }
 
-//! A session zone id java.time reads as an offset (`+05:30`, `-08`, `UTC+5`, `UT-03:00`): the legacy rebase of
-//! these takes the date it shifts by in UTC. `GMT+05:30`, `Etc/GMT-5` and region ids rebase by the local date.
+//! A session zone id written as a bare offset (`+05:30`, `-08`): the legacy rebase of these takes the date it shifts
+//! by in UTC. `GMT+05:30`, `Etc/GMT-5` and region ids rebase by the local date.
 bool IsUtcRebasedZoneId(const string &id) {
-	if (!id.empty() && (id[0] == '+' || id[0] == '-')) {
-		return true;
-	}
+	return !id.empty() && (id[0] == '+' || id[0] == '-');
+}
+
+//! A session zone id `UTC+5` / `UT-03:00`: java.util.TimeZone (JDK 17, the reference) does not know the id java.time
+//! gives it (`UTC+05:00`) and falls back to GMT, so the legacy formatter prints the instant's UTC wall clock
+bool IsLegacyGmtZoneId(const string &id) {
 	for (auto prefix : {"UTC", "UT"}) {
 		auto n = strlen(prefix);
 		if (id.size() > n && id.compare(0, n, prefix) == 0 && (id[n] == '+' || id[n] == '-')) {
@@ -948,6 +951,11 @@ bool IsUtcRebasedZoneId(const string &id) {
 //! java.text.SimpleDateFormat.format (LEGACY policy) with Locale.US: millisecond precision, every letter count valid
 void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string &out,
                            const FormatZone *zone = nullptr) {
+	FormatZone gmt {"GMT", 0, "GMT"};
+	if (zone && zone->offset != 0 && IsLegacyGmtZoneId(zone->id)) {
+		ts = timestamp_t(Timestamp::GetEpochMicroSeconds(ts) - int64_t(zone->offset) * Interval::MICROS_PER_SEC);
+		zone = &gmt;
+	}
 	date_t date;
 	dtime_t time;
 	Timestamp::Convert(ts, date, time);
@@ -956,8 +964,8 @@ void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, s
 	int32_t hour, minute, second, micros;
 	Time::Convert(time, hour, minute, second, micros);
 	// Spark rebases the instant to the hybrid calendar by the days the local date's fields move
-	// (LegacyJulianShift); for a session zone written as an offset (`+05:30`, `UTC+5`, not `GMT+05:30` or a
-	// region) it takes that shift from the UTC date instead, so near a calendar change the date moves a day
+	// (LegacyJulianShift); for a session zone written as a bare offset (`+05:30`, not `GMT+05:30` or a region) it
+	// takes that shift from the UTC date instead, so near a calendar change the date moves a day
 	int64_t shift_date = date.days;
 	if (zone && zone->offset != 0 && IsUtcRebasedZoneId(zone->id)) {
 		auto utc_micros = Timestamp::GetEpochMicroSeconds(ts) - int64_t(zone->offset) * Interval::MICROS_PER_SEC;
