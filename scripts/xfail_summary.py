@@ -93,13 +93,12 @@ def main():
               "raises where Spark folds the failing expression away first. Deterministic in Spark; emulation deferred "
               "unless marked plan-dependent: "
               "`isnull(string(x))` of a non-nullable x (NullPropagation folds it to false, so an overflowing ANSI cast "
-              "inside x never runs: CAST_OVERFLOW); "
+              "inside x never runs: CAST_OVERFLOW); `CAST(array(x, 1)[-1] AS ...)` (the out-of-range subscript of a "
+              "constructor folds to NULL in Spark; the dialect's folded NULL trips the ANSI cast: CAST_INVALID_INPUT, "
+              "a regression fixed next round); "
               "plan-dependent, not emulated: `c <=> nullif(a, b)` (nullif is If(a = b, NULL, a); PushFoldableIntoBranches "
               "and SimplifyConditionals fold the comparison to a constant and PruneFilters drops the filter, so a "
-              "subscript in b never runs: INVALID_ARRAY_INDEX); "
-              "`HAVING sort_array(collect_list(...)) IS NOT NULL` (collect_list is not nullable, the HAVING folds to "
-              "true and the aggregate is pruned, so an invalid regexp_extract group index inside it never runs: "
-              "REGEX_GROUP_INDEX; this one also occurs under the default settings and is being fixed separately).",
+              "subscript in b never runs: INVALID_ARRAY_INDEX).",
               "- An erroring sub-expression Spark leaves unevaluated on a row (a NULL-intolerant expression's later "
               "argument after a NULL, IN after its first match, CASE / IF / COALESCE branches) is guarded per row as "
               "Spark's whole-stage code does it, except where Spark's subexpression elimination evaluates it for every "

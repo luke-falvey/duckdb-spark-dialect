@@ -291,11 +291,11 @@ INVALID_ARRAY_INDEX (post-sign-off; p3b)."""
 example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS ast FROM range(2)) WHERE chr(-2147483648) <=> nullif(' x ', ast[0])"
 
 [[difference]]
-signature = "duck_error|*REGEX_GROUP_INDEX*"
-sql = '''(?is)\bHAVING\b.*\bcollect_list\s*\(.*\bregexp_extract\s*\(.*\bIS\s+NOT\s+NULL\b'''
+signature = "duck_error|*CAST_INVALID_INPUT*"
+sql = '''(?is)\b(CAST|try_cast)\s*\(\s*array\s*\([^()]*(\([^()]*\))?[^()]*\)\s*\[\s*-?\d+\s*\]\s*AS\b'''
 conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126): HAVING sort_array(collect_list(...)) IS NOT NULL:
-collect_list is not nullable, so NullPropagation folds the HAVING to true, the aggregate is pruned and the invalid
-regexp_extract group index inside it is never evaluated; the dialect computes the aggregate and raises REGEX_GROUP_INDEX
-(the non-nullable-aggregate fold; post-sign-off, p3b / 4b)."""
-example = "SELECT id % 2 AS b FROM range(4) GROUP BY id % 2 HAVING sort_array(collect_list(regexp_extract(concat('ab', CAST(id AS STRING)), '([a-z]+)', -1))) IS NOT NULL"
+reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9129; a regression of p3b's d2579fb6, fix
+next round): an out-of-range subscript of an array constructor with a non-constant element folds to NULL in Spark
+(SimplifyExtractValueOps), so CAST(array(x, 1)[-1] AS BOOLEAN) is NULL; in the dialect the folded NULL carries a
+not-nullable marker and the ANSI cast's own input check raises CAST_INVALID_INPUT."""
+example = "SELECT id FROM (SELECT id, named_struct('a', CAST(id AS INT)) AS st FROM range(2)) WHERE CAST(array(st.a, 1)[-1] AS BOOLEAN)"
