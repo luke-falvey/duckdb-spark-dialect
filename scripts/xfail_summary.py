@@ -95,10 +95,9 @@ def main():
               "inside x never runs: CAST_OVERFLOW); a subscript of the empty literal `array()` (ARRAY<VOID>: the "
               "element is VOID and becomes a NULL literal where it is coerced, e.g. a CASE branch: INVALID_ARRAY_INDEX); "
               "`c <=> nullif(a, b)` (nullif is If(a = b, NULL, a); PushFoldableIntoBranches and SimplifyConditionals fold "
-              "the comparison to a constant, so a subscript in b never runs: INVALID_ARRAY_INDEX); "
-              "`HAVING sort_array(collect_list(...)) IS NOT NULL` (collect_list is not nullable, the HAVING folds to "
-              "true and the aggregate is pruned, so an invalid regexp_extract group index inside it never runs: "
-              "REGEX_GROUP_INDEX; this one also occurs under the default settings and is being fixed separately).",
+              "the comparison to a constant, so a subscript in b never runs: INVALID_ARRAY_INDEX). "
+              "`HAVING sort_array(collect_list(...)) IS NOT NULL` (the HAVING folds to true and the aggregate is pruned) "
+              "is emulated (P4b, seed 9125).",
               "- An erroring sub-expression Spark leaves unevaluated on a row (a NULL-intolerant expression's later "
               "argument after a NULL, IN after its first match, CASE / IF / COALESCE branches) is guarded per row as "
               "Spark's whole-stage code does it, except where Spark's subexpression elimination evaluates it for every "

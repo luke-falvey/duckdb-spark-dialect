@@ -361,11 +361,3 @@ constant and the subscript in p (ast[0] of an empty array) is never evaluated; t
 INVALID_ARRAY_INDEX (post-sign-off; p3b)."""
 example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS ast FROM range(2)) WHERE chr(-2147483648) <=> nullif(' x ', ast[0])"
 
-[[difference]]
-signature = "duck_error|*REGEX_GROUP_INDEX*"
-sql = '''(?is)\bHAVING\b.*\bcollect_list\s*\(.*\bregexp_extract\s*\(.*\bIS\s+NOT\s+NULL\b'''
-reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126): HAVING sort_array(collect_list(...)) IS NOT NULL:
-collect_list is not nullable, so NullPropagation folds the HAVING to true, the aggregate is pruned and the invalid
-regexp_extract group index inside it is never evaluated; the dialect computes the aggregate and raises REGEX_GROUP_INDEX
-(the non-nullable-aggregate fold; post-sign-off, p3b / 4b)."""
-example = "SELECT id % 2 AS b FROM range(4) GROUP BY id % 2 HAVING sort_array(collect_list(regexp_extract(concat('ab', CAST(id AS STRING)), '([a-z]+)', -1))) IS NOT NULL"
