@@ -270,6 +270,7 @@
 {"percentile", 2, 1, false, "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"},
 {"percentile_approx", 3, 1, false, "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"},
 {"percentile_approx", 3, 2, false, "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"},
+{"regexp_replace", 4, 3, false, "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"},
 {"round", 2, 1, false, "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"},
 {"schema_of_csv", 1, 0, false, "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"},
 {"schema_of_json", 1, 0, false, "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"},
