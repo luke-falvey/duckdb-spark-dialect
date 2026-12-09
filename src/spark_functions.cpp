@@ -10503,9 +10503,35 @@ void IntervalRangeCastCheck(Builder &b, const Expression &expr, const IntervalSo
 }
 
 string SetOperationOrdinal(idx_t n) {
-	static const char *names[] = {"first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
-	                              "tenth"};
-	return n < 10 ? string(names[n]) : to_string(n + 1) + "th";
+	// Spark's ordinalNumber: "first", "second", "third", then "4th", "5th", ... ("22th")
+	static const char *names[] = {"first", "second", "third"};
+	return n < 3 ? string(names[n]) : to_string(n + 1) + "th";
+}
+
+//! The operator CheckAnalysis names: the node name upper-cased (UNION for UNION ALL / DISTINCT; EXCEPT ALL, INTERSECT
+//! ALL; MINUS is EXCEPT)
+string SetOperationName(const LogicalOperator &op) {
+	string name = op.type == LogicalOperatorType::LOGICAL_UNION    ? "UNION"
+	              : op.type == LogicalOperatorType::LOGICAL_EXCEPT ? "EXCEPT"
+	                                                               : "INTERSECT";
+	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all) {
+		name += " ALL";
+	}
+	return name;
+}
+
+//! Spark's INCOMPATIBLE_COLUMN_TYPE ("<operator> can only be ... of the first table.<hint>."): from SQL a set operation
+//! is a nested binary node, so the failing input is the second table; `type` and `first` are Spark's type names
+//! unquoted; the ANSI hint ends with its own sentence, so the message ends in ".." without it
+[[noreturn]] void ThrowIncompatibleColumnType(const string &op_name, idx_t column, const string &type, const string &first,
+                                              bool ansi_hint = false) {
+	string hint = ansi_hint ? "\nTo fix the error, you might need to add explicit type casts. If necessary set "
+	                          "spark.sql.ansi.enabled to false to bypass this error."
+	                        : "";
+	throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with compatible column types. "
+	                      "The %s column of the second table is \"%s\" type which is not compatible with \"%s\" at the "
+	                      "same column of the first table.%s.",
+	                      op_name, SetOperationOrdinal(column), type, first, hint);
 }
 
 //! UNION / INTERSECT / EXCEPT of a year-month and a day-time interval column: Spark has no common type
@@ -10567,14 +10593,8 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 				}
 				return string(k == IntervalKind::YEAR_MONTH ? "INTERVAL YEAR TO MONTH" : "INTERVAL DAY TO SECOND");
 			};
-			auto name = op.type == LogicalOperatorType::LOGICAL_UNION    ? "UNION"
-			            : op.type == LogicalOperatorType::LOGICAL_EXCEPT ? "EXCEPT"
-			                                                             : "INTERSECT";
-			throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with compatible "
-			                      "column types. The %s column of the %s table is \"%s\" type which is not "
-			                      "compatible with \"%s\" at the same column of the first table.",
-			                      name, SetOperationOrdinal(column), SetOperationOrdinal(i), spelling(kind, bindings[column]),
-			                      spelling(expected, first[column]));
+			ThrowIncompatibleColumnType(SetOperationName(op), column, spelling(kind, bindings[column]),
+			                            spelling(expected, first[column]));
 		}
 	}
 }
@@ -12770,10 +12790,45 @@ bool SetOpHasMap(const LogicalType &type) {
 	}
 }
 
+//! Whether DuckDB's set binder has no cast between two column types of a set operation, so the lenient dialect would
+//! fail with "Unimplemented type for cast" on the first non-NULL row: a date / timestamp with a number, boolean or
+//! binary, or a binary with a number or boolean (also as an element, key, value or field of a nested type)
+bool LenientSetOpCastFails(const LogicalType &a_p, const LogicalType &b_p) {
+	auto a = Normalize(a_p), b = Normalize(b_p);
+	if (a.id() == LogicalTypeId::LIST && b.id() == LogicalTypeId::LIST) {
+		return LenientSetOpCastFails(ListType::GetChildType(a), ListType::GetChildType(b));
+	}
+	if (a.id() == LogicalTypeId::MAP && b.id() == LogicalTypeId::MAP) {
+		return LenientSetOpCastFails(MapType::KeyType(a), MapType::KeyType(b)) ||
+		       LenientSetOpCastFails(MapType::ValueType(a), MapType::ValueType(b));
+	}
+	if (a.id() == LogicalTypeId::STRUCT && b.id() == LogicalTypeId::STRUCT &&
+	    StructType::GetChildCount(a) == StructType::GetChildCount(b)) {
+		for (idx_t i = 0; i < StructType::GetChildCount(a); i++) {
+			if (LenientSetOpCastFails(StructType::GetChildType(a, i), StructType::GetChildType(b, i))) {
+				return true;
+			}
+		}
+		return false;
+	}
+	auto ka = SetOpKindOf(a), kb = SetOpKindOf(b);
+	auto scalar = [](SetOpKind k) { return k == SetOpKind::NUMBER || k == SetOpKind::BOOLEAN; };
+	if (ka == SetOpKind::DATETIME || kb == SetOpKind::DATETIME) {
+		auto other = ka == SetOpKind::DATETIME ? kb : ka;
+		return scalar(other) || other == SetOpKind::BINARY;
+	}
+	if (ka == SetOpKind::BINARY || kb == SetOpKind::BINARY) {
+		return scalar(ka == SetOpKind::BINARY ? kb : ka);
+	}
+	return false;
+}
+
 //! UNION / EXCEPT / INTERSECT: Spark widens each column of the inputs to a common type (left to right, as Spark's
 //! nested binary set operations) and rejects the query at analysis when there is none and the types are not equal up
-//! to field names (DuckDB picks a type and fails, or not, when it casts the rows)
-void StrictSetOperationTypes(LogicalOperator &op, bool ansi) {
+//! to field names (DuckDB picks a type and fails, or not, when it casts the rows). The lenient dialect (`lenient`)
+//! raises Spark's error only for a column DuckDB has no cast for (LenientSetOpCastFails: INT with TIMESTAMP, BOOLEAN
+//! with DATE, ...), where it would otherwise fail with "Unimplemented type for cast"; other columns stay lenient.
+void StrictSetOperationTypes(LogicalOperator &op, bool ansi, bool lenient = false) {
 	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_EXCEPT &&
 	    op.type != LogicalOperatorType::LOGICAL_INTERSECT) {
 		return;
@@ -12781,12 +12836,23 @@ void StrictSetOperationTypes(LogicalOperator &op, bool ansi) {
 	if (op.children.size() < 2) {
 		return;
 	}
-	auto name = op.type == LogicalOperatorType::LOGICAL_UNION    ? "UNION"
-	            : op.type == LogicalOperatorType::LOGICAL_EXCEPT ? "EXCEPT"
-	                                                             : "INTERSECT";
+	auto name = SetOperationName(op);
 	op.children[0]->ResolveOperatorTypes();
 	auto columns = op.children[0]->types.size();
 	for (idx_t column = 0; column < columns; column++) {
+		if (lenient) {
+			bool fails = false;
+			auto first = SetOpInputType(*op.children[0], column);
+			for (idx_t i = 1; i < op.children.size() && !fails; i++) {
+				op.children[i]->ResolveOperatorTypes();
+				if (column < op.children[i]->types.size()) {
+					fails = LenientSetOpCastFails(first, SetOpInputType(*op.children[i], column));
+				}
+			}
+			if (!fails) {
+				continue;
+			}
+		}
 		auto current = SetOpInputType(*op.children[0], column);
 		for (idx_t i = 1; i < op.children.size(); i++) {
 			auto &child = *op.children[i];
@@ -12804,11 +12870,21 @@ void StrictSetOperationTypes(LogicalOperator &op, bool ansi) {
 				break;
 			}
 			if (r == SetOpWiden::NONE) {
-				throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with compatible "
-				                      "column types. The %s column of the %s table is \"%s\" type which is not "
-				                      "compatible with \"%s\" at the same column of the first table.",
-				                      name, SetOperationOrdinal(column), SetOperationOrdinal(i),
-				                      StringUtil::Upper(SparkTypeName(next)), StringUtil::Upper(SparkTypeName(current)));
+				// the ANSI hint: a UNION the default coercion rules would have widened (extraHintForAnsiTypeCoercionPlan;
+				// EXCEPT / INTERSECT are checked with the default rules already)
+				LogicalType lenient_wider;
+				bool hint = ansi && op.type == LogicalOperatorType::LOGICAL_UNION &&
+				            SetOpWiderType(current, next, false, lenient_wider) == SetOpWiden::OK;
+				ThrowIncompatibleColumnType(name, column, StringUtil::Upper(SparkTypeName(next)),
+				                            StringUtil::Upper(SparkTypeName(current)), hint);
+			}
+			// the model's result is a stand-in of the right kind; the message names the widened type (Spark reports
+			// the left input after the inner node widened it: 1 UNION 2L UNION DATE is DATE vs BIGINT)
+			auto kc = SetOpKindOf(current), kn = SetOpKindOf(next);
+			if (kc == SetOpKind::NUMBER && kn == SetOpKind::NUMBER) {
+				wider = LogicalType::DefaultForceMaxLogicalType(Normalize(current), Normalize(next));
+			} else if (kc == SetOpKind::DATETIME && kn == SetOpKind::DATETIME) {
+				wider = Normalize(current).id() == LogicalTypeId::DATE ? next : current;
 			}
 			current = wider;
 		}
@@ -12941,11 +13017,13 @@ void InlineTableEvaluation(ClientContext &context, LogicalOperator &op) {
 
 void CheckUnionColumnTypes(LogicalOperator &op) {
 	// The set binder projects casts to the common type on the inputs of a native UNION.
-	for (auto &child : op.children) {
+	for (idx_t i = 0; i < op.children.size(); i++) {
+		auto &child = op.children[i];
 		if (child->type != LogicalOperatorType::LOGICAL_PROJECTION) {
 			continue;
 		}
-		for (auto &expr : child->expressions) {
+		for (idx_t column = 0; column < child->expressions.size(); column++) {
+			auto &expr = child->expressions[column];
 			if (!BoundCastExpression::IsCast(*expr)) {
 				continue;
 			}
@@ -12955,8 +13033,10 @@ void CheckUnionColumnTypes(LogicalOperator &op) {
 			if (!BoundCastExpression::IsTryCast(cast) &&
 			    ((source.id() == LogicalTypeId::INTERVAL && target.id() == LogicalTypeId::TIMESTAMP) ||
 			     (source.id() == LogicalTypeId::TIMESTAMP && target.id() == LogicalTypeId::INTERVAL))) {
-				throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] UNION cannot combine %s and %s",
-				                      SparkTypeName(source), SparkTypeName(target));
+				// the cast is on this input's column: the other input has the target type
+				auto type = StringUtil::Upper(SparkTypeName(i == 0 ? target : source));
+				auto first = StringUtil::Upper(SparkTypeName(i == 0 ? source : target));
+				ThrowIncompatibleColumnType(SetOperationName(op), column, type, first);
 			}
 		}
 	}
@@ -13971,6 +14051,8 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 		InSubqueryIntervalFamilies(op);
 		StrictCoercionChecks(b, op, ansi);
 		StrictSetOperationTypes(op, ansi);
+	} else {
+		StrictSetOperationTypes(op, ansi, true);
 	}
 	InlineTableTypes(op, strict);
 	InlineTableEvaluation(b.context, op);
@@ -14043,14 +14125,8 @@ void RejectedSetOperationCast(LogicalOperator &op) {
 			if (types[i] == types[0] || types[i].id() == LogicalTypeId::INVALID) {
 				continue;
 			}
-			auto name = op.type == LogicalOperatorType::LOGICAL_UNION    ? "UNION"
-			            : op.type == LogicalOperatorType::LOGICAL_EXCEPT ? "EXCEPT"
-			                                                             : "INTERSECT";
-			throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with compatible "
-			                      "column types. The %s column of the %s table is \"%s\" type which is not "
-			                      "compatible with \"%s\" at the same column of the first table.",
-			                      name, SetOperationOrdinal(column), SetOperationOrdinal(i),
-			                      StringUtil::Upper(SparkTypeName(types[i])), StringUtil::Upper(SparkTypeName(types[0])));
+			ThrowIncompatibleColumnType(SetOperationName(op), column, StringUtil::Upper(SparkTypeName(types[i])),
+			                            StringUtil::Upper(SparkTypeName(types[0])));
 		}
 	}
 }
