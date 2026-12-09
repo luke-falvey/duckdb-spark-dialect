@@ -17808,6 +17808,9 @@ static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state
 			}
 			if ((marked || roots.count(expr.get())) && items.count(tested) &&
 			    (SparkNonNullable(*tested) || null_item(*tested))) {
+				// (the folded nodes are freed: no stale address stays in the sets a later node could reuse)
+				items.erase(tested);
+				roots.erase(expr.get());
 				auto alias = expr->GetAlias();
 				expr = make_uniq<BoundConstantExpression>(
 				    Value::BOOLEAN(expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL));
@@ -17877,6 +17880,7 @@ static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state
 			return;
 		}
 		item->SetAlias(expr->GetAlias());
+		roots.erase(expr.get());
 		items.insert(item.get());
 		expr = std::move(item);
 	};

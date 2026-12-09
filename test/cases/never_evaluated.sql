@@ -698,3 +698,23 @@ SELECT NULL INTERSECT SELECT timestamp_millis(xxhash64(0 || g || 7)) FROM ne_t;
 SELECT NULL EXCEPT ALL SELECT timestamp_millis(xxhash64(0 || g || 7)) FROM ne_t;
 
 SELECT NULL MINUS SELECT timestamp_millis(xxhash64(0 || g || 7) + k) FROM ne_t;
+
+-- the item of a derived array(...) under the user's null test across a window, a LIMIT, a non-deterministic filter,
+-- a filter over a non-deterministic projection, a plain filter and an ORDER BY (engine review of the F3 fold)
+SELECT id, a[5] IS NULL, row_number() OVER (ORDER BY id) FROM (SELECT id, array(id, 2) AS a FROM ne_t) d ORDER BY id;
+
+SELECT a[5] IS NULL FROM (SELECT array(id, 2) AS a FROM ne_t LIMIT 3) d;
+
+SELECT count(*) FROM (SELECT id, array(id, 2) AS a FROM ne_t) d WHERE rand() > -1 AND a[5] IS NULL;
+
+SELECT a[5] IS NULL FROM (SELECT id, array(id, 2) AS a FROM ne_t) d WHERE rand() > -1;
+
+SELECT a[5] IS NULL FROM (SELECT id, rand() AS r, array(id, 2) AS a FROM ne_t) d WHERE id > 0;
+
+SELECT a[5] IS NULL FROM (SELECT id, array(id, 2) AS a FROM ne_t) d WHERE id > 0;
+
+SELECT a[5] IS NULL FROM (SELECT id, array(id, 2) AS a FROM ne_t ORDER BY id) d;
+
+SELECT id, CASE WHEN id > 50 THEN a[5] END FROM (SELECT id, array(id, 2) AS a FROM ne_t) d WHERE rand() > -1 ORDER BY id;
+
+SELECT id, CASE WHEN id > 50 THEN a[5] END FROM (SELECT id, rand() AS r, array(id, 2) AS a FROM ne_t) d WHERE id > 0 ORDER BY id;
