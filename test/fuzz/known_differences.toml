@@ -239,6 +239,15 @@ both dialects too."""
 example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'2020-01-01 00:00:00') AS t(tn)"
 
 [[difference]]
+signature = "duck_error|*"
+sql = 'contains\s*\(\s*CASE WHEN arrays_overlap\s*\(\s*slice\s*\('
+reason = """Spark folds contains(CASE WHEN c THEN 'false' END, 'a,b0') to false before evaluating c, through
+PushFoldableIntoBranches, NullPropagation / ConstantFolding, ReplaceNullWithFalseInPredicate, SimplifyConditionals and
+PruneFilters (an empty relation: slice(array(1, 2, 3), 0, 2) never runs); the dialect evaluates the condition (Spark
+expert, live 3.5.10; seed 9022; coordinator ruling: not emulated)."""
+example = "SELECT id FROM range(3) WHERE contains(CASE WHEN arrays_overlap(slice(array(1, 2, 3), 0, 2), array(id)) THEN try_cast((100 IS NULL) AS STRING) END, ('a,b' || 0))"
+
+[[difference]]
 signature = "mismatch|*"
 sql = '(?is)(\bcount\s*\(|\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b|\bis(not)?null\s*\().*\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\)|\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\).*\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b'
 reason = """A Spark 3.5.10 nullability defect: Cast(DATE -> TIMESTAMP / TIMESTAMP_NTZ).nullable is false (Cast.canNullSafeCast

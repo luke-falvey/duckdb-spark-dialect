@@ -97,3 +97,69 @@ SELECT id, CASE WHEN contains(regexp_extract('a', '([a-z]+)', -1), g) THEN X'00'
 
 SELECT id, CASE WHEN true THEN 1 WHEN element_at(ai, 0) > 0 THEN 2 END, CASE WHEN 1 = 2 THEN element_at(ai, 0) ELSE id END
 FROM ne_t ORDER BY id;
+
+-- ===== Spark's subexpression elimination: a repeated sub-expression is evaluated for every row of a projection =====
+SELECT id, concat(vc, regexp_extract(g, '', 5), regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+SELECT id, vc || regexp_extract(g, '', 5), vc || upper(regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+SELECT id, concat(vc, regexp_extract(g, '', 5)), coalesce(upper(regexp_extract(g, '', 5)), g) FROM ne_t WHERE vc IS NULL;
+
+SELECT id, g IN (g, upper(regexp_extract(g, '', 5))), concat(vc, regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+-- not repeated where Spark counts: a later branch of a conditional, the second argument of COALESCE
+SELECT id, concat(vc, regexp_extract(g, '', 5)), if(id > 5, upper(regexp_extract(g, '', 5)), 'a') FROM ne_t WHERE vc IS NULL;
+
+SELECT id, concat(vc, regexp_extract(g, '', 5)), coalesce(g, upper(regexp_extract(g, '', 5))) FROM ne_t WHERE vc IS NULL;
+
+SELECT id, concat(vc, regexp_extract(g, '', 5)), concat(vc, regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+-- ===== SimplifyConditionals: a CASE whose values are all NULL is NULL (seed 9018) =====
+SELECT percentile(array_min(CASE WHEN element_at(array(NULL, 1), 0) = k THEN CAST(NULL AS ARRAY<INT>)
+  WHEN CAST(NULL AS BOOLEAN) THEN array(NULL, 1) END), 0.5) FROM ne_t;
+
+SELECT id, CASE WHEN element_at(ai, 0) > 0 THEN CAST(NULL AS STRING) END FROM ne_t ORDER BY id;
+
+-- ===== ReplaceNullWithFalseInPredicate / BooleanSimplification in a CASE condition (seed 9021) =====
+SELECT id, CASE WHEN element_at(ai, 0) BETWEEN k AND array_position(ai, NULL) THEN 0 WHEN g IS NULL THEN 1 ELSE 2 END
+FROM ne_t ORDER BY id;
+
+-- ===== IsNull of a non-nullable expression (hash, xxhash64) is false (seed 9021) =====
+SELECT id FROM ne_t WHERE xxhash64(regexp_extract(g, '', 5)) IS NULL OR hash(regexp_extract(g, '', 6)) IS NULL OR id > 0
+ORDER BY id;
+
+-- ===== COALESCE truncated after a constant: a CTE column only it read is never computed (seed 9019) =====
+WITH c AS (SELECT id, k, split_part(vc, ', ', 0) AS y FROM ne_t) SELECT id FROM c WHERE coalesce('2024-02-29', y) = 'x' OR id > 1
+ORDER BY id;
+
+-- ===== AND evaluates its right side where its left side is not false, also when both halves share a subexpression =====
+SELECT id, k > 2 AND element_at(ai, 0) > 0, length(g) > 5 AND length(g) < element_at(ai, 0) FROM ne_t WHERE id = 1;
+
+-- ===== SimplifyConditionals: equal branches with a condition that raises (error() in a macro is deterministic) =====
+SELECT id FROM ne_t WHERE CASE array_min(array_insert(array(1, 2, 3), 0, k)) WHEN 5S THEN id > 1 ELSE id > 1 END
+ORDER BY id;
+
+SELECT id, if(map_contains_key(map(vc, k), g), k, k) FROM ne_t ORDER BY id;
+
+-- ===== a CTE column no reference reads is never computed, nor folded =====
+WITH c AS (SELECT id, regexp_extract('abc', 'a(b', 1) AS y FROM ne_t) SELECT id FROM c ORDER BY id;
+
+WITH c AS (SELECT id, regexp_extract('abc', 'a(b', 1) AS y FROM ne_t), d AS (SELECT id, y FROM c) SELECT id FROM d
+ORDER BY id;
+
+-- ===== PushPredicateThroughNonJoin: a filter that can raise crosses a deterministic projection (seed 9011) =====
+WITH c AS (SELECT id, g, try_cast(map(vc, k) AS STRING) AS y FROM ne_t)
+SELECT id, y FROM c WHERE length(g || 'abc') > 20 OR id <> 2 ORDER BY id;
+
+SELECT id, y FROM (SELECT id, g, map(vc, k) AS y FROM ne_t) WHERE length(g) > 20 OR id <> 2 ORDER BY id;
+
+-- the filter reads the fallible column: it raises for the row the filter would drop (size(map(...)) would not: Spark
+-- folds it to the number of entries)
+SELECT id FROM (SELECT id, g, map(vc, k) AS y FROM ne_t) WHERE length(g) > 20 OR element_at(y, 'a') > 5 ORDER BY id;
+
+-- ===== IsNull / IsNotNull of a non-nullable value: a constructor, a cast of one to STRING (seed 9011) =====
+SELECT id, isnull(CAST(map(vc, 2) AS STRING)), isnotnull(CAST(array(element_at(ai, 0)) AS STRING)), isnull(map(vc, k))
+FROM ne_t ORDER BY id;
+
+-- a TRY cast of a map to STRING is nullable: the map is built, and raises for the NULL key
+SELECT id, isnull(try_cast(map(vc, 2) AS STRING)) FROM ne_t ORDER BY id;
