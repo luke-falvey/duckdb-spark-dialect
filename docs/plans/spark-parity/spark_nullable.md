@@ -9,8 +9,9 @@ Ground truth is Spark's *optimized* nullability: whether the optimizer folds `is
 | Bound node | Spark class | Rule |
 |---|---|---|
 | constant | Literal | nullable iff NULL |
-| cast (not TRY) | Cast Cast.scala:449 | child.nullable || Cast.forceNullable(from, to) (Cast.scala:339-357, `SparkModelForceNullable`, TIMESTAMP_NTZ a type of its own); a cast of a non-NULL constant that cannot fail is not nullable (ConstantFolding). Every cast node reads so: a plain cast without ANSI binds as a DuckDB TRY_CAST |
-| a user's try_cast | Cast (TRY) | decided at bind (BindTryCastValue): (String, Binary) and an up-cast (canUpCast, `SparkModelCanUpCast`) keep child.nullable; any other is tagged `spark_nullable_value` (Cast.scala:514-524) |
+| cast (not TRY) | Cast Cast.scala:449 | child.nullable || Cast.forceNullable(from, to) (Cast.scala:339-357, `SparkModelForceNullable`, TIMESTAMP_NTZ a type of its own); a cast of a non-NULL constant that cannot fail is not nullable (ConstantFolding). Under ANSI a plain cast is `spark_ansi_null_check(TRY_CAST ...)`, read with this rule |
+| DuckDB TRY_CAST | Cast (TRY rule) | (String, Binary) and an up-cast (`SparkModelCanUpCast`) keep child.nullable, anything else is nullable (Cast.scala:514-524): never tighter than the non-TRY rule, so it holds for a plain cast without ANSI (bound as a TRY_CAST) and the dialect's own conversions |
+| a user's try_cast | Cast (TRY) | also decided at bind (BindTryCastValue): any TRY cast that is not (String, Binary) or an up-cast is tagged `spark_nullable_value`, which covers its kernels (nested types, double -> float) |
 | raise_error, try_add / try_subtract / try_multiply | RaiseError, TryAdd / ... | tagged `spark_nullable_value` at bind (nullable; the tag passes its value's statistics through, marked may-be-NULL) |
 | CASE | CaseWhen / If conditionalExpressions.scala:159 | a branch value or the ELSE (none: NULL), after SimplifyConditionals: a branch whose condition is never true is dropped, one always true ends the CASE (IsNotNull / IsNull of a non-nullable operand fold first); a value that raises (the dialect's `error`) returns nothing |
 | COALESCE | Coalesce nullExpressions.scala:51 | children.forall(nullable) |
@@ -70,7 +71,7 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:bitmap_bucket_number` | CHILDREN | BitmapBucketNumber | — |
 | `kernel:spark_abs` | CHILDREN | Abs | Abs arithmetic.scala:165 |
 | `kernel:spark_abs_exact` | CHILDREN | Abs (ANSI) | Abs arithmetic.scala:165 |
-| `kernel:spark_ansi_null_check` | CHILDREN | Cast (ANSI: raises, never NULL for a non-NULL input) | Cast Cast.scala:449 |
+| `kernel:spark_ansi_null_check` | CUSTOM | Cast (ANSI: raises, never NULL for a non-NULL input) | Cast Cast.scala:449 |
 | `kernel:spark_atan2` | CHILDREN | Atan2 | Atan2 mathExpressions.scala:1251 |
 | `kernel:spark_cast_error@@` | CHILDREN | Cast (ANSI overflow check: raises) | Cast Cast.scala:449 |
 | `kernel:spark_comparator_sort` | CHILDREN | ArraySort | ArraySort higherOrderFunctions.scala:388 |

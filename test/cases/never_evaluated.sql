@@ -515,3 +515,9 @@ SELECT isnull(CAST(element_at(array(1.5D), coalesce(id, 0) + 5) AS FLOAT)) FROM 
 SELECT count(CAST(element_at(array(1.5D), coalesce(id, 0) + 5) AS FLOAT)) FROM ne_t;
 
 SELECT isnull(CAST(element_at(array(array(1)), coalesce(id, 0) + 5) AS ARRAY<BIGINT>)) FROM ne_t;
+
+-- a plain cast of a literal that comes out NULL (non-ANSI: bound as a TRY_CAST) is nullable; ANSI raises (re-review N1,
+-- live 3.5.10)
+SELECT coalesce(CAST(1e40D AS DECIMAL(10,0)), 7);
+
+SELECT CAST(1e40D AS DECIMAL(10,0)) IS NULL;

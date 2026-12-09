@@ -11550,8 +11550,15 @@ bool SparkNullableCast(const BoundFunctionExpression &cast, const vector<const E
 	auto &child = BoundCastExpression::Child(cast);
 	auto from = BoundCastExpression::SourceType(cast);
 	auto &to = cast.GetReturnType();
-	// every cast node reads as Spark's non-TRY Cast: a user's try_cast that Spark declares nullable is tagged
-	// spark_nullable_value when it is bound (BindTryCastValue); a plain cast without ANSI binds as a DuckDB TRY_CAST
+	if (BoundCastExpression::IsTryCast(cast)) {
+		// a DuckDB TRY_CAST (a plain cast without ANSI, the dialect's own conversions, a user's try_cast): Spark's TRY
+		// rule (Cast.scala:514-524): (String, Binary) and an up-cast keep the child's nullability, anything else is
+		// nullable. Never tighter than the non-TRY rule (no forceNullable cast is an up-cast), so it holds whatever
+		// the TRY_CAST stands for; a user's try_cast is also tagged when it is bound (BindTryCastValue)
+		bool keeps = (SparkKindOf(from) == SparkTypeKind::STRING && SparkKindOf(to) == SparkTypeKind::BINARY) ||
+		             SparkModelCanUpCast(from, to);
+		return !keeps || SparkNullable(child, sources);
+	}
 	if (child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && !cast.CanThrow()) {
 		// ConstantFolding: a cast of a non-NULL literal that cannot fail is a non-NULL literal
 		return child.Cast<BoundConstantExpression>().GetValue().IsNull();
@@ -11563,6 +11570,22 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
                        const vector<const Expression *> *sources) {
 	auto &children = func.GetChildren();
 	auto &key = row.key;
+	if (StringUtil::StartsWith(key, "kernel:spark_ansi_null_check")) {
+		// an ANSI cast: the check raises where its TRY_CAST makes a non-NULL input NULL, so together they are Spark's
+		// non-TRY Cast: child.nullable || forceNullable (Cast.scala:514-524, 339-357). Its other child is the input's
+		// IS NOT NULL, never nullable
+		if (children.empty()) {
+			return true;
+		}
+		auto &inner = *children[0];
+		if (BoundCastExpression::IsCast(inner) &&
+		    BoundCastExpression::IsTryCast(inner.Cast<BoundFunctionExpression>())) {
+			auto &cast = inner.Cast<BoundFunctionExpression>();
+			return SparkNullable(BoundCastExpression::Child(cast), sources) ||
+			       SparkModelForceNullable(BoundCastExpression::SourceType(cast), cast.GetReturnType());
+		}
+		return SparkNullable(inner, sources);
+	}
 	if (StringUtil::StartsWith(key, "kernel:spark_date_to_timestamp")) {
 		// Cast(date, timestamp) is not force-nullable, Cast(date, timestamp_ntz) is (Cast.scala:339-357)
 		return children.empty() || IsNtzType(func.GetReturnType()) || SparkNullable(*children[0], sources);

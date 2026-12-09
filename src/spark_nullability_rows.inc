@@ -53,7 +53,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:bitmap_bucket_number", SparkNullRule::CHILDREN, "BitmapBucketNumber"},
     {"kernel:spark_abs", SparkNullRule::CHILDREN, "Abs"},
     {"kernel:spark_abs_exact", SparkNullRule::CHILDREN, "Abs (ANSI)"},
-    {"kernel:spark_ansi_null_check", SparkNullRule::CHILDREN, "Cast (ANSI: raises, never NULL for a non-NULL input)"},
+    {"kernel:spark_ansi_null_check", SparkNullRule::CUSTOM, "Cast (ANSI: raises, never NULL for a non-NULL input)"},
     {"kernel:spark_atan2", SparkNullRule::CHILDREN, "Atan2"},
     {"kernel:spark_cast_error@@", SparkNullRule::CHILDREN, "Cast (ANSI overflow check: raises)"},
     {"kernel:spark_comparator_sort", SparkNullRule::CHILDREN, "ArraySort"},
