@@ -333,3 +333,11 @@ SELECT id, coalesce(concat_ws(',', g, array('a')[5]), g), coalesce(concat(coales
   coalesce(nvl(g, 'x') || array('a')[5], g), coalesce(concat(g, array('a')[5]), 'z') FROM ne_t ORDER BY id;
 
 SELECT id FROM ne_t WHERE array(NULL)[2] IS UNKNOWN;
+
+-- an inner COALESCE cut after its not-nullable item leaves no column: the whole first argument is folded and raises
+-- (engine review, live 3.5.10)
+SELECT coalesce(coalesce(array('a')[5], g), 'z') FROM ne_t;
+
+SELECT nvl(nvl(array('a')[5], g), g) FROM ne_t;
+
+SELECT coalesce(upper(coalesce(array('a')[5], g)), 'z') FROM ne_t;

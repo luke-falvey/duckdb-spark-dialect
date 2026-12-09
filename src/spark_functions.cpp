@@ -15954,6 +15954,39 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 //! without raising (isConditionalBranch), then SimplifyExtractValueOps rewrites an out-of-range literal item of the
 //! array constructor to NULL, also under ANSI: nvl(vc, array(NULL)[1]) is vc, never raising. Outside a conditional
 //! the constant item is folded first and raises (array(0, 1)[5]).
+//! Whether Spark folds `expr` once NullPropagation has cut its COALESCEs after their first argument declared not
+//! nullable: a column, a volatile call or a subquery left after the cut keeps it unfoldable (coalesce(array('a')[5], g)
+//! is cut to the foldable item; coalesce(g, array('a')[5]) keeps g)
+static bool FoldableAfterCut(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF || expr.IsVolatile() ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+		return false;
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (!FoldableAfterCut(*child)) {
+				return false;
+			}
+			if (NonNullableExpression(*child)) {
+				return true;
+			}
+		}
+		return true;
+	}
+	bool any_child = false;
+	bool result = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		any_child = true;
+		result = result && FoldableAfterCut(child);
+	});
+	return any_child ? result : expr.IsFoldable();
+}
+
 static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expression> &expr, bool conditional) {
 	if (conditional && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr->Cast<BoundFunctionExpression>();
@@ -16012,7 +16045,7 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 			}
 			bool foldable = true;
 			for (idx_t i = 0; i < cut; i++) {
-				foldable = foldable && children[i]->IsFoldable();
+				foldable = foldable && FoldableAfterCut(*children[i]);
 			}
 			auto &first = *children[0];
 			bool sure = NonNullableExpression(first);
@@ -16023,13 +16056,9 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 				sure = !(base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 				         base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value");
 			}
-			if (!sure) {
-				std::function<void(const Expression &)> find = [&](const Expression &e) {
-					sure = sure || e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
-					ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { find(child); });
-				};
-				find(first);
-			}
+			// a column left after Spark's cut (not one in a tail it drops: coalesce(coalesce(array('a')[5], g), 'z')
+			// raises, live 3.5.10)
+			sure = sure || !FoldableAfterCut(first);
 			first_conditional = !foldable && sure;
 		}
 		for (idx_t i = 0; i < children.size(); i++) {
