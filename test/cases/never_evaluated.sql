@@ -326,3 +326,10 @@ SELECT greatest(element_at(ai, 0), 0) FROM ne_t;
 -- equal CASE branches over a constant operand: the comparison with the item is never evaluated (seed 9132)
 SELECT id, CASE date_format(make_date('2024', 2, 5), 'EEE MMM d yyyy') WHEN array(g)[5] THEN bin ELSE bin END
 FROM ne_t ORDER BY id;
+
+-- Concat is nullable when a child is, ConcatWs when its separator is, Coalesce not when an argument is not: the
+-- COALESCE is cut after such a first argument and its item folded as a conditional branch (engine review, live 3.5.10)
+SELECT id, coalesce(concat_ws(',', g, array('a')[5]), g), coalesce(concat(coalesce(g, 'x'), array('a')[5]), g),
+  coalesce(nvl(g, 'x') || array('a')[5], g), coalesce(concat(g, array('a')[5]), 'z') FROM ne_t ORDER BY id;
+
+SELECT id FROM ne_t WHERE array(NULL)[2] IS UNKNOWN;

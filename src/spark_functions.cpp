@@ -11130,6 +11130,10 @@ bool VoidItemOutOfRange(const Expression &expr) {
 	int64_t size;
 	if (base.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 	    !base.Cast<BoundConstantExpression>().GetValue().IsNull()) {
+		// array() and array(NULL, ...) reach here folded to a constant (the subscript's argument coercion folds its
+		// base), as do other VOID-array expressions (array_repeat(NULL, n), flatten(array(array(NULL))), a CASE),
+		// whose item Spark declares nullable and evaluates: those are read as the constructor too, a documented
+		// difference (known_differences.md)
 		size = int64_t(ListValue::GetChildren(base.Cast<BoundConstantExpression>().GetValue()).size());
 	} else if (base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 	           base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value") {
@@ -11176,6 +11180,21 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 		// Greatest / Least skip NULL arguments: not nullable when one argument is not (nullable = children.forall),
 		// so isnotnull(greatest(element_at(ai, 0), 0)) is true without evaluating element_at (seed 9128)
 		auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		auto &arguments = expr.Cast<BoundFunctionExpression>().GetChildren();
+		if (name == "||" || name == "concat") {
+			// Concat: nullable when a child is (live 3.5.10: coalesce(concat(coalesce(g, 'x'), array('a')[5]), g) is
+			// NULL, the coalesce cut to the concat)
+			for (auto &child : arguments) {
+				if (!NonNullableExpression(*child, sources)) {
+					return false;
+				}
+			}
+			return !arguments.empty();
+		}
+		if (name == "concat_ws") {
+			// ConcatWs: nullable when its separator is
+			return !arguments.empty() && NonNullableExpression(*arguments[0], sources);
+		}
 		if (name == "greatest" || name == "least") {
 			for (auto &child : expr.Cast<BoundFunctionExpression>().GetChildren()) {
 				if (NonNullableExpression(*child, sources)) {
@@ -11184,6 +11203,15 @@ bool NonNullableExpression(const Expression &expr, const vector<const Expression
 			}
 			return false;
 		}
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// Coalesce: not nullable when an argument is not (nvl(g, 'x'))
+		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (NonNullableExpression(*child, sources)) {
+				return true;
+			}
+		}
+		return false;
 	}
 	switch (expr.GetExpressionType()) {
 	case ExpressionType::COMPARE_NOT_DISTINCT_FROM: // EqualNullSafe (<=>, equal_null)
@@ -15969,25 +15997,40 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 		// (a CASE, or the constant it folded to), or an expression over a column that the dialect cannot prove not
 		// nullable (live 3.5.10: coalesce(translate(array(NULL)[5], g, g), g) is g; coalesce(upper(array(NULL)[5]), g)
 		// and coalesce(array(NULL)[1], g) raise; seed 9132)
+		// Spark cuts the COALESCE after its first argument it declares not nullable; what is left, if not foldable,
+		// keeps its arguments conditional branches, the first one too. The dialect proves non-nullability only for
+		// some expressions, so the first argument counts as conditional only where that is sure: proven not nullable,
+		// over a column, or a bare item of a non-constructor base (coalesce(upper(array(NULL)[5]), g) still raises)
 		bool first_conditional = false;
-		if (!expr->IsFoldable() && !children.empty() && !NonNullableExpression(*children[0])) {
+		if (!children.empty()) {
+			idx_t cut = children.size();
+			for (idx_t i = 0; i < children.size(); i++) {
+				if (NonNullableExpression(*children[i])) {
+					cut = i + 1;
+					break;
+				}
+			}
+			bool foldable = true;
+			for (idx_t i = 0; i < cut; i++) {
+				foldable = foldable && children[i]->IsFoldable();
+			}
 			auto &first = *children[0];
-			if (first.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			bool sure = NonNullableExpression(first);
+			if (!sure && first.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 			    first.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_extract" &&
 			    !first.Cast<BoundFunctionExpression>().GetChildren().empty()) {
 				auto &base = *first.Cast<BoundFunctionExpression>().GetChildren()[0];
-				first_conditional =
-				    !(base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-				      base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value");
-			} else {
-				bool column = false;
+				sure = !(base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				         base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value");
+			}
+			if (!sure) {
 				std::function<void(const Expression &)> find = [&](const Expression &e) {
-					column = column || e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+					sure = sure || e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
 					ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { find(child); });
 				};
 				find(first);
-				first_conditional = column;
 			}
+			first_conditional = !foldable && sure;
 		}
 		for (idx_t i = 0; i < children.size(); i++) {
 			NullConditionalConstantItems(context, children[i], conditional || i > 0 || first_conditional);
