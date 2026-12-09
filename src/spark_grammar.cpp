@@ -1920,10 +1920,10 @@ ExprPtr TransformSubstrFrom(PEGTransformer &t, ParseResult &pr) {
 
 //! SpExtractCall <- 'EXTRACT' '(' List(Expression)? ')': Spark's function form extract(field, source), any expression
 //! as the field. It is an alternative of SpecialFunctionExpression after DuckDB's ExtractExpression, so EXTRACT(field
-//! FROM source) keeps its rule, and only an unqualified EXTRACT in expression position reaches it (a relation named
-//! extract, main.extract(...) and `extract`(...) do not). Two arguments are date_part(field, source), named
-//! extract(field FROM source) (SparkFunctionNameText); another count is the call extract(...), which RewriteFunction
-//! rejects with Spark's WRONG_NUM_ARGS
+//! FROM source) keeps its rule, and only an unqualified EXTRACT in expression position reaches it: a relation named
+//! extract and main.extract(...) do not, and `extract`(...), a function name, is the macro extract (the same
+//! date_part). Two arguments are date_part(field, source), named extract(field FROM source) (SparkFunctionNameText);
+//! another count is the call extract(...), which RewriteFunction rejects with Spark's WRONG_NUM_ARGS
 bool CheckFoldableArguments(ParsedExpression &expr);
 
 template <bool STRICT = false>
@@ -9343,8 +9343,13 @@ string SparkStableAlias(const string &text) {
 				if (word == "CAST" || word == "TRY_CAST") {
 					cast_spans.emplace_back(k + 1, close);
 				}
-			} else if (word == "SUBSTRING" || word == "SUBSTR" || word == "EXTRACT") {
-				// the FROM forms have a rule of their own; extract(field, source) is a function call
+			} else if (word == "EXTRACT") {
+				// EXTRACT(field FROM source) has a rule of its own, the FROM right after the field; extract(field, source)
+				// is a function call, also with a FROM further in (extract('year', CASE WHEN a IS DISTINCT FROM b ...))
+				up[k] = k + 3 < tokens.size() && tokens[k + 3].kind == 'w' &&
+				        StringUtil::CIEquals(tokens[k + 3].text, "FROM");
+			} else if (word == "SUBSTRING" || word == "SUBSTR") {
+				// the FROM forms have a rule of their own
 				up[k] = has_top_level(k + 1, {"FROM"}, false);
 			} else if (word == "POSITION") {
 				up[k] = has_top_level(k + 1, {"IN"}, false);
@@ -14159,6 +14164,10 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	// extract(field, source), Spark's function form: tried after DuckDB's EXTRACT(field FROM source), and like it a
 	// special function (FunctionCallPost below applies to both)
 	g.AddChoice("SpecialFunctionExpression", "SpExtractCall");
+	// Spark's EXTRACT(field FROM source) takes an identifier as the field, not a string literal (DuckDB's
+	// ExtractStringArgument): EXTRACT('year' FROM d) is PARSE_SYNTAX_ERROR at FROM, as SpExtractCall then fails there
+	g.ReplaceRule("ExtractArgument <- ExtractDatePartArgument / ExtractIdentifierArgument",
+	              g.GetRule("ExtractArgument")->transform_process);
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<WindowBoundaryExpression, FrameExpressionPost>(g, "FrameExpression");

@@ -38,3 +38,15 @@ SELECT extract(NULL, DATE '2019-08-12'), EXTRACT(Year FROM DATE '2019-08-12'), E
        eXtract(concat('ye', 'ar'), DATE '2019-08-12');
 
 SELECT EXTRACT(NULL, DATE '2019-08-12'), Extract('Month', DATE '2019-08-12');
+
+-- @set spark.sql.stableDerivedColumnAlias.enabled=true
+SELECT extract('year', CASE WHEN a IS DISTINCT FROM b THEN d1 ELSE d2 END),
+       extract(year FROM CASE WHEN a IS DISTINCT FROM b THEN d1 ELSE d2 END)
+FROM VALUES (1, 2, DATE '2019-08-12', DATE '2020-01-01') AS t(a, b, d1, d2);
+
+-- the FROM form takes an identifier as the field: a number, a qualified name or a string is PARSE_SYNTAX_ERROR at FROM
+SELECT extract(1 FROM DATE '2019-08-12');
+
+SELECT extract(a.b FROM DATE '2019-08-12');
+
+SELECT extract('year' FROM DATE '2019-08-12');
