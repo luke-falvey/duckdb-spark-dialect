@@ -45,8 +45,8 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 39,
-      "ids": 19,
+      "entries": 40,
+      "ids": 20,
       "cases": 120,
       "by_id": {
         "central-moment-partitions": 2,
@@ -66,6 +66,7 @@
         "spark-defect-in-subquery-in-aggregate": 7,
         "spark-defect-join-condition-correlated-subquery": 5,
         "spark-jvm-identity-hash": 14,
+        "statistics-pruned-fallible-subtree": 0,
         "struct-empty-field-name": 3,
         "timestamp-extreme-instants": 16
       }
@@ -82,8 +83,8 @@
     }
   },
   "xfail": {
-    "entries": 60,
-    "ids": 25,
+    "entries": 61,
+    "ids": 26,
     "cases": 201
   },
   "run": {
