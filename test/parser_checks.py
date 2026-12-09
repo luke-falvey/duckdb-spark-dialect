@@ -767,6 +767,9 @@ CHECKS += [
     ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
     # the written-name rebind (OnPlanningError) is only requested for a query whose parse added written-name aliases.
     # DuckDB's own error for a select-list alias equal to a missing column is the trigger text it matches on
+    # iff's UNRESOLVED_ROUTINE is the Spark dialects' only: DuckDB's own dialect has no iff either (its catalog error)
+    ("iff_duckdb_dialect", None, ("script", ["SELECT 1", "RESET current_dialect"], "SELECT iff(true, 1, 2)"),
+     ("error", "Catalog Error: Scalar Function with name iff does not exist")),
     ("rebind_trigger_text", None, ("script", ["RESET current_dialect"], "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
      ("error", "cannot be referenced before it is defined")),
     # a Spark select first (aliases added), then DuckDB's dialect: its statements are not bound again without aliases
