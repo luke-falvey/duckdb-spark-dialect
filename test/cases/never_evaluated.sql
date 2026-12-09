@@ -176,3 +176,6 @@ SELECT id, array(id, k)[5], array(id, k)[-1], array(id, k)[1], lag(array(0, id)[
 SELECT array(0, 1)[5] FROM ne_t;
 
 SELECT id, ai[5] FROM ne_t ORDER BY id;
+
+-- under ANSI an out-of-range literal index of the array constructor is declared not nullable (seed 9123 [23])
+SELECT id, isnotnull(array(id, k)[3]), isnull(array(id, k)[-1]) FROM ne_t ORDER BY id;
