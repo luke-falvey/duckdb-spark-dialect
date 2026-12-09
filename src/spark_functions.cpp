@@ -841,6 +841,9 @@ bool IsNullLiteralArgument(const Expression &e) {
 //! NULL, so its other children are never evaluated, and a scalar subquery among them never runs (no
 //! SCALAR_SUBQUERY_TOO_MANY_ROWS, no error of its own). Such a subquery argument is replaced by a NULL of its type
 //! before DuckDB plans it; the call is bound with the same argument types (and keeps its analysis errors).
+static bool ContainsHigherOrderFunction(const Expression &expr);
+static bool ContainsEltIndexError(const Expression &e);
+
 bool NullPropagation(FunctionBindExpressionInput &input) {
 	static const unordered_set<string> NULL_INTOLERANT = {
 	    "add",    "subtract", "multiply", "divide", "div",    "remainder",  "mod",       "negative",  "positive",
@@ -872,8 +875,11 @@ bool NullPropagation(FunctionBindExpressionInput &input) {
 		}
 		// (only when an argument is left unevaluated by it: otherwise the call is NULL for that argument anyway)
 		Value value;
+		// (not a user's higher-order function or an elt: Spark never folds those, transform(NULL, x -> x) is NULL only
+		// when evaluated, after the arguments before it)
 		if ((has_subquery || can_throw) && constant->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
-		    constant->IsFoldable() && !ContainsSubquery(*constant) &&
+		    constant->IsFoldable() && !ContainsSubquery(*constant) && !ContainsHigherOrderFunction(*constant) &&
+		    !ContainsEltIndexError(*constant) &&
 		    ExpressionExecutor::TryEvaluateScalar(input.context, *constant, value) && value.IsNull()) {
 			has_null = true;
 			break;
@@ -16055,11 +16061,42 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 //! A call to one of Spark's higher-order functions (transform, filter, exists, aggregate, ...): Spark never folds one
 //! (HigherOrderFunction keeps Expression.foldable = false), even over a literal array. DuckDB folds it like any other
 //! call with constant arguments.
+//! The dialect's own lambdas (the macros' and the grammar's: array_max, array_distinct, sort_array, base64, ...) are not
+//! Spark higher-order functions: Spark folds those functions. A macro's lambda names its parameters with the reserved
+//! `__l_` prefix and its body reads one (the grammar's `__spark_` lambdas implement user higher-order functions:
+//! zip_with, map_filter, a transform's index or lambda-less argument). Any other lambda, a user's `x -> ...` (also one that ignores its
+//! parameter), stays a higher-order function; a user's lambda inside a dialect lambda's body is found by the recursion
+//! (seed 9156: array_max(array_intersect(NULL, ai)) + x folds to NULL, as Spark's NullPropagation folds it).
+static bool DialectLambdaBody(const Expression &body, idx_t parameters) {
+	// the lambda's parameters are the references below `parameters` (the others are captured values); a dialect lambda
+	// reads one under its reserved name (a reference can also carry a struct field's alias: struct_pack('v' := __l_x))
+	bool reads_reserved = false;
+	std::function<void(const Expression &)> walk = [&](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			reads_reserved = reads_reserved || (e.Cast<BoundReferenceExpression>().Index() < parameters &&
+			                                    StringUtil::StartsWith(e.GetAlias().GetIdentifierName(), "__l_"));
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(e, walk);
+	};
+	walk(body);
+	return reads_reserved;
+}
+
 static bool ContainsHigherOrderFunction(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
-		if (info && dynamic_cast<const ListLambdaBindData *>(info.get())) {
-			return true;
+		if (info) {
+			if (auto lambda = dynamic_cast<const ListLambdaBindData *>(info.get())) {
+				// (list_reduce's lambda takes the accumulator and the element; an index parameter comes last)
+				auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+				idx_t parameters = (StringUtil::Contains(name, "reduce") ? 2 : 1) + (lambda->has_index ? 1 : 0);
+				// a user's higher-order function inside a dialect lambda's body counts too
+				if (!lambda->lambda_expr || !DialectLambdaBody(*lambda->lambda_expr, parameters) ||
+				    ContainsHigherOrderFunction(*lambda->lambda_expr)) {
+					return true;
+				}
+			}
 		}
 	}
 	bool found = false;
@@ -16310,6 +16347,16 @@ static bool NullIntolerantCall(const Expression &expr) {
 		static const unordered_set<string> CONTAINS = {"list_contains", "array_contains", "map_contains"};
 		if (CONTAINS.count(func.GetName().GetIdentifierName())) {
 			return true;
+		}
+		// the integral arithmetic kernels (+ - * div % and their try_ forms) are NULL for a NULL argument, as Spark's
+		// NullIntolerant arithmetic: x + <a value that folds to NULL here> is NULL, x never evaluated (seed 9156)
+		auto &bound = expr.Cast<BoundFunctionExpression>();
+		if (func.GetName().GetIdentifierName() == "spark_kernel" && bound.BindInfo()) {
+			auto kernel = dynamic_cast<const SparkKernelData *>(bound.BindInfo().get());
+			if (kernel && (StringUtil::StartsWith(kernel->key, "spark_integral_op(") ||
+			               StringUtil::StartsWith(kernel->key, "spark_integral_try_op("))) {
+				return true;
+			}
 		}
 		if (func.GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING) {
 			return false;
