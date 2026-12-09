@@ -192,6 +192,7 @@ bool IsSparkFunction(const string &lower_name) {
 bool SparkIsAggregateName(const string &name);
 bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 
+
 namespace {
 
 using ExprP = unique_ptr<Expression>;
@@ -6486,6 +6487,41 @@ ExprP BinaryOfCastString(ClientContext &context, ExprP &e) {
 
 void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result);
 
+//! Spark's Decimal(d) at `scale`: BigDecimal(Double.toString(d)) (FloatingDecimal's digits, jdk_floating_decimal.hpp)
+//! moved to the scale with HALF_UP, as the unscaled value of a DECIMAL(38, scale); NULL for NaN / infinity / more than 38
+//! digits. Built from the digits directly: DuckDB's VARCHAR -> DECIMAL cast of the exponent text is NULL for a
+//! DECIMAL(p, p) and truncates instead of rounding past the INT32 width (engine review)
+static bool SparkDoubleToUnscaled(double value, int32_t scale, hugeint_t &out) {
+	if (!std::isfinite(value)) {
+		return false;
+	}
+	if (value == 0) {
+		out = hugeint_t(0);
+		return true;
+	}
+	bool negative = value < 0;
+	string digits;
+	int exponent;
+	jdk::FloatingDecimalDigits(negative ? -value : value, false, digits, exponent);
+	// value = 0.d1 d2 ... dn * 10^exponent; the unscaled value keeps the first exponent + scale digits
+	int64_t keep = int64_t(exponent) + scale;
+	if (keep > 38) {
+		return false;
+	}
+	hugeint_t unscaled(0);
+	for (int64_t i = 0; i < keep; i++) {
+		unscaled = unscaled * hugeint_t(10) + hugeint_t(i < int64_t(digits.size()) ? digits[i] - '0' : 0);
+	}
+	if (keep >= 0 && keep < int64_t(digits.size()) && digits[keep] >= '5') {
+		unscaled += hugeint_t(1); // HALF_UP on the first dropped digit
+	}
+	if (unscaled >= Hugeint::POWERS_OF_TEN[38]) {
+		return false;
+	}
+	out = negative ? -unscaled : unscaled;
+	return true;
+}
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -6572,6 +6608,28 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		}
 	}
 	if (IsDecimal(target)) {
+		if (IsFloating(source)) {
+			// Spark: Decimal(d) is BigDecimal(Double.toString(d)) (a FLOAT widened to DOUBLE first), changed to the
+			// target's precision with HALF_UP; NaN / infinity / too wide are NULL. Not the double's binary expansion:
+			// CAST(128.92D AS DECIMAL(30, 15)) is 128.920000000000000, so to_char(128.92D, '999.99') fits (P8,
+			// conf-fuzz seed 9131; live 3.5.10)
+			auto scale = int32_t(DecimalType::GetScale(target));
+			auto wide = LogicalType::DECIMAL(38, uint8_t(scale));
+			ScalarFunction convert(Identifier("spark_double_decimal@@" + to_string(scale)), {LogicalType::DOUBLE}, wide,
+			                       [scale](DataChunk &args, ExpressionState &, Vector &result) {
+				                       UnaryExecutor::Execute<double, hugeint_t>(
+				                           args.data[0], result, args.size(), [&](double value) -> optional<hugeint_t> {
+					                           hugeint_t unscaled;
+					                           if (!SparkDoubleToUnscaled(value, scale, unscaled)) {
+						                           return optional<hugeint_t>();
+					                           }
+					                           return unscaled;
+				                           });
+			                       });
+			auto wide_value = b.Kernel(convert, b.Cast(std::move(e), LogicalType::DOUBLE));
+			// to the target width: the same scale, NULL when it does not fit
+			return target == wide ? std::move(wide_value) : b.Cast(std::move(wide_value), target, true);
+		}
 		if (IsString(source)) {
 			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
 			                                       LogicalType::VARCHAR, WideDecimalGuardKernel),
@@ -21731,7 +21789,8 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	bool null_argument = false;
 	for (auto &arg : args) {
 		Value folded;
-		if (IsNullConstant(*arg) || IsNull(Normalize(arg->GetReturnType())) ||
+		// (a NULL-typed argument that is not constant, if(flag, raise_error(msg), NULL), is still evaluated and raises)
+		if (IsNullConstant(*arg) ||
 		    (arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg) &&
 		     ExpressionExecutor::TryEvaluateScalar(input.context, *arg, folded) && folded.IsNull())) {
 			null_argument = true;
@@ -21746,34 +21805,12 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	for (auto &arg : args) {
 		parts.push_back(all_lists || all_blobs ? std::move(arg) : ToSparkString(b, std::move(arg)));
 	}
-	// Spark's generated Concat stops at the first NULL argument row by row: elt(-1, ...) || <raises> is NULL and never
-	// evaluates the second argument (differential seed 9137). When an argument after the first can raise, it is
-	// evaluated only on the rows where every argument before it is not NULL (CASE WHEN a IS NULL THEN NULL ELSE a ||
-	// ... END); the arguments it tests are evaluated twice, so they must not be volatile
-	bool lazy = false;
-	if (!null_argument) {
-		bool plain = true;
-		for (idx_t i = 0; i < parts.size(); i++) {
-			if (i > 0 && plain && parts[i]->CanThrow()) {
-				lazy = true;
-			}
-			plain = plain && !parts[i]->IsVolatile() && !ContainsSubquery(*parts[i]);
-		}
-	}
-	ExprP result;
-	if (lazy) {
-		result = std::move(parts.back());
-		for (idx_t i = parts.size() - 1; i-- > 0;) {
-			auto test = b.IsNull(parts[i]->Copy());
-			auto joined = b.Op("||", std::move(parts[i]), std::move(result));
-			auto joined_type = joined->GetReturnType();
-			result = b.Case(std::move(test), b.NullOf(joined_type), std::move(joined));
-		}
-	} else {
-		result = std::move(parts[0]);
-		for (idx_t i = 1; i < parts.size(); i++) {
-			result = b.Op("||", std::move(result), std::move(parts[i]));
-		}
+	// (row by row Spark's generated Concat also stops at the first NULL argument, but a subexpression it hoists (CSE) or
+	// its interpreted path over a VALUES table evaluates every argument, so the dialect does not make the later arguments
+	// lazy: never_evaluated.sql / conditional_predicates.sql)
+	ExprP result = std::move(parts[0]);
+	for (idx_t i = 1; i < parts.size(); i++) {
+		result = b.Op("||", std::move(result), std::move(parts[i]));
 	}
 	if (null_argument && !IsNullConstant(*result)) {
 		// an argument folds to NULL but DuckDB's binder did not see a NULL constant: the concatenation is that NULL (the
