@@ -269,3 +269,42 @@ false (Spark expert reasoning, live 3.5.10: count(try_cast(date_from_unix_date(b
 VALUES (123456789012L) is 1; the constant IS NULL is false; over a column IS NULL is true). Plan-shaped, so the dialect
 counts and tests the NULL it returns (0, true). Fuzz seed 9021; Spark-side note in upstream_drafts.md."""
 example = "SELECT count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) FROM VALUES (123456789012L) AS t(bi)"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?i)\bNULL\s*\|\|'''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9123): Concat's generated code evaluates its arguments
+left to right and stops at the first NULL one, so `NULL || coalesce(st.b, si)` never runs the ANSI cast of 'x' to
+BIGINT; interpreted Spark (codegen off) evaluates every argument and raises too (Spark expert, live 3.5.10)."""
+example = "SELECT NULL || coalesce(s, si) FROM (SELECT 'x' AS s, CAST(id AS SMALLINT) AS si FROM range(2))"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?is)\bformat_string\s*\(.*\bIS\s+(NOT\s+)?NULL\b'''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): a filter `y IS NULL` over a CTE /
+derived column y = format_string(<literal format>, ...): Spark inlines y (CollapseProject), and IsNull of the
+non-nullable FormatString (its nullable is its format's) folds to false, so ast[-1] is never evaluated. Written inline
+the dialect folds it too (SparkNonNullable); through the column it computes the projection (Spark expert, live 3.5.10)."""
+example = "WITH c AS (SELECT id, format_string('%s', a[-1]) AS y FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS a FROM range(2))) SELECT id FROM c WHERE y IS NULL OR id > 0"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?i)\belement_at\s*\(\s*array\s*\(\s*\)'''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): element_at(array(), 1) has type VOID,
+and the analyzer's ImplicitTypeCasts replaces a VOID argument of an ExpectsInputTypes function that is not
+ImplicitCastInputTypes (timestamp_millis) by a NULL literal, so it is never evaluated; abs(element_at(array(), 1)) and
+the bare call raise in Spark too (Spark expert, live 3.5.10)."""
+example = "SELECT timestamp_millis(element_at(array(), 1)) FROM range(2)"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?is)\bregexp_extract\s*\([^()]*\)\s*IS\s+(NOT\s+)?NULL\b'''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): regexp_extract over non-nullable
+arguments is non-nullable (TernaryExpression), and NullPropagation folds `... IS NULL` to false before ConstantFolding
+would raise REGEX_GROUP_INDEX; the dialect's regexp_extract binds as a CASE that SparkNonNullable does not read (Spark
+expert, live 3.5.10)."""
+example = "SELECT id FROM range(2) WHERE regexp_extract('0', '', 5) IS NULL"

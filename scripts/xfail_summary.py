@@ -103,6 +103,16 @@ def main():
               "ProjectExec lists (after CollapseProject, window and grouping inputs pulled into a Project) can differ "
               "from DuckDB's projections, so which sub-expressions share a scope can differ (Spark expert, live 3.5.10; "
               "`test/cases/never_evaluated.sql`).",
+              "- Under ANSI (conf fuzz seed 9123; Spark expert, live 3.5.10; conf-scoped fuzzer known differences), the "
+              "dialect raises where Spark does not evaluate the failing expression. Plan-dependent, not emulated: "
+              "`NULL || x` (Concat's generated code stops at the first NULL argument; interpreted Spark evaluates x "
+              "and raises too). Deterministic in Spark; emulation deferred: a filter `y IS NULL` over a CTE / derived "
+              "column y = format_string(<literal format>, ...) (Spark inlines y, then IsNull of the non-nullable "
+              "FormatString folds to false; written inline the dialect folds it too); "
+              "timestamp_millis(element_at(array(), 1)) (the analyzer's ImplicitTypeCasts replaces a NullType argument "
+              "of an ExpectsInputTypes function by a NULL literal); regexp_extract(<literals>) IS NULL (RegExpExtract "
+              "is non-nullable over non-nullable arguments; NullPropagation folds the test before ConstantFolding would "
+              "raise; the dialect's regexp_extract binds as a CASE the nullability table does not read).",
               "- A STRING operand of `+` / `-` with a day-time interval that Spark 3.5 resolves inside its type-coercion "
               "pass is rejected there (UNEXPECTED_INPUT_TYPE, the operand shown as DOUBLE), and both dialects accept "
               "it (the string read as a timestamp, then the interval added). The cause is the order of Spark's analyzer "
