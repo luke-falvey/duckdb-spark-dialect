@@ -431,6 +431,18 @@ def test_shell_runner_reports(tmp_path):
         assert runner.run_batch(["SELECT 1", "SELECT 2"], timeout=2) == expected, body
 
 
+def test_mutate_cap_range_huge_literals():
+    """A mutated range() bound with hundreds of digits is capped, not an OverflowError that stops the fuzz pass."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "fuzz"))
+    from mutate import RANGE_ROWS, cap_range
+    huge = "9" * 400
+    assert cap_range(f"SELECT * FROM range(0, {huge})") == f"SELECT * FROM range(0, {RANGE_ROWS})"
+    assert cap_range(f"SELECT * FROM range(-{huge}, 5)") == f"SELECT * FROM range(-{huge}, {-(1 << 63)})"
+    for q in (f"SELECT * FROM range(0.5, {huge})", "SELECT * FROM range(0, 1e308, 1e-308)"):
+        assert cap_range(q) == q    # a float range starting near 0 is kept as written, as before
+    assert cap_range("SELECT * FROM range(0, 10, 2)") == "SELECT * FROM range(0, 10, 2)"
+
+
 def test_out_of_range_datetimes():
     """Dates / timestamps outside Python's datetime range compare by their internal value (days / microseconds since
     the epoch): the Spark collector keeps PySpark's internal number, DuckDB's client returns text."""

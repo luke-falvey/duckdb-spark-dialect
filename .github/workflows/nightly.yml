@@ -70,25 +70,52 @@ jobs:
             build/duckdb
           if-no-files-found: ignore
 
+  seed:
+    name: Choose the seed
+    runs-on: ubuntu-latest
+    outputs:
+      seed: ${{ steps.seed.outputs.seed }}
+    steps:
+      - name: Choose the seed
+        id: seed
+        run: |
+          SEED="${{ github.event.inputs.seed || '' }}"
+          if [ -z "$SEED" ]; then SEED=$RANDOM$RANDOM; fi
+          echo "seed=$SEED" >> "$GITHUB_OUTPUT"
+          echo "Fuzz seed: $SEED" >> "$GITHUB_STEP_SUMMARY"
+
+  # The fuzz work runs as five parallel jobs (one per matrix part) with the same seed, commands and counts that one
+  # sequential job used to run; in sequence they did not fit in one job's time limit. Each part uploads its own
+  # findings (nightly-fuzz-<part>) and gates its own comparison steps; "Fuzz gate" fails unless every part succeeded.
   fuzz:
-    name: Fuzz
-    needs: [build]
+    name: Fuzz (${{ matrix.part }})
+    needs: [build, seed]
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [mutate-release, mutate-sanitizer, sweep-differential, conf-fuzz, isolation-budget]
+    env:
+      SEED: ${{ needs.seed.outputs.seed }}
+      SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
+        if: ${{ matrix.part != 'mutate-sanitizer' }}
         with:
           name: build-release
           path: release
 
       - uses: actions/download-artifact@v4
+        if: ${{ matrix.part == 'mutate-sanitizer' }}
         with:
           name: build-asan
           path: asan
 
       - name: Check out DuckDB's SQL tests (for the isolation check)
+        if: ${{ matrix.part == 'isolation-budget' }}
         run: git clone --depth 1 --branch "$DUCKDB_VERSION" --filter=blob:none --sparse https://github.com/duckdb/duckdb.git duckdb && git -C duckdb sparse-checkout set test/sql
 
       - uses: actions/setup-python@v5
@@ -96,6 +123,7 @@ jobs:
           python-version: "3.12"
 
       - uses: actions/setup-java@v4
+        if: ${{ matrix.part == 'sweep-differential' || matrix.part == 'conf-fuzz' }}
         with:
           distribution: temurin
           java-version: "17"
@@ -103,15 +131,12 @@ jobs:
       - name: Install Python packages
         run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz pyarrow
 
-      - name: Choose the seed
-        run: echo "SEED=${{ github.event.inputs.seed || '' }}" >> "$GITHUB_ENV" && if [ -z "${{ github.event.inputs.seed }}" ]; then echo "SEED=$RANDOM$RANDOM" >> "$GITHUB_ENV"; fi
-
       - name: Mutation fuzzing (release build)
-        env:
-          SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
+        if: ${{ matrix.part == 'mutate-release' }}
         run: python test/fuzz/mutate.py --seed "$SEED" --budget 200000 --jobs 3 --out test/fuzz/out/mutate
 
       - name: Mutation fuzzing (sanitizer build)
+        if: ${{ matrix.part == 'mutate-sanitizer' }}
         run: |
           chmod +x asan/duckdb
           python test/fuzz/mutate.py --seed "$SEED" --budget 0 --shell asan/duckdb \
@@ -120,57 +145,56 @@ jobs:
 
       - name: Function-argument sweep against Spark
         id: sweep
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'sweep-differential' }}
         continue-on-error: true
-        env:
-          SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/args_sweep.py --seed "$SEED" --out test/fuzz/out/sweep
 
       - name: Differential fuzzing against Spark
         id: differential
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'sweep-differential' }}
         continue-on-error: true
-        env:
-          SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/differential.py --seed "$SEED" --budget 10000 --depth 4 --out test/fuzz/out/differential
 
       - name: Differential fuzzing under random settings (plan E.4)
         id: conf_fuzz
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'conf-fuzz' }}
         continue-on-error: true
-        env:
-          SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/differential.py --seed "$SEED" --budget 20000 --depth 4 --conf-fuzz --out test/fuzz/out/conf-fuzz
 
       - name: Dialect isolation
         id: isolation
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'isolation-budget' }}
         continue-on-error: true
-        env:
-          SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/isolation.py --duckdb-src duckdb --budget 600 --seed "$SEED" --out test/fuzz/out/isolation
 
       - name: Nested-input parse / plan budget (plan 0d)
-        if: ${{ !cancelled() }}
-        env:
-          SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
+        if: ${{ !cancelled() && matrix.part == 'isolation-budget' }}
         run: python test/fuzz/parse_budget.py --depth 25 --budget 1
 
       - name: Summaries
         if: always()
-        run: cat test/fuzz/out/*/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+        run: |
+          echo "Fuzz seed: $SEED" >> "$GITHUB_STEP_SUMMARY"
+          cat test/fuzz/out/*/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
 
       # The comparison steps run to the end even when one fails (continue-on-error), then gate here. A step fails when
       # it has a finding of a failing kind (test/fuzz/compare.py FAILING: mismatch, duck_error, strict_reject,
       # strict_lenient, strict_mismatch, crash, timeout, internal, slow_parse) that test/fuzz/known_differences.toml
       # does not cover; lenient, lenient_runtime, type_mismatch and phase_mismatch are reported only. isolation fails on
-      # any difference. This is the pass criterion of the sign-off's seven seeded runs.
+      # any difference. Each part checks the comparison steps it runs; a step of another part is skipped here, and a
+      # step this part should have run counts as failed unless it succeeded. This is the pass criterion of the
+      # sign-off's seven seeded runs.
       - name: Gate on the comparison steps
         if: always()
         run: |
+          case "${{ matrix.part }}" in
+            sweep-differential) want="sweep:${{ steps.sweep.outcome }} differential:${{ steps.differential.outcome }}" ;;
+            conf-fuzz) want="conf-fuzz:${{ steps.conf_fuzz.outcome }}" ;;
+            isolation-budget) want="isolation:${{ steps.isolation.outcome }}" ;;
+            *) want="" ;;
+          esac
           failed=""
-          for s in "sweep:${{ steps.sweep.outcome }}" "differential:${{ steps.differential.outcome }}" \
-                   "conf-fuzz:${{ steps.conf_fuzz.outcome }}" "isolation:${{ steps.isolation.outcome }}"; do
+          for s in $want; do
             [ "${s#*:}" = "success" ] || failed="$failed ${s%%:*}(${s#*:})"
           done
           if [ -n "$failed" ]; then echo "::error::comparison steps not clean:$failed"; exit 1; fi
@@ -179,9 +203,20 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-fuzz
+          name: nightly-fuzz-${{ matrix.part }}
           path: test/fuzz/out/
           if-no-files-found: ignore
+
+  fuzz-gate:
+    name: Fuzz gate
+    needs: [fuzz]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless every fuzz part succeeded
+        run: |
+          echo "fuzz parts: ${{ needs.fuzz.result }}"
+          if [ "${{ needs.fuzz.result }}" != "success" ]; then echo "::error::a fuzz part failed (${{ needs.fuzz.result }})"; exit 1; fi
 
   configurations:
     name: Case files under the other typing settings (workstream D)

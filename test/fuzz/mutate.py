@@ -51,6 +51,17 @@ def _number(text):
             return None
 
 
+def _rows(start, end, inc):
+    """(end - start) / inc without float overflow: a mutated literal can have hundreds of digits (night of seed 9130:
+    OverflowError in the sanitizer pass). Integers divide exactly; a float quotient that overflows is infinite."""
+    if not any(isinstance(v, float) for v in (start, end, inc)):
+        return (end - start) // inc
+    try:
+        return (end - start) / inc
+    except OverflowError:
+        return float("inf")
+
+
 def cap_range(sql):
     def repl(m):
         a, b, step = m.group(1), m.group(2), m.group(3)
@@ -58,7 +69,7 @@ def cap_range(sql):
             n = _number(a)
             return f"range({RANGE_ROWS})" if n is not None and abs(n) > RANGE_ROWS else m.group(0)
         start, end, inc = _number(a), _number(b), _number(step) if step else 1
-        if None in (start, end, inc) or inc == 0 or (end - start) / inc <= RANGE_ROWS:
+        if None in (start, end, inc) or inc == 0 or _rows(start, end, inc) <= RANGE_ROWS:
             return m.group(0)
         if isinstance(start, float) or isinstance(inc, float):
             return m.group(0) if abs(start) <= RANGE_ROWS else f"range({RANGE_ROWS})"
