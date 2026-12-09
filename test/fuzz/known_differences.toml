@@ -102,8 +102,9 @@ example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L),
 
 [[difference]]
 signature = "mismatch|*"
-sql = '(?i)CAST\(\s*[\w.]+\s+AS\s+FLOAT\s*\)'
-reason = """A column cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5)): Spark's SimplifyCasts folds
+sql = '(?i)CAST\(\s*[\w.\s&|^+*%-]+?\s+AS\s+FLOAT\s*\)'
+reason = """A column or integer expression cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5),
+nanvl(CAST(2147483647 & i AS FLOAT), db): conf-fuzz seed 9123): Spark's SimplifyCasts folds
 Cast(Cast(int, FLOAT), DOUBLE) into Cast(int, DOUBLE), because Cast.canUpCast(INT, FLOAT) holds by numeric precedence,
 so 2147483647 stays exact. But only when the projection reaches that rule: over a local relation (ConvertToLocalRelation)
 or a constant (ConstantFolding) the FLOAT rounding stays (2147483648). Plan-dependent in Spark (live 3.5.10: over range() or a
