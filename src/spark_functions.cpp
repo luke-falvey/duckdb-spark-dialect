@@ -20510,12 +20510,50 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 //! builds the map, and so does ConstantFolding, which runs earlier in the same batch: a lookup made only of literals
 //! is evaluated whole, so map('x', 1, 'x', 2)['x'] raises DUPLICATED_MAP_KEY. nullptr when `base` is not such a
 //! constructor, the lookup is foldable, or the key cannot be evaluated more than once.
+//! spark.sql.mapKeyDedupPolicy=LAST_WIN binds map(k1, v1, ...) as "map"(list_select(keys, map_dedup_first(keys)),
+//! list_select(values, map_dedup_last(keys))): the keys and values lists, or nullptr for another expression
+static bool LastWinMapConstructor(const Expression &base, const Expression *&keys, const Expression *&values) {
+	auto is_call = [](const Expression &e, const char *name, idx_t arity) {
+		return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		       e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == name &&
+		       e.Cast<BoundFunctionExpression>().GetChildren().size() == arity;
+	};
+	auto is_list = [](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			return !e.Cast<BoundConstantExpression>().GetValue().IsNull();
+		}
+		return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		       e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value";
+	};
+	if (!is_call(base, "map", 2)) {
+		return false;
+	}
+	auto &children = base.Cast<BoundFunctionExpression>().GetChildren();
+	if (!is_call(*children[0], "list_select", 2) || !is_call(*children[1], "list_select", 2)) {
+		return false;
+	}
+	auto &k = *children[0]->Cast<BoundFunctionExpression>().GetChildren()[0];
+	auto &v = *children[1]->Cast<BoundFunctionExpression>().GetChildren()[0];
+	if (!is_list(k) || !is_list(v)) {
+		return false;
+	}
+	keys = &k;
+	values = &v;
+	return true;
+}
+
 ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression &key, const LogicalType &value_type) {
-	if (!IsSparkMapConstructor(base) || key.IsVolatile() || ContainsSubquery(key) ||
-	    (base.IsFoldable() && key.IsFoldable())) {
+	if (key.IsVolatile() || ContainsSubquery(key) || (base.IsFoldable() && key.IsFoldable())) {
 		return nullptr;
 	}
-	auto &map = base.Cast<BoundFunctionExpression>();
+	// under LAST_WIN too: SimplifyExtractValueOps does not build the map, so the first equal key wins
+	const Expression *keys_list = nullptr, *values_list = nullptr;
+	if (IsSparkMapConstructor(base)) {
+		keys_list = base.Cast<BoundFunctionExpression>().GetChildren()[0].get();
+		values_list = base.Cast<BoundFunctionExpression>().GetChildren()[1].get();
+	} else if (!LastWinMapConstructor(base, keys_list, values_list)) {
+		return nullptr;
+	}
 	auto elements = [](const Expression &list_p) {
 		const Expression *list = &list_p;
 		if (list->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
@@ -20535,8 +20573,8 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 		}
 		return out;
 	};
-	auto keys = elements(*map.GetChildren()[0]);
-	auto values = elements(*map.GetChildren()[1]);
+	auto keys = elements(*keys_list);
+	auto values = elements(*values_list);
 	if (keys.size() != values.size()) {
 		return nullptr;
 	}
