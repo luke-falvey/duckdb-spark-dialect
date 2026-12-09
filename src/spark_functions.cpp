@@ -16911,6 +16911,57 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			kept.push_back(std::move(check));
 		}
 		checks = std::move(kept);
+		// BooleanSimplification on the values first: x AND false is false and x OR true is true whatever x is (also a
+		// nondeterministic or failing x, never evaluated), an AND's true and an OR's false operand are dropped; so
+		// CASE WHEN c THEN false ELSE (b AND false) END has equal values and c is never evaluated (conf-fuzz 9159-1)
+		std::function<void(unique_ptr<Expression> &)> simplify_boolean = [&](unique_ptr<Expression> &value) {
+			auto type = value->GetExpressionType();
+			if (type != ExpressionType::CONJUNCTION_AND && type != ExpressionType::CONJUNCTION_OR) {
+				return;
+			}
+			bool is_and = type == ExpressionType::CONJUNCTION_AND;
+			auto &children = value->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+			vector<unique_ptr<Expression>> rest;
+			for (auto &child : children) {
+				simplify_boolean(child);
+				Value literal;
+				bool folds = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
+				             !ContainsHigherOrderFunction(*child) && !ContainsEltIndexError(*child) &&
+				             ExpressionExecutor::TryEvaluateScalar(context, *child, literal) && !literal.IsNull();
+				if (folds) {
+					bool truth = BooleanValue::Get(literal.DefaultCastAs(LogicalType::BOOLEAN));
+					if (truth != is_and) {
+						// false in an AND, true in an OR: the conjunction's value
+						auto alias = value->GetAlias();
+						value = make_uniq<BoundConstantExpression>(Value::BOOLEAN(truth));
+						value->SetAlias(alias);
+						return;
+					}
+					// true in an AND, false in an OR: dropped
+					continue;
+				}
+				rest.push_back(std::move(child));
+			}
+			if (rest.empty()) {
+				auto alias = value->GetAlias();
+				value = make_uniq<BoundConstantExpression>(Value::BOOLEAN(is_and));
+				value->SetAlias(alias);
+			} else if (rest.size() == 1) {
+				auto alias = value->GetAlias();
+				value = std::move(rest[0]);
+				if (!alias.empty()) {
+					value->SetAlias(alias);
+				}
+			} else {
+				children = std::move(rest);
+			}
+		};
+		for (auto &check : checks) {
+			simplify_boolean(check.then_expr);
+		}
+		if (case_expr.ElseExpression()) {
+			simplify_boolean(case_expr.ElseMutable());
+		}
 		auto &else_expr = case_expr.ElseExpression();
 		bool same = checks.empty() || (else_expr && !SparkIsNondeterministic(*else_expr) && !ContainsSubquery(*else_expr));
 		// (two values that fold to NULL are the same value: CAST(NULL AS ARRAY<INT>) and the ELSE NULL of a CASE

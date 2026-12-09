@@ -1,0 +1,42 @@
+-- Conf-fuzz findings (seed 9159): expressions Spark 3.5 never evaluates.
+-- 9159-1: BooleanSimplification makes x AND false false and x OR true true whatever x is (a nondeterministic or failing
+-- x too), so a CASE / If whose values become equal is that value and its condition (abs(INT_MIN) under ANSI) is never
+-- evaluated. A parquet table, not a VALUES list (ConvertToLocalRelation evaluates a LocalRelation's plan early).
+
+-- @setup
+CREATE TABLE s59_t (id INT, ai ARRAY<INT>, b BOOLEAN) USING parquet;
+
+-- @setup
+INSERT INTO s59_t VALUES (1, array(1, -2147483648), true), (2, array(3), NULL), (3, NULL, false);
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN false ELSE (b AND false) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN true ELSE (b OR true) END FROM s59_t ORDER BY id;
+
+SELECT id, if(array_contains(transform(ai, x -> abs(x)), 0), false, false AND b) FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN (b AND false) ELSE false END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN (id > 0 AND false) ELSE (b AND false) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN NULL ELSE (b AND false) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN false ELSE (b AND NOT true) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN false ELSE (rand() > 2 AND false) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN 1 ELSE CAST(b AND false AS INT) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN false ELSE ((b AND false) OR (b AND false)) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN true ELSE (b IS NULL OR true) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN b ELSE (b AND true) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN b ELSE (false OR b) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN b ELSE (b AND (id > 0 OR true)) END FROM s59_t ORDER BY id;
+
+SELECT id, CASE WHEN array_contains(transform(ai, x -> abs(x)), 0) THEN false ELSE (b AND CAST(NULL AS BOOLEAN)) END FROM s59_t ORDER BY id;
+
+SELECT id, (b AND false), (b OR true), (b AND true), (false OR b) FROM s59_t ORDER BY id;
