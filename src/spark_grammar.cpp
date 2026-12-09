@@ -3776,14 +3776,18 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	if (renamed != RENAMED.end()) {
 		name = renamed->second;
 	}
-	if (name == "date_part" && parts.size() == 2 && StringUtil::CIEquals(WrittenToken(func), "extract") &&
+	if (name == "date_part" && parts.size() == 2 &&
+	    (StringUtil::CIEquals(WrittenToken(func), "extract") || WrittenSourceStartsWith(func, "extract")) &&
 	    WrittenToken(func, 1) == "(") {
 		// extract(field FROM source), which DuckDB transforms to date_part: Extract's sql, with the field as written
 		auto field = WrittenToken(func, 2);
-		if (!field.empty()) {
+		if (!field.empty() && StringUtil::CIEquals(WrittenToken(func, 3), "FROM")) {
 			out = "extract(" + field + " FROM " + parts[1] + ")";
 			return true;
 		}
+		// extract(expr, source), the function form: Extract's sql spells the field expression
+		out = "extract(" + parts[0] + " FROM " + parts[1] + ")";
+		return true;
 	}
 	if (name == "datepart" && parts.size() == 2) {
 		// DatePart's sql: datepart(field FROM source)
