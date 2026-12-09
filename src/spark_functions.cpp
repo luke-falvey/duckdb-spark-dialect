@@ -4289,6 +4289,9 @@ string SparkDateString(date_t date) {
 	int32_t year, month, day;
 	Date::Convert(date, year, month, day);
 	if (spark_legacy_date_strings) {
+		if (year == 1582 && month == 10 && day >= 5 && day <= 14) {
+			day = 15; // the days the hybrid calendar skips (Julian to Gregorian) rebase to its first Gregorian day
+		}
 		return StringUtil::Format("%04d-%02d-%02d", year > 0 ? year : 1 - year, month, day);
 	}
 	if (year >= 1 && year <= 9999) {
