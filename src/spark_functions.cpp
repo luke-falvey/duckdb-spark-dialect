@@ -8255,6 +8255,11 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 		return NormalizeWall(b, StripNtz(b, std::move(e)));
 	}
 	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
+	if (ntz_target && (IsNtzType(e->GetReturnType()) || IsKnownNtz(*e))) {
+		// CAST(<TIMESTAMP_NTZ> AS TIMESTAMP_NTZ) changes nothing: a wall clock in a session zone's spring-forward gap
+		// stays where it is (not through the TIMESTAMP_NTZ -> TIMESTAMP cast, which moves it; conf-fuzz seed 9123)
+		return e;
+	}
 	auto result = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(e), target, input.children.size() > 2)
 	                                         : SparkCast(b, std::move(e), target, input.children.size() > 2);
 	return ntz_target ? MarkNtz(b, std::move(result), true) : std::move(result);
@@ -25419,6 +25424,9 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 		return NormalizeWall(b, StripNtz(b, std::move(e)));
 	}
 	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
+	if (ntz_target && (IsNtzType(e->GetReturnType()) || IsKnownNtz(*e))) {
+		return e; // (as CAST: an NTZ value to its own type is unchanged)
+	}
 	auto result = SparkTryCast(b, std::move(e), target, input.children.size() > 2);
 	// a plain TIMESTAMP marked NTZ: from_json / from_csv build their TIMESTAMP_NTZ fields with it; a TRY_CAST the user
 	// wrote (the grammar passes 'ntz') has the TIMESTAMP_NTZ type, like CAST
