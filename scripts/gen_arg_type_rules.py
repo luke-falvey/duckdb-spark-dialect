@@ -49,7 +49,7 @@ KINDS = {
 SKIP = {"transform", "filter", "exists", "forall", "aggregate", "reduce", "array_sort", "zip_with", "map_filter",
         "transform_keys", "transform_values", "map_zip_with", "stack", "json_tuple", "inline", "inline_outer",
         "explode", "explode_outer", "posexplode", "posexplode_outer", "reflect", "java_method", "try_reflect",
-        "named_struct", "struct", "window", "session_window", "if", "iff", "case", "coalesce", "nvl", "nvl2",
+        "named_struct", "struct", "window", "session_window", "if", "case", "coalesce", "nvl", "nvl2",
         "ifnull", "nullif", "cast", "try_cast"}
 # functions whose arguments must share a type: a rejection can come from the other arguments, not the type itself
 SAME_TYPE = {"concat", "greatest", "least", "array", "map", "array_union", "array_intersect", "array_except",
@@ -437,7 +437,7 @@ def render_specs(rows, judged):
 # functions rewritten by the shape of their arguments, or whose NULL arguments take the type of the others
 # (and the functions whose NULL argument takes the common type of the others, which depends on those others:
 # concat(NULL, 'a') is a string, concat(NULL, array(1)) an error; element_at(map, NULL) is valid, (array, NULL) not)
-NULL_SKIP = {"named_struct", "struct", "stack", "cast", "try_cast", "if", "iff", "case", "coalesce", "nvl", "nvl2",
+NULL_SKIP = {"named_struct", "struct", "stack", "cast", "try_cast", "if", "case", "coalesce", "nvl", "nvl2",
              "ifnull", "nullif", "reflect", "java_method", "try_reflect", "window", "session_window", "concat",
              "greatest", "least", "array", "map", "elt", "equal_null", "nanvl", "arrays_zip", "element_at",
              "try_element_at"}
