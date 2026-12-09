@@ -17133,13 +17133,69 @@ static void UnwrapCastConstants(ClientContext &context, unique_ptr<Expression> &
 //! ReplaceNullWithFalseInPredicate: in a filter or join condition (through AND / OR), NOT (v IN (..., NULL, ...))
 //! is never true, so it is false and the IN is never evaluated (seed 9129: x NOT IN (NULL, pmod(.., i)) raises no
 //! DIVIDE_BY_ZERO); not in a projection, where it is NULL or false per row
+static const Expression &UncastConstant(const Expression &expr);
+
+static bool IsFalseConstant(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	return !value.IsNull() && value.type().id() == LogicalTypeId::BOOLEAN && !value.GetValue<bool>();
+}
+
 static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression> &expr) {
 	if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
 	    expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
-		for (auto &child : expr->Cast<BoundConjunctionExpression>().GetChildrenMutable()) {
+		auto &children = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+		for (auto &child : children) {
 			FalseForNotInWithNull(context, child);
 		}
+		// BooleanSimplification, after the NULLs became false: x AND false is false and x OR false is x, x never
+		// evaluated or kept (conf-fuzz 9153: WHERE (vc < 1.5) AND NULL OR id > 6 raises no CAST_INVALID_INPUT)
+		bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
+		bool any_false = false;
+		for (auto &child : children) {
+			any_false = any_false || IsFalseConstant(*child);
+		}
+		if (!any_false) {
+			return;
+		}
+		auto alias = expr->GetAlias();
+		if (is_and) {
+			expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+		} else {
+			vector<unique_ptr<Expression>> kept;
+			for (auto &child : children) {
+				if (!IsFalseConstant(*child)) {
+					kept.push_back(std::move(child));
+				}
+			}
+			if (kept.empty()) {
+				expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+			} else if (kept.size() == 1) {
+				expr = std::move(kept[0]);
+			} else {
+				children = std::move(kept);
+			}
+		}
+		if (!alias.empty()) {
+			expr->SetAlias(alias);
+		}
 		return;
+	}
+	if (expr->GetReturnType().id() == LogicalTypeId::BOOLEAN || expr->GetReturnType().id() == LogicalTypeId::SQLNULL) {
+		// ReplaceNullWithFalseInPredicate: a NULL literal in the predicate (through AND / OR / the branches of a
+		// Boolean CASE) is false
+		auto &plain = UncastConstant(*expr);
+		if (plain.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		    plain.Cast<BoundConstantExpression>().GetValue().IsNull()) {
+			auto alias = expr->GetAlias();
+			expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+			if (!alias.empty()) {
+				expr->SetAlias(alias);
+			}
+			return;
+		}
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE &&
 	    expr->GetReturnType().id() == LogicalTypeId::BOOLEAN) {
@@ -17322,6 +17378,70 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 	}
 }
 
+//! Spark's SimplifyConditionals over a value: a CASE / If whose branches all equal its ELSE, with deterministic
+//! conditions, is that value (the comparison below compares the collapsed sides)
+static const Expression &CollapsedCase(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return expr;
+	}
+	auto &case_expr = expr.Cast<BoundCaseExpression>();
+	if (!case_expr.ElseExpression() || case_expr.CaseChecks().empty()) {
+		return expr;
+	}
+	auto &value = *case_expr.ElseExpression();
+	for (auto &check : case_expr.CaseChecks()) {
+		if (SparkIsNondeterministic(*check.when_expr) || ContainsSubquery(*check.when_expr) ||
+		    !check.then_expr->Equals(value)) {
+			return expr;
+		}
+	}
+	return CollapsedCase(value);
+}
+
+//! Spark's SimplifyBinaryComparison: a comparison of a deterministic expression with itself is decided without
+//! evaluating it: e <=> e is true; e = e, e <= e and e >= e are true, e < e and e > e false, where e is not nullable
+//! (conf-fuzz 9153: WHERE split_part(s, ', ', 0) <=> split_part(s, ', ', 0) raises no INVALID_INDEX_OF_ZERO; live
+//! 3.5.10, also under ANSI, and over a CASE whose branches are all e)
+static void SelfComparisonExpression(unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { SelfComparisonExpression(child); });
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !BoundComparisonExpression::IsComparison(*expr)) {
+		return;
+	}
+	auto &children = expr->Cast<BoundFunctionExpression>().GetChildren();
+	if (children.size() != 2) {
+		return;
+	}
+	auto &left = CollapsedCase(*children[0]);
+	auto &right = CollapsedCase(*children[1]);
+	if (!left.Equals(right) || SparkIsNondeterministic(left) || ContainsSubquery(left) || left.IsFoldable()) {
+		return;
+	}
+	bool result;
+	switch (expr->GetExpressionType()) {
+	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+		result = true;
+		break;
+	case ExpressionType::COMPARE_EQUAL:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_GREATERTHAN:
+		if (SparkNullable(*children[0], nullptr) || SparkNullable(*children[1], nullptr)) {
+			return;
+		}
+		result = expr->GetExpressionType() != ExpressionType::COMPARE_LESSTHAN &&
+		         expr->GetExpressionType() != ExpressionType::COMPARE_GREATERTHAN;
+		break;
+	default:
+		return;
+	}
+	auto alias = expr->GetAlias();
+	expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(result));
+	if (!alias.empty()) {
+		expr->SetAlias(alias);
+	}
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
@@ -17342,6 +17462,9 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 			}
 		}
 	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		SelfComparisonExpression(*expr);
+	});
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		FalseCaseConditions(context, *expr);
 	});
@@ -17748,7 +17871,12 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 		// is no repeated subexpression (CAST(conv(vc, '10', '16') AS BIGINT) under m['zz'] + ... stays guarded)
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
-		if (kernel && StringUtil::StartsWith(kernel->key, "spark_cast_error") && !func.GetChildren().empty()) {
+		// (and the ANSI implicit cast's NULL check reads its input again to tell a NULL input from a failed cast: one
+		// Cast too, hypot(dl, d - dl0) keeps the decimal subtraction guarded where dl is NULL; conf-fuzz 9153)
+		if (kernel &&
+		    (StringUtil::StartsWith(kernel->key, "spark_cast_error") ||
+		     StringUtil::StartsWith(kernel->key, "spark_ansi_null_check")) &&
+		    !func.GetChildren().empty()) {
 			CseCount(*func.GetChildren()[0], counts);
 			return;
 		}
