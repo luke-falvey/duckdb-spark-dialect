@@ -115,7 +115,6 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_nested_convert@@", SparkNullRule::CHILDREN, "Cast(nested types)"},
     {"make_timestamp", SparkNullRule::CUSTOM, "MillisToTimestamp / MicrosToTimestamp (the one-argument epoch form)"},
     {"timezone", SparkNullRule::CHILDREN, "the dialect's time-zone conversion of a timestamp (FromUTCTimestamp / ToUTCTimestamp, NullIntolerant)"},
-    {"last_day_impl", SparkNullRule::CHILDREN, "LastDay"},
     // the dialect's plumbing
     {"kernel:spark_to_string@@", SparkNullRule::CUSTOM, "Cast(_, StringType)"},
     {"invoke", SparkNullRule::CUSTOM, "the dialect's evaluate-once wrapper: its lambda over the arguments"},
