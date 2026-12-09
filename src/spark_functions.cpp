@@ -17986,6 +17986,196 @@ static bool LazyPath(LazyColumnsState &state, LogicalOperator &op, idx_t produce
 	return op.children.size() == 1 && LazyPath(state, *op.children[0], producer, route, depth + 1);
 }
 
+//! EliminateOuterJoin's canFilterOutNull: the conjunct evaluated with every column NULL is NULL or false (it then
+//! turns the outer join into an inner one, and the filter is pushed into the null-supplying side too)
+static bool LazyRejectsNull(ClientContext &context, const Expression &conjunct) {
+	if (IsSparkNondeterministic(conjunct) || ContainsSubquery(conjunct)) {
+		return false;
+	}
+	auto copy = conjunct.Copy();
+	std::function<void(ExprP &)> nulls = [&](ExprP &e) {
+		if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			e = make_uniq<BoundConstantExpression>(Value(e->GetReturnType()));
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*e, nulls);
+	};
+	nulls(copy);
+	Value value;
+	try {
+		// (TryEvaluateScalar rethrows an InternalException)
+		if (!copy->IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(context, *copy, value)) {
+			return false;
+		}
+	} catch (...) {
+		return false;
+	}
+	return value.IsNull() || (value.type().id() == LogicalTypeId::BOOLEAN && !BooleanValue::Get(value));
+}
+
+//! the columns an expression reads (of this level)
+static vector<ColumnBinding> LazyColumns(const Expression &expr) {
+	vector<ColumnBinding> out;
+	std::function<void(const Expression &)> visit = [&](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &ref = e.Cast<BoundColumnRefExpression>();
+			if (ref.Depth() == 0 && std::find(out.begin(), out.end(), ref.Binding()) == out.end()) {
+				out.push_back(ref.Binding());
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(e, visit);
+	};
+	visit(expr);
+	return out;
+}
+
+//! the chain a filter's condition is pushed down to the producer along (PushPredicateThroughNonJoin, CombineFilters):
+//! a deterministic projection (Optimizer.scala:1745), another filter, a Sort (canPushThrough, 1850), a CTE InlineCTE
+//! inlines, the use's UNION ALL branch (1803), the side of a join that every column of the conjunct comes from (1946:
+//! either side of an inner join, the preserved side of an outer one). Not across a LIMIT, a window (only
+//! partition-key conjuncts, 1782) or an aggregate (strict here). `refs`: the conjunct's columns at this operator
+//! `used`: whether a projection's column is read at all (ColumnPruning drops an unused rand() column first, live)
+//! `conjuncts`: the filter's conjuncts, followed along to tell whether one over an outer join's null-supplying side
+//! alone rejects NULL (EliminateOuterJoin's canFilterOutNull makes the join inner, the condition reaches that side)
+struct LazyConjunct {
+	const Expression *expr;
+	vector<ColumnBinding> refs;
+};
+
+static bool LazyFilterPath(ClientContext &context, LazyColumnsState &state, LogicalOperator &op, idx_t producer,
+                           const LazyRoute &route, vector<ColumnBinding> refs, vector<LazyConjunct> conjuncts,
+                           const std::function<bool(idx_t, idx_t)> &used, bool &joined, idx_t depth) {
+	if (depth > 4096) {
+		return false;
+	}
+	// the columns of this operator's output a conjunct reads, as `bindings` (the child's) name them; the filter's
+	// other conjuncts follow along while they can (one that reads a computed column is no longer pushed with it)
+	auto map_one = [](vector<ColumnBinding> &list, idx_t table, const vector<ColumnBinding> &bindings) {
+		for (auto &ref : list) {
+			if (ref.table_index.index != table || ref.column_index.GetIndexUnsafe() >= bindings.size()) {
+				return false;
+			}
+			ref = bindings[ref.column_index.GetIndexUnsafe()];
+			if (ref.table_index.index == DConstants::INVALID_INDEX) {
+				return false;
+			}
+		}
+		return true;
+	};
+	auto map_refs = [&](idx_t table, const vector<ColumnBinding> &bindings) {
+		vector<LazyConjunct> kept;
+		for (auto &conjunct : conjuncts) {
+			if (map_one(conjunct.refs, table, bindings)) {
+				kept.push_back(std::move(conjunct));
+			}
+		}
+		conjuncts = std::move(kept);
+		return map_one(refs, table, bindings);
+	};
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto index = op.Cast<LogicalProjection>().table_index.index;
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			if (IsSparkNondeterministic(*op.expressions[i]) && used(index, i)) {
+				return false;
+			}
+		}
+		if (index == producer) {
+			for (auto &ref : refs) {
+				if (ref.table_index.index != producer) {
+					return false;
+				}
+			}
+			return true;
+		}
+		// a column passed on (an intermediate projection's computed column is not the producer's)
+		vector<ColumnBinding> passed;
+		for (auto &expr : op.expressions) {
+			passed.push_back(expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF
+			                     ? expr->Cast<BoundColumnRefExpression>().Binding()
+			                     : ColumnBinding(TableIndex(DConstants::INVALID_INDEX), ProjectionIndex(0)));
+		}
+		if (!map_refs(index, passed)) {
+			return false;
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+		break;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
+		auto type = op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ? JoinType::INNER : op.Cast<LogicalJoin>().join_type;
+		if (op.children.size() != 2 || (type != JoinType::INNER && type != JoinType::LEFT && type != JoinType::RIGHT)) {
+			return false;
+		}
+		// the side every column of the conjunct comes from (a join of two references of one CTE: the use's own)
+		idx_t side = DConstants::INVALID_INDEX;
+		for (idx_t i = 0; i < 2; i++) {
+			auto bindings = op.children[i]->GetColumnBindings();
+			bool all = !refs.empty();
+			for (auto &ref : refs) {
+				all = all && std::find(bindings.begin(), bindings.end(), ref) != bindings.end();
+			}
+			if (all) {
+				side = i;
+			}
+		}
+		if (side == DConstants::INVALID_INDEX) {
+			return false;
+		}
+		if ((type == JoinType::LEFT && side == 1) || (type == JoinType::RIGHT && side == 0)) {
+			// the null-supplying side: only where a conjunct over that side alone rejects NULL (EliminateOuterJoin)
+			auto bindings = op.children[side]->GetColumnBindings();
+			bool rejected = false;
+			for (auto &conjunct : conjuncts) {
+				bool inside = !conjunct.refs.empty();
+				for (auto &ref : conjunct.refs) {
+					inside = inside && std::find(bindings.begin(), bindings.end(), ref) != bindings.end();
+				}
+				rejected = rejected || (inside && LazyRejectsNull(context, *conjunct.expr));
+			}
+			if (!rejected) {
+				return false;
+			}
+		}
+		joined = true;
+		return LazyFilterPath(context, state, *op.children[side], producer, route, refs, conjuncts, used, joined,
+		                      depth + 1);
+	}
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		return op.children.size() == 2 &&
+		       LazyFilterPath(context, state, *op.children[1], producer, route, refs, conjuncts, used, joined, depth + 1);
+	case LogicalOperatorType::LOGICAL_UNION: {
+		auto &setop = op.Cast<LogicalSetOperation>();
+		auto taken = route.branches.find(setop.table_index.index);
+		if (!setop.setop_all || taken == route.branches.end() || taken->second >= op.children.size() ||
+		    !map_refs(setop.table_index.index, op.children[taken->second]->GetColumnBindings())) {
+			return false;
+		}
+		return LazyFilterPath(context, state, *op.children[taken->second], producer, route, refs, conjuncts, used, joined,
+		                      depth + 1);
+	}
+	case LogicalOperatorType::LOGICAL_CTE_REF: {
+		auto &ref = op.Cast<LogicalCTERef>();
+		auto definition = state.ctes.find(ref.cte_index.index);
+		if (definition == state.ctes.end() ||
+		    (state.cte_references[ref.cte_index.index] > 1 && PlanIsNondeterministic(*definition->second)) ||
+		    !map_refs(ref.table_index.index, definition->second->GetColumnBindings())) {
+			return false;
+		}
+		return LazyFilterPath(context, state, *definition->second, producer, route, refs, conjuncts, used, joined,
+		                      depth + 1);
+	}
+	default:
+		return false;
+	}
+	return op.children.size() == 1 &&
+	       LazyFilterPath(context, state, *op.children[0], producer, route, refs, conjuncts, used, joined, depth + 1);
+}
+
 static ExprP LazyNotTrue(const Expression &condition) {
 	auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
 	coalesce->GetChildrenMutable().push_back(condition.Copy());
@@ -18265,6 +18455,9 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 		break;
 	}
 	bool projection = op.type == LogicalOperatorType::LOGICAL_PROJECTION;
+	// a filter's conjunct: PushPredicateThroughNonJoin moves the condition below a deterministic projection with the
+	// aliases replaced (Optimizer.scala:1744, replaceAlias), so its column is inlined there as in a select item
+	bool filter = op.type == LogicalOperatorType::LOGICAL_FILTER;
 	unordered_set<const Expression *> aliases;
 	if (projection) {
 		for (auto &expr : op.expressions) {
@@ -18279,8 +18472,8 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 		if (aliases.count(expr.get())) {
 			return;
 		}
-		// a use outside a projection's list is strict: no root to search a lazy position in
-		const Expression *root = projection ? expr.get() : nullptr;
+		// a use outside a projection's list or a filter's conjuncts is strict: no root to search a lazy position in
+		const Expression *root = projection || filter ? expr.get() : nullptr;
 		std::function<void(const Expression &)> visit = [&](const Expression &e) {
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				auto &ref = e.Cast<BoundColumnRefExpression>();
@@ -18444,6 +18637,9 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 	LazyUses(plan, state, uses);
 	// the statement's result
 	LazyStrictUses(state, plan, uses);
+	std::function<bool(idx_t, idx_t)> used = [&](idx_t table, idx_t column) {
+		return uses.count(make_pair(table, column)) > 0;
+	};
 	for (auto producer_ptr : state.order) {
 		auto &producer = *producer_ptr;
 		if (producer.children.empty() || OverLocalRelation(*producer.children[0])) {
@@ -18464,7 +18660,8 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 			unordered_map<LogicalOperator *, idx_t> per_consumer;
 			bool lazy = true;
 			for (auto &use : found->second) {
-				if (!use.op || ++per_consumer[use.op] > 1 || use.op->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+				if (!use.op || ++per_consumer[use.op] > 1 || (use.op->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+				                                               use.op->type != LogicalOperatorType::LOGICAL_FILTER)) {
 					lazy = false;
 					break;
 				}
@@ -18476,13 +18673,33 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 				// the use reaches the producer along one route (not through two branches of a UNION ALL)
 				auto routes = LazyRoutes(state, LazyKey(use.node->Cast<BoundColumnRefExpression>().Binding()),
 				                         producer.table_index.index);
+				bool filter = use.op->type == LogicalOperatorType::LOGICAL_FILTER;
+				bool joined = false;
+				vector<LazyConjunct> conjuncts;
+				if (filter) {
+					for (auto &conjunct : use.op->expressions) {
+						conjuncts.push_back(LazyConjunct {conjunct.get(), LazyColumns(*conjunct)});
+					}
+				}
 				if (routes.size() != 1 || routes[0].column != column || use.op->children.size() != 1 ||
-				    !LazyPath(state, *use.op->children[0], producer.table_index.index, routes[0], 0)) {
+				    !(filter ? LazyFilterPath(context, state, *use.op->children[0], producer.table_index.index, routes[0],
+				                              LazyColumns(*use.root), std::move(conjuncts), used, joined, 0)
+				             : LazyPath(state, *use.op->children[0], producer.table_index.index, routes[0], 0))) {
 					lazy = false;
 					break;
 				}
 				vector<ExprP> conditions;
 				bool conditional = false;
+				if (filter) {
+					// below a join only a conjunct over the producer's side is pushed (the rest stays above it)
+					if (joined && !LazyOverProducer(state, *use.root, producer, routes[0])) {
+						lazy = false;
+						break;
+					}
+					// (FilterExec stops at the first conjunct that is not TRUE, but the earlier conjuncts do not guard
+					// here: LogicalFilter::SplitPredicates appends a nested AND's later children (a macro's) at the end,
+					// so the list is not always in written order; x is evaluated on more rows, never on fewer)
+				}
 				if (!LazyConditions(*use.root, use.node, conditions, conditional) || conditions.empty() ||
 				    (!conditional && LazySharedFallible(state, *use.op, producer, column))) {
 					lazy = false;
