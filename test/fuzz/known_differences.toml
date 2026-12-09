@@ -112,6 +112,18 @@ the core count, so DuckDB cannot follow it. Only literals of 16 or more digits r
 example = "SELECT try_avg ( col ) FROM VALUES ( 9223372036854775807L ) , ( -9223372036854775808L ) , ( 3 ) AS tab ( col )"
 
 [[difference]]
+signature = "mismatch|*avg*|value:float"
+sql = '(?i)\b(avg|mean|try_avg)\s*\('
+rel_tol = 1e-6
+reason = """The D7 entry above for a DOUBLE avg whose rows reach the INT range (the fuzz fixture's i holds -2147483648 and
+2147483647): Spark sums a DOUBLE avg without compensation per input partition and then merges the partial sums, so
+with a partial sum near 2^31 (one ulp is 4.8e-7) the low digits of the small values depend on the partition layout.
+avg(least(i, log1p(si))) over the fixture's t: Spark -0.19264578141494934, the dialect -0.192645784668108 (rows
+summed in order), a difference below one ulp of the partial sum; log1p itself agrees to the bit (fdlibm, NULL at or
+below -1; Spark expert, live 3.5.10; differential seed 9141). Bounded to a relative difference of 1e-6."""
+example = "SELECT avg(x) FROM VALUES (-2147483648D), (0.6931471805599453D), (2147483647D), (1.0986122886681096D), (-1.0D) AS t(x)"
+
+[[difference]]
 signature = "mismatch|*"
 sql = '(?i)CAST\(\s*\(?[\w.\s&|^+*%-]+?\)?\s+AS\s+FLOAT\s*\)'
 reason = """A column or integer expression cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5),
@@ -397,3 +409,16 @@ prepends isnotnull(...) of a filter's nullable columns, so `WHERE negative(ti) >
 negating its ti = -128; over a parquet table or a view the fuzzers query (ConvertToLocalRelation excluded) Spark returns
 rows, while Spark's local-relation path and the dialect evaluate negative(ti) and raise "- -128 caused overflow"."""
 example = "SELECT ti FROM VALUES (true, CAST(-128 AS TINYINT), CAST(NULL AS DECIMAL(10,2))), (false, CAST(1 AS TINYINT), CAST(-5 AS DECIMAL(10,2))) AS x(b, ti, d) WHERE negative(ti) > d"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?is)\b(EXCEPT|MINUS)\b.*\bmap\s*\('
+reason = """Not reproducible in Spark: whether a map with a NULL key on EXCEPT's right side raises depends on row order.
+`SELECT false AS c0 FROM t EXCEPT SELECT map_contains_key(map(g, i), '' || bi) AS c0 FROM u` becomes a LeftAnti join
+(ReplaceExceptWithAntiJoin); FoldablePropagation makes its condition use the right side only, PushPredicateThroughJoin
+filters the right side, and LimitPushDown adds LocalLimit 1 there, so u's scan stops at the first row that passes and a
+NULL-key row after it is never evaluated. With `true AS c0` no row passes, the scan reaches the NULL key and Spark
+raises NULL_MAP_KEY as the dialect does (Spark expert, live 3.5.10; differential seed 9141). The dialect evaluates
+every row of the right side."""
+example = "SELECT false AS c0 FROM VALUES (1) AS a(x) EXCEPT SELECT map_contains_key(map(g, 1), 'a') AS c0 FROM VALUES ('b'), ('b'), ('b'), (CAST(NULL AS STRING)) AS b(g)"
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }

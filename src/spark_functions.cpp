@@ -16043,9 +16043,23 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			       ExpressionExecutor::TryEvaluateScalar(context, value, result) && result.IsNull();
 		};
 		bool else_null = else_expr && folds_to_null(*else_expr);
+		// two values ConstantFolding makes the same literal are the same value too (if(c, isnull(CAST(X'' AS
+		// STRING)), false) is if(c, false, false): seed 9142, the condition never evaluated)
+		auto fold = [&](const Expression &value, Value &result) {
+			return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
+			       ExpressionExecutor::TryEvaluateScalar(context, value, result);
+		};
+		Value else_value;
+		bool else_folds = else_expr && !else_null && fold(*else_expr, else_value) && !else_value.IsNull();
+		auto same_constant = [&](const Expression &value) {
+			Value result;
+			return else_folds && value.GetReturnType() == else_expr->GetReturnType() && fold(value, result) &&
+			       !result.IsNull() && result.type() == else_value.type() && result == else_value;
+		};
 		for (auto &check : case_expr.CaseChecks()) {
 			same = same && !SparkIsNondeterministic(*check.when_expr) && !ContainsSubquery(*check.when_expr) &&
-			       (check.then_expr->Equals(*else_expr) || (else_null && folds_to_null(*check.then_expr)));
+			       (check.then_expr->Equals(*else_expr) || (else_null && folds_to_null(*check.then_expr)) ||
+			        same_constant(*check.then_expr));
 		}
 		if (same) {
 			auto alias = expr->GetAlias();
@@ -17553,156 +17567,6 @@ static void NullGuardCleanupPlan(LogicalOperator &op) {
 	}
 }
 
-//! LazyAndPlan: Spark's And evaluates its right side only where its left one is not false. DuckDB evaluates a filter's
-//! AND that sits under an OR / NOT whole (its filter pushdown derives (b OR c) from (a AND b) OR c), so an operand that
-//! raises for a row raises on rows Spark never evaluates it on (conf-fuzz seed 9145: -length('') NOT BETWEEN id AND
-//! a - i OR id > 6 under ANSI). Such an AND becomes CASE WHEN a IS NOT DISTINCT FROM false THEN false ELSE a AND b
-//! END, which DuckDB neither splits nor reorders. A column a projection below computes is read through it (a CTE's
-//! a - i). Top-level conjuncts are left to DuckDB (each is a filter of its own). Runs after FoldErrorsPlan: what a
-//! foldable part raises is raised there first.
-struct LazyAndSources {
-	//! a projection's column: its expression
-	std::map<std::pair<idx_t, idx_t>, const Expression *> columns;
-	//! a CTE reference's column: the CTE's (table index, position); a CTE's: its definition's column
-	std::map<std::pair<idx_t, idx_t>, std::pair<idx_t, idx_t>> aliases;
-	const Expression *Find(std::pair<idx_t, idx_t> key) const {
-		for (idx_t hops = 0; hops < 8; hops++) {
-			auto column = columns.find(key);
-			if (column != columns.end()) {
-				return column->second;
-			}
-			auto alias = aliases.find(key);
-			if (alias == aliases.end()) {
-				return nullptr;
-			}
-			key = alias->second;
-		}
-		return nullptr;
-	}
-};
-
-static void CollectProjectionSources(LogicalOperator &op, LazyAndSources &sources) {
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		auto &projection = op.Cast<LogicalProjection>();
-		for (idx_t i = 0; i < op.expressions.size(); i++) {
-			sources.columns[{projection.table_index.index, i}] = op.expressions[i].get();
-		}
-	} else if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
-		auto &ref = op.Cast<LogicalCTERef>();
-		for (idx_t i = 0; i < ref.chunk_types.size(); i++) {
-			sources.aliases[{ref.table_index.index, i}] = {ref.cte_index.index, i};
-		}
-	} else if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
-		auto &cte = op.Cast<LogicalMaterializedCTE>();
-		auto bindings = op.children[0]->GetColumnBindings();
-		for (idx_t i = 0; i < bindings.size(); i++) {
-			sources.aliases[{cte.table_index.index, i}] = {bindings[i].table_index.index,
-			                                              bindings[i].column_index.GetIndex()};
-		}
-	}
-	for (auto &child : op.children) {
-		CollectProjectionSources(*child, sources);
-	}
-}
-
-static bool RaisesForRow(const Expression &expr, const LazyAndSources &sources, idx_t depth = 0) {
-	if (depth > 32) {
-		return false;
-	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
-		auto source = sources.Find({binding.table_index.index, binding.column_index.GetIndex()});
-		return source && RaisesForRow(*source, sources, depth + 1);
-	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA || (expr.IsFoldable() && !ContainsSubquery(expr))) {
-		return false;
-	}
-	bool child_throws = false;
-	bool child_raises = false;
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-		child_throws = child_throws || child.CanThrow();
-		child_raises = child_raises || RaisesForRow(child, sources, depth + 1);
-	});
-	if (child_raises || (expr.CanThrow() && !child_throws)) {
-		return true;
-	}
-	return expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	       expr.Cast<BoundFunctionExpression>().Function().GetErrorMode() == FunctionErrors::CAN_THROW_RUNTIME_ERROR;
-}
-
-static void LazyAndExpression(ClientContext &context, unique_ptr<Expression> &expr, const LazyAndSources &sources,
-                              bool nested) {
-	// the filter's boolean skeleton only (AND / OR / NOT, through the barrier around it): what DuckDB's filter pushdown
-	// splits and recombines; an AND inside another expression (a CASE condition, a guard's argument) is left as it is
-	auto type = expr->GetExpressionType();
-	bool is_and = type == ExpressionType::CONJUNCTION_AND;
-	bool barrier = expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	               expr->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "__internal_barrier";
-	if (!is_and && !barrier && type != ExpressionType::CONJUNCTION_OR && type != ExpressionType::OPERATOR_NOT) {
-		return;
-	}
-	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		LazyAndExpression(context, child, sources, nested || (!is_and && !barrier));
-	});
-	if (!is_and || !nested) {
-		return;
-	}
-	auto &children = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
-	bool later_raises = false;
-	for (idx_t i = 1; i < children.size(); i++) {
-		later_raises = later_raises || RaisesForRow(*children[i], sources);
-	}
-	if (!later_raises) {
-		return;
-	}
-	for (auto &child : children) {
-		if (child->IsVolatile() || ContainsSubquery(*child)) {
-			return;
-		}
-	}
-	Builder b(context);
-	// right to left: a AND (b AND c), each step lazy where its right side raises
-	auto alias = expr->GetAlias();
-	auto result = std::move(children.back());
-	for (idx_t i = children.size() - 1; i > 0; i--) {
-		auto left = std::move(children[i - 1]);
-		bool raises = RaisesForRow(*result, sources);
-		auto both = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, left->Copy(), std::move(result));
-		if (!raises) {
-			// (left moved into the copy above)
-			result = std::move(both);
-			continue;
-		}
-		auto lazy = make_uniq<BoundCaseExpression>(LogicalType::BOOLEAN);
-		BoundCaseCheck check;
-		check.when_expr = b.Compare(ExpressionType::COMPARE_NOT_DISTINCT_FROM, std::move(left),
-		                            b.Constant(Value::BOOLEAN(false)));
-		check.then_expr = b.Constant(Value::BOOLEAN(false));
-		lazy->CaseChecksMutable().push_back(std::move(check));
-		lazy->ElseMutable() = std::move(both);
-		result = std::move(lazy);
-	}
-	expr = std::move(result);
-	expr->SetAlias(alias);
-}
-
-static void LazyAndFilters(ClientContext &context, LogicalOperator &op, const LazyAndSources &sources) {
-	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
-		for (auto &expr : op.expressions) {
-			LazyAndExpression(context, expr, sources, false);
-		}
-	}
-	for (auto &child : op.children) {
-		LazyAndFilters(context, *child, sources);
-	}
-}
-
-static void LazyAndPlan(ClientContext &context, LogicalOperator &plan) {
-	LazyAndSources sources;
-	CollectProjectionSources(plan, sources);
-	LazyAndFilters(context, plan, sources);
-}
-
 void SparkPostOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	NullGuardCleanupPlan(*plan);
 }
@@ -17823,7 +17687,6 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		NeededColumns needed;
 		AddAllColumns(*plan, needed);
 		FoldErrorsPlan(input.context, *plan, needed);
-		LazyAndPlan(input.context, *plan);
 	} else if (!plan->children.empty()) {
 		// a PREPARE keeps its errors for EXECUTE, which may rebind under other settings; one whose fold would fail
 		// is not kept as a plan, so every EXECUTE binds and optimizes it again (and raises there)

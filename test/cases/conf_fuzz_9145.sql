@@ -118,3 +118,12 @@ SELECT elt(0, 'a', 'b') = 'a' FROM cf_t WHERE false;
 SELECT concat(elt(3, 'a', 'b'), 'x') FROM cf_t WHERE false;
 
 SELECT elt(0, 0, 0) + 0 WHERE CAST(NULL AS BOOLEAN);
+
+-- ===== seed 9142: if(c, v, w) whose values ConstantFolding makes the same literal is that literal (SimplifyConditionals):
+-- the condition (a map with a NULL key) is never evaluated =====
+SELECT ch, bool_and(if(map_contains_key(map(if(id > 5, ch, NULL), id), ch), isnull(CAST(X'' AS STRING)), false)) FROM cf_t GROUP BY ch ORDER BY ch;
+
+SELECT id, if(map_contains_key(map(if(id > 5, ch, NULL), id), ch), 1 + 1, 2) FROM cf_t ORDER BY id;
+
+-- values that differ: the condition is evaluated (NULL_MAP_KEY)
+SELECT id, if(map_contains_key(map(if(id > 5, ch, NULL), id), ch), isnull(ch), false) FROM cf_t ORDER BY id;
