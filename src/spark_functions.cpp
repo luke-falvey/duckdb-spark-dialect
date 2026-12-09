@@ -4275,12 +4275,20 @@ string SparkValueToString(const Value &value, bool nested, bool plain_decimal = 
 string CalendarIntervalString(const interval_t &iv);
 
 //! java.time.LocalDate.toString(): a year beyond 9999 has a '+', a year before 1 AD is negative ('-0001')
+//! spark.sql.legacy.timeParserPolicy=LEGACY while a cast to STRING runs (set by ToStringKernel): Spark's legacy date
+//! formatter (SimpleDateFormat over the hybrid calendar, the fields kept by the rebase) prints the year of era with at
+//! least 4 digits and no sign: 10000-01-02, and 0001-12-31 for the proleptic 0000-12-31 (1 BC)
+thread_local bool spark_legacy_date_strings = false;
+
 string SparkDateString(date_t date) {
 	if (!date.IsFinite()) {
 		return Date::ToString(date);
 	}
 	int32_t year, month, day;
 	Date::Convert(date, year, month, day);
+	if (spark_legacy_date_strings) {
+		return StringUtil::Format("%04d-%02d-%02d", year > 0 ? year : 1 - year, month, day);
+	}
 	if (year >= 1 && year <= 9999) {
 		return Date::ToString(date);
 	}
@@ -4559,7 +4567,20 @@ void DecimalToStringKernel(DataChunk &args, Vector &result, bool plain) {
 
 //! CAST(x AS STRING) and the implicit casts to STRING: Spark's Cast renders a decimal with BigDecimal.toString(), or
 //! toPlainString() under spark.sql.ansi.enabled=true (`plain`)
-void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result, bool plain, bool legacy) {
+void ToStringKernelImpl(DataChunk &args, Vector &result, bool plain, bool legacy);
+
+void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result, bool plain, bool legacy, bool legacy_dates) {
+	struct Restore {
+		bool previous;
+		~Restore() {
+			spark_legacy_date_strings = previous;
+		}
+	} restore {spark_legacy_date_strings};
+	spark_legacy_date_strings = legacy_dates;
+	ToStringKernelImpl(args, result, plain, legacy);
+}
+
+void ToStringKernelImpl(DataChunk &args, Vector &result, bool plain, bool legacy) {
 	auto &input = args.data[0];
 	auto count = args.size();
 	if (input.GetType().id() == LogicalTypeId::DECIMAL) {
@@ -4669,6 +4690,29 @@ ExprP CastNullType(Builder &b, ExprP e, const LogicalType &target) {
 }
 
 //! `plain`: decimals as toPlainString() (an ANSI cast), else toString()
+//! Whether a DATE is in the type (itself, or an element / field / key / value)
+bool TypeContainsDate(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::DATE:
+		return true;
+	case LogicalTypeId::LIST:
+		return TypeContainsDate(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return TypeContainsDate(ArrayType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return TypeContainsDate(MapType::KeyType(type)) || TypeContainsDate(MapType::ValueType(type));
+	default:
+		if (StructType::IsStruct(type.id())) {
+			for (auto &child : StructType::GetChildTypes(type)) {
+				if (TypeContainsDate(child.second)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+}
+
 ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	auto type = Normalize(e->GetReturnType());
 	int range_start, range_end;
@@ -4706,10 +4750,14 @@ ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	}
 	bool legacy = (type.IsNested() || StructType::IsStruct(type.id())) &&
 	              SparkConfBool(b.context, "spark.sql.legacy.castComplexTypesToString.enabled");
-	string name = string("spark_to_string@@") + (plain ? "plain" : "") + (legacy ? "legacy" : "");
+	// a DATE (also inside an array / struct / map) under spark.sql.legacy.timeParserPolicy=LEGACY: the legacy formatter
+	bool legacy_dates = TypeContainsDate(type) &&
+	                    StringUtil::CIEquals(SparkConfGet(b.context, "spark.sql.legacy.timeParserPolicy"), "LEGACY");
+	string name = string("spark_to_string@@") + (plain ? "plain" : "") + (legacy ? "legacy" : "") +
+	              (legacy_dates ? "legacydate" : "");
 	return b.Kernel(ScalarFunction(Identifier(name), {type}, LogicalType::VARCHAR,
-	                               [plain, legacy](DataChunk &args, ExpressionState &state, Vector &result) {
-		                               ToStringKernel(args, state, result, plain, legacy);
+	                               [plain, legacy, legacy_dates](DataChunk &args, ExpressionState &state, Vector &result) {
+		                               ToStringKernel(args, state, result, plain, legacy, legacy_dates);
 	                               }),
 	                std::move(e));
 }

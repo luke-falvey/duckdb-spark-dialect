@@ -1,0 +1,13 @@
+-- A DATE as a string under spark.sql.legacy.timeParserPolicy: CORRECTED (and EXCEPTION, the default) prints the ISO
+-- form (+10000-01-02, -0001-11-28, 0000-12-31); LEGACY uses SimpleDateFormat over the hybrid calendar (the date's
+-- fields kept by the rebase): the year of era, no sign (10000-01-02, 0002-11-28, 0001-12-31 for 1 BC). A TIMESTAMP
+-- keeps the ISO form. (conf-fuzz seed 9123, P2c)
+-- @matrix spark.sql.legacy.timeParserPolicy=CORRECTED,LEGACY
+
+SELECT CAST(date_add(DATE'9999-12-31', 2) AS STRING), CAST(date_add(DATE'0001-01-01', -400) AS STRING),
+       CAST(make_date(1, 1, 1) AS STRING), CAST(date_add(DATE'0001-01-01', -1) AS STRING), CAST(DATE'2024-02-29' AS STRING);
+
+SELECT coalesce(date_add(DATE'9999-12-31', 2), ''), concat(date_add(DATE'9999-12-31', 2), ''),
+       CAST(array(date_add(DATE'9999-12-31', 2)) AS STRING), CAST(CAST(date_add(DATE'9999-12-31', 2) AS TIMESTAMP) AS STRING);
+
+SELECT d, CAST(d AS STRING) FROM VALUES (DATE'1970-01-01'), (date_add(DATE'9999-12-31', 1)), (date_add(DATE'0001-01-01', -1)), (NULL) AS t(d);
