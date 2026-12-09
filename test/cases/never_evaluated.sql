@@ -288,3 +288,10 @@ SELECT g NOT IN (regexp_extract('0', '', 3), NULL) FROM ne_t;
 SELECT if(g NOT IN (regexp_extract('0', '', 3), vc), 1.5, k) FROM ne_t;
 
 SELECT if(NOT (g NOT IN (regexp_extract('0', '', 3), NULL)), 1, 2) FROM ne_t;
+
+-- count_if(p) is Count(NullIf(p, false)) in Spark: its If evaluates p = false, so p is evaluated (engine review)
+SELECT count_if(g NOT IN (regexp_extract('0', '', 3), vc, '0', NULL)) FROM ne_t;
+
+SELECT sum(if(g NOT IN (regexp_extract('0', '', 3), vc, '0', NULL), 1, 0)) FROM ne_t;
+
+SELECT k, count_if(id > 1), count_if(NULL) FROM ne_t GROUP BY k ORDER BY k;

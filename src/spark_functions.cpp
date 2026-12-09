@@ -15631,6 +15631,15 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 	});
 }
 
+//! A constant TRUE (a NULL Value compares by throwing)
+static bool IsTrueConstant(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	return !value.IsNull() && value.type().id() == LogicalTypeId::BOOLEAN && value.GetValue<bool>();
+}
+
 //! An IN whose value or list holds a NULL literal (as bound: x IN (...), or its CASE WHEN x IS NULL ... ELSE x IN END)
 static bool InWithNullLiteral(const Expression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
@@ -15653,8 +15662,7 @@ static bool InWithNullLiteral(const Expression &expr) {
 		}
 		for (idx_t i = 1; i < checks.size(); i++) {
 			auto &then_expr = *checks[i].then_expr;
-			if (then_expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
-			    then_expr.Cast<BoundConstantExpression>().GetValue() != Value::BOOLEAN(true)) {
+			if (!IsTrueConstant(then_expr)) {
 				return false;
 			}
 		}
@@ -15812,11 +15820,31 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 //! too): a condition never TRUE is false, so its branch is dropped and never evaluated (seed 9131: if(s NOT IN
 //! (regexp_extract('0', '', 3), ts, '0', NULL), 1.5, si) raises no REGEX_GROUP_INDEX). A CASE takes a WHEN that is
 //! NULL or false alike, so this holds for the dialect's own CASEs too.
+//! count_if(p) is count(CASE WHEN p THEN true END) here (spark_macros.cpp) and Count(NullIf(p, false)) in Spark, whose
+//! If evaluates EqualTo(p, false): its condition is not rewritten (live 3.5.10: count_if(x NOT IN (.., NULL)) raises)
+static const Expression &UncastConstant(const Expression &expr) {
+	if (BoundCastExpression::IsCast(expr) &&
+	    BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()).GetExpressionClass() ==
+	        ExpressionClass::BOUND_CONSTANT) {
+		return BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>());
+	}
+	return expr;
+}
+
+static bool CountIfCase(const Expression &expr) {
+	auto &case_expr = expr.Cast<BoundCaseExpression>();
+	if (case_expr.CaseChecks().size() != 1 || !case_expr.ElseExpression() ||
+	    !IsNullConstant(UncastConstant(*case_expr.ElseExpression()))) {
+		return false;
+	}
+	return IsTrueConstant(UncastConstant(*case_expr.CaseChecks()[0].then_expr));
+}
+
 static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
 		return;
 	}
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !CountIfCase(*expr)) {
 		for (auto &check : expr->Cast<BoundCaseExpression>().CaseChecksMutable()) {
 			FalseForNotInWithNull(context, check.when_expr);
 		}
