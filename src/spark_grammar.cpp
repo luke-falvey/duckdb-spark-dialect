@@ -1590,6 +1590,29 @@ ExprPtr TransformExprMain(PEGTransformer &t, ParseResult &pr) {
 	}
 	auto names = LambdaParamsFromExpression(*head);
 	auto body = Expr(t, AsList(OptionalValue(tail)).GetChild(1));
+	// a parameter named with the reserved `__l_` prefix of the dialect's own lambdas (ContainsHigherOrderFunction
+	// tells a user's higher-order function from the dialect's by it) is renamed, with its references in the body; a
+	// lambda variable prints as namedlambdavariable(), so the name is never seen
+	unordered_set<string> reserved;
+	for (auto &name : names) {
+		if (StringUtil::StartsWith(StringUtil::Lower(name), "__l_")) {
+			reserved.insert(StringUtil::Lower(name));
+			name = "__spark_u" + name;
+		}
+	}
+	if (!reserved.empty()) {
+		std::function<void(ExprPtr &)> rename = [&](ExprPtr &e) {
+			if (e->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &parts = e->Cast<ColumnRefExpression>().ColumnNamesMutable();
+				if (!parts.empty() && reserved.count(StringUtil::Lower(parts[0].GetIdentifierName()))) {
+					parts[0] = Identifier("__spark_u" + parts[0].GetIdentifierName());
+				}
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(*e, rename);
+		};
+		rename(body);
+	}
 	auto lambda = make_uniq<LambdaExpression>(std::move(names), std::move(body));
 	lambda->GetLambdaSyntaxTypeMutable() = LambdaSyntaxType::LAMBDA_KEYWORD;
 	return std::move(lambda);
@@ -1675,7 +1698,9 @@ ExprPtr NullIfAnyNull(const vector<ExprPtr> &inputs, ExprPtr result) {
 	}
 	auto guarded = make_uniq<CaseExpression>();
 	CaseCheck check;
-	check.when_expr = std::move(any_null);
+	// (tagged: the dialect's own guard, which Spark's SimplifyConditionals never sees: zip_with(NULL, ai, f) is NULL
+	// row by row, not a NULL literal)
+	check.when_expr = SparkCall("hof_null_guard", std::move(any_null));
 	check.then_expr = ConstantExpression::Null();
 	guarded->CaseChecksMutable().push_back(std::move(check));
 	guarded->ElseMutable() = std::move(result);
@@ -5369,7 +5394,9 @@ bool ArraysZipName(const CaseExpression &expr, string &out) {
 		operands.push_back(operand);
 		return true;
 	};
-	if (!collect(*expr.CaseChecks()[0].when_expr) || operands.size() != count) {
+	// (the WHEN is tagged hof_null_guard(...): NullIfAnyNull)
+	auto guard = NamedCall(*expr.CaseChecks()[0].when_expr, "hof_null_guard", 1);
+	if (!guard || !collect(guard->GetArguments()[0].GetExpression()) || operands.size() != count) {
 		return false;
 	}
 	// the labels come from these operands themselves (not an arrays_zip nested in one): each labelled operand is the
@@ -6072,7 +6099,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "null_test_operand",
+			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "null_test_operand", "hof_null_guard",
 			                                               "json_tuple_arg"};
 			if (name == "as_string" && WrittenReflectName(func, out)) {
 				return true;
@@ -9764,7 +9791,8 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 		static const unordered_set<string> WRAPPERS = {
 		    "as_sum_operand",   "check_arg",      "as_string",     "as_text_or_binary",   "as_int",
 		    "as_double_param",  "as_binary",      "narrow_int",    "binary_collated",     "concat_ws_arg",
-		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg", "null_test_operand"};
+		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg", "null_test_operand",
+		    "hof_null_guard"};
 		// the operators the parser writes as functions of the spark schema (BinaryOperator, comparisons, unary minus),
 		// by Spark's pretty names: Spark's arithmetic and comparisons are no function calls
 		static const unordered_map<string, string> OPERATORS = {

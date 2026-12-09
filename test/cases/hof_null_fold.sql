@@ -35,3 +35,37 @@ SELECT array_max(array_distinct(array(3, 1, 3))), sort_array(array(2, 1)), array
 SELECT array_max(ai), array_min(ai), sort_array(ai), array_distinct(ai), array_intersect(ai, array(1, 3)) FROM hnf_t ORDER BY 1;
 
 SELECT if(size(array_distinct(array(1))) > 5, -0.0D, 0.0D), if(array_max(array(1, 2)) > 5, -0.0D, 0.0D) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(filter(CAST(NULL AS ARRAY<INT>), x -> x > 0)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + if(exists(CAST(NULL AS ARRAY<INT>), x -> x > 0), 1, 2) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + if(forall(CAST(NULL AS ARRAY<INT>), x -> x > 0), 1, 2) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(array_sort(CAST(NULL AS ARRAY<INT>), (l, r) -> r - l)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + array_max(transform(CAST(NULL AS ARRAY<INT>), x -> x)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(transform(CAST(NULL AS ARRAY<ARRAY<INT>>), x -> array_max(x))) FROM hnf_t;
+
+-- ===== a user's lambda variable may use the macros' parameter prefix: still the user's =====
+SELECT ascii(regexp_extract(s, '', 2)) + size(transform(CAST(NULL AS ARRAY<INT>), __l_x -> __l_x)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(zip_with(CAST(NULL AS ARRAY<INT>), ai, (x, y) -> x)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + element_at(zip_with(CAST(NULL AS ARRAY<INT>), ai, (x, y) -> x), 1) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(map_filter(CAST(NULL AS MAP<INT, INT>), (k, v) -> v > 0)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(transform_values(CAST(NULL AS MAP<INT, INT>), (k, v) -> v)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(transform_keys(CAST(NULL AS MAP<INT, INT>), (k, v) -> k)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(map_zip_with(CAST(NULL AS MAP<INT, INT>), map(1, size(ai)), (k, v1, v2) -> v2)) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(arrays_zip(CAST(NULL AS ARRAY<INT>), ai)) FROM hnf_t;
+
+-- ===== the guarded functions: NULL row by row =====
+SELECT zip_with(CAST(NULL AS ARRAY<INT>), ai, (x, y) -> x), arrays_zip(ai, CAST(NULL AS ARRAY<INT>)), map_filter(CAST(NULL AS MAP<INT, INT>), (k, v) -> v > 0), size(zip_with(ai, ai, (x, y) -> x + y)) FROM hnf_t ORDER BY 4;
+
+SELECT transform(array(named_struct('a', 1)), __L_s -> __l_S.a + size(filter(ai, __l_x -> __l_x > __L_S.a))) FROM hnf_t ORDER BY 1;
