@@ -69,3 +69,11 @@ SELECT id, concat(s, NULL, regexp_extract(s, '', 3)) FROM (SELECT id, CAST(id AS
 SELECT id, s || NULL || regexp_extract(s, '', 3) FROM (SELECT id, CAST(id AS STRING) AS s FROM range(2));
 
 SELECT id, regexp_extract(s, '', 3) || NULL FROM (SELECT id, CAST(id AS STRING) AS s FROM range(2));
+
+-- row by row too: an argument that is NULL on a row stops the concatenation there, so an argument after it that would
+-- raise is not evaluated on that row; an argument that folds to NULL (not a NULL literal) stops it everywhere
+-- (differential seeds 9137 / 9139; shapes over a derived table of range() are rewritten by Spark's optimizer first, the
+-- fuzz fixture's are replayed by the differential)
+SELECT id, CASE WHEN id > 0 THEN NULL ELSE 'a' END || CAST(element_at(array(1), CASE WHEN id > 0 THEN 0 ELSE 1 END) AS STRING) FROM range(2);
+
+SELECT id, s || element_at(a, 0) FROM (SELECT id, CAST(id AS STRING) AS s, array(id) AS a FROM range(2));

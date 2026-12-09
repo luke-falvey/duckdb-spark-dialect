@@ -21742,10 +21742,38 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 		}
 	}
 	// `||` returns NULL if either side is NULL, for strings, lists and blobs alike (unlike DuckDB's concat())
-	ExprP result = all_lists || all_blobs ? std::move(args[0]) : ToSparkString(b, std::move(args[0]));
-	for (idx_t i = 1; i < args.size(); i++) {
-		auto next = all_lists || all_blobs ? std::move(args[i]) : ToSparkString(b, std::move(args[i]));
-		result = b.Op("||", std::move(result), std::move(next));
+	vector<ExprP> parts;
+	for (auto &arg : args) {
+		parts.push_back(all_lists || all_blobs ? std::move(arg) : ToSparkString(b, std::move(arg)));
+	}
+	// Spark's generated Concat stops at the first NULL argument row by row: elt(-1, ...) || <raises> is NULL and never
+	// evaluates the second argument (differential seed 9137). When an argument after the first can raise, it is
+	// evaluated only on the rows where every argument before it is not NULL (CASE WHEN a IS NULL THEN NULL ELSE a ||
+	// ... END); the arguments it tests are evaluated twice, so they must not be volatile
+	bool lazy = false;
+	if (!null_argument) {
+		bool plain = true;
+		for (idx_t i = 0; i < parts.size(); i++) {
+			if (i > 0 && plain && parts[i]->CanThrow()) {
+				lazy = true;
+			}
+			plain = plain && !parts[i]->IsVolatile() && !ContainsSubquery(*parts[i]);
+		}
+	}
+	ExprP result;
+	if (lazy) {
+		result = std::move(parts.back());
+		for (idx_t i = parts.size() - 1; i-- > 0;) {
+			auto test = b.IsNull(parts[i]->Copy());
+			auto joined = b.Op("||", std::move(parts[i]), std::move(result));
+			auto joined_type = joined->GetReturnType();
+			result = b.Case(std::move(test), b.NullOf(joined_type), std::move(joined));
+		}
+	} else {
+		result = std::move(parts[0]);
+		for (idx_t i = 1; i < parts.size(); i++) {
+			result = b.Op("||", std::move(result), std::move(parts[i]));
+		}
 	}
 	if (null_argument && !IsNullConstant(*result)) {
 		// an argument folds to NULL but DuckDB's binder did not see a NULL constant: the concatenation is that NULL (the
