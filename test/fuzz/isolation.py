@@ -69,15 +69,10 @@ def parse_test_file(path):
         i += 1
 
 
-# DuckDB's CREATE [UNIQUE] INDEX IF NOT EXISTS on an index that exists returns a "Count" row of uninitialised memory
-# (140641712673448 in one process, 140026691392168 in the next; dress rehearsal seed 9121): only its status is compared
-UNSTABLE_ROWS = re.compile(r"^\s*CREATE\s+(UNIQUE\s+)?INDEX\b", re.I)
-
-
-def same(a, b, sql=""):
+def same(a, b):
     if a.status != b.status:
         return False
-    if a.status != "ok" or UNSTABLE_ROWS.search(sql):
+    if a.status != "ok":
         return True
     return a.rows == b.rows or sorted(map(repr, a.rows)) == sorted(map(repr, b.rows))
 
@@ -106,7 +101,7 @@ def main():
         counts["statements"] += 1
         if a.status in ("crash", "internal", "timeout") or b.status in ("crash", "internal", "timeout"):
             counts["skipped_unstable"] += 1 if a.status == b.status else 0
-        if not same(a, b, sql):
+        if not same(a, b):
             rec = {"kind": "isolation", "dialect": "duckdb", "sql": sql, "file": label, "seed": args.seed,
                    "plain": {"status": a.status, "rows": repr(a.rows)[:300], "error": a.error},
                    "duck": {"status": b.status, "rows": repr(b.rows)[:300], "error": b.error}}
