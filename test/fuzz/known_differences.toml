@@ -309,3 +309,12 @@ arguments is non-nullable (TernaryExpression), and NullPropagation folds `... IS
 would raise REGEX_GROUP_INDEX; the dialect's regexp_extract binds as a CASE that SparkNonNullable does not read (Spark
 expert, live 3.5.10)."""
 example = "SELECT id FROM range(2) WHERE regexp_extract('0', '', 5) IS NULL"
+
+[[difference]]
+signature = "*|Binder Error: *Ambiguous reference to column name*"
+sql = '(?is)\bUSING\s*\([^)]*\).*\bJOIN\b.*\bUSING\s*\('
+reason = """A chained JOIN ... USING whose key several relations on the left expose: Spark (commonNaturalJoinProcessing)
+takes the first attribute of the left output with the key's name and keeps the others as ordinary columns; DuckDB's
+USING binding (bind_context.cpp) raises an ambiguous reference (spark_strict: AMBIGUOUS_REFERENCE). Deterministic in
+Spark; emulation deferred (DuckDB USING binding, post-sign-off engine item; known_differences.md)."""
+example = "SELECT * FROM (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) a JOIN (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) b USING (k) JOIN (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) c USING (id)"

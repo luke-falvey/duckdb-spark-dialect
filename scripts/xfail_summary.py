@@ -134,7 +134,22 @@ def main():
               "(AnsiTypeCoercion widens `coalesce(tn, '')` to TIMESTAMP_NTZ). A STRING with a year-month interval, and "
               "`interval - STRING`, are rejected in every shape, in both dialects too. spark_strict does not emulate the "
               "timing (coordinator ruling, rule D7 option c); the fuzzers' findings of this shape are a known difference "
-              "(`test/fuzz/known_differences.toml`)."]
+              "(`test/fuzz/known_differences.toml`).",
+              "- A chained JOIN ... USING whose key several relations on the left expose: deterministic in Spark; "
+              "emulation deferred (DuckDB USING binding). Spark's commonNaturalJoinProcessing takes the first attribute "
+              "of the left output with the key's name and keeps the others as ordinary columns: "
+              "`SELECT * FROM t a JOIN t b USING (k) JOIN t c USING (id)` (t(id, k, v)) and "
+              "`SELECT * FROM t a CROSS JOIN t b JOIN t c USING (id)` give the columns `id, k, v, id, v, k, v` (a.id "
+              "is the key, b.id stays). DuckDB's binder (bind_context.cpp) raises an ambiguous reference for the key "
+              "instead: Binder Error \"Ambiguous reference to column name id\" in the lenient dialect, "
+              "[AMBIGUOUS_REFERENCE] in spark_strict. A fuzzer known difference (`test/fuzz/known_differences.toml`). "
+              "With one left relation exposing the key (`t a JOIN u USING (k) JOIN t c USING (id)`, u(k, w)) both "
+              "dialects agree with Spark.",
+              "- The same root cause on a name after a chained USING: deterministic in Spark; emulation deferred "
+              "(DuckDB USING binding). `SELECT k, id FROM t a JOIN u USING (k) JOIN t c USING (id)` is "
+              "[AMBIGUOUS_REFERENCE] `k` in Spark (a.k, the first USING's key, and c.k, an ordinary column of the "
+              "right side); both dialects merge DuckDB's USING names and return k = 10. Lenient (the dialect answers "
+              "where Spark rejects), not gated."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():
