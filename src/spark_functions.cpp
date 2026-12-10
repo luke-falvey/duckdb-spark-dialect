@@ -16837,7 +16837,7 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 		return false;
 	}
 	auto &alias = expr.GetAlias();
-	if (alias == SparkConditionalAlias()) {
+	if (SparkIsConditionalMark(expr)) {
 		return true;
 	}
 	if (alias.empty() || alias == "__spark_null_guard") {
@@ -16868,6 +16868,7 @@ static SparkFold SparkFoldChildren(ClientContext &context, const Expression &exp
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 	    (expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right" ||
+	     expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "spark_right" ||
 	     SparkIsConditionalMark(expr))) {
 		// Spark's Right is If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))): a conditional (right_value's
 		// Substring carries the conditional mark)
@@ -18423,7 +18424,10 @@ static bool ConditionalForChildren(ClientContext &context, const Expression &exp
 	// SparkFoldChildren)
 	bool user_conditional = SparkUserConditional(context, expr) ||
 	                        (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	                         expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right");
+	                         (expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right" ||
+	                          expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+	                              "spark_right" ||
+	                          SparkIsConditionalMark(expr)));
 	if (!user_conditional) {
 		return false;
 	}

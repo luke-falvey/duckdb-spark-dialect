@@ -8122,7 +8122,7 @@ void CollectUserConditionals(QueryNode &node, unordered_map<idx_t, std::pair<str
 	}
 	static const unordered_set<string> CONDITIONALS = {"if",       "if_value", "iff",    "case_when", "coalesce",
 	                                                   "coalesce_value", "ifnull", "ifnull_value", "nvl", "nvl2",
-	                                                   "nullif",   "nanvl",    "nanvl_impl", "decode"};
+	                                                   "nullif",   "nanvl",    "nanvl_impl", "decode", "right", "right_value"};
 	auto is_conditional = [](ParsedExpression &expr) {
 		return expr.GetExpressionClass() == ExpressionClass::CASE ||
 		       (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
