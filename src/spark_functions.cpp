@@ -22501,6 +22501,47 @@ static void FloatUpCastPlan(UpCastState &state, LogicalOperator &op) {
 	}
 }
 
+//! A CHAR(n) / VARCHAR(n) column's type (spark_char_n / spark_varchar_n): a VARCHAR with that alias
+static bool IsCharVarcharType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
+	       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+	        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+}
+
+//! A CASE (also Spark's If, coalesce's and nvl's CASE) whose branches are a CHAR(n) / VARCHAR(n) column and another
+//! string takes one of their types without a cast on the other (DuckDB elides a cast between two VARCHARs), so when
+//! CaseSimplification keeps a single branch it relabels that branch with the CASE's type (PreserveReturnType): a
+//! column reference then disagrees with the operator below it, an internal error (CASE WHEN true THEN s ELSE ch END,
+//! IF(true, s, ch), elt(1, vc) over parquet tables; fuzz seeds 9164 / 9165). Each such branch gets the reinterpret
+//! cast the binder left out, so the branch DuckDB keeps already has the CASE's type
+static void AlignCharVarcharBranches(ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { AlignCharVarcharBranches(child); });
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return;
+	}
+	auto &case_expr = expr->Cast<BoundCaseExpression>();
+	auto &type = case_expr.GetReturnType();
+	auto align = [&](ExprP &branch) {
+		auto &branch_type = branch->GetReturnType();
+		if (branch_type.id() != LogicalTypeId::VARCHAR || type.id() != LogicalTypeId::VARCHAR || branch_type == type ||
+		    !(IsCharVarcharType(type) || IsCharVarcharType(branch_type))) {
+			return;
+		}
+		branch = BoundCastExpression::Create(std::move(branch), type, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	};
+	for (auto &check : case_expr.CaseChecksMutable()) {
+		align(check.then_expr);
+	}
+	align(case_expr.ElseMutable());
+}
+
+static void AlignCharVarcharBranchesPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		AlignCharVarcharBranchesPlan(*child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { AlignCharVarcharBranches(*expr); });
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -22520,6 +22561,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	DemoteCallMarksPlan(input.context, *plan);
 	CalendarDistinctPlan(*plan);
+	AlignCharVarcharBranchesPlan(*plan);
 	UpCastState up_casts(input.context);
 	CollectOneRowValueOps(*plan, up_casts.subquery_ops);
 	StripOneRowValuesPlan(*plan);
