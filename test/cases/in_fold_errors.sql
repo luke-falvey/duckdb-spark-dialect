@@ -48,3 +48,18 @@ SELECT upper(decode(i, 1, regexp_extract('0', '', 3), 'z')) FROM ifo WHERE false
 SELECT date_format(CAST(NULL AS DATE), regexp_extract('0', '', 3)) FROM ifo WHERE false;
 
 SELECT from_unixtime(CAST(NULL AS BIGINT), regexp_extract('0', '', 3)) FROM ifo WHERE false
+
+-- In below a conditional the user wrote whose condition is constant: ConstantFolding folded its items as conditional
+-- branches (and keeps what failed), so the In that SimplifyConditionals leaves does not raise
+
+SELECT id, NOT if(true, i IN (i, CAST('a' AS INT)), false) FROM ifo WHERE false;
+
+SELECT id, NOT if(true, i IN (i, CAST('a' AS INT)), false) AS x FROM ifo WHERE false;
+
+SELECT id, if(true, i NOT IN (CAST(s AS INT), CAST('a' AS INT)), false) AS x FROM ifo WHERE false;
+
+SELECT id FROM ifo WHERE CASE WHEN 1 = 1 THEN i IN (CAST('a' AS INT), 2) END;
+
+SELECT id, NOT decode(1, 1, i IN (i, CAST('a' AS INT)), false) FROM ifo WHERE false;
+
+SELECT id, NOT if(i > 0, i IN (i, CAST('a' AS INT)), false) FROM ifo WHERE false;

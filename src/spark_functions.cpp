@@ -16689,7 +16689,9 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 static bool SparkUserConditional(ClientContext &context, const Expression &expr);
 static bool SparkCallCase(ClientContext &context, const Expression &expr);
 static bool IsNullConstant(const Expression &expr);
-//! OrderedIn's CASE: WHEN v IS NULL THEN NULL, WHEN v = item THEN true ..., ELSE v IN (..)
+const char *SparkBranchFoldedAlias();
+//! OrderedIn's CASE: WHEN v IS NULL THEN NULL, WHEN v = item THEN true ..., ELSE v IN (..); not one below a Spark
+//! conditional (its first condition carries SparkBranchFoldedAlias, DemoteCallMarksPlan)
 static bool OrderedInCase(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
 		return false;
@@ -16698,7 +16700,7 @@ static bool OrderedInCase(const Expression &expr) {
 	auto &checks = case_expr.CaseChecks();
 	if (!case_expr.ElseExpression() || case_expr.ElseExpression()->GetExpressionType() != ExpressionType::COMPARE_IN ||
 	    checks.empty() || checks[0].when_expr->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL ||
-	    !IsNullConstant(*checks[0].then_expr)) {
+	    !IsNullConstant(*checks[0].then_expr) || checks[0].when_expr->GetAlias() == SparkBranchFoldedAlias()) {
 		return false;
 	}
 	for (idx_t i = 1; i < checks.size(); i++) {
@@ -21894,7 +21896,8 @@ static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 
 //! The marks of BindMarkedConditional, after the passes that read them
 static void StripConditionalMarksExpression(Expression &expr) {
-	if (SparkIsConditionalMark(expr) || expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias()) {
+	if (SparkIsConditionalMark(expr) || expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias() ||
+	    expr.GetAlias() == SparkBranchFoldedAlias()) {
 		expr.SetAlias(Identifier(""));
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
@@ -21907,6 +21910,13 @@ static void StripConditionalMarksExpression(Expression &expr) {
 static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, bool in_conditional) {
 	if (in_conditional && (expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias())) {
 		expr.SetAlias(Identifier(""));
+	}
+	if (in_conditional && OrderedInCase(expr)) {
+		// (NOT if(true, i IN (i, CAST('a' AS INT)), false) over no rows is empty under ANSI, live 3.5.10)
+		auto &first = *expr.Cast<BoundCaseExpression>().CaseChecksMutable()[0].when_expr;
+		if (first.GetAlias().empty()) {
+			first.SetAlias(Identifier(SparkBranchFoldedAlias()));
+		}
 	}
 	// decode(e, s1, r1, ..., d) is CaseWhen in Spark, and the grammar spells it as a CASE with no conditional mark: its
 	// conditions are all `e IS NOT DISTINCT FROM s` (a CASE of that shape the dialect builds otherwise is only demoted,
@@ -27686,6 +27696,12 @@ const char *SparkCallWhenAlias() {
 	return "__spark_call_when";
 }
 
+//! The mark of an In's ordered evaluation below a Spark conditional, on its first condition (which keeps it where a
+//! select item's root takes its column name): ConstantFolding folded its items as conditional branches (OrderedInCase)
+const char *SparkBranchFoldedAlias() {
+	return "__spark_branch_folded";
+}
+
 //! Mark a call's CASE (SparkCallCase)
 void MarkSparkCall(Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
@@ -27704,7 +27720,8 @@ void MarkSparkCall(Expression &expr) {
 //! An expression's name in a message: its alias, unless that is the conditional mark (or none), else its text
 static string SparkDisplayName(const Expression &expr) {
 	auto &alias = expr.GetAlias();
-	if (alias.empty() || SparkIsConditionalMark(expr) || alias == SparkCallAlias() || alias == SparkCallWhenAlias()) {
+	if (alias.empty() || SparkIsConditionalMark(expr) || alias == SparkCallAlias() || alias == SparkCallWhenAlias() ||
+	    alias == SparkBranchFoldedAlias()) {
 		return expr.ToString();
 	}
 	return alias.GetIdentifierName();
