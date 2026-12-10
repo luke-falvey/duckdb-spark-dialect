@@ -20695,35 +20695,31 @@ public:
 	optional_ptr<ClientContext> context;
 	unordered_map<const Expression *, bool> folds;
 	bool FoldedLiteral(const Expression &expr) {
-		// (a lambda is foldable, but no value: invoke(lambda, ...) binds one)
-		if (!context || !expr.IsFoldable() || expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ||
-		    expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA ||
-		    expr.GetReturnType().id() == LogicalTypeId::LAMBDA) {
-			return false;
-		}
-		// (only what can raise matters to the counts, and evaluating costs: a subtree that cannot is left counted)
-		if (!SubtreeCanThrow(expr)) {
+		if (!context) {
 			return false;
 		}
 		auto known = folds.find(&expr);
 		if (known != folds.end()) {
 			return known->second;
 		}
-		Value value;
-		bool folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+		// (a lambda is foldable, but no value: invoke(lambda, ...) binds one; and only what can raise matters to the
+		// counts, while evaluating costs: a subtree that cannot is left counted. Expression::CanThrow covers the
+		// subtree, once: SubtreeCanThrow per node would be cubic in a deep chain)
+		bool folded = false;
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
+		    expr.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA &&
+		    expr.GetReturnType().id() != LogicalTypeId::LAMBDA && expr.IsFoldable() && expr.CanThrow()) {
+			Value value;
+			folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+		}
 		folds[&expr] = folded;
 		return folded;
 	}
+
 };
 
-//! A leaf of Spark's subexpression elimination: CseLeaf, or a foldable subtree Spark has folded to a literal (the
-//! dialect's bindings repeat some: `d - 0.0` tests its bound literal for NULL, dl0 / (d - 0.0) stayed eager)
-static bool SparkCseLeaf(const Expression &expr, CseCounts &counts) {
-	return CseLeaf(expr) || counts.FoldedLiteral(expr);
-}
-
 static void CseCount(const Expression &expr, CseCounts &counts) {
-	if (SparkCseLeaf(expr, counts)) {
+	if (CseLeaf(expr)) {
 		return;
 	}
 	bool deterministic = expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
@@ -20772,15 +20768,13 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 
 static bool MarkEager(const Expression &expr, CseCounts &counts,
                       unordered_set<const Expression *> &eager) {
-	if (counts.FoldedLiteral(expr)) {
-		return false; // (a literal to Spark: nothing inside it is hoisted)
-	}
 	bool holds = false;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 		holds = MarkEager(child, counts, eager) || holds;
 	});
 	if (!holds && !CseLeaf(expr) && expr.CanThrow()) {
-		holds = counts.CountOf(expr) >= 2;
+		// (a repeated foldable subtree that folds is a literal to Spark, not hoisted)
+		holds = counts.CountOf(expr) >= 2 && !counts.FoldedLiteral(expr);
 	}
 	if (holds) {
 		eager.insert(&expr);
@@ -20839,10 +20833,7 @@ static bool NeedsEagerArgument(const Expression &child, const vector<unique_ptr<
 //! counted together as EquivalentExpressions counts them; per group, from the top of each root, the nodes that occur
 //! twice or more and can raise (the subexpressions Spark's whole-stage HashAggregate evaluates before the FILTERs)
 static void CollectRepeatedFallible(const Expression &expr, CseCounts &counts, vector<const Expression *> &out) {
-	if (counts.FoldedLiteral(expr)) {
-		return;
-	}
-	if (!CseLeaf(expr) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
+	if (!CseLeaf(expr) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr) && !counts.FoldedLiteral(expr)) {
 		out.push_back(&expr);
 		return;
 	}
