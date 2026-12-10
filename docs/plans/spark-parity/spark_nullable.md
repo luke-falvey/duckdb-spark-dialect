@@ -38,6 +38,11 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_seconds_to_instant@@` | CHILDREN | SecondsToTimestamp of an integral (Math.multiplyExact raises) | SecondsToTimestamp datetimeExpressions.scala:596 |
 | `kernel:spark_decimal64_seconds_to_instant@@` | CHILDREN | SecondsToTimestamp of a decimal (longValueExact raises) | SecondsToTimestamp datetimeExpressions.scala:596 |
 | `kernel:spark_decimal_seconds_to_instant@@` | CHILDREN | SecondsToTimestamp of a decimal (longValueExact raises) | SecondsToTimestamp datetimeExpressions.scala:596 |
+| `map` | CHILDREN | MapFromArrays (left.nullable or right.nullable; CreateMap is IsSparkConstructor, never NULL) | MapFromArrays collectionOperations.scala |
+| `kernel:map_duplicate_check_keys` | CHILDREN | map_from_arrays' duplicate-key check (raises) | MapFromArrays collectionOperations.scala |
+| `kernel:map_length_check` | CHILDREN | map_from_arrays' length check (raises; returns the keys) | MapFromArrays collectionOperations.scala |
+| `list_sort` | CHILDREN | SortArray / ArraySort (nullable as the array; the order arguments are constants) | SortArray collectionOperations.scala; ArraySort higherOrderFunctions.scala |
+| `list_reverse_sort` | CHILDREN | SortArray descending (nullable as the array) | SortArray collectionOperations.scala |
 | `list_concat` | ANY | the dialect's array_insert body (DuckDB's list_concat skips a NULL list) | — |
 | `||` | CHILDREN | Concat | Concat collectionOperations.scala:2557 |
 | `concat` | CHILDREN | Concat | Concat collectionOperations.scala:2557 |
