@@ -242,3 +242,95 @@ def test_values_eager_evaluation_entry_scope():
     assert covers(sig, "SELECT count(map(IF(i > 0, NULL, i), 1)) FROM t")
     assert not covers(sig, "SELECT map(IF(i > 0, NULL, i), 1) FROM t")
     assert not covers("duck_error|[NULL_MAP_KEY] Cannot use null as map key.", "SELECT id FROM t WHERE map(i, 1) IS NOT NULL")
+
+
+# ---- differential.py: a finding re-run under Spark's other ConvertToLocalRelation plan (round 43) ----------------
+
+class _FakeSpark:
+    """Spark whose result depends on whether ConvertToLocalRelation is excluded."""
+
+    def __init__(self, with_rule, without_rule):
+        self.conf, self.results = {}, {False: with_rule, True: without_rule}
+
+    def set_conf(self, key, value):
+        self.conf[key] = value
+
+    def unset_conf(self, key):
+        self.conf.pop(key, None)
+
+    def run(self, sql):
+        import differential
+        return self.results[differential.EXCLUDE_LOCAL_RELATION[0] in self.conf]
+
+
+def _differential(spark, table_semantics=False):
+    import differential
+    diff = differential.Differential.__new__(differential.Differential)
+    diff.spark, diff.table_semantics = spark, table_semantics
+    if table_semantics:
+        spark.set_conf(*differential.EXCLUDE_LOCAL_RELATION)
+    return diff
+
+
+def _result(status, rows=None, error=None):
+    from engines import Result
+    return Result(status, rows=rows, error=error, phase="runtime" if status == "error" else None)
+
+
+NULL_MAP_KEY = "[NULL_MAP_KEY] Cannot use null as map key."
+SQL_9167 = "SELECT map(NULL, 5) FROM u WHERE exists(CAST(NULL AS ARRAY<INT>), x -> x IS NULL)"
+
+
+def test_finding_the_other_plan_does_not_reproduce_is_local_relation_only():
+    # seed 9167: over the VALUES view Spark's default plan returns no row, the table plan raises like the dialect
+    import differential
+    spark = _FakeSpark(_result("ok", rows=[]), _result("error", error=NULL_MAP_KEY))
+    duck = _result("error", error="Invalid Input Error: " + NULL_MAP_KEY)
+    diff = _differential(spark)
+    found = compare.classify(spark.results[False], duck, duck, False)
+    assert [k for k, _, _ in found] == ["duck_error"]
+    assert diff.other_plan(SQL_9167, duck, duck, found) == [("local_relation_only", "spark", None)]
+    assert spark.conf == {}  # the oracle's plan is restored
+    assert "local_relation_only" not in compare.FAILING
+    # the same under --table-semantics, the other way round: the default plan is the second opinion
+    spark = _FakeSpark(_result("error", error=NULL_MAP_KEY), _result("ok", rows=[]))
+    diff = _differential(spark, table_semantics=True)
+    found = compare.classify(spark.results[True], duck, duck, False)
+    assert diff.other_plan(SQL_9167, duck, duck, found) == [("local_relation_only", "spark", None)]
+    assert spark.conf == dict([differential.EXCLUDE_LOCAL_RELATION])
+
+
+def test_finding_both_plans_reproduce_still_gates():
+    spark = _FakeSpark(_result("ok", rows=[]), _result("ok", rows=[]))
+    duck = _result("error", error="Invalid Input Error: " + NULL_MAP_KEY)
+    found = compare.classify(spark.results[False], duck, duck, False)
+    assert _differential(spark).other_plan(SQL_9167, duck, duck, found) == found
+    # a mismatch the other plan gives differently is still a mismatch
+    spark = _FakeSpark(_result("ok", rows=[[("num", 1)]]), _result("ok", rows=[[("num", 2)]]))
+    duck = _result("ok", rows=[[("num", 3)]])
+    found = compare.classify(spark.results[False], duck, duck, False)
+    assert [k for k, _, _ in found] == ["mismatch"]
+    assert _differential(spark).other_plan("SELECT 3", duck, duck, found) == found
+
+
+def test_other_plan_is_not_asked_without_a_recheck_kind_nor_trusted_when_spark_fails():
+    class NoRun(_FakeSpark):
+        def run(self, sql):
+            raise AssertionError("Spark must not run again")
+    duck = _result("ok", rows=[[("num", 1)]])
+    spark = NoRun(_result("error", error="[DIVIDE_BY_ZERO] Division by zero."), None)
+    found = compare.classify(spark.results[False], duck, duck, False)
+    assert [k for k, _, _ in found] == ["lenient_runtime"]
+    assert _differential(spark).other_plan("SELECT 1", duck, duck, found) == found
+    # Spark crashed under the other plan: no second opinion, the finding stands
+    spark = _FakeSpark(_result("ok", rows=[]), _result("crash", error="Answer from Java side is empty"))
+    duck = _result("error", error="Invalid Input Error: " + NULL_MAP_KEY)
+    found = compare.classify(spark.results[False], duck, duck, False)
+    assert _differential(spark).other_plan(SQL_9167, duck, duck, found) == found
+
+
+def test_local_relation_only_signature():
+    import triage
+    rec = {"kind": "local_relation_only", "dialect": "spark", "sql": SQL_9167,
+           "duck": {"error": "Invalid Input Error: " + NULL_MAP_KEY}}
+    assert triage.signature(rec).startswith("local_relation_only|spark|Invalid Input Error: [NULL_MAP_KEY]")

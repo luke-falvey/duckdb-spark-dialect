@@ -49,11 +49,19 @@ def is_ordered(sql):
 # seed 9164 #7, differential seed 9165). Real tables are test/fuzz/tables_fixture.py's job.
 EXCLUDE_LOCAL_RELATION = ("spark.sql.optimizer.excludedRules",
                           "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation")
+# Both plans are Spark's: over VALUES (the fuzz views, an inline table) Spark runs ConvertToLocalRelation, over a table
+# it cannot. The rule cuts both ways: it evaluates more (a projection's error under a filter Spark would otherwise
+# simplify) and less (a filter no row passes leaves an empty LocalRelation, so ConstantFolding never sees the failing
+# constant above it: differential seed 9167). A finding of these kinds is re-run in Spark under the other plan; where
+# the dialect agrees with that result it is `local_relation_only`, reported and counted, never gating (round 43).
+# Real tables, where only the table plan exists, are test/fuzz/tables_fixture.py's job.
+RECHECK_OTHER_PLAN = {"mismatch", "duck_error", "strict_reject"}
 
 
 class Differential:
     def __init__(self, timeout=20.0, strict=True, setup=None, table_semantics=False):
         self.spark = SparkOracle()
+        self.table_semantics = table_semantics
         if table_semantics:
             self.spark.set_conf(*EXCLUDE_LOCAL_RELATION)
         self.lenient = DuckRunner(dialect="spark", timeout=timeout)
@@ -75,7 +83,32 @@ class Differential:
             for r in (d, t):
                 if r is not None and r.ok:
                     r.rows = instants(r.rows, (s.extra or {}).get("types"), zone)
-        return s, d, t, compare.classify(s, d, t, is_ordered(sql))
+        found = compare.classify(s, d, t, is_ordered(sql))
+        return s, d, t, self.other_plan(sql, d, t, found)
+
+    def other_plan(self, sql, d, t, found):
+        """`found` with each finding of RECHECK_OTHER_PLAN that the other ConvertToLocalRelation setting's Spark result
+        does not reproduce for its dialect made `local_relation_only`."""
+        if not any(kind in RECHECK_OTHER_PLAN for kind, _, _ in found):
+            return found
+        key, value = EXCLUDE_LOCAL_RELATION
+        if self.table_semantics:
+            self.spark.unset_conf(key)
+        else:
+            self.spark.set_conf(key, value)
+        try:
+            other = self.spark.run(sql)
+        finally:
+            if self.table_semantics:
+                self.spark.set_conf(key, value)
+            else:
+                self.spark.unset_conf(key)
+        if other.status not in ("ok", "error"):
+            return found  # Spark itself crashed or timed out: no second opinion
+        failing_there = {dialect for kind, dialect, _ in compare.classify(other, d, t, is_ordered(sql))
+                         if kind in compare.FAILING}
+        return [("local_relation_only" if kind in RECHECK_OTHER_PLAN and dialect not in failing_there else kind,
+                 dialect, diff) for kind, dialect, diff in found]
 
     def set_conf(self, assignment):
         """Apply a `{key: value}` assignment of Spark settings in Spark and in both dialects (--conf-fuzz)."""
