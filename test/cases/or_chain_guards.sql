@@ -25,3 +25,18 @@ SELECT id, (s = 'x' OR CAST(s AS INT) > 5) AND (s = 'x' OR CAST(s AS INT) < 30) 
 SELECT id FROM ocg_t WHERE (CAST(s AS INT) > 0 AND CAST(s AS INT) < 9) OR (CAST(s AS INT) > 1 AND CAST(s AS INT) < 10) OR (CAST(s AS INT) > 2 AND CAST(s AS INT) < 11) OR (CAST(s AS INT) > 3 AND CAST(s AS INT) < 12) OR (CAST(s AS INT) > 4 AND CAST(s AS INT) < 13) OR (CAST(s AS INT) > 5 AND CAST(s AS INT) < 14) OR (CAST(s AS INT) > 6 AND CAST(s AS INT) < 15) OR (CAST(s AS INT) > 7 AND CAST(s AS INT) < 16) OR (CAST(s AS INT) > 8 AND CAST(s AS INT) < 17) OR (CAST(s AS INT) > 9 AND CAST(s AS INT) < 18) OR (CAST(s AS INT) > 10 AND CAST(s AS INT) < 19) OR (CAST(s AS INT) > 11 AND CAST(s AS INT) < 20) OR (CAST(s AS INT) > 12 AND CAST(s AS INT) < 21) OR (CAST(s AS INT) > 13 AND CAST(s AS INT) < 22) ORDER BY id;
 
 SELECT id FROM ocg_t WHERE id IN (1, 4, 5) AND ((CAST(s AS INT) > 0 AND CAST(s AS INT) < 9) OR (CAST(s AS INT) > 10 AND CAST(s AS INT) < 30) OR (CAST(s AS INT) > -5 AND CAST(s AS INT) < 0)) ORDER BY id;
+
+-- a filter over a projection (evaluated whole under the dialect's barrier): the guards still evaluate the casts only
+-- where Spark's Or does
+SELECT id FROM (SELECT id, s, upper(s) u FROM ocg_t) WHERE s = 'x' OR CAST(s AS INT) > 5 OR CAST(s AS INT) < 0 ORDER BY id;
+
+-- And / Or alternating: each guard tests the nested conjunction operand by operand (its own guards not copied)
+SELECT id FROM ocg_t WHERE (s IS NOT NULL AND (s = 'x' OR (s <> 'x' AND (CAST(s AS INT) > 10 OR CAST(s AS INT) < -1)))) ORDER BY id;
+
+SELECT id, s IS NULL OR (s <> 'x' AND (CAST(s AS INT) > 10 OR (CAST(s AS INT) > 0 AND CAST(s AS INT) < 5))) FROM ocg_t ORDER BY id;
+
+SELECT id FROM ocg_t WHERE NOT (s = 'x' OR s IS NULL OR CAST(s AS INT) > 5) ORDER BY id;
+
+SELECT id FROM ocg_t WHERE s = 'x' OR NOT (s IS NULL OR CAST(s AS INT) < 5) OR CAST(s AS INT) = -3 ORDER BY id;
+
+SELECT id FROM ocg_t WHERE ((((s = 'x' OR CAST(s AS INT) > 15) AND s IS NOT NULL) OR CAST(s AS INT) = 1) AND id > 0) OR CAST(s AS INT) = -3 ORDER BY id;

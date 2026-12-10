@@ -16827,7 +16827,7 @@ static SparkFold SparkFoldChildren(ClientContext &context, const Expression &exp
 	bool fails = false;
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	    !expr.GetAlias().empty() && expr.GetAlias() != "__spark_null_guard") {
+	    !expr.GetAlias().empty() && !StringUtil::StartsWith(expr.GetAlias().GetIdentifierName(), "__spark_null_guard")) {
 		// (a select list's item carries its column name instead of the mark; the dialect's own CASEs carry none)
 		// a conditional the user wrote (If, CaseWhen, Coalesce, ...): ConstantFolding folds its children as
 		// conditional branches, every one of them, the first condition too: a failure there is deferred
@@ -18170,7 +18170,7 @@ static bool ConditionalForChildren(const Expression &expr, bool in_conditional) 
 	// SparkFoldChildren)
 	bool user_conditional = ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	                          expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	                         !expr.GetAlias().empty() && expr.GetAlias() != "__spark_null_guard") ||
+	                         !expr.GetAlias().empty() && !StringUtil::StartsWith(expr.GetAlias().GetIdentifierName(), "__spark_null_guard")) ||
 	                        (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 	                         expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right");
 	if (!user_conditional) {
@@ -20021,11 +20021,15 @@ static bool GuardableArgument(const Expression &expr) {
 	return !expr.IsFoldable() && expr.CanThrow() && !ContainsSubquery(expr);
 }
 
-//! The alias that marks a guard (an inner expression's alias names nothing)
+//! The alias that marks a guard (an inner expression's alias names nothing); an And / Or operand's guard (evaluated
+//! only where the operands before it do not decide) carries its own, so that a test of the conjunction's value can
+//! look through it (UndecidedTest)
 static constexpr const char *NULL_GUARD_ALIAS = "__spark_null_guard";
+static constexpr const char *NULL_GUARD_OPERAND_ALIAS = "__spark_null_guard_operand";
 
 static bool IsNullGuard(const Expression &expr) {
-	return expr.GetExpressionClass() == ExpressionClass::BOUND_CASE && expr.GetAlias() == NULL_GUARD_ALIAS;
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_CASE &&
+	       (expr.GetAlias() == NULL_GUARD_ALIAS || expr.GetAlias() == NULL_GUARD_OPERAND_ALIAS);
 }
 
 //! A copy without the guards inside it (a guard's condition repeats earlier children: copying them with their own
@@ -20040,6 +20044,50 @@ static unique_ptr<Expression> CopyUnguarded(const Expression &expr) {
 	};
 	strip(copy);
 	return copy;
+}
+
+//! `e IS NOT TRUE` (not_true) or `e IS NOT FALSE` of an And / Or operand, for the guard of a later operand: an And /
+//! Or / NOT in e becomes the same test of its operands (De Morgan: e1 AND e2 is not true where e1 is not true or e2 is
+//! not true, ...), so that the guard, a CASE's condition DuckDB selects with short circuits, evaluates an operand of e
+//! only where Spark's e evaluates it, and needs no copy of e's own operand guards (copying them doubled the guard at
+//! every level of nesting: `c AND (e OR x)` repeated planned 5.5s at 12). Any other e is tested whole by COALESCE.
+static unique_ptr<Expression> UndecidedTest(const Expression &expr, bool not_true) {
+	const Expression *e = &expr;
+	while (e->GetExpressionClass() == ExpressionClass::BOUND_CASE && e->GetAlias() == NULL_GUARD_OPERAND_ALIAS) {
+		// (reached only where the operands before it do not decide, as its guard says)
+		e = e->Cast<BoundCaseExpression>().CaseChecks()[0].then_expr.get();
+	}
+	auto type = e->GetExpressionType();
+	if (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) {
+		bool is_and = type == ExpressionType::CONJUNCTION_AND;
+		// not true: AND -> OR, OR -> AND; not false: AND -> AND, OR -> OR
+		auto result_type = is_and == not_true ? ExpressionType::CONJUNCTION_OR : ExpressionType::CONJUNCTION_AND;
+		vector<unique_ptr<Expression>> tests;
+		for (auto &child : e->Cast<BoundConjunctionExpression>().GetChildren()) {
+			tests.push_back(UndecidedTest(*child, not_true));
+		}
+		unique_ptr<Expression> result = std::move(tests[0]);
+		for (idx_t i = 1; i < tests.size(); i++) {
+			result = make_uniq<BoundConjunctionExpression>(result_type, std::move(result), std::move(tests[i]));
+		}
+		return result;
+	}
+	if (type == ExpressionType::OPERATOR_NOT && e->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+	    e->Cast<BoundOperatorExpression>().GetChildren().size() == 1) {
+		return UndecidedTest(*e->Cast<BoundOperatorExpression>().GetChildren()[0], !not_true);
+	}
+	// AND: coalesce(e, true); OR: NOT coalesce(e, false)
+	auto undecided = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
+	// (an operand that can raise keeps the guards inside it, below any And / Or tested above: the COALESCE evaluates
+	// it whole)
+	undecided->GetChildrenMutable().push_back(SubtreeCanThrow(*e) ? e->Copy() : CopyUnguarded(*e));
+	undecided->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(!not_true)));
+	if (!not_true) {
+		return std::move(undecided);
+	}
+	auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+	negated->GetChildrenMutable().push_back(std::move(undecided));
+	return std::move(negated);
 }
 
 static bool IsConcatOperator(const Expression &expr) {
@@ -20101,7 +20149,10 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
 		// each operand as it was before this loop guarded it: a later guard tests it unguarded, as the guard's own And
 		// reaches it only where the operands before it do not decide (copying the guarded operand would copy its
-		// guard too, doubling per operand: an OR of 12 ANDs that can raise planned 2.3s)
+		// guard too, doubling per operand: an OR of 12 ANDs that can raise planned 2.3s). Safe because the guard's
+		// WHEN is one condition DuckDB selects in order: a term that can throw keeps AdaptiveFilter and
+		// ExpressionHeuristics from reordering it; never split a guard's WHEN into separate filter conjuncts
+		// (FilterCombiner and pushdown would reorder them)
 		vector<const Expression *> plain;
 		for (auto &operand : operands) {
 			plain.push_back(operand.get());
@@ -20123,19 +20174,8 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 				if (operands[j]->IsFoldable()) {
 					continue;
 				}
-				// AND: coalesce(operand, true); OR: NOT coalesce(operand, false)
-				auto undecided = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
-				// (an operand that can raise keeps its own guards: the COALESCE evaluates it whole, every operand of an
-				// AND / OR in it on every row: (id < 0 AND element_at(ai, 5) > 0) OR 1 / k > 0)
-				undecided->GetChildrenMutable().push_back(SubtreeCanThrow(*plain[j]) ? plain[j]->Copy()
-				                                                                    : CopyUnguarded(*plain[j]));
-				undecided->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(is_and)));
-				unique_ptr<Expression> term = std::move(undecided);
-				if (!is_and) {
-					auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
-					negated->GetChildrenMutable().push_back(std::move(term));
-					term = std::move(negated);
-				}
+				// AND: operand j is not false; OR: operand j is not true
+				auto term = UndecidedTest(*plain[j], !is_and);
 				condition = condition ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
 				                                                              std::move(condition), std::move(term))
 				                      : std::move(term);
@@ -20147,7 +20187,7 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 			                                              make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
 			plain[i] = guarded->CaseChecks()[0].then_expr.get();
 			operand = std::move(guarded);
-			operand->SetAlias(NULL_GUARD_ALIAS);
+			operand->SetAlias(NULL_GUARD_OPERAND_ALIAS);
 		}
 		return;
 	}
