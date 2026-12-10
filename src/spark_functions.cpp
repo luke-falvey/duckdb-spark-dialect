@@ -16686,7 +16686,29 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 
 static bool SparkUserConditional(ClientContext &context, const Expression &expr);
 static bool IsNullConstant(const Expression &expr);
-static bool CountIfCase(const Expression &expr);
+//! OrderedIn's CASE: WHEN v IS NULL THEN NULL, WHEN v = item THEN true ..., ELSE v IN (..)
+static bool OrderedInCase(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &case_expr = expr.Cast<BoundCaseExpression>();
+	auto &checks = case_expr.CaseChecks();
+	if (!case_expr.ElseExpression() || case_expr.ElseExpression()->GetExpressionType() != ExpressionType::COMPARE_IN ||
+	    checks.empty() || checks[0].when_expr->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL ||
+	    !IsNullConstant(*checks[0].then_expr)) {
+		return false;
+	}
+	for (idx_t i = 1; i < checks.size(); i++) {
+		auto &then_expr = *checks[i].then_expr;
+		if (then_expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+		    then_expr.Cast<BoundConstantExpression>().GetValue().IsNull() ||
+		    then_expr.GetReturnType().id() != LogicalTypeId::BOOLEAN ||
+		    !then_expr.Cast<BoundConstantExpression>().GetValue().GetValue<bool>()) {
+			return false;
+		}
+	}
+	return true;
+}
 
 enum class SparkFold : uint8_t;
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
@@ -16839,18 +16861,18 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	}
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	    (SparkUserConditional(context, expr) ||
-	     (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE && CountIfCase(expr)))) {
-		// (count_if's CASE WHEN p THEN true END is Spark's NullIf(p, false), an If: a conditional too; live 3.5.10,
-		// count_if(s = regexp_extract('0', '', 3)) over no rows is 0)
+	    !OrderedInCase(expr)) {
+		// (only In's ordered evaluation is entered below: the dialect's other CASEs stand for Spark conditionals
+		// (decode, count_if's NullIf, ...) or for null guards NullPropagation removes first, which a CASE alone does
+		// not tell apart)
 		// a conditional that is not foldable itself: ConstantFolding folds its children with isConditionalBranch =
 		// true (all of them, the first condition included) and keeps the one that fails for evaluation (it raises
 		// when a row reaches it, unless SimplifyConditionals drops it first)
 		return;
 	}
-	// (a CASE / COALESCE the dialect builds for a call that is no conditional in Spark, In's ordered evaluation or a
-	// call's null guard: ConstantFolding folds the call's children, and raises: i NOT IN (s, CAST('a' AS INT)) over
-	// no rows raises CAST_INVALID_INPUT under ANSI, live 3.5.10)
+	// (In's ordered evaluation, WHEN v IS NULL THEN NULL WHEN v = item THEN true ... ELSE v IN (..), is In, no
+	// conditional: ConstantFolding folds its items and raises: i NOT IN (s, CAST('a' AS INT)) over no rows raises
+	// CAST_INVALID_INPUT under ANSI, live 3.5.10)
 	if (NullPropagatedFirst(context, expr)) {
 		// NullPropagation runs before ConstantFolding: In of a NULL literal, or a null-intolerant call guarded on a
 		// NULL literal input, is NULL, its other children never folded (CAST(NULL AS INT) NOT IN (s, CAST('a' AS
@@ -17703,8 +17725,8 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child, in_values);
 	});
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable() &&
-	    !SparkUserConditional(context, *expr) && FoldFails(context, *expr)) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable() && OrderedInCase(*expr) &&
+	    FoldFails(context, *expr)) {
 		// a CASE the dialect builds for a call that is no conditional in Spark (In's ordered evaluation: WHEN v IS NULL
 		// THEN NULL ... ELSE v IN (..)): ConstantFolding raises a part of it that fails first, so no branch is dropped
 		// before it (live 3.5.10, ANSI: CAST(<void value> AS INT) NOT IN (CAST(s AS INT), NULL, CAST('a' AS INT))

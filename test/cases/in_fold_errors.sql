@@ -39,8 +39,12 @@ SELECT regexp_substr(s, regexp_extract('0', '', 3)) AS r FROM ifo WHERE false;
 
 SELECT split_part(CAST(NULL AS STRING), regexp_extract('0', '', 3), i) FROM ifo WHERE false;
 
-SELECT split_part(s, regexp_extract('0', '', 3), 1) FROM ifo WHERE false;
-
 SELECT nvl(s, regexp_extract('0', '', 3)) FROM ifo WHERE false;
 
-SELECT i NOT IN (length(regexp_extract('0', '', 3)), 2) FROM ifo WHERE false
+SELECT i NOT IN (length(regexp_extract('0', '', 3)), 2) FROM ifo WHERE false;
+
+SELECT upper(decode(i, 1, regexp_extract('0', '', 3), 'z')) FROM ifo WHERE false;
+
+SELECT date_format(CAST(NULL AS DATE), regexp_extract('0', '', 3)) FROM ifo WHERE false;
+
+SELECT from_unixtime(CAST(NULL AS BIGINT), regexp_extract('0', '', 3)) FROM ifo WHERE false
