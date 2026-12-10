@@ -11847,8 +11847,10 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		}
 		return SparkNullable(inner, sources);
 	}
-	if (string(key) == "list_transform") {
-		// ArrayTransform.nullable is argument.nullable (the lambda's result is an element)
+	if (string(key) == "list_transform" || string(key) == "list_filter") {
+		// ArrayTransform / ArrayFilter / MapFilter (over map_entries), ArrayDistinct, ArrayCompact: nullable as their
+		// argument (DuckDB's list_filter is NULL only for a NULL list); array_remove / array_intersect / array_except
+		// wrap theirs in a CASE with a NULL branch, array_max / array_min in a call without a row
 		return children.empty() || SparkNullable(*children[0], sources);
 	}
 	if (string(key) == "kernel:map_null_for_null_entry") {
@@ -11856,6 +11858,18 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		// (a struct per element: the dialect's list_transform(..., lambda: {key, value}), array(struct(...), ...))
 		if (children.empty() || SparkNullable(*children[0], sources)) {
 			return true;
+		}
+		const Expression *filtered = children[0].get();
+		while (filtered->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		       filtered->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_filter" &&
+		       !filtered->Cast<BoundFunctionExpression>().GetChildren().empty()) {
+			// (map_filter: a filter keeps the entries it keeps)
+			filtered = filtered->Cast<BoundFunctionExpression>().GetChildren()[0].get();
+		}
+		if (filtered->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		    filtered->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "map_entries") {
+			// a map's entries are never NULL (MapFilter: nullable as its argument; live 3.5.10, seed 9166)
+			return false;
 		}
 		auto &entries = *children[0];
 		if (IsListValueOfNonNullable(entries)) {

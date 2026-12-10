@@ -43,6 +43,7 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:map_length_check` | CHILDREN | map_from_arrays' length check (raises; returns the keys) | MapFromArrays collectionOperations.scala |
 | `list_sort` | CHILDREN | SortArray / ArraySort (nullable as the array; the order arguments are constants) | SortArray collectionOperations.scala; ArraySort higherOrderFunctions.scala |
 | `list_reverse_sort` | CHILDREN | SortArray descending (nullable as the array) | SortArray collectionOperations.scala |
+| `list_filter` | CUSTOM | ArrayFilter / MapFilter / ArrayDistinct / ArrayCompact (argument.nullable) | ArrayFilter / MapFilter higherOrderFunctions.scala; ArrayDistinct collectionOperations.scala |
 | `list_concat` | ANY | the dialect's array_insert body (DuckDB's list_concat skips a NULL list) | — |
 | `||` | CHILDREN | Concat | Concat collectionOperations.scala:2557 |
 | `concat` | CHILDREN | Concat | Concat collectionOperations.scala:2557 |

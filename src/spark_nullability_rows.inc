@@ -136,6 +136,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"list_reverse_sort", SparkNullRule::CHILDREN, "SortArray descending (nullable as the array)"},
     {"kernel:map_null_for_null_entry", SparkNullRule::CUSTOM, "MapFromEntries (a NULL entry makes the map NULL)"},
     {"list_transform", SparkNullRule::CUSTOM, "ArrayTransform (argument.nullable)"},
+    {"list_filter", SparkNullRule::CUSTOM, "ArrayFilter / MapFilter / ArrayDistinct / ArrayCompact (argument.nullable)"},
     {"map_concat", SparkNullRule::CHILDREN, "MapConcat"},
     {"kernel:map_concat_duplicate_check", SparkNullRule::FIRST, "MapConcat's duplicate-key check (passes the map)"},
     {"kernel:spark_hof_result", SparkNullRule::FIRST, "the dialect's never-folded tag (passes its value)"},
