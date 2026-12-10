@@ -342,6 +342,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda __l_e: struct_extract(__l_e, 'v')) END"},
     {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap'))"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(" S "elem_array(a, v), CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, " S "elem_value(v, a))"},
+    // array_insert nested in another call's array (conf fuzz seed 9153: array_insert(array_insert(ai, 3, bi), 0, 5S)
+    // under array_intersect / arrays_overlap planned 10^depth copies, 3.9s) is bound by the semantic pass as
+    // invoke(lambda __spark_ia: array_insert_shared(__spark_ia, p, v), <array>) (__spark_ia, "_" appended while taken): the array once. Its body raises through
+    // raise_shared, which DuckDB does not mark VOLATILE as it does error(): an invoke whose lambda body is volatile is
+    // volatile itself (folds, CSE and filter pushdown skip it). A plain array_insert keeps error() and binds as before
+    {"array_insert_shared", "(a, p, v) AS " S "array_insert_shared_impl(" S "elem_array(a, v), CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, " S "elem_value(v, a))"},
     {"array_insert_impl",
      "(a, p, v) AS CASE WHEN a IS NULL OR p IS NULL THEN NULL "
      // Spark's array size limit. The padding lengths are capped too: constant folding evaluates every branch
@@ -351,6 +357,15 @@ const SparkMacro SPARK_MACROS[] = {
      "WHEN p < 0 AND -p <= len(a) THEN list_concat(list_slice(a, 1, len(a) + p + 1), [v], list_slice(a, len(a) + p + 2, len(a))) "
      "WHEN p < 0 THEN list_concat([v], list_transform(range(CASE WHEN p < -2147483632 THEN 0 ELSE -p - len(a) - 1 END), lambda __l_i: NULL), a) "
      "ELSE error('[INVALID_INDEX_OF_ZERO] The index 0 is invalid.' || left(CAST(len(a) AS VARCHAR), 0)) END"},
+    {"array_insert_shared_impl",
+     "(a, p, v) AS CASE WHEN a IS NULL OR p IS NULL THEN NULL "
+     // Spark's array size limit. The padding lengths are capped too: constant folding evaluates every branch
+     "WHEN p > 2147483632 OR p < -2147483632 THEN " S "raise_shared('[_LEGACY_ERROR_TEMP_2159] Unsuccessful try to concat arrays with ' || abs(p) || ' elements due to exceeding the array size limit 2147483632.') "
+     "WHEN p > 0 AND p <= len(a) + 1 THEN list_concat(list_slice(a, 1, p - 1), [v], list_slice(a, p, len(a))) "
+     "WHEN p > 0 THEN list_concat(a, list_transform(range(CASE WHEN p > 2147483632 THEN 0 ELSE p - 1 - len(a) END), lambda __l_i: NULL), [v]) "
+     "WHEN p < 0 AND -p <= len(a) THEN list_concat(list_slice(a, 1, len(a) + p + 1), [v], list_slice(a, len(a) + p + 2, len(a))) "
+     "WHEN p < 0 THEN list_concat([v], list_transform(range(CASE WHEN p < -2147483632 THEN 0 ELSE -p - len(a) - 1 END), lambda __l_i: NULL), a) "
+     "ELSE " S "raise_shared('[INVALID_INDEX_OF_ZERO] The index 0 is invalid.' || left(CAST(len(a) AS VARCHAR), 0)) END"},
     // the errors carry len(a) (an empty suffix) so that the count fold still sees the array once the CASE folds away
     {"slice", "(a, s, l) AS CASE WHEN a IS NULL OR s IS NULL OR l IS NULL THEN NULL WHEN l < 0 THEN error('Unexpected value for length in function slice: length must be greater than or equal to 0.' || left(CAST(len(a) AS VARCHAR), 0)) "
               "WHEN s > 0 THEN list_slice(a, s, CAST(s AS BIGINT) + l - 1) WHEN s < 0 AND len(a) + s + 1 >= 1 THEN list_slice(a, len(a) + s + 1, len(a) + s + l) "

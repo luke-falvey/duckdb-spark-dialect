@@ -25,6 +25,8 @@ approx_count_distinct.sql[ansi.enabled=false] PASS=57  LENIENT=0  PHASE=0  FAIL=
 approx_count_distinct.sql[ansi.enabled=true] PASS=57  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 args_sweep_g.sql                             PASS=32  LENIENT=41  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 arithmetic_regressions.sql                   PASS=74  LENIENT=2  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+array_nested_bind_once.sql[ansi.enabled=false] PASS=28  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+array_nested_bind_once.sql[ansi.enabled=true] PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 array_null_type_args.sql                     PASS=10  LENIENT=5  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 array_null_type_matrix.sql                   PASS=152  LENIENT=16  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 array_struct_fields.sql                      PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -692,8 +694,14 @@ store_assignment_p3b.sql                     PASS=25  LENIENT=0  PHASE=0  FAIL=0
 strict_spark_defects.sql[ansi.enabled=false] PASS=17  LENIENT=6  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 strict_spark_defects.sql[ansi.enabled=true]  PASS=18  LENIENT=5  PHASE=1  FAIL=0  XFAIL=1  XPASS=0
 strict_valid.sql                             PASS=70  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_datetime_trim_all.sql[ansi.enabled=false_session.timeZone=UTC] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_datetime_trim_all.sql[ansi.enabled=false_session.timeZone=Australia-Lord_Howe] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_datetime_trim_all.sql[ansi.enabled=true_session.timeZone=UTC] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_datetime_trim_all.sql[ansi.enabled=true_session.timeZone=Australia-Lord_Howe] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 string_number_trim.sql                       PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 string_sweep_edges.sql                       PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_timestamp_ntz_short_year.sql[ansi.enabled=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_timestamp_ntz_short_year.sql[ansi.enabled=true] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_field_not_found.sql                   PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -788,7 +796,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=86358  LENIENT=6013  PHASE=1298  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=86465  LENIENT=6014  PHASE=1298  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -811,6 +819,8 @@ approx_count_distinct.sql[ansi.enabled=false] PASS=57  LENIENT=0  PHASE=0  FAIL=
 approx_count_distinct.sql[ansi.enabled=true] PASS=57  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 args_sweep_g.sql                             PASS=74  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 arithmetic_regressions.sql                   PASS=76  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+array_nested_bind_once.sql[ansi.enabled=false] PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+array_nested_bind_once.sql[ansi.enabled=true] PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 array_null_type_args.sql                     PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 array_null_type_matrix.sql                   PASS=168  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 array_struct_fields.sql                      PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1478,8 +1488,14 @@ store_assignment_p3b.sql                     PASS=25  LENIENT=0  PHASE=0  FAIL=0
 strict_spark_defects.sql[ansi.enabled=false] PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 strict_spark_defects.sql[ansi.enabled=true]  PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 strict_valid.sql                             PASS=70  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_datetime_trim_all.sql[ansi.enabled=false_session.timeZone=UTC] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_datetime_trim_all.sql[ansi.enabled=false_session.timeZone=Australia-Lord_Howe] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_datetime_trim_all.sql[ansi.enabled=true_session.timeZone=UTC] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_datetime_trim_all.sql[ansi.enabled=true_session.timeZone=Australia-Lord_Howe] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 string_number_trim.sql                       PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 string_sweep_edges.sql                       PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_timestamp_ntz_short_year.sql[ansi.enabled=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_timestamp_ntz_short_year.sql[ansi.enabled=true] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_field_not_found.sql                   PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1574,7 +1590,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=93666  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=93774  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1583,7 +1599,7 @@ TOTAL                                        PASS=93666  LENIENT=0  PHASE=0  FAI
 - **0** have at least one failing example: 
 - **17** have no documentation examples (operators and cast functions), covered by `test/cases/operators.sql` and `test/cases/literals_types.sql`: `!=`, `<>`, `between`, `bigint`, `binary`, `boolean`, `case`, `date`, `decimal`, `double`, `float`, `int`, `smallint`, `string`, `timestamp`, `tinyint`, `||`
 
-6013 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
+6014 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
 
 ## Remaining failures
 
@@ -1594,13 +1610,13 @@ TOTAL                                        PASS=93666  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 49325 of 49327 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 49407 of 49409 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 42274 of 42290 compared cases (100.0%): every case where Spark and the dialect both raise an error; 986 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 42300 of 42316 compared cases (100.0%): every case where Spark and the dialect both raise an error; 986 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 42281 of 42290 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 42307 of 42316 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
