@@ -17748,9 +17748,13 @@ static bool ConditionalForChildren(const Expression &expr, bool in_conditional) 
 	if (in_conditional) {
 		return true;
 	}
-	bool user_conditional = (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
-	                         expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	                        !expr.GetAlias().empty() && expr.GetAlias() != "__spark_null_guard";
+	// (Spark's Right is If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))): a conditional too, as in
+	// SparkFoldChildren)
+	bool user_conditional = ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	                          expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	                         !expr.GetAlias().empty() && expr.GetAlias() != "__spark_null_guard") ||
+	                        (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	                         expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right");
 	if (!user_conditional) {
 		return false;
 	}

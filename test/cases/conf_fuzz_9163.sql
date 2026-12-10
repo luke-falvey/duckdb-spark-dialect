@@ -71,3 +71,7 @@ SELECT s, if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), s, 'z') FROM f
 SELECT s, if(f > 0, if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 1, 0), 2) FROM f63 ORDER BY s;
 
 SELECT s, coalesce(s, if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 'a', 'b')) FROM f63 ORDER BY s;
+
+SELECT s, right(s, if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 1, 2)) FROM f63 ORDER BY s;
+
+SELECT right('abc', if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 1, 2));
