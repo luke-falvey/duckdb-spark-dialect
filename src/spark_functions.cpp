@@ -21329,7 +21329,7 @@ struct InferSources {
 	unordered_set<idx_t> tables;                 // table scans, aggregates' and windows' outputs
 	unordered_set<idx_t> correlated;             // DuckDB's delim CTE references, DelimGet
 	column_binding_set_t inferable;              // projection / group / CTE columns that are
-	//! the filters of a NOT EXISTS / NOT IN subquery (or one in an OR or a projection): KeyedSubqueryFilters
+	//! the filters of a NOT EXISTS / NOT IN subquery read as a plain NOT(mark) filter conjunct: KeyedSubqueryFilters
 	unordered_set<const LogicalOperator *> keyed_filters;
 };
 
@@ -22107,13 +22107,16 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 				out = outer == tables.size() ? 1 : outer == 0 ? 0 : -1;
 				return out >= 0;
 			};
+			// (Plan cost: a guarded conjunct is no longer pushed below the join onto the deduplicated outer side; it
+			// becomes the join's residual, evaluated per matched pair. Only under ANSI, only for an outer-only conjunct
+			// that can raise.)
 			unique_ptr<Expression> keys;
 			bool mixed = false;
 			for (auto &conjunct : conjuncts) {
 				auto type = conjunct->GetExpressionType();
 				int which = 0;
 				bool is_key = false;
-				// (an equi key that can raise is still one of Spark's join keys, evaluated first; it only guards nothing)
+				// an equi key that can raise is still one of Spark's join keys, evaluated first; it only guards nothing
 				if (conjunct->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 				    BoundComparisonExpression::IsComparison(*conjunct) && !conjunct->IsVolatile() &&
 				    (type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
@@ -22122,24 +22125,18 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 					int r = 0;
 					is_key = sides.size() == 2 && side(*sides[0], l) && side(*sides[1], r) && l != r;
 				}
-				if (!is_key && !side(*conjunct, which) && which < 0) {
-					// a condition between the sides that is no key: Spark evaluates the outer-only conjuncts before it,
-					// DuckDB's join after it (as a hash join's condition) -- left as it was
+				if (is_key) {
+					if (!SubtreeCanThrow(*conjunct)) {
+						keys = keys ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+						                                                    std::move(keys), conjunct->Copy())
+						            : conjunct->Copy();
+					}
+				} else if (unordered_set<idx_t> tables; !CollectTables(*conjunct, tables, unsafe) ||
+				           (!tables.empty() && !side(*conjunct, which))) {
+					// a condition between the sides that is no key, or one whose tables are unknown: Spark evaluates
+					// the outer-only conjuncts before it, DuckDB's join after it (as a hash join's condition) -- the
+					// filter is left as it was
 					mixed = true;
-				}
-				if (conjunct->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
-				    !BoundComparisonExpression::IsComparison(*conjunct) || SubtreeCanThrow(*conjunct) ||
-				    conjunct->IsVolatile() ||
-				    (type != ExpressionType::COMPARE_EQUAL && type != ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
-					continue;
-				}
-				auto &children = conjunct->Cast<BoundFunctionExpression>().GetChildren();
-				int left = 0;
-				int right = 0;
-				if (children.size() == 2 && side(*children[0], left) && side(*children[1], right) && left != right) {
-					keys = keys ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(keys),
-					                                                    conjunct->Copy())
-					            : conjunct->Copy();
 				}
 			}
 			for (auto &conjunct : conjuncts) {

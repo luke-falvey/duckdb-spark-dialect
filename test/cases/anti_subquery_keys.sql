@@ -89,3 +89,11 @@ SELECT id FROM asq_o WHERE NOT EXISTS (SELECT 1 FROM asq_i JOIN asq_i2 ON asq_i.
 
 -- a non-key condition `<>` with a key and the conjunct
 SELECT id FROM asq_o2 WHERE NOT EXISTS (SELECT 1 FROM asq_i2 WHERE 10 / coalesce(asq_o2.x, 0) > 1 AND asq_i2.y = asq_o2.x AND asq_i2.z <> asq_o2.id + 5) ORDER BY id;
+
+-- NOT IN over a subquery with NULL outputs (asq_i.z for y = NULL is 3; a NULL output for x = 5)
+SELECT id FROM asq_o WHERE id NOT IN (SELECT CASE WHEN z = 1 THEN NULL ELSE z END FROM asq_i WHERE 10 / coalesce(asq_o.x, 0) > 1 AND asq_i.y = asq_o.x) ORDER BY id;
+
+SELECT id FROM asq_o WHERE id NOT IN (SELECT CASE WHEN z = 1 THEN NULL ELSE z END FROM asq_i WHERE 10 / (asq_o.id - 1) > 1 AND asq_i.y <=> asq_o.x) ORDER BY id;
+
+-- a non-key condition between the sides with a key-matched pair that fails it (Spark runs the conjunct first)
+SELECT id FROM asq_o2 WHERE NOT EXISTS (SELECT 1 FROM asq_i2 WHERE asq_i2.y = asq_o2.x AND asq_i2.z < asq_o2.id AND 10 / (asq_o2.id - 4) > 1) ORDER BY id;
