@@ -336,8 +336,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_union", "(a, b) AS " S "array_union_typed(" S "array_widen(a, b, 'array_union'), " S "array_widen(b, a, 'array_union'))"},
     {"array_intersect", "(a, b) AS " S "array_intersect_typed(" S "array_widen(a, b, 'array_intersect'), " S "array_widen(b, a, 'array_intersect'))"},
     {"array_except", "(a, b) AS " S "array_except_typed(" S "array_widen(a, b, 'array_except'), " S "array_widen(b, a, 'array_except'))"},
-    {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d), "
-                   "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d, r)"},
+    // GetJsonObject / ArrayJoin read their json / array first and are NULL without evaluating the rest (a foldable
+    // get_json_object(NULL, regexp_extract('0', '', 3)) is NULL, live 3.5.10); neither is NullIntolerant, so the test is
+    // spelled NOT (x IS NOT NULL), which NullPropagatedFirst does not take for NullPropagation's: a call that is not
+    // foldable folds its other children (SparkCallCase)
+    {"array_join", "(a, d) AS " S "spark_call_mark(CASE WHEN NOT (a IS NOT NULL) THEN NULL ELSE " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d) END), "
+                   "(a, d, r) AS " S "spark_call_mark(CASE WHEN NOT (a IS NOT NULL) THEN NULL ELSE " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d, r) END)"},
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
     {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
     {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
@@ -398,7 +402,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
     // ---- json ----
-    {"get_json_object", "(j, p) AS " S "spark_call_mark(CASE WHEN NOT starts_with(" S "spark_push_barrier(p), '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END)"},
+    {"get_json_object", "(j, p) AS " S "spark_call_mark(CASE WHEN NOT (j IS NOT NULL) THEN NULL WHEN NOT starts_with(" S "spark_push_barrier(p), '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END)"},
     {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(" S "spark_json_controls(j) AS JSON))) AS INTEGER) END"},
     {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(" S "spark_json_controls(j) AS JSON))) END"},
 
