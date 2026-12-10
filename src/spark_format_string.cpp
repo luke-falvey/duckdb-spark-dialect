@@ -248,6 +248,7 @@ string SparkToString(const Value &value) {
 struct Spec {
 	int index = -1; // 1-based explicit argument index, 0 = previous ("<")
 	bool left = false, zero = false, plus = false, space = false, comma = false, paren = false, alt = false;
+	bool previous = false; // the '<' flag
 	int width = -1;
 	int precision = -1;
 	char conversion = 0;
@@ -449,6 +450,38 @@ bool IsFloatingType(const LogicalType &type) {
 	return type.id() == LogicalTypeId::DOUBLE || type.id() == LogicalTypeId::FLOAT;
 }
 
+//! A Java String's length (UTF-16 code units) of a UTF-8 string: a code point past U+FFFF is two
+int64_t Utf16Length(const string &text) {
+	int64_t units = 0;
+	for (unsigned char c : text) {
+		if ((c & 0xC0) != 0x80) {
+			units += c >= 0xF0 ? 2 : 1;
+		}
+	}
+	return units;
+}
+
+//! String.substring(0, units) in UTF-16 code units: a pair it cuts leaves a lone high surrogate, which Spark's
+//! UTF8String.fromString encodes as '?' (live 3.5.10: format_string('%.1s|', '😀b') is '?|')
+string Utf16Prefix(const string &text, int64_t units) {
+	string out;
+	int64_t have = 0;
+	for (idx_t i = 0; i < text.size() && have < units;) {
+		unsigned char c = text[i];
+		idx_t len = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+		// (a stray continuation byte counts for nothing, as in Utf16Length)
+		int64_t width = (c & 0xC0) == 0x80 ? 0 : len == 4 ? 2 : 1;
+		if (have + width > units) {
+			out += '?';
+			break;
+		}
+		out.append(text, i, len);
+		have += width;
+		i += len;
+	}
+	return out;
+}
+
 //! java.util.Formatter builds a padded value or a %f / %e / %g's digits on the JVM heap: with a 2 GB driver a width or
 //! precision of 10^8 works and 1.5 * 10^8 fails with OutOfMemoryError (live 3.5.10, JDK 17; the limit depends on the
 //! heap, as format_number's MAX_FORMAT_NUMBER_DIGITS). Past this one the dialect raises that error instead of building
@@ -463,10 +496,15 @@ string Pad(string body, const Spec &spec, bool allow_zero) {
 	if (spec.width > MAX_FORMAT_EXPANSION) {
 		FormatHeapError();
 	}
-	if (spec.width < 0 || int64_t(body.size()) >= int64_t(spec.width)) {
+	// (the width counts a Java String's UTF-16 code units: '%5s' of an emoji pads three spaces; live 3.5.10)
+	if (spec.width < 0) {
 		return body;
 	}
-	auto fill = idx_t(spec.width) - body.size();
+	auto length = Utf16Length(body);
+	if (length >= int64_t(spec.width)) {
+		return body;
+	}
+	auto fill = idx_t(int64_t(spec.width) - length);
 	if (spec.left) {
 		return body + string(fill, ' ');
 	}
@@ -533,8 +571,8 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 		} else {
 			body = SparkToString(value);
 		}
-		if (spec.precision >= 0 && idx_t(spec.precision) < body.size()) {
-			body = body.substr(0, idx_t(spec.precision));
+		if (spec.precision >= 0 && int64_t(spec.precision) < Utf16Length(body)) {
+			body = Utf16Prefix(body, spec.precision);
 		}
 		break;
 	}
@@ -820,30 +858,41 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 			i++;
 		} else {
 			i = start;
-			if (i < format.size() && format[i] == '<') {
-				spec.index = 0;
-				i++;
-			}
 		}
+		// Formatter's flags group [-#+ 0,(<]*: Flags.parse raises DuplicateFormatFlagsException at a flag given twice
+		// (after index()); '<' (PREVIOUS) is a flag too, wherever it stands, and wins over an explicit index (live
+		// 3.5.10: format_string('%s %2$<s', 'a', 'b') is 'a a', '%00005d' raises Flags = '0')
+		char duplicate_flag = 0;
+		auto set_flag = [&](bool &flag, char c) {
+			if (flag && !duplicate_flag) {
+				duplicate_flag = c;
+			}
+			flag = true;
+		};
 		for (; i < format.size(); i++) {
 			char c = format[i];
 			if (c == '-') {
-				spec.left = true;
+				set_flag(spec.left, c);
 			} else if (c == '0') {
-				spec.zero = true;
+				set_flag(spec.zero, c);
 			} else if (c == '+') {
-				spec.plus = true;
+				set_flag(spec.plus, c);
 			} else if (c == ' ') {
-				spec.space = true;
+				set_flag(spec.space, c);
 			} else if (c == ',') {
-				spec.comma = true;
+				set_flag(spec.comma, c);
 			} else if (c == '(') {
-				spec.paren = true;
+				set_flag(spec.paren, c);
 			} else if (c == '#') {
-				spec.alt = true;
+				set_flag(spec.alt, c);
+			} else if (c == '<') {
+				set_flag(spec.previous, c);
 			} else {
 				break;
 			}
+		}
+		if (spec.previous) {
+			spec.index = 0;
 		}
 		if (i < format.size() && isdigit(uint8_t(format[i]))) {
 			spec.width = read_number(width_overflow);
@@ -865,6 +914,9 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 		// FormatSpecifier's constructor: index(), flags(), width(), precision(), each failing on its overflow
 		if (index_overflow) {
 			FormatError("ILLEGAL_FORMAT_ARGUMENT_INDEX", "Format argument index: (not representable as int)");
+		}
+		if (duplicate_flag) {
+			FormatError("DUPLICATE_FORMAT_FLAGS", string("Flags = '") + duplicate_flag + "'");
 		}
 		if (width_overflow) {
 			FormatError("ILLEGAL_FORMAT_WIDTH", std::to_string(NumericLimits<int32_t>::Minimum()));
