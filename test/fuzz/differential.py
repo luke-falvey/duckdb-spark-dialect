@@ -84,7 +84,7 @@ class Differential:
                 self.spark.set_conf(key, value)
                 for runner in (self.lenient, self.strict):
                     if runner:
-                        r = runner.run(f"SET {key} = {value}")
+                        r = runner.set_setting(key, value)
                         if not r.ok:
                             raise SystemExit(f"cannot set {key}={value} in the dialect: {r.error}")
 
@@ -106,7 +106,7 @@ class Differential:
             self.spark.unset_conf(key)
             for runner in (self.lenient, self.strict):
                 if runner:
-                    runner.run(f"RESET {key}")
+                    runner.reset_setting(key)
         self.conf = {}
 
     def close(self):
