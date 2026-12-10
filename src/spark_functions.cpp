@@ -20099,6 +20099,13 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		// a later operand that can raise only where the ones before it do not decide
 		bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
 		auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+		// each operand as it was before this loop guarded it: a later guard tests it unguarded, as the guard's own And
+		// reaches it only where the operands before it do not decide (copying the guarded operand would copy its
+		// guard too, doubling per operand: an OR of 12 ANDs that can raise planned 2.3s)
+		vector<const Expression *> plain;
+		for (auto &operand : operands) {
+			plain.push_back(operand.get());
+		}
 		for (idx_t i = 1; i < operands.size(); i++) {
 			auto &operand = operands[i];
 			if (!GuardableArgument(*operand) || NeedsEagerArgument(*operand, operands, i, eager)) {
@@ -20120,8 +20127,8 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 				auto undecided = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
 				// (an operand that can raise keeps its own guards: the COALESCE evaluates it whole, every operand of an
 				// AND / OR in it on every row: (id < 0 AND element_at(ai, 5) > 0) OR 1 / k > 0)
-				undecided->GetChildrenMutable().push_back(SubtreeCanThrow(*operands[j]) ? operands[j]->Copy()
-				                                                                        : CopyUnguarded(*operands[j]));
+				undecided->GetChildrenMutable().push_back(SubtreeCanThrow(*plain[j]) ? plain[j]->Copy()
+				                                                                    : CopyUnguarded(*plain[j]));
 				undecided->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(is_and)));
 				unique_ptr<Expression> term = std::move(undecided);
 				if (!is_and) {
@@ -20136,8 +20143,10 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 			if (!condition) {
 				continue;
 			}
-			operand = make_uniq<BoundCaseExpression>(std::move(condition), std::move(operand),
-			                                         make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
+			auto guarded = make_uniq<BoundCaseExpression>(std::move(condition), std::move(operand),
+			                                              make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
+			plain[i] = guarded->CaseChecks()[0].then_expr.get();
+			operand = std::move(guarded);
 			operand->SetAlias(NULL_GUARD_ALIAS);
 		}
 		return;
