@@ -16671,6 +16671,7 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 
 static bool SparkUserConditional(ClientContext &context, const Expression &expr);
 static bool IsNullConstant(const Expression &expr);
+static bool CountIfCase(const Expression &expr);
 
 enum class SparkFold : uint8_t;
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
@@ -16690,11 +16691,33 @@ static bool NullPropagatedFirst(ClientContext &context, const Expression &expr) 
 		return false;
 	}
 	auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
-	if (checks.empty() || checks[0].when_expr->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL) {
+	if (checks.empty()) {
 		return false;
 	}
-	auto &tested = checks[0].when_expr->Cast<BoundOperatorExpression>().GetChildren();
-	return !tested.empty() && NullLiteralThroughCasts(context, *tested[0]);
+	// the guard of a null-intolerant call on its inputs: WHEN a IS NULL [OR b IS NULL ...] THEN NULL, or WHEN a IS
+	// NOT NULL AND b IS NOT NULL AND ... THEN (split_part's): a NULL literal input makes the call NULL
+	// (split_part(CAST(NULL AS STRING), regexp_extract('0', '', 3), i) is empty over no rows, live 3.5.10)
+	auto null_tested = [&](const Expression &test, ExpressionType type) {
+		if (test.GetExpressionType() != type) {
+			return false;
+		}
+		auto &tested = test.Cast<BoundOperatorExpression>().GetChildren();
+		return !tested.empty() && NullLiteralThroughCasts(context, *tested[0]);
+	};
+	auto &when = *checks[0].when_expr;
+	if (null_tested(when, ExpressionType::OPERATOR_IS_NULL)) {
+		return true;
+	}
+	if (when.GetExpressionType() == ExpressionType::CONJUNCTION_OR || when.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		auto type = when.GetExpressionType() == ExpressionType::CONJUNCTION_OR ? ExpressionType::OPERATOR_IS_NULL
+		                                                                     : ExpressionType::OPERATOR_IS_NOT_NULL;
+		for (auto &operand : when.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (null_tested(*operand, type)) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
@@ -16801,7 +16824,10 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	}
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	    SparkUserConditional(context, expr)) {
+	    (SparkUserConditional(context, expr) ||
+	     (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE && CountIfCase(expr)))) {
+		// (count_if's CASE WHEN p THEN true END is Spark's NullIf(p, false), an If: a conditional too; live 3.5.10,
+		// count_if(s = regexp_extract('0', '', 3)) over no rows is 0)
 		// a conditional that is not foldable itself: ConstantFolding folds its children with isConditionalBranch =
 		// true (all of them, the first condition included) and keeps the one that fails for evaluation (it raises
 		// when a row reaches it, unless SimplifyConditionals drops it first)

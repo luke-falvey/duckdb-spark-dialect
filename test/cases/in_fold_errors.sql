@@ -27,4 +27,20 @@ SELECT id, i IN (CAST('a' AS INT), 2) FROM ifo WHERE false;
 
 SELECT id, i IN (CAST(s AS INT), 2) FROM ifo ORDER BY id;
 
-SELECT id, i NOT IN (1, 2) FROM ifo ORDER BY id
+SELECT id, i NOT IN (1, 2) FROM ifo ORDER BY id;
+
+SELECT count_if(s = regexp_extract('0', '', 3)) FROM ifo WHERE false;
+
+SELECT count_if(s = regexp_extract('0', '', 3)) AS c FROM ifo WHERE false;
+
+SELECT regexp_substr(s, regexp_extract('0', '', 3)) FROM ifo WHERE false;
+
+SELECT regexp_substr(s, regexp_extract('0', '', 3)) AS r FROM ifo WHERE false;
+
+SELECT split_part(CAST(NULL AS STRING), regexp_extract('0', '', 3), i) FROM ifo WHERE false;
+
+SELECT split_part(s, regexp_extract('0', '', 3), 1) FROM ifo WHERE false;
+
+SELECT nvl(s, regexp_extract('0', '', 3)) FROM ifo WHERE false;
+
+SELECT i NOT IN (length(regexp_extract('0', '', 3)), 2) FROM ifo WHERE false
