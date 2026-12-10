@@ -588,6 +588,14 @@ struct Builder {
 				ExpressionIterator::EnumerateChildren(*e, restore);
 			};
 			restore(result);
+			if (!restored && name == "list_extract" && result->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+			    result->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+				// the binder folded the call to NULL over another constant argument that is NULL (a NULL index:
+				// transform(array(1), f)[NULL], nightly seed 9164): the constant higher-order argument is dropped as
+				// Spark's NullPropagation drops it (a NULL literal child of a NULL-intolerant expression). Only
+				// list_extract: a NULL fold over another function is still an internal error
+				return result;
+			}
 			if (!restored) {
 				throw InternalException("spark dialect: a higher-order argument of %s was not kept", name);
 			}
@@ -11265,6 +11273,13 @@ void NullItemKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
+//! spark_out_of_range_item(array): NULL, after its array argument is evaluated. Deliberately no statistics callback:
+//! "always NULL" statistics would let the optimizer fold IS NULL over it to TRUE and skip a raise in the array
+void OutOfRangeItemKernel(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
 //! the stand-in of a spark_not_nullable marker, or nullptr
 const Expression *NotNullableStandIn(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
@@ -16904,7 +16919,8 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 	if (SparkIsConditionalMark(expr)) {
 		return true;
 	}
-	if (alias.empty() || alias == "__spark_null_guard") {
+	if (alias.empty() || StringUtil::StartsWith(alias.GetIdentifierName(), "__spark_null_guard")) {
+		// (the dialect's guards: a call's and an And / Or operand's)
 		return false;
 	}
 	// a named root: the statement's own select item at its location and of its name decides (the dialect's guard CASE
@@ -20356,11 +20372,15 @@ static bool GuardableArgument(const Expression &expr) {
 	return !expr.IsFoldable() && expr.CanThrow() && !ContainsSubquery(expr);
 }
 
-//! The alias that marks a guard (an inner expression's alias names nothing)
+//! The alias that marks a guard (an inner expression's alias names nothing); an And / Or operand's guard (evaluated
+//! only where the operands before it do not decide) carries its own, so that a test of the conjunction's value can
+//! look through it (UndecidedTest)
 static constexpr const char *NULL_GUARD_ALIAS = "__spark_null_guard";
+static constexpr const char *NULL_GUARD_OPERAND_ALIAS = "__spark_null_guard_operand";
 
 static bool IsNullGuard(const Expression &expr) {
-	return expr.GetExpressionClass() == ExpressionClass::BOUND_CASE && expr.GetAlias() == NULL_GUARD_ALIAS;
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_CASE &&
+	       (expr.GetAlias() == NULL_GUARD_ALIAS || expr.GetAlias() == NULL_GUARD_OPERAND_ALIAS);
 }
 
 //! A copy without the guards inside it (a guard's condition repeats earlier children: copying them with their own
@@ -20375,6 +20395,64 @@ static unique_ptr<Expression> CopyUnguarded(const Expression &expr) {
 	};
 	strip(copy);
 	return copy;
+}
+
+//! `e IS NOT TRUE` (not_true) or `e IS NOT FALSE` of an And / Or operand, for the guard of a later operand: an And /
+//! Or / NOT in e becomes the same test of its operands (De Morgan: e1 AND e2 is not true where e1 is not true or e2 is
+//! not true, ...), so that the guard, a CASE's condition DuckDB selects with short circuits, evaluates an operand of e
+//! only where Spark's e evaluates it, and needs no copy of e's own operand guards (copying them doubled the guard at
+//! every level of nesting: `c AND (e OR x)` repeated planned 5.5s at 12). Any other e is tested whole by COALESCE.
+static unique_ptr<Expression> UndecidedTest(const Expression &expr, bool not_true) {
+	const Expression *e = &expr;
+	while (e->GetExpressionClass() == ExpressionClass::BOUND_CASE && e->GetAlias() == NULL_GUARD_OPERAND_ALIAS) {
+		// (reached only where the operands before it do not decide, as its guard says)
+		e = e->Cast<BoundCaseExpression>().CaseChecks()[0].then_expr.get();
+	}
+	auto type = e->GetExpressionType();
+	if (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) {
+		bool is_and = type == ExpressionType::CONJUNCTION_AND;
+		// not true: AND -> OR, OR -> AND; not false: AND -> AND, OR -> OR
+		auto result_type = is_and == not_true ? ExpressionType::CONJUNCTION_OR : ExpressionType::CONJUNCTION_AND;
+		vector<unique_ptr<Expression>> tests;
+		for (auto &child : e->Cast<BoundConjunctionExpression>().GetChildren()) {
+			tests.push_back(UndecidedTest(*child, not_true));
+		}
+		if (result_type == ExpressionType::CONJUNCTION_OR) {
+			// an Or of tests as CASE WHEN t1 THEN true WHEN t2 THEN true ... ELSE false END (the tests are never NULL):
+			// DuckDB's DistributivityRule factors a term common to an Or's operands in front of it, evaluating it on
+			// every row, where the CASE selects each test in order
+			auto result = make_uniq<BoundCaseExpression>(LogicalType::BOOLEAN);
+			for (auto &test : tests) {
+				BoundCaseCheck check;
+				check.when_expr = std::move(test);
+				check.then_expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+				result->CaseChecksMutable().push_back(std::move(check));
+			}
+			result->ElseMutable() = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+			return std::move(result);
+		}
+		unique_ptr<Expression> result = std::move(tests[0]);
+		for (idx_t i = 1; i < tests.size(); i++) {
+			result = make_uniq<BoundConjunctionExpression>(result_type, std::move(result), std::move(tests[i]));
+		}
+		return result;
+	}
+	if (type == ExpressionType::OPERATOR_NOT && e->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+	    e->Cast<BoundOperatorExpression>().GetChildren().size() == 1) {
+		return UndecidedTest(*e->Cast<BoundOperatorExpression>().GetChildren()[0], !not_true);
+	}
+	// AND: coalesce(e, true); OR: NOT coalesce(e, false)
+	auto undecided = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
+	// (an operand that can raise keeps the guards inside it, below any And / Or tested above: the COALESCE evaluates
+	// it whole)
+	undecided->GetChildrenMutable().push_back(SubtreeCanThrow(*e) ? e->Copy() : CopyUnguarded(*e));
+	undecided->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(!not_true)));
+	if (!not_true) {
+		return std::move(undecided);
+	}
+	auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+	negated->GetChildrenMutable().push_back(std::move(undecided));
+	return std::move(negated);
 }
 
 static bool IsConcatOperator(const Expression &expr) {
@@ -20434,6 +20512,16 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		// a later operand that can raise only where the ones before it do not decide
 		bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
 		auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+		// each operand as it was before this loop guarded it: a later guard tests it unguarded, as the guard's own And
+		// reaches it only where the operands before it do not decide (copying the guarded operand would copy its
+		// guard too, doubling per operand: an OR of 12 ANDs that can raise planned 2.3s). Safe because the guard's
+		// WHEN is one condition DuckDB selects in order: a term that can throw keeps AdaptiveFilter and
+		// ExpressionHeuristics from reordering it; never split a guard's WHEN into separate filter conjuncts
+		// (FilterCombiner and pushdown would reorder them)
+		vector<const Expression *> plain;
+		for (auto &operand : operands) {
+			plain.push_back(operand.get());
+		}
 		for (idx_t i = 1; i < operands.size(); i++) {
 			auto &operand = operands[i];
 			if (!GuardableArgument(*operand) || NeedsEagerArgument(*operand, operands, i, eager)) {
@@ -20451,19 +20539,8 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 				if (operands[j]->IsFoldable()) {
 					continue;
 				}
-				// AND: coalesce(operand, true); OR: NOT coalesce(operand, false)
-				auto undecided = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
-				// (an operand that can raise keeps its own guards: the COALESCE evaluates it whole, every operand of an
-				// AND / OR in it on every row: (id < 0 AND element_at(ai, 5) > 0) OR 1 / k > 0)
-				undecided->GetChildrenMutable().push_back(SubtreeCanThrow(*operands[j]) ? operands[j]->Copy()
-				                                                                        : CopyUnguarded(*operands[j]));
-				undecided->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(is_and)));
-				unique_ptr<Expression> term = std::move(undecided);
-				if (!is_and) {
-					auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
-					negated->GetChildrenMutable().push_back(std::move(term));
-					term = std::move(negated);
-				}
+				// AND: operand j is not false; OR: operand j is not true
+				auto term = UndecidedTest(*plain[j], !is_and);
 				condition = condition ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
 				                                                              std::move(condition), std::move(term))
 				                      : std::move(term);
@@ -20471,9 +20548,11 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 			if (!condition) {
 				continue;
 			}
-			operand = make_uniq<BoundCaseExpression>(std::move(condition), std::move(operand),
-			                                         make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
-			operand->SetAlias(NULL_GUARD_ALIAS);
+			auto guarded = make_uniq<BoundCaseExpression>(std::move(condition), std::move(operand),
+			                                              make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
+			plain[i] = guarded->CaseChecks()[0].then_expr.get();
+			operand = std::move(guarded);
+			operand->SetAlias(NULL_GUARD_OPERAND_ALIAS);
 		}
 		return;
 	}
@@ -26218,6 +26297,20 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 			auto checked = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
 			auto result = b.Call("list_extract", std::move(base), std::move(checked));
 			return not_nullable ? MarkNotNullable(b, std::move(result)) : std::move(result);
+		}
+		Value constant_index;
+		if (ContainsHigherOrderFunction(*base) && idx->IsFoldable() && !idx->IsVolatile() &&
+		    ExpressionExecutor::TryEvaluateScalar(context, *idx, constant_index) && !constant_index.IsNull() &&
+		    (constant_index.GetValue<int64_t>() < 0 ||
+		     constant_index.GetValue<int64_t>() == NumericLimits<int64_t>::Maximum())) {
+			// a constant index out of range (spark_index is NULL): DuckDB's binder would fold list_extract to NULL and
+			// drop the array; Spark's GetArrayItem evaluates its array first (only a NULL literal index is folded by
+			// NullPropagation), so transform(array(1), x -> raise_error('boom'))[-1] raises. The item is NULL after
+			// the array is evaluated (nightly seed 9164)
+			auto element = ListType::GetChildType(type);
+			ScalarFunction dropped(Identifier("spark_out_of_range_item"), {type}, element, OutOfRangeItemKernel);
+			dropped.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			return b.Kernel(dropped, std::move(base));
 		}
 		auto one_based = b.Kernel(ScalarFunction(Identifier("spark_index"), {LogicalType::BIGINT}, LogicalType::BIGINT,
 		                                         SparkIndexKernel),
