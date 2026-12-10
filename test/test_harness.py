@@ -1,5 +1,6 @@
 """Unit tests of the pure functions of test/harness.py (no engines needed): python -m pytest test/test_harness.py"""
 import decimal
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -415,6 +416,23 @@ def test_shell_runner_stops_unbounded_output(tmp_path):
     status, index, detail = runner.run_batch(["SELECT 1", "SELECT 2", "SELECT 3"], timeout=60)
     assert (status, index) == ("timeout", 2)
     assert "MB" in detail
+
+
+def test_shell_runner_stops_unbounded_memory(tmp_path):
+    """A statement whose memory grows without bound (a non-terminating recursive CTE, seed 9166 mutate-sanitizer) must
+    not starve the runner: the shell's process group is stopped past max_rss and the batch reported as a timeout after
+    the last marker, not as a crash (RLIMIT_AS is unusable under AddressSanitizer)."""
+    from engines import ShellRunner, process_group_rss
+    assert process_group_rss(os.getpgrp()) > 0
+    grow = f'{sys.executable} -c "import time; b = b\'x\' * (400 << 20); time.sleep(60)"'
+    shell = _fake_shell(tmp_path, "cat > /dev/null\necho MARK_0\n" + grow + "\n")
+    runner = ShellRunner(shell, workdir=str(tmp_path))
+    runner.max_rss = 100 << 20
+    runner._rss_interval = 0.1
+    status, index, detail = runner.run_batch(["SELECT 1", "SELECT 2"], timeout=20)
+    assert (status, index, detail) == ("timeout", 1, "batch passed 0.0976562 GB RSS")
+    # the runner's script bounds DuckDB's own buffers too
+    assert "SET memory_limit = '2GB';" in runner._script(["SELECT 1"])
 
 
 def test_shell_runner_reports(tmp_path):
