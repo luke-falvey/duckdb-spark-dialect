@@ -20701,18 +20701,16 @@ public:
 		    expr.GetReturnType().id() == LogicalTypeId::LAMBDA) {
 			return false;
 		}
+		// (only what can raise matters to the counts, and evaluating costs: a subtree that cannot is left counted)
+		if (!SubtreeCanThrow(expr)) {
+			return false;
+		}
 		auto known = folds.find(&expr);
 		if (known != folds.end()) {
 			return known->second;
 		}
 		Value value;
-		bool folded = false;
-		try {
-			folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
-		} catch (std::exception &) {
-			// (TryEvaluateScalar rethrows an internal error: not a value, so not a literal)
-			folded = false;
-		}
+		bool folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
 		folds[&expr] = folded;
 		return folded;
 	}
@@ -20774,11 +20772,14 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 
 static bool MarkEager(const Expression &expr, CseCounts &counts,
                       unordered_set<const Expression *> &eager) {
+	if (counts.FoldedLiteral(expr)) {
+		return false; // (a literal to Spark: nothing inside it is hoisted)
+	}
 	bool holds = false;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 		holds = MarkEager(child, counts, eager) || holds;
 	});
-	if (!holds && !SparkCseLeaf(expr, counts) && expr.CanThrow()) {
+	if (!holds && !CseLeaf(expr) && expr.CanThrow()) {
 		holds = counts.CountOf(expr) >= 2;
 	}
 	if (holds) {
@@ -20834,23 +20835,14 @@ static bool NeedsEagerArgument(const Expression &child, const vector<unique_ptr<
 	return false;
 }
 
-unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const Expression *> &roots) {
-	CseCounts counts;
-	for (auto root : roots) {
-		CseCount(*root, counts);
-	}
-	unordered_set<const Expression *> hoisted;
-	for (auto root : roots) {
-		MarkEager(*root, counts, hoisted);
-	}
-	return hoisted;
-}
-
 //! FilteredAggregateInputsPlan: the update expressions of an aggregate operator's functions (one group per function),
 //! counted together as EquivalentExpressions counts them; per group, from the top of each root, the nodes that occur
 //! twice or more and can raise (the subexpressions Spark's whole-stage HashAggregate evaluates before the FILTERs)
 static void CollectRepeatedFallible(const Expression &expr, CseCounts &counts, vector<const Expression *> &out) {
-	if (!SparkCseLeaf(expr, counts) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
+	if (counts.FoldedLiteral(expr)) {
+		return;
+	}
+	if (!CseLeaf(expr) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
 		out.push_back(&expr);
 		return;
 	}
@@ -21516,6 +21508,52 @@ static bool GuardJoinKeySides(Builder &b, Expression &part, const vector<unique_
 	return true;
 }
 
+//! A predicate Spark translates to a data source filter (DataSourceStrategy.translateFilter): a comparison of a column
+//! with a literal, IS [NOT] NULL of a column, IN of literals, and AND / OR / NOT of those. Spark pushes it to Parquet,
+//! whose row-group statistics may skip rows before the Filter evaluates anything, so where it runs depends on the files
+static bool SparkSourceFilter(const Expression &expr) {
+	auto is_column = [](const Expression &e) {
+		const Expression *inner = &e;
+		while (BoundCastExpression::IsCast(*inner)) {
+			inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
+		}
+		return inner->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+	};
+	auto type = expr.GetExpressionType();
+	if (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (!SparkSourceFilter(*child)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (type == ExpressionType::OPERATOR_NOT) {
+		return SparkSourceFilter(*expr.Cast<BoundOperatorExpression>().GetChildren()[0]);
+	}
+	if (type == ExpressionType::OPERATOR_IS_NULL || type == ExpressionType::OPERATOR_IS_NOT_NULL) {
+		return is_column(*expr.Cast<BoundOperatorExpression>().GetChildren()[0]);
+	}
+	if (type == ExpressionType::COMPARE_IN) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		if (children.empty() || !is_column(*children[0])) {
+			return false;
+		}
+		for (idx_t i = 1; i < children.size(); i++) {
+			if (!children[i]->IsFoldable()) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && BoundComparisonExpression::IsComparison(expr)) {
+		auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
+		return children.size() == 2 && ((is_column(*children[0]) && children[1]->IsFoldable()) ||
+		                                 (children[0]->IsFoldable() && is_column(*children[1])));
+	}
+	return false;
+}
+
 static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups,
                                const InferSources &sources) {
 	static const unordered_set<idx_t> NONE;
@@ -21656,7 +21694,10 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 				bool known = CollectTables(*conjunct, tables, unsafe);
 				bool fallible = SubtreeCanThrow(*conjunct);
 				idx_t target = DConstants::INVALID_INDEX;
-				if (!fallible && known && !tables.empty() && !conjunct->IsVolatile() && !ContainsSubquery(*conjunct)) {
+				// (one table only: a join key stays a join condition, which the join tests first; and not what Spark
+				// pushes to Parquet, whose row-group statistics may skip the row first, by the files)
+				if (!fallible && known && tables.size() == 1 && !conjunct->IsVolatile() && !ContainsSubquery(*conjunct) &&
+				    !SparkSourceFilter(*conjunct)) {
 					for (idx_t i = merged.size(); i > 0; i--) {
 						if (merged_fallible[i - 1] && merged_known[i - 1] && merged_tables[i - 1] == tables) {
 							target = i - 1;
