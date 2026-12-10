@@ -79,3 +79,23 @@ SELECT element_at(array(1, 2), CAST('a' AS INT)) FROM ain;
 SELECT element_at(array(1, 2), if(id > 0, 1, 2)) FROM ain ORDER BY 1;
 
 SELECT element_at(array(1, 2), if(1 > 0, 1, 2)), array(1, 2)[if(1 > 0, 0, 1)] FROM ain
+
+SELECT id FROM ain WHERE element_at(CAST(NULL AS ARRAY<INT>), if(regexp_extract('0', '', 3) = '', 1, 2)) > 0;
+
+SELECT id FROM ain WHERE element_at(CAST(NULL AS ARRAY<INT>), if(regexp_extract('0', '', 3) = '', 1, 2)) IS NULL ORDER BY id;
+
+SELECT id FROM ain WHERE CAST(NULL AS ARRAY<INT>)[if(regexp_extract('0', '', 3) = '', 1, 2)] > 0;
+
+SELECT id FROM ain WHERE try_element_at(CAST(NULL AS ARRAY<INT>), if(regexp_extract('0', '', 3) = '', 1, 2)) > 0;
+
+SELECT id FROM ain WHERE get(CAST(NULL AS ARRAY<INT>), if(regexp_extract('0', '', 3) = '', 1, 2)) > 0;
+
+SELECT max(element_at(CAST(NULL AS ARRAY<INT>), if(regexp_extract('0', '', 3) = '', 1, 2))) FROM ain;
+
+SELECT id FROM ain ORDER BY element_at(CAST(NULL AS ARRAY<INT>), if(regexp_extract('0', '', 3) = '', 1, 2)), id;
+
+SELECT element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2)) IS NULL FROM ain GROUP BY element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2));
+
+SELECT greatest(0, element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2))) FROM ain;
+
+SELECT greatest(element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2)), 0) FROM ain
