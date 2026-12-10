@@ -32122,6 +32122,14 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
 	{
+		// spark_push_barrier(x): x, of its own type; a call the dialect's macros put between their own test and the
+		// argument so that PushFoldableIntoBranches stops there (it is not a call Spark pushes into)
+		ScalarFunction barrier(Identifier("spark_push_barrier"), {LogicalType::ANY}, LogicalType::ANY,
+		                       OneRowValueFunction, BindOneRowValue);
+		barrier.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		loader.RegisterFunction(barrier);
+	}
+	{
 		ScalarFunction one_row(Identifier("one_row_value"), {LogicalType::ANY}, LogicalType::ANY, OneRowValueFunction,
 		                       BindOneRowValue);
 		one_row.SetStability(FunctionStability::VOLATILE);

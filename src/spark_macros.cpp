@@ -119,9 +119,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_count", "(s, p) AS CAST(len(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'))) AS INTEGER)"},
     // (Spark's replacement is NullIf(RegExpExtract(..), ''): a conditional, bound through case_when so the fold model
     // sees one)
-    {"regexp_substr", "(s, p) AS " S "case_when(regexp_matches(s || '', " S "regex_pattern_arg(s, p, 'regexp_extract')), nullif(regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), ''), NULL)"},
-    {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s || '', " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
-                     "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL OR i IS NULL THEN NULL WHEN regexp_matches(s || '', " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
+    {"regexp_substr", "(s, p) AS " S "case_when(regexp_matches(" S "spark_push_barrier(s), " S "regex_pattern_arg(s, p, 'regexp_extract')), nullif(regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), ''), NULL)"},
+    {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(" S "spark_push_barrier(s), " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
+                     "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL OR i IS NULL THEN NULL WHEN regexp_matches(" S "spark_push_barrier(s), " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
     {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), 1) IS NOT NULL THEN regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), 1) END END, "
                        "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), i) IS NOT NULL THEN " S "regexp_extract_index(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), i) END END"},
     // a group that did not take part in a match is '' (RegExpExtractAll), where RE2 gives NULL
@@ -139,7 +139,7 @@ const SparkMacro SPARK_MACROS[] = {
                   "(s, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), CAST(l AS BIGINT))"},
     {"substring_index", "(s, d, c) AS " S "substring_index_impl(" S "as_string(s), " S "as_string(d), CAST(c AS BIGINT))"},
     // base64: spaces are skipped (not after the padding); other characters outside the alphabet are malformed
-    {"to_binary", "(s) AS unhex(" S "check_hex(s)), (s, f) AS CASE lower(" S "as_string(f) || '') WHEN 'hex' THEN unhex(" S "check_hex(s)) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
+    {"to_binary", "(s) AS unhex(" S "check_hex(s)), (s, f) AS CASE lower(" S "spark_push_barrier(f)) WHEN 'hex' THEN unhex(" S "check_hex(s)) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
     {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, " S "as_string_constant(f)))"},
     // Java's MIME decoder skips characters outside the base64 alphabet (whitespace, line breaks)
     {"unbase64", "(s) AS " S "unbase64_text(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
@@ -277,7 +277,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"date_trunc",
      "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
      "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
-     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(" S "as_string(f) || '')], " S "as_timestamp_gap(t))"},
+     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(" S "spark_push_barrier(f))], " S "as_timestamp_gap(t))"},
     {"date_part", "(f, t) AS " S "date_part_value(f, t)"},
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
     // `extract`(f, t), the function form called by its quoted name (EXTRACT(...) is SpExtractCall / ExtractExpression)
@@ -378,7 +378,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
     // ---- json ----
-    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(p || '', '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END"},
+    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(" S "spark_push_barrier(p), '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END"},
     {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(" S "spark_json_controls(j) AS JSON))) AS INTEGER) END"},
     {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(" S "spark_json_controls(j) AS JSON))) END"},
 

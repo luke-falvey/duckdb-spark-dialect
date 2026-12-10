@@ -124,9 +124,9 @@ def main():
               "and `<NULL-valued expression> || a[i]` (Concat's generated code stops at the first NULL argument, so "
               "the dialect evaluates only the arguments before it). Deterministic in Spark; emulation deferred: a filter `y IS NULL` over a CTE / derived "
               "column y = format_string(<literal format>, ...) (Spark inlines y, then IsNull of the non-nullable "
-              "FormatString folds to false; written inline the dialect folds it too); "
+              "FormatString folds to false; written inline the dialect folds it too). Emulated since p3b round 28: "
               "timestamp_millis(element_at(array(), 1)) (the analyzer's ImplicitTypeCasts replaces a NullType argument "
-              "of an ExpectsInputTypes function by a NULL literal).",
+              "of an ExpectsInputTypes function by a NULL literal; `test/cases/conf_fuzz_9159.sql`).",
               "- Under ANSI, an expression Spark's optimizer removes before any row reaches it (conf fuzz seed 9145; "
               "Spark expert, live 3.5.10; `test/cases/conf_fuzz_9145.sql`). Emulated (P4b): an elt whose choices are "
               "all constant over no rows (`SELECT elt(0, 'a', 'b') FROM t WHERE false` is empty: Elt is never foldable, "
