@@ -150,3 +150,30 @@ def test_inferred_isnotnull_division_entry_is_narrow():
     assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a)")
     assert not covers("SELECT id, isnotnull(si div st.a - i) FROM u")
     assert not covers("SELECT id FROM u WHERE isnotnull(si div st.a - i) OR id > 3")
+
+
+def test_duck_runner_keeps_settings_for_a_restart(monkeypatch, tmp_path):
+    """An internal error restarts the dialect's worker, which replays `replay`: the fuzz settings are kept there in
+    order with the fuzz tables (without them the queries after one ran under the defaults: conf-fuzz seed 9164)."""
+    import engines
+    monkeypatch.setattr(engines, "extension_path", lambda: tmp_path / "x.duckdb_extension")
+    runner = engines.DuckRunner(workdir=tmp_path)
+    ran = []
+    monkeypatch.setattr(runner, "run", lambda sql, **kw: ran.append(sql) or SimpleNamespace(ok=True))
+    zone, ntz = "spark.sql.session.timeZone", "spark.sql.timestampType"
+    runner.setup(["CREATE VIEW t"])
+    runner.set_setting(zone, "-08:00")
+    runner.setup(["CREATE VIEW t"])
+    runner.set_setting(ntz, "TIMESTAMP_NTZ")
+    assert runner.replay == [f"SET {zone} = -08:00", "CREATE VIEW t", f"SET {ntz} = TIMESTAMP_NTZ"]
+    runner.reset_setting(ntz)
+    runner.set_setting(zone, "+08:00")
+    runner.setup(["CREATE VIEW t"])
+    assert runner.replay == [f"SET {zone} = +08:00", "CREATE VIEW t"]
+    runner.reset_setting(zone)
+    assert runner.replay == ["CREATE VIEW t"]
+    assert ran[-1] == f"RESET {zone}"
+    # a setting the dialect rejects is not kept
+    monkeypatch.setattr(runner, "run", lambda sql, **kw: SimpleNamespace(ok=False))
+    runner.set_setting(ntz, "BOGUS")
+    assert runner.replay == ["CREATE VIEW t"]
