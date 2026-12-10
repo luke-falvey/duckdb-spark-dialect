@@ -17372,8 +17372,8 @@ static bool IsTrueConstant(const Expression &expr) {
 static bool InWithNullLiteral(ClientContext &context, const Expression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
 		// a list item that is NULL once ConstantFolding has run (the same batch as ReplaceNullWithFalseInPredicate):
-		// a NULL literal, or a foldable item that evaluates to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI;
-		// conf-fuzz seed 9153)
+		// a NULL literal, or an item Spark folds to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI, conf-fuzz seed
+		// 9153; date_format(NULL, 'y'), whose session zone is foldable in Spark but VOLATILE in DuckDB, seed 9163)
 		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
 		for (idx_t i = 1; i < children.size(); i++) {
 			auto &child = *children[i];
@@ -17381,9 +17381,7 @@ static bool InWithNullLiteral(ClientContext &context, const Expression &expr) {
 				return true;
 			}
 			Value value;
-			if (child.IsFoldable() && !child.IsVolatile() && !ContainsSubquery(child) &&
-			    !ContainsHigherOrderFunction(child) && !ContainsEltIndexError(child) &&
-			    ExpressionExecutor::TryEvaluateScalar(context, child, value) && value.IsNull()) {
+			if (SparkFoldExpression(context, child, value) == SparkFold::VALUE && value.IsNull()) {
 				return true;
 			}
 		}
