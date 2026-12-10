@@ -12853,7 +12853,8 @@ bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
 	}
 	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
 	return kernel && (StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys") ||
-	                  StringUtil::StartsWith(kernel->key, "map_dedup_"));
+	                  StringUtil::StartsWith(kernel->key, "map_dedup_") ||
+	                  StringUtil::StartsWith(kernel->key, "map_null_key_raise"));
 }
 
 //! Expression::IsVolatile, except DuckDB's error() (VOLATILE so that it is not folded; raise_error and assert_true
@@ -16157,6 +16158,30 @@ static bool ContainsNullMapKeyLookup(const Expression &expr) {
 
 static bool SparkFoldableInput(const Expression &expr);
 
+//! A constant map with a NULL key (BindMapFromArraysImpl's map_null_key_raise): VOLATILE for DuckDB only
+static bool ContainsMapNullKeyRaise(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+		if (kernel && StringUtil::StartsWith(kernel->key, "map_null_key_raise")) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsMapNullKeyRaise(child);
+	});
+	return found;
+}
+
+//! Foldable for Spark though not for DuckDB: over a constant map with a NULL key (CreateMap is foldable, and
+//! ConstantFolding raises NULL_MAP_KEY over no rows too: SELECT map(NULL, 1) FROM t WHERE false; conf-fuzz 9162-2).
+//! A lookup in such a map keeps its own mark's path (NullPropagation and the conditionals decide it first)
+static bool FoldsOnlyForSpark(const Expression &expr) {
+	return ContainsMapNullKeyRaise(expr) && !ContainsNullMapKeyLookup(expr) && SparkFoldableInput(expr) &&
+	       !SparkIsNondeterministic(expr);
+}
+
 [[noreturn]] void ThrowNullMapKey();
 
 //! The marks an operator's expression reaches outside a conditional that is not foldable (an aggregate's, a join's,
@@ -16204,8 +16229,8 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 	bool leading = true;
 	bool decided = false;
 	for (auto &child : operands) {
-		bool foldable = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
-		                !ContainsEltIndexError(*child);
+		bool foldable = ((child->IsFoldable() && !child->IsVolatile()) || FoldsOnlyForSpark(*child)) &&
+		                !ContainsSubquery(*child) && !ContainsEltIndexError(*child);
 		if (!foldable && ContainsNullMapKeyLookup(*child) && SparkFoldableInput(*child) &&
 		    !SparkIsNondeterministic(*child) && !ContainsSubquery(*child) && !ContainsEltIndexError(*child)) {
 			// a lookup in a constant map with a NULL key (see IsNullMapKeyLookup): foldable for Spark, which evaluates
@@ -16372,10 +16397,10 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 			return;
 		}
 	}
-	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr) &&
-	    !ContainsHigherOrderFunction(expr) && !ContainsEltIndexError(expr)) {
+	if (((expr.IsFoldable() && !expr.IsVolatile()) || FoldsOnlyForSpark(expr)) && expr.CanThrow() &&
+	    !ContainsSubquery(expr) && !ContainsHigherOrderFunction(expr) && !ContainsEltIndexError(expr)) {
 		try {
-			ExpressionExecutor::EvaluateScalar(context, expr);
+			ExpressionExecutor::EvaluateScalar(context, expr, true);
 		} catch (std::exception &ex) {
 			ErrorData error(ex);
 			auto type = error.Type();
@@ -26269,6 +26294,9 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 			                       {keys->GetReturnType()}, keys->GetReturnType(),
 			                       length_error ? MapNullKeyRaiseKernel<true> : MapNullKeyRaiseKernel<false>);
 			keys_fn.SetFallible();
+			// VOLATILE for DuckDB only, as the key check (IsMapKeyCheckKernel): the dialect's lookups and conditionals
+			// decide when Spark folds it (RaiseFoldErrors, FoldsOnlyForSpark), DuckDB's folding never does
+			keys_fn.SetVolatile();
 			auto raising_keys = b.Kernel(keys_fn, std::move(keys));
 			return b.Call("map", std::move(raising_keys), std::move(values));
 		}
