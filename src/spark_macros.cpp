@@ -94,11 +94,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     // a NULL string is NULL also for n <= 0
-    // Spark's Right: If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))). s once (a nested right is not
-    // copied): right_value builds the conditional where PushFoldableIntoBranches needs it (seed 9158: a constant
-    // len <= 0 is If(IsNull(str), NULL, '')), else Substring with '' for len <= 0
-    {"right", "(s, n) AS " S "right_value(" S "as_string(s), CASE WHEN n <= 0 THEN CAST(1 AS BIGINT) ELSE -CAST(n AS BIGINT) END, "
-              "CAST(CASE WHEN n <= 0 THEN 0 ELSE 2147483647 END AS BIGINT))"},
+    // Spark's Right: If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))). s and n once each (a nested right
+    // is not copied): right_value builds the conditional where PushFoldableIntoBranches needs it (seed 9158: a constant
+    // len <= 0 is If(IsNull(str), NULL, '')), else the spark_right kernel
+    {"right", "(s, n) AS " S "right_value(" S "as_string(s), n)"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
                     "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
