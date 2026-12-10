@@ -1,6 +1,7 @@
 """The differential fuzzer over real tables: t and u as parquet tables in Spark and in both dialects, instead of the
-views of VALUES that test/fuzz/gen.py's setup creates. Not part of the gate yet (round 42): it is the table-semantics
-measure that the oracle's ConvertToLocalRelation exclusion used to approximate, and its first runs (seeds 9164 / 9165,
+views of VALUES that test/fuzz/gen.py's setup creates. The table-semantics gate since round 43 (nightly.yml, part
+`tables`): Spark has only the table plan over a parquet table, which the oracle's ConvertToLocalRelation exclusion used
+to approximate over the views. Its first runs (seeds 9164 / 9165,
 budget 3,000) found a CHAR / VARCHAR table-column class the views cannot reach (a view's CAST(... AS CHAR(5)) is a
 plain string). Same arguments as differential.py:
 

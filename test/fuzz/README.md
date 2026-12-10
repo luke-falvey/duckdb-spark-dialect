@@ -61,8 +61,9 @@ empty LocalRelation, so a failing constant above it is never folded, seed 9167).
 `strict_reject` is therefore run again in Spark under the other setting of the rule; where that result agrees with the
 dialect the finding is `local_relation_only` (reported with its count, never gating). A finding gates only when the
 dialect disagrees with both of Spark's plans.
-`tables_fixture.py` runs the same differential with `t` and `u` as parquet tables in both engines (same arguments;
-not part of the gate yet).
+`tables_fixture.py` runs the same differential with `t` and `u` as parquet tables in both engines (same arguments);
+there Spark has only the table plan, and the nightly `tables` part gates on it (diff and conf-fuzz, budget 8,000 each,
+since round 43).
 
 ## Outcomes
 
