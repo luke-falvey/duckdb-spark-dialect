@@ -16508,9 +16508,44 @@ static SparkFold SparkFoldChildren(ClientContext &context, const Expression &exp
 	return fails ? SparkFold::FAILS : SparkFold::KEPT;
 }
 
+//! A never-folded call's own folding (as RaiseFoldErrors): its arguments, or the parts outside its lambda calls; KEPT
+//! unless one of them fails
+static SparkFold SparkFoldNeverFolded(ClientContext &context, const Expression &expr) {
+	bool fails = false;
+	std::function<void(const Expression &)> outside = [&](const Expression &e) {
+		if (fails) {
+			return;
+		}
+		if (!HasListLambdaCall(e)) {
+			Value ignored;
+			fails = SparkFoldExpression(context, e, ignored) == SparkFold::FAILS;
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+			if (child.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
+				outside(child);
+			}
+		});
+	};
+	auto &value = *expr.Cast<BoundFunctionExpression>().GetChildren()[0];
+	if (auto call = NeverFoldedCall(const_cast<Expression &>(value))) {
+		ExpressionIterator::EnumerateChildren(*call, [&](const Expression &arg) {
+			Value ignored;
+			fails = fails || SparkFoldExpression(context, arg, ignored) == SparkFold::FAILS;
+		});
+	} else {
+		outside(value);
+	}
+	return fails ? SparkFold::FAILS : SparkFold::KEPT;
+}
+
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value) {
 	if (IsNullMapKeyLookup(expr)) {
 		return SparkFold::FAILS;
+	}
+	if (IsHofResult(expr) && !expr.Cast<BoundFunctionExpression>().GetChildren().empty()) {
+		// a call Spark never folds (MapConcat, a higher-order function): only its arguments are folded
+		return SparkFoldNeverFolded(context, expr);
 	}
 	if ((expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) &&
