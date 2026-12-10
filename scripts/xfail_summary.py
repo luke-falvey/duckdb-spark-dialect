@@ -127,6 +127,10 @@ def main():
               "FormatString folds to false; written inline the dialect folds it too); "
               "timestamp_millis(element_at(array(), 1)) (the analyzer's ImplicitTypeCasts replaces a NullType argument "
               "of an ExpectsInputTypes function by a NULL literal).",
+              "- A parenthesized And / Or decided by its leading literal after a column operand (`id > 0 AND (false AND "
+              "e)`): Spark's ConstantFolding evaluates the nested And whole and never folds e, so an ANSI cast or "
+              "NULL_MAP_KEY in e raises nothing; DuckDB flattens nested And / Or first, so the dialect folds e and raises "
+              "(conf-scoped fuzzer known difference; coordinator: not fixed).",
               "- Under ANSI, an expression Spark's optimizer removes before any row reaches it (conf fuzz seed 9145; "
               "Spark expert, live 3.5.10; `test/cases/conf_fuzz_9145.sql`). Emulated (P4b): an elt whose choices are "
               "all constant over no rows (`SELECT elt(0, 'a', 'b') FROM t WHERE false` is empty: Elt is never foldable, "

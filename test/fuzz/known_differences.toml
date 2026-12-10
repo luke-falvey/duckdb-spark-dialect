@@ -451,3 +451,14 @@ NullPointerException in generated code (live: SELECT to_csv(named_struct('a', IF
 while the interpreted path (a VALUES inline table, ConvertToLocalRelation) and a folded literal give NULL; a struct with
 two or more fields prints the NULL field as empty (',1'). The dialect follows the interpreted answer, NULL."""
 example = "SELECT to_csv(named_struct('a', IF(id = 0, NULL, id))) FROM range(2)"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?is)\b(AND|OR)\s*\(\s*(false|true)\s+(AND|OR)\b'''
+reason = """A parenthesized And / Or decided by its leading literal, after a column operand: Spark parses
+`id > 0 AND (false AND e)` as And(id > 0, And(false, e)) and its ConstantFolding evaluates the nested And whole, which
+stops at false, so e's fold error (an ANSI cast, NULL_MAP_KEY) is never raised; DuckDB flattens nested And / Or before
+the dialect sees the plan, and the unparenthesized `id > 0 AND false AND e` (And(And(id > 0, false), e)) folds e on its
+own and raises in Spark too, so the dialect raises for both (live 3.5.10; coordinator: not fixed)."""
+example = "SELECT id > 0 AND (false AND CAST('x' AS INT) = 1) FROM range(2)"
+conf = { "spark.sql.ansi.enabled" = "true" }
