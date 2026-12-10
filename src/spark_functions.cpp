@@ -16399,27 +16399,40 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 		return false;
 	}
 	auto &fields = else_expr.Cast<BoundFunctionExpression>().GetChildren();
-	vector<const Expression *> nulls;
-	std::function<void(const Expression &)> collect = [&](const Expression &e) {
-		if (e.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
-			for (auto &child : e.Cast<BoundConjunctionExpression>().GetChildren()) {
-				collect(*child);
-			}
-		} else {
-			nulls.push_back(&e);
-		}
-	};
-	collect(*case_expr.CaseChecks()[0].when_expr);
-	if (fields.size() < 2 || nulls.size() != fields.size()) {
+	if (fields.size() < 2) {
 		return false;
 	}
-	for (idx_t i = 0; i < fields.size(); i++) {
-		if (nulls[i]->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL ||
-		    !nulls[i]->Cast<BoundOperatorExpression>().GetChildren()[0]->Equals(*fields[i])) {
-			return false;
+	// the WHEN as NullPropagationPlan left it: a field's `IS NULL` is false where the field is not nullable
+	vector<bool> checked(fields.size(), false);
+	bool shape = true;
+	std::function<void(const Expression &)> visit = [&](const Expression &e) {
+		if (e.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+			for (auto &child : e.Cast<BoundConjunctionExpression>().GetChildren()) {
+				visit(*child);
+			}
+			return;
 		}
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			auto &value = e.Cast<BoundConstantExpression>().GetValue();
+			shape = shape && !value.IsNull() && value.type().id() == LogicalTypeId::BOOLEAN && !value.GetValue<bool>();
+			return;
+		}
+		bool found = false;
+		if (e.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
+			auto &operand = *e.Cast<BoundOperatorExpression>().GetChildren()[0];
+			for (idx_t i = 0; i < fields.size() && !found; i++) {
+				if (!checked[i] && operand.Equals(*fields[i])) {
+					checked[i] = found = true;
+				}
+			}
+		}
+		shape = shape && found;
+	};
+	visit(*case_expr.CaseChecks()[0].when_expr);
+	for (idx_t i = 0; i < fields.size() && shape; i++) {
+		shape = checked[i] || !SparkNullable(*fields[i], nullptr);
 	}
-	return true;
+	return shape;
 }
 
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {

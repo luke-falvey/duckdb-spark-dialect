@@ -201,3 +201,19 @@ SELECT count(CASE WHEN id > 0 THEN NULL ELSE named_struct('a', CAST('x' AS INT))
 SELECT count(*) FROM feo_u WHERE id < 0 GROUP BY GROUPING SETS ((CAST('x' AS INT)), ());
 
 SELECT max(id) FROM feo_u WHERE id < 0 GROUP BY ROLLUP (id, CAST('x' AS INT));
+
+-- count(a, b) over a nullable column keeps its arguments (they fold); over arguments that are not nullable it is
+-- count(1)
+SELECT count(map(NULL, 1), id) FROM feo_u WHERE id < 0;
+
+SELECT count(id, map_keys(map(NULL, 1))) FROM feo_u WHERE id < 0;
+
+SELECT count(map(NULL, 1), map(NULL, 2)) FROM feo_u WHERE id < 0;
+
+SELECT count(id, map(NULL, 1), bi) FROM feo_u WHERE id < 0;
+
+SELECT count(map(NULL, 1), 1) FROM feo_u WHERE id < 0;
+
+SELECT count(DISTINCT map_keys(map(NULL, 1))[0], id) FROM feo_u WHERE id < 0;
+
+SELECT count(map(NULL, 1), coalesce(id, 0)) FROM feo_u WHERE id < 0;
