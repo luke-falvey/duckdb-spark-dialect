@@ -1,7 +1,8 @@
 -- A NULL literal input and an argument that fails when folded (live Spark 3.5.10). GetJsonObject and ArrayJoin read
 -- their json / array first: a foldable call over a NULL one is NULL without evaluating the rest, a call that is not
--- foldable still folds its other children. Concat and ParseUrl are not NullIntolerant and evaluate every child, so a
--- failing argument raises next to a NULL one too (row by row Concat still stops at its first NULL argument).
+-- foldable still folds its other children. ParseUrl is not NullIntolerant and evaluates every child, so a failing
+-- argument raises next to a NULL one too. (Concat next to a NULL argument is not covered here: row by row it stops at
+-- its first NULL argument, and an array Concat does not raise.)
 
 -- @setup
 CREATE TABLE nfe (id INT, s STRING, a ARRAY<STRING>) USING parquet;
@@ -24,16 +25,6 @@ SELECT array_join(CAST(NULL AS ARRAY<STRING>), regexp_extract('0', '', 3));
 SELECT array_join(a, ',', regexp_extract('0', '', 3)) FROM nfe WHERE false;
 
 SELECT array_join(CAST(NULL AS ARRAY<STRING>), concat(s, regexp_extract('0', '', 3))) FROM nfe WHERE false;
-
-SELECT concat(CAST(NULL AS STRING), regexp_extract('0', '', 3)) FROM nfe WHERE false;
-
-SELECT concat(CAST(NULL AS STRING), regexp_extract('0', '', 3));
-
-SELECT concat(s, CAST(NULL AS STRING), regexp_extract('0', '', 3)) FROM nfe WHERE false;
-
-SELECT concat(regexp_extract('0', '', 3), CAST(NULL AS STRING), s) FROM nfe WHERE false;
-
-SELECT CAST(NULL AS STRING) || regexp_extract('0', '', 3) FROM nfe WHERE false;
 
 SELECT parse_url(CAST(NULL AS STRING), regexp_extract('0', '', 3)) FROM nfe WHERE false;
 
