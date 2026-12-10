@@ -26063,24 +26063,38 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 }
 
 //! `checked`: under ANSI an index out of bounds is INVALID_ARRAY_INDEX ([]); get() is NULL whatever the setting
-ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checked) {
+ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checked, bool simplify = true) {
 	Builder b(context);
 	auto type = Normalize(base->GetReturnType());
+	Value value;
+	if ((type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) && simplify &&
+	    base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
+	    !base->IsFoldable() && index->GetReturnType().id() == LogicalTypeId::INTEGER &&
+	    SparkFoldExpression(context, *index, value) == SparkFold::VALUE && value.IsNull()) {
+		// NullPropagation: GetArrayItem of a NULL ordinal is NULL, the array never built (live 3.5.10, both modes:
+		// array(regexp_extract(s, '', 3), s)[CAST(NULL AS INT)] returns NULLs)
+		return b.NullOf(ListType::GetChildType(type));
+	}
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		// 0-based; out of range (including negative) is NULL
-		if (checked && base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		if (simplify && base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 		    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
-		    !base->IsFoldable() && index->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-		    index->GetReturnType().id() == LogicalTypeId::INTEGER) {
-			// SimplifyExtractValueOps: array(...)[i] over the array constructor with an INT literal index is its element,
-			// or NULL out of range (negative included), whatever ANSI says; a constant array is folded (and raises)
-			// by ConstantFolding first
-			auto &value = index->Cast<BoundConstantExpression>().GetValue();
+		    !base->IsFoldable() && index->GetReturnType().id() == LogicalTypeId::INTEGER &&
+		    SparkFoldExpression(context, *index, value) == SparkFold::VALUE) {
+			// SimplifyExtractValueOps: array(...)[i] and get(array(...), i) over the array constructor with an INT
+			// index ConstantFolding makes a literal (1 + 0 too; not a BIGINT or SMALLINT one) is its element, the
+			// others never evaluated, or NULL out of range (negative included), whatever ANSI says (live 3.5.10,
+			// conf-fuzz seed 9164: array(abs(i), bi % 1)[1] is bi % 1, abs(INT_MIN) raising nothing); a constant
+			// array is folded (and raises) by ConstantFolding first. element_at is not simplified
 			auto size = static_cast<int64_t>(base->Cast<BoundFunctionExpression>().GetChildren().size());
 			if (!value.IsNull()) {
 				auto position = value.GetValue<int32_t>();
+				if (position >= 0 && position < size) {
+					return std::move(base->Cast<BoundFunctionExpression>().GetChildrenMutable()[idx_t(position)]);
+				}
 				if (position < 0 || position >= size) {
-					if (!AnsiEnabled(context)) {
+					if (!checked || !AnsiEnabled(context)) {
 						// (without ANSI the item is nullable: a plain NULL, which NullPropagation folds onwards:
 						// map_contains_key(map(ch, 0), array(g, s)[2]) is NULL, the map never built; seed 9131)
 						return b.NullOf(ListType::GetChildType(type));
@@ -26219,13 +26233,13 @@ ExprP MarkAnalysisIndex(ClientContext &context, const LogicalType &base_type, co
 	return marked;
 }
 
-ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {
+ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked, bool simplify = true) {
 	auto base_type = input.children[0]->GetReturnType();
 	auto index_copy = input.children[1]->Copy();
 	auto base = Arg(input, 0);
 	auto index = Arg(input, 1);
 	return MarkAnalysisIndex(input.context, base_type, *index_copy,
-	                         SubscriptItem(input.context, std::move(base), std::move(index), checked));
+	                         SubscriptItem(input.context, std::move(base), std::move(index), checked, simplify));
 }
 
 bool IsNullKeyMapLookup(FunctionBindExpressionInput &input);
@@ -26351,12 +26365,15 @@ ExprP BindGet(FunctionBindExpressionInput &input) {
 		                      "\"%s\".",
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
-	if (Normalize(input.children[1]->GetReturnType()).id() == LogicalTypeId::BIGINT) {
+	bool bigint_index = Normalize(input.children[1]->GetReturnType()).id() == LogicalTypeId::BIGINT;
+	if (bigint_index) {
 		// GetArrayItem reads a BIGINT index with Number.intValue(): it wraps (4294967297 is 1), under ANSI too
 		Builder b(input.context);
 		input.children[1] = SparkCast(b, Arg(input, 1), LogicalType::INTEGER);
 	}
-	return BindSubscriptImpl(input, false);
+	// (a BIGINT index is no IntegerLiteral for SimplifyExtractValueOps: get(array(..), CAST(1 AS BIGINT)) evaluates
+	// the array, live 3.5.10)
+	return BindSubscriptImpl(input, false, !bigint_index);
 }
 
 //! alias_field(alias, 'field'[, fallback]): ORDER BY / HAVING w.a where w is a select-list alias: the field of the

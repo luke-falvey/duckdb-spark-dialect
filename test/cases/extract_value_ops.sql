@@ -1,0 +1,47 @@
+-- SimplifyExtractValueOps (live Spark 3.5.10, conf-fuzz seed 9164): array(...)[i] and get(array(...), i) over the
+-- array constructor with an INT index ConstantFolding makes a literal is that element, the other elements never
+-- evaluated (out of range: NULL, negative included; a NULL index: NULL); named_struct(...).f is the field and
+-- map(...)[k] a CASE over the keys. element_at / try_element_at, a BIGINT or SMALLINT index, and an index whose own
+-- element fails are evaluated as written. Both ANSI modes.
+
+-- @setup
+CREATE TABLE xv (id INT, i INT, bi BIGINT, s STRING) USING parquet;
+
+-- @setup
+INSERT INTO xv VALUES (1, -2147483648, 5, 'a'), (2, 1, NULL, NULL), (3, 7, -4, 'xyz');
+
+SELECT id, array(abs(i), bi % 1)[1] FROM xv ORDER BY id;
+
+SELECT id, array(regexp_extract(s, '', 3), s)[1] FROM xv ORDER BY id;
+
+SELECT id, array(regexp_extract(s, '', 3), s)[1 + 0] FROM xv ORDER BY id;
+
+SELECT id, array(regexp_extract(s, '', 3), s)[5], array(regexp_extract(s, '', 3), s)[-1] FROM xv ORDER BY id;
+
+SELECT id, array(regexp_extract(s, '', 3), s)[CAST(NULL AS INT)] FROM xv ORDER BY id;
+
+SELECT id, get(array(regexp_extract(s, '', 3), s), 1), get(array(regexp_extract(s, '', 3), s), 5) FROM xv ORDER BY id;
+
+SELECT id, array(regexp_extract(s, '', 3), s)[1] IS NULL FROM xv ORDER BY id;
+
+SELECT id, array(array(regexp_extract(s, '', 3)), array(s))[1][0] FROM xv ORDER BY id;
+
+SELECT id, named_struct('a', regexp_extract(s, '', 3), 'b', s).b FROM xv ORDER BY id;
+
+SELECT id, map('a', regexp_extract(s, '', 3), 'b', s)['b'], map('a', regexp_extract(s, '', 3), 'b', s)['z'] FROM xv ORDER BY id;
+
+SELECT id FROM xv WHERE array(regexp_extract(s, '', 3), s)[1] = 'a' ORDER BY id;
+
+SELECT array(regexp_extract(s, '', 3), s)[0] FROM xv;
+
+SELECT array(regexp_extract(s, '', 3), s)[CAST(1 AS BIGINT)] FROM xv;
+
+SELECT array(regexp_extract(s, '', 3), s)[CAST(1 AS SMALLINT)] FROM xv;
+
+SELECT get(array(regexp_extract(s, '', 3), s), CAST(1 AS BIGINT)) FROM xv;
+
+SELECT element_at(array(regexp_extract(s, '', 3), s), 2) FROM xv;
+
+SELECT try_element_at(array(regexp_extract(s, '', 3), s), 2) FROM xv;
+
+SELECT element_at(map('a', regexp_extract(s, '', 3), 'b', s), 'b') FROM xv
