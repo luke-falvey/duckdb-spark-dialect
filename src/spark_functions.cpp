@@ -11742,6 +11742,34 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		}
 		return SparkNullable(inner, sources);
 	}
+	if (string(key) == "list_transform") {
+		// ArrayTransform.nullable is argument.nullable (the lambda's result is an element)
+		return children.empty() || SparkNullable(*children[0], sources);
+	}
+	if (string(key) == "kernel:map_null_for_null_entry") {
+		// MapFromEntries is NULL for a NULL entry: not nullable over a non-nullable list whose entries are never NULL
+		// (a struct per element: the dialect's list_transform(..., lambda: {key, value}), array(struct(...), ...))
+		if (children.empty() || SparkNullable(*children[0], sources)) {
+			return true;
+		}
+		auto &entries = *children[0];
+		if (IsListValueOfNonNullable(entries)) {
+			return false;
+		}
+		if (entries.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		    entries.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_transform") {
+			for (auto &child : entries.Cast<BoundFunctionExpression>().GetChildren()) {
+				if (child->GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
+					continue;
+				}
+				auto body = child->Cast<BoundLambdaExpression>().LambdaExpr().get();
+				return !(body && body->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				         body->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+				             "struct_pack");
+			}
+		}
+		return true;
+	}
 	if (string(key) == "make_timestamp") {
 		// DuckDB's make_timestamp(micros): the epoch-microseconds form the dialect builds (MillisToTimestamp,
 		// SecondsToTimestamp: NullIntolerant, nullable when the child is); any other arity stands for Spark's make_timestamp,

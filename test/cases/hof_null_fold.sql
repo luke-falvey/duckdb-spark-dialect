@@ -76,3 +76,17 @@ SELECT ascii(regexp_extract(s, '', 2)) + element_at(array_compact(CAST(NULL AS A
 SELECT ascii(regexp_extract(s, '', 2)) + element_at(array_sort(CAST(NULL AS ARRAY<INT>)), 1) FROM hnf_t;
 
 SELECT array_compact(ai), array_sort(ai), array_compact(array(1, NULL)), array_sort(array(3, NULL, 1)), array_compact(CAST(NULL AS ARRAY<INT>)) IS NULL FROM hnf_t ORDER BY 1;
+
+-- ===== IsNull of a map built from entries over non-nullable inputs: false before ConstantFolding (NullPropagation), so
+-- a duplicate key is never raised; the dialect's str_to_map is no higher-order function, its fold is nullability's =====
+SELECT b FROM hnf_t WHERE (str_to_map('a:1,a:2') IS NULL AND NULL) OR b ORDER BY b;
+
+SELECT b FROM hnf_t WHERE (str_to_map('a:1,a:2', ',', ':') IS NULL AND NULL) OR b ORDER BY b;
+
+SELECT b FROM hnf_t WHERE (map_from_entries(array(struct('a', 1), struct('a', 2))) IS NULL AND NULL) OR b ORDER BY b;
+
+SELECT b FROM hnf_t WHERE (map_concat(map('a', 1), map('a', 2)) IS NULL AND NULL) OR b ORDER BY b;
+
+SELECT str_to_map('a:1,a:2') IS NULL, map_from_entries(array(struct('a', 1), struct('a', 2))) IS NOT NULL FROM hnf_t;
+
+SELECT str_to_map(s) IS NULL, map_from_entries(array(struct('a', 1), NULL)) IS NULL FROM hnf_t ORDER BY 1;
