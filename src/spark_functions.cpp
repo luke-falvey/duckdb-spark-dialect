@@ -599,6 +599,18 @@ struct Builder {
 				// list_extract: a NULL fold over another function is still an internal error
 				return result;
 			}
+			if (!restored && result->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+			    result->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+				// another function the binder folded to NULL over another NULL constant argument
+				// (concat(filter(NULL, f), CAST(NULL AS ARRAY<INT>)), tables fixture seed 9168): Spark's result is
+				// NULL too, but its Concat evaluates every child row by row, so the higher-order argument stays
+				// evaluated (an error it raises still surfaces): spark_eval_discard(NULL::T, <it>), which no rewrite
+				// drops. Any further held argument of the call is dropped with the fold
+				vector<ExprP> discard;
+				discard.push_back(std::move(result));
+				discard.push_back(std::move(held[i].second));
+				return Spark("spark_eval_discard", std::move(discard));
+			}
 			if (!restored) {
 				throw InternalException("spark dialect: a higher-order argument of %s was not kept", name);
 			}
