@@ -451,3 +451,46 @@ NullPointerException in generated code (live: SELECT to_csv(named_struct('a', IF
 while the interpreted path (a VALUES inline table, ConvertToLocalRelation) and a folded literal give NULL; a struct with
 two or more fields prints the NULL field as empty (',1'). The dialect follows the interpreted answer, NULL."""
 example = "SELECT to_csv(named_struct('a', IF(id = 0, NULL, id))) FROM range(2)"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?is)\b(AND|OR)\s*\(\s*(false|true)\s+(AND|OR)\b'''
+reason = """A parenthesized And / Or decided by its leading literal, after a column operand: Spark parses
+`id > 0 AND (false AND e)` as And(id > 0, And(false, e)) and its ConstantFolding evaluates the nested And whole, which
+stops at false, so e's fold error (an ANSI cast, NULL_MAP_KEY) is never raised; DuckDB flattens nested And / Or before
+the dialect sees the plan, and the unparenthesized `id > 0 AND false AND e` (And(And(id > 0, false), e)) folds e on its
+own and raises in Spark too, so the dialect raises for both (live 3.5.10; coordinator: not fixed)."""
+example = "SELECT id > 0 AND (false AND CAST('x' AS INT) = 1) FROM range(2)"
+conf = { "spark.sql.ansi.enabled" = "true" }
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '''(?is)\b(AND|OR)\s*\(\s*(false|true)\s+(AND|OR)\b.*\bmap\s*\('''
+reason = """The entry above without ANSI, for a map built from a NULL key: `id > 0 AND (false AND map(CAST(NULL AS INT),
+1)[1] = 1)` is false in Spark (ConstantFolding evaluates the nested And whole and never builds the map), the dialect
+raises NULL_MAP_KEY as DuckDB flattens nested And / Or first (live 3.5.10, default conf; coordinator: not fixed)."""
+example = "SELECT id > 0 AND (false AND map(CAST(NULL AS INT), 1)[1] = 1) FROM range(2)"
+
+[[difference]]
+signature = "mismatch|*"
+dst_fold = true
+conf = { "spark.sql.session.timeZone" = "America/Los_Angeles" }
+reason = """Owner decision (documented, not emulated; the redesign is a planned item): the dialect represents a Spark
+TIMESTAMP as the session wall clock (one naive DuckDB TIMESTAMP), so in a zone with daylight saving the two instants of
+the repeated fall-back hour share one value. Inside one expression the instant is kept (unix_seconds(timestamp_seconds(s))
+round-trips, CAST AS STRING agrees), but a value that comes out of the query, or passes an aggregate, DISTINCT, GROUP BY,
+a subquery column, a join key or a set operation, is the wall clock, which resolves to the earlier offset (and interval
+arithmetic adds to the wall clock: 01:30 PDT + 30 minutes is Spark's 01:00 PST, the dialect's 02:00 PST): Spark's
+2023-11-05 01:30 PST (09:30 UTC) is the dialect's 01:30 PDT (08:30 UTC). Covered only when every differing value is such a
+pair (compare.dst_fold_only: Spark's instant is the later of an ambiguous wall clock, the dialect's the earlier); a
+collapsed count or group is not. The fix is representing Spark TIMESTAMP as TIMESTAMP WITH TIME ZONE
+(docs: known_differences.md). Conf fuzz seed 9154-2: timestamp_seconds(hash(hash(id))), instant -576080137."""
+example = "SELECT timestamp_seconds(1699176600L) AS pst, timestamp_seconds(1699173000L) AS pdt, timestamp_seconds(-576080137L) AS t1951"
+
+[[difference]]
+signature = "mismatch|*"
+dst_fold = true
+conf = { "spark.sql.session.timeZone" = "Australia/Lord_Howe" }
+reason = """The DST fall-back entry above for Australia/Lord_Howe, whose fall-back hour is half an hour (02:00 LHDT back
+to 01:30 LHST): 2024-04-07 01:45 LHST (15:15 UTC) is the dialect's 01:45 LHDT (14:45 UTC). Same scope (dst_fold_only)."""
+example = "SELECT timestamp_seconds(1712416500L) AS lhst, timestamp_seconds(1712414700L) AS lhdt"

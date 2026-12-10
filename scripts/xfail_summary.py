@@ -127,6 +127,10 @@ def main():
               "FormatString folds to false; written inline the dialect folds it too); "
               "timestamp_millis(element_at(array(), 1)) (the analyzer's ImplicitTypeCasts replaces a NullType argument "
               "of an ExpectsInputTypes function by a NULL literal).",
+              "- A parenthesized And / Or decided by its leading literal after a column operand (`id > 0 AND (false AND "
+              "e)`): Spark's ConstantFolding evaluates the nested And whole and never folds e, so an ANSI cast or "
+              "NULL_MAP_KEY in e raises nothing; DuckDB flattens nested And / Or first, so the dialect folds e and raises "
+              "(conf-scoped fuzzer known difference; coordinator: not fixed).",
               "- Under ANSI, an expression Spark's optimizer removes before any row reaches it (conf fuzz seed 9145; "
               "Spark expert, live 3.5.10; `test/cases/conf_fuzz_9145.sql`). Emulated (P4b): an elt whose choices are "
               "all constant over no rows (`SELECT elt(0, 'a', 'b') FROM t WHERE false` is empty: Elt is never foldable, "
@@ -237,7 +241,32 @@ def main():
               "ArrayIndexOutOfBoundsException). Fuzzer known differences, lenient and strict entries.",
               "- `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a "
               "NullPointerException (over `range()` or a table), its interpreted path (VALUES) and a folded literal give "
-              "NULL; codegen-dependent (D7), the dialect answers NULL. Fuzzer known difference."]
+              "NULL; codegen-dependent (D7), the dialect answers NULL. Fuzzer known difference.",
+              "- TIMESTAMP values in a daylight-saving fall-back hour (owner decision: documented, not emulated). The "
+              "dialect represents a Spark TIMESTAMP as the session wall clock (a naive DuckDB TIMESTAMP), so under a "
+              "session zone with DST the two instants of the repeated hour share one value. Inside one expression the "
+              "instant is kept (unix_seconds(timestamp_seconds(s)) round-trips; CAST AS STRING, the fields and "
+              "date_format agree: `test/cases/dst_fall_back_in_expression.sql`). A value that is returned, or passes an "
+              "aggregate, DISTINCT, GROUP BY, a subquery column, a join key or a set operation, is the wall clock and "
+              "resolves to the earlier offset: Spark's 2023-11-05 01:30 PST (09:30 UTC) comes back as 01:30 PDT (08:30 "
+              "UTC), two such instants count, group and compare as one (count(DISTINCT) 1 where Spark has 2), and "
+              "interval arithmetic adds to the wall clock (01:30 PDT + 30 minutes: Spark 01:00 PST, the dialect 02:00 "
+              "PST). The fuzzers' known difference covers a finding only when every differing value is such a pair "
+              "(`compare.dst_fold_only`, entries with `dst_fold = true` for America/Los_Angeles and "
+              "Australia/Lord_Howe; conf fuzz seed 9154-2). Planned fix: represent Spark TIMESTAMP as TIMESTAMP WITH TIME "
+              "ZONE (an instant). Sized at several hundred call sites (about 130 TIMESTAMP and 160 timestamp_t uses, "
+              "about 55 macros, the instant_wall / session_wall_instant bridge), a per-row zone conversion in every "
+              "field / format kernel (an estimated 2-5x on datetime-heavy expressions, neutral for comparisons, sorts "
+              "and joins), zone-aware wrappers for DuckDB builtins that read the global TimeZone, and the results, "
+              "Arrow and harness mapping; one cut-over, not staged by zone.",
+              "- max_by / min_by ties under parallel execution. Spark's MaxMinBy keeps the later of tied rows and the "
+              "right buffer when partial buffers merge, and the dialect does the same (SparkMaxMinBy): rows in input "
+              "order (a VALUES table, one thread) and window frames (the segment tree combines in order) give Spark's "
+              "row (`test/cases/max_by_ties.sql`, `max_by_ties_paths.sql`). DuckDB's parallel hash and ungrouped "
+              "aggregation, and an OVER () / PARTITION BY window without ORDER BY, combine the threads' states in the "
+              "order the threads finish, so which of several tied rows wins can change between runs on a table large "
+              "enough to be scanned in parallel; Spark's merge of partitions decides it by partition order, which its "
+              "plan sets. Execution is not forced to one thread; no fuzz finding has needed a known difference."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():
