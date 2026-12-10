@@ -10,6 +10,7 @@ Expected results are recorded by `test/make_golden.py` with Apache Spark 3.5.10 
 ```
 aggregate_filter_hoisting.sql                PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 alias_struct_field_refs.sql                  PASS=24  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+analysis_index_nullability.sql               PASS=43  LENIENT=0  PHASE=3  FAIL=0  XFAIL=0  XPASS=0
 analyzer_gaps.sql                            PASS=95  LENIENT=1  PHASE=0  FAIL=0  XFAIL=5  XPASS=0
 analyzer_rules.sql                           PASS=116  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_coercion_contexts.sql             PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -46,12 +47,13 @@ common_types.sql                             PASS=63  LENIENT=5  PHASE=3  FAIL=0
 condition_checks.sql                         PASS=8  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_predicates.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_predicates.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+conditional_views.sql                        PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9145.sql                           PASS=56  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9153.sql                           PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9153_fold.sql                      PASS=303  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9158.sql                           PASS=47  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9159.sql                           PASS=59  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-conf_fuzz_9163.sql                           PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+conf_fuzz_9163.sql                           PASS=36  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_findings.sql                       PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 corpus_fixes.sql                             PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 count_non_nullable.sql                       PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -805,7 +807,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=86739  LENIENT=6014  PHASE=1298  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=86790  LENIENT=6014  PHASE=1301  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -813,6 +815,7 @@ TOTAL                                        PASS=86739  LENIENT=6014  PHASE=129
 ```
 aggregate_filter_hoisting.sql                PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 alias_struct_field_refs.sql                  PASS=24  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+analysis_index_nullability.sql               PASS=46  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 analyzer_gaps.sql                            PASS=96  LENIENT=0  PHASE=0  FAIL=0  XFAIL=5  XPASS=0
 analyzer_rules.sql                           PASS=117  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_coercion_contexts.sql             PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -849,12 +852,13 @@ common_types.sql                             PASS=71  LENIENT=0  PHASE=0  FAIL=0
 condition_checks.sql                         PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_predicates.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_predicates.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+conditional_views.sql                        PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9145.sql                           PASS=56  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9153.sql                           PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9153_fold.sql                      PASS=303  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9158.sql                           PASS=47  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_9159.sql                           PASS=59  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-conf_fuzz_9163.sql                           PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+conf_fuzz_9163.sql                           PASS=36  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conf_fuzz_findings.sql                       PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 corpus_fixes.sql                             PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 count_non_nullable.sql                       PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1608,7 +1612,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=94048  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=94102  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1621,20 +1625,20 @@ TOTAL                                        PASS=94048  LENIENT=0  PHASE=0  FAI
 
 ## Remaining failures
 
-- `XFAIL analyzer_gaps.sql:76 `
-  - sql: SELECT * FROM ag_b LEFT JOIN ag_c ON EXISTS (SELECT 1 FROM ag_a WHERE ag_a.x = ag_c.z) ORDER BY p
-  - [spark-defect-join-condition-correlated-subquery] plan-dependent Spark 3.5.10 defect (not a target; Spark expert, live 3.5.10 on local[1..4] x AQE x codegen): PullupCorrelatedPredicates and RewritePredicateSubquery (optimizer/subquery.scala:445-461, :118-240) ignore Join, so a correlated EXISTS / IN
+- `PHASE analysis_index_nullability.sql:21 `
+  - sql: SELECT element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2)) FROM ain
+  - error phase: spark analysis [INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX], duckdb runtime (InvalidInputException); Invalid Input Error: [INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` in
   - 
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 49605 of 49607 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 49653 of 49655 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 42374 of 42390 compared cases (100.0%): every case where Spark and the dialect both raise an error; 986 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 42380 of 42396 compared cases (100.0%): every case where Spark and the dialect both raise an error; 986 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 42381 of 42390 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 42387 of 42396 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
