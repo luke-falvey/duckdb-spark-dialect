@@ -3994,6 +3994,8 @@ void StringWithoutNtzZoneKernel(DataChunk &args, ExpressionState &, Vector &resu
 		}
 		return StringVector::AddString(result, str.substr(0, end));
 	});
+	// the rows returned as they are reference the input's string heap
+	StringVector::AddHeapReference(result, args.data[0]);
 }
 
 void StringToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -5151,15 +5153,18 @@ void RaiseCastErrorKernel(DataChunk &args, Vector &result, SparkCastError kind, 
 }
 
 //! `value` (the non-ANSI cast of `input` to `target`), or Spark's ANSI cast error naming the input where it is NULL
-//! although the input is not
-ExprP RaiseCastError(Builder &b, ExprP value, ExprP input, SparkCastError kind) {
+//! although the input is not (`ntz`: the target is TIMESTAMP_NTZ, which `value` carries as a plain TIMESTAMP; the error
+//! names "TIMESTAMP_NTZ" as Spark's does)
+ExprP RaiseCastError(Builder &b, ExprP value, ExprP input, SparkCastError kind, bool ntz = false) {
 	auto type = value->GetReturnType();
 	auto source = Normalize(input->GetReturnType());
 	auto input_type = input->GetReturnType();
-	auto name = StringUtil::Format("spark_cast_error@@%d_%s_%s", int(kind), source.ToString(), type.ToString());
+	auto shown = ntz ? NtzType() : type;
+	auto name = StringUtil::Format("spark_cast_error@@%d_%s_%s%s", int(kind), source.ToString(), type.ToString(),
+	                               ntz ? "_ntz" : "");
 	ScalarFunction function(Identifier(name), {type, input_type}, type,
-	                        [kind, source, type](DataChunk &chunk, ExpressionState &, Vector &result) {
-		                        RaiseCastErrorKernel(chunk, result, kind, source, type);
+	                        [kind, source, shown](DataChunk &chunk, ExpressionState &, Vector &result) {
+		                        RaiseCastErrorKernel(chunk, result, kind, source, shown);
 	                        });
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	function.SetFallible();
@@ -8428,7 +8433,8 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 			return RaiseCastError(b, std::move(result), std::move(copy), SparkCastError::DECIMAL_RANGE);
 		}
 		if (IsString(source)) {
-			return RaiseCastError(b, std::move(result), std::move(copy), SparkCastError::INVALID_INPUT);
+			return RaiseCastError(b, std::move(result), std::move(copy), SparkCastError::INVALID_INPUT,
+			                      ntz && target.id() == LogicalTypeId::TIMESTAMP);
 		}
 		if ((IsIntegral(source) && IsFloating(target)) ||
 		    ((IsIntegral(source) || IsFloating(source) || IsDecimal(source)) &&
