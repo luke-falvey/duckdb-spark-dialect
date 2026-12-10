@@ -16615,13 +16615,21 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 	if (alias == SparkConditionalAlias()) {
 		return true;
 	}
-	if (alias.empty() || alias == "__spark_null_guard" || !expr.GetQueryLocation().IsValid()) {
+	if (alias.empty() || alias == "__spark_null_guard") {
 		return false;
 	}
-	// (the item's name too: a view's offsets index the view's text and could coincide with the statement's)
+	// a named root: the statement's own select item at its location and of its name decides (the dialect's guard CASE
+	// at sqrt(...)'s root is none); one the statement does not spell, as a view's (its offsets index the view's text),
+	// is the user's, the dialect's own CASEs carrying no name below a root
+	if (!expr.GetQueryLocation().IsValid()) {
+		return true;
+	}
 	auto &roots = SparkUserConditionalState::Get(context).roots;
 	auto found = roots.find(expr.GetQueryLocation().offset);
-	return found != roots.end() && found->second == alias.GetIdentifierName();
+	if (found == roots.end() || found->second.first != alias.GetIdentifierName()) {
+		return true;
+	}
+	return found->second.second;
 }
 
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does

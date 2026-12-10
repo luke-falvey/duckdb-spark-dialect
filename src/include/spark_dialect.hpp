@@ -144,9 +144,9 @@ public:
 //! (SparkUserConditional)
 class SparkUserConditionalState final : public ClientContextState {
 public:
-	//! a select item's location -> its name, for an item that is a conditional the user wrote and has a name (an
-	//! offset alone could be a view's, which indexes the view's own text)
-	unordered_map<idx_t, string> roots;
+	//! a named select item's location -> (its name, whether it is a conditional the user wrote); a view's items index
+	//! the view's own text, so only a location and name that both match decide
+	unordered_map<idx_t, std::pair<string, bool>> roots;
 	static SparkUserConditionalState &Get(ClientContext &context) {
 		return *context.registered_state->GetOrCreate<SparkUserConditionalState>("spark_user_conditionals");
 	}
