@@ -85,3 +85,14 @@ SELECT array_insert(array_insert(ai, 1, 2), 'x', 3) FROM anb_t;
 SELECT array_union(array_insert(ai, 1, 2), s) FROM anb_t;
 
 SELECT arrays_overlap(array_intersect(ai, ai), s) FROM anb_t;
+
+-- ===== the dialect's raise inside the shared body is a run-time check, not a fold failure (SimplifyBinaryComparison:
+-- e <=> e of a deterministic e is true; a NOT IN with a NULL is never true) =====
+SELECT id FROM anb_t WHERE array_insert(array_insert(ai, 3, bi), 0, 5) <=> array_insert(array_insert(ai, 3, bi), 0, 5)
+ORDER BY id;
+
+SELECT id FROM anb_t
+WHERE array_insert(array_insert(ai, 3, bi), 2147483640, 5) <=> array_insert(array_insert(ai, 3, bi), 2147483640, 5)
+ORDER BY id;
+
+SELECT id, CASE WHEN s NOT IN ('a', NULL) THEN array_insert(array_insert(ai, 1, 9), 0, 1) END FROM anb_t ORDER BY id;

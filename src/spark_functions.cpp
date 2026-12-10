@@ -16633,8 +16633,12 @@ static SparkFold SparkFoldChildren(ClientContext &context, const Expression &exp
 				}
 				plain = only;
 			}
-			return plain->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-			       plain->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "error";
+			// (raise_shared: error() in array_insert_shared, the body of a nested array_insert's invoke)
+			if (plain->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+				return false;
+			}
+			auto &raise = plain->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+			return raise == "error" || raise == "raise_shared";
 		};
 		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 			Value ignored;
