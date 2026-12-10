@@ -149,10 +149,24 @@ def check_known():
             stale += 1
             print(f"FAIL {e}: {sql}")
             continue
+        zone_id = (entry.get("conf") or {}).get("spark.sql.session.timeZone")
+        if entry.get("dst_fold") and zone_id and s.ok:
+            # as differential.py: compare the dialect's session wall clock as instants in the entry's zone
+            from harness import instants, zone_from_spark
+            for r in (d, t):
+                if r.ok:
+                    r.rows = instants(r.rows, (s.extra or {}).get("types"), zone_from_spark(zone_id))
         findings = compare.classify(s, d, t, ordered=False)
         if not findings:
             stale += 1
             print(f"STALE example no longer differs from Spark{' under ' + str(entry['conf']) if entry.get('conf') else ''}: {sql}")
+        elif entry.get("dst_fold"):
+            # the example must be only the DST fall-back collapse, which is all the entry covers
+            for kind, dialect, _ in findings:
+                if not compare.dst_fold_only(kind, s, d if dialect == "spark" else t, zone_id):
+                    stale += 1
+                    print(f"FAIL example is not only the DST fall-back collapse: {sql}")
+                    break
         elif "rel_tol" in entry:
             # the example must be covered by its own tolerance: a difference above it is a bug, not this entry
             for kind, dialect, _ in findings:
