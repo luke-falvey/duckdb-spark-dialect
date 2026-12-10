@@ -331,6 +331,8 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 	auto &type = value.type();
 	string body;
 	bool allow_zero = false;
+	// (a word, not digits: null / NaN / Infinity, which %E / %G upper-case)
+	bool word = false;
 	switch (spec.conversion) {
 	case 'b':
 		body = is_null ? "false" : type.id() == LogicalTypeId::BOOLEAN ? (value.GetValue<bool>() ? "true" : "false")
@@ -425,7 +427,12 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 	case 'e':
 	case 'g': {
 		if (is_null) {
+			// java.util.Formatter prints "null" as a string: the precision truncates it, %E / %G upper-case it
 			body = "null";
+			if (spec.precision >= 0 && idx_t(spec.precision) < body.size()) {
+				body = body.substr(0, idx_t(spec.precision));
+			}
+			word = true;
 			break;
 		}
 		// Spark hands the formatter its internal Decimal, which Java's %f does not accept
@@ -438,10 +445,13 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 			if (std::isnan(d) || std::isinf(d)) {
 				allow_zero = false;
 				body = std::isnan(d) ? "NaN" : SignedNumber(d < 0, "Infinity", spec);
+				word = true;
 				break;
 			}
 		}
-		Number n = IsFloatingType(type) ? NumberFromDouble(value.GetValue<double>(), type.id() == LogicalTypeId::FLOAT)
+		// (a FLOAT is widened first: java.util.Formatter's print(float) is print((double) value), so %f / %e / %g read
+		// the double's digits, 2147483648.0 for 2.14748365E9f; live 3.5.10 on JDK 17)
+		Number n = IsFloatingType(type) ? NumberFromDouble(value.GetValue<double>(), false)
 		                                : NumberFromDecimal(value.ToString());
 		int precision = spec.precision < 0 ? 6 : spec.precision;
 		string text;
@@ -473,7 +483,7 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 	default:
 		FormatError("UNKNOWN_FORMAT_CONVERSION", string("%") + spec.conversion);
 	}
-	if (spec.upper && spec.conversion != 'e' && spec.conversion != 'g') {
+	if (spec.upper && ((spec.conversion != 'e' && spec.conversion != 'g') || word)) {
 		// Formatter applies String.toUpperCase(Locale.US): full case mapping (straße -> STRASSE)
 		body = SparkJavaUpperCase(body);
 	}
