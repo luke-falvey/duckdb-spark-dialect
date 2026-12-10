@@ -57,3 +57,28 @@ SELECT CASE WHEN i > 0 THEN element_at(m, regexp_extract('0', '', 3)) END AS v F
 SELECT id, array_contains(ai, i), array_position(ai, 2), split_part(s, ',', 2), element_at(m, 'a'), try_element_at(ai, 5) FROM cfe ORDER BY id;
 
 SELECT id, get_json_object('{"a": 1}', '$.a'), split_part(s, ',', -1) FROM cfe ORDER BY id;
+
+-- a call under a conditional the user wrote whose condition is constant: ConstantFolding folded its children as
+-- conditional branches (and keeps what failed), so the call that SimplifyConditionals leaves does not raise
+
+SELECT NOT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) FROM cfe WHERE false;
+
+SELECT NOT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) AS x FROM cfe WHERE false;
+
+SELECT id FROM cfe WHERE if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) AND i > 5;
+
+SELECT CASE WHEN true THEN split_part(s, regexp_extract('0', '', 3), 1) END || 'a' FROM cfe WHERE false;
+
+SELECT if(false, 0, array_position(ai, length(regexp_extract('0', '', 3)))) + 1 FROM cfe WHERE false;
+
+SELECT CASE WHEN 1 = 0 THEN 'q' ELSE get_json_object(s, regexp_extract('0', '', 3)) END || 'a' FROM cfe WHERE false;
+
+SELECT upper(if(true, get_json_object(s, regexp_extract('0', '', 3)), 'q')) FROM cfe WHERE false;
+
+SELECT NOT nullif(array_contains(ai, length(regexp_extract('0', '', 3))), NULL) FROM cfe WHERE false;
+
+SELECT sum(if(true, array_position(ai, length(regexp_extract('0', '', 3))), 0)) FROM cfe WHERE false;
+
+SELECT if(true, element_at(m, regexp_extract('0', '', 3)), 0) = 1 FROM cfe WHERE false;
+
+SELECT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) AS x FROM cfe WHERE false;

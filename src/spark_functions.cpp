@@ -16931,6 +16931,7 @@ static SparkFold SparkFoldExpression(ClientContext &context, const Expression &e
 const char *SparkConditionalAlias();
 const char *SparkIfAlias();
 const char *SparkCallAlias();
+const char *SparkCallWhenAlias();
 bool SparkIsConditionalMark(const Expression &expr);
 static string SparkDisplayName(const Expression &expr);
 
@@ -16959,30 +16960,28 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 	}
 	auto &roots = SparkUserConditionalState::Get(context).roots;
 	auto found = roots.find(expr.GetQueryLocation().offset);
-	if (found == roots.end() || found->second.name != alias.GetIdentifierName()) {
+	if (found == roots.end() || found->second.first != alias.GetIdentifierName()) {
 		return true;
 	}
-	return found->second.conditional;
+	return found->second.second;
 }
 
 //! A CASE the dialect binds for a call that is no conditional in Spark and whose children ConstantFolding folds
-//! (array_contains, array_position, split_part, get_json_object, element_at, try_element_at): the mark SparkCallAlias,
-//! or (a select item's root, which carries its column name instead) the location and name of a select item that is
-//! such a call
+//! (array_contains, array_position, split_part, get_json_object, element_at, try_element_at): its mark SparkCallAlias,
+//! or (a select item's root, which carries its column name instead) the mark SparkCallWhenAlias on a condition
 static bool SparkCallCase(ClientContext &context, const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
 		return false;
 	}
-	auto &alias = expr.GetAlias();
-	if (alias == SparkCallAlias()) {
+	if (expr.GetAlias() == SparkCallAlias()) {
 		return true;
 	}
-	if (alias.empty() || !expr.GetQueryLocation().IsValid()) {
-		return false;
+	for (auto &check : expr.Cast<BoundCaseExpression>().CaseChecks()) {
+		if (check.when_expr->GetAlias() == SparkCallWhenAlias()) {
+			return true;
+		}
 	}
-	auto &roots = SparkUserConditionalState::Get(context).roots;
-	auto found = roots.find(expr.GetQueryLocation().offset);
-	return found != roots.end() && found->second.name == alias.GetIdentifierName() && found->second.call;
+	return false;
 }
 
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does
@@ -21895,10 +21894,34 @@ static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 
 //! The marks of BindMarkedConditional, after the passes that read them
 static void StripConditionalMarksExpression(Expression &expr) {
-	if (SparkIsConditionalMark(expr) || expr.GetAlias() == SparkCallAlias()) {
+	if (SparkIsConditionalMark(expr) || expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias()) {
 		expr.SetAlias(Identifier(""));
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
+}
+
+//! The call marks (SparkCallCase) below a conditional the user wrote: ConstantFolding folds its children as
+//! conditional branches and keeps what fails unfolded for good (Spark 3.5 tags it), so a call there never raises while
+//! optimizing, also once SimplifyConditionals (NullPropagationPlan here) has replaced the conditional by a branch
+//! (NOT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) over no rows is empty, live 3.5.10)
+static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, bool in_conditional) {
+	if (in_conditional && (expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias())) {
+		expr.SetAlias(Identifier(""));
+	}
+	bool conditional = in_conditional || SparkUserConditional(context, expr) ||
+	                   (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && SparkIsConditionalMark(expr));
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
+		DemoteCallMarksExpression(context, child, conditional);
+	});
+}
+
+static void DemoteCallMarksPlan(ClientContext &context, LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		DemoteCallMarksExpression(context, **expr, false);
+	});
+	for (auto &child : op.children) {
+		DemoteCallMarksPlan(context, *child);
+	}
 }
 
 static void StripConditionalMarks(LogicalOperator &op) {
@@ -22077,6 +22100,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
 		CartesianProductErrorPlan(input.context, *plan);
 	}
+	DemoteCallMarksPlan(input.context, *plan);
 	CalendarDistinctPlan(*plan);
 	UpCastState up_casts(input.context);
 	CollectOneRowValueOps(*plan, up_casts.subquery_ops);
@@ -27627,10 +27651,31 @@ const char *SparkCallAlias() {
 	return "__spark_call";
 }
 
+//! The mark of a call CASE's conditions (SparkCallCase): a select item's root carries its column name instead of
+//! SparkCallAlias, its conditions keep theirs
+const char *SparkCallWhenAlias() {
+	return "__spark_call_when";
+}
+
+//! Mark a call's CASE (SparkCallCase)
+void MarkSparkCall(Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return;
+	}
+	if (expr.GetAlias().empty()) {
+		expr.SetAlias(Identifier(SparkCallAlias()));
+	}
+	for (auto &check : expr.Cast<BoundCaseExpression>().CaseChecksMutable()) {
+		if (check.when_expr->GetAlias().empty()) {
+			check.when_expr->SetAlias(Identifier(SparkCallWhenAlias()));
+		}
+	}
+}
+
 //! An expression's name in a message: its alias, unless that is the conditional mark (or none), else its text
 static string SparkDisplayName(const Expression &expr) {
 	auto &alias = expr.GetAlias();
-	if (alias.empty() || SparkIsConditionalMark(expr) || alias == SparkCallAlias()) {
+	if (alias.empty() || SparkIsConditionalMark(expr) || alias == SparkCallAlias() || alias == SparkCallWhenAlias()) {
 		return expr.ToString();
 	}
 	return alias.GetIdentifierName();
@@ -30283,7 +30328,7 @@ ExprP BindElementAtImpl(FunctionBindExpressionInput &input) {
 		auto null_value = b.NullOf(value->GetReturnType());
 		auto body = b.Case(std::move(guard), std::move(null_value), std::move(value));
 		// (ElementAt is no conditional: ConstantFolding folds its children, SparkCallCase)
-		body->SetAlias(Identifier(SparkCallAlias()));
+		MarkSparkCall(*body);
 		return InvokeBoundValues(b, std::move(body), std::move(sources));
 	};
 	if (type.id() == LogicalTypeId::MAP) {
@@ -34154,9 +34199,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		     // spark_call_mark(<the CASE of a call that is no conditional in Spark>): marked, SparkCallCase
 		     CheckArgs(input, "spark_call_mark", 1, 1);
 		     auto result = Arg(input, 0);
-		     if (result->GetExpressionClass() == ExpressionClass::BOUND_CASE && result->GetAlias().empty()) {
-			     result->SetAlias(Identifier(SparkCallAlias()));
-		     }
+		     MarkSparkCall(*result);
 		     return result;
 	     }},
 	    {"strict_no_interval", BindStrictNoInterval},

@@ -8116,7 +8116,7 @@ void ArrayStructFieldsInStatement(ClientContext &context, SQLStatement &statemen
 
 //! (see SparkUserConditionalState) the named select items of a query and whether each is a conditional the user
 //! wrote, its CTEs, set operations and subqueries included
-void CollectUserConditionals(QueryNode &node, unordered_map<idx_t, SparkUserConditionalState::Root> &roots, idx_t depth) {
+void CollectUserConditionals(QueryNode &node, unordered_map<idx_t, std::pair<string, bool>> &roots, idx_t depth) {
 	if (depth > 64) {
 		return;
 	}
@@ -8128,14 +8128,6 @@ void CollectUserConditionals(QueryNode &node, unordered_map<idx_t, SparkUserCond
 		return expr.GetExpressionClass() == ExpressionClass::CASE ||
 		       (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
 		        CONDITIONALS.count(StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())));
-	};
-	// (SparkCallCase) the calls whose CASE the dialect marks with SparkCallAlias, at a select item's root, where the
-	// item's name replaces the mark
-	static const unordered_set<string> CALLS = {"array_contains", "array_position", "split_part", "get_json_object",
-	                                            "element_at", "try_element_at"};
-	auto is_call = [](ParsedExpression &expr) {
-		return expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
-		       CALLS.count(StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName()));
 	};
 	std::function<void(TableRef &)> visit_ref = [&](TableRef &ref) {
 		if (ref.type == TableReferenceType::SUBQUERY) {
@@ -8163,8 +8155,8 @@ void CollectUserConditionals(QueryNode &node, unordered_map<idx_t, SparkUserCond
 		auto &select = node.Cast<SelectNode>();
 		for (auto &item : select.select_list) {
 			if (item && !item->GetAlias().empty() && item->GetQueryLocation().IsValid()) {
-				roots[item->GetQueryLocation().offset] = SparkUserConditionalState::Root {
-				    item->GetAlias().GetIdentifierName(), is_conditional(*item), is_call(*item)};
+				roots[item->GetQueryLocation().offset] = std::make_pair(item->GetAlias().GetIdentifierName(),
+				                                                        is_conditional(*item));
 			}
 		}
 		if (select.from_table) {
@@ -8209,7 +8201,7 @@ void CollectUserConditionals(QueryNode &node, unordered_map<idx_t, SparkUserCond
 	    [](TableRef &) {});
 }
 
-void CollectUserConditionalsInStatement(SQLStatement &statement, unordered_map<idx_t, SparkUserConditionalState::Root> &locations, idx_t depth = 0) {
+void CollectUserConditionalsInStatement(SQLStatement &statement, unordered_map<idx_t, std::pair<string, bool>> &locations, idx_t depth = 0) {
 	if (depth > 8) {
 		return;
 	}
