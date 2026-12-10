@@ -338,16 +338,6 @@ counts and tests the NULL it returns (0, true). Fuzz seed 9021; Spark-side note 
 example = "SELECT count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) FROM VALUES (123456789012L) AS t(bi)"
 
 [[difference]]
-signature = "duck_error|*"
-sql = '''(?is)\bformat_string\s*\(.*\bIS\s+(NOT\s+)?NULL\b'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): a filter `y IS NULL` over a CTE /
-derived column y = format_string(<literal format>, ...): Spark inlines y (CollapseProject), and IsNull of the
-non-nullable FormatString (its nullable is its format's) folds to false, so ast[-1] is never evaluated. Written inline
-the dialect folds it too (SparkNonNullable); through the column it computes the projection (Spark expert, live 3.5.10)."""
-example = "WITH c AS (SELECT id, format_string('%s', a[-1]) AS y FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS a FROM range(2))) SELECT id FROM c WHERE y IS NULL OR id > 0"
-
-[[difference]]
 signature = "*|Binder Error: *Ambiguous reference to column name*"
 sql = '(?is)\bUSING\s*\([^)]*\).*\bJOIN\b.*\bUSING\s*\('
 reason = """A chained JOIN ... USING whose key several relations on the left expose: Spark (commonNaturalJoinProcessing)
