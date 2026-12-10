@@ -17847,6 +17847,25 @@ static bool FoldNonNullTest(unique_ptr<Expression> &expr) {
 //! makes an ANSI out-of-range item of a literal array NULL, which hides that Spark declares it not nullable:
 //! nvl2(reverse(array(NULL)[5]), '', vc) is '' under ANSI, live 3.5.10, seed 9166)
 static void FoldNonNullTests(unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// In's ordered evaluation (WHEN v IS NULL THEN NULL WHEN v = item ... ELSE v IN (..)) keeps its first test for
+		// the passes that read that shape (OrderedInCase, NullConditionalConstantItems); NullPropagationExpression
+		// folds it after them
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		auto &checks = case_expr.CaseChecksMutable();
+		if (case_expr.ElseExpression() && case_expr.ElseExpression()->GetExpressionType() == ExpressionType::COMPARE_IN &&
+		    !checks.empty() && checks[0].when_expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
+			ExpressionIterator::EnumerateChildren(*checks[0].when_expr,
+			                                      [&](unique_ptr<Expression> &child) { FoldNonNullTests(child); });
+			FoldNonNullTests(checks[0].then_expr);
+			for (idx_t i = 1; i < checks.size(); i++) {
+				FoldNonNullTests(checks[i].when_expr);
+				FoldNonNullTests(checks[i].then_expr);
+			}
+			FoldNonNullTests(case_expr.ElseMutable());
+			return;
+		}
+	}
 	if (FoldNonNullTest(expr)) {
 		return;
 	}
