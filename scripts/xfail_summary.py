@@ -234,7 +234,10 @@ def main():
               "(`sequence(1, 1000)`, a column): Spark 3.5.10's numElements + index overflows and reads outside the array, "
               "giving whatever memory holds (a NULL in args_sweep seed 9160) or a JVM crash (SIGSEGV, live 3.5.10). "
               "Undefined (D7): the dialect keeps its deterministic out-of-range answer (spark_strict: the unclassified "
-              "ArrayIndexOutOfBoundsException). Fuzzer known differences, lenient and strict entries."]
+              "ArrayIndexOutOfBoundsException). Fuzzer known differences, lenient and strict entries.",
+              "- `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a "
+              "NullPointerException (over `range()` or a table), its interpreted path (VALUES) and a folded literal give "
+              "NULL; codegen-dependent (D7), the dialect answers NULL. Fuzzer known difference."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():
