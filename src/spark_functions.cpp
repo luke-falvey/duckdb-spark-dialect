@@ -12259,8 +12259,8 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 		}
 		if (fallback->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 			// an empty list_value() (collect_list's []), a struct / map constructor: never NULL
-			auto &fallback_name = fallback->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-			return fallback_name == "list_value" || fallback_name == "struct_pack" || fallback_name == "map";
+			// (not map_from_arrays: IsSparkConstructor tells the map constructor from it)
+			return IsSparkConstructor(*fallback);
 		}
 		return fallback->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 		       !fallback->Cast<BoundConstantExpression>().GetValue().IsNull();
@@ -12282,9 +12282,10 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		auto &name = func.Function().GetName().GetIdentifierName();
-		if (name == "list_value" || name == "struct_pack" || name == "map") {
+		if (IsSparkConstructor(expr)) {
 			// CreateArray / CreateNamedStruct / CreateMap are never NULL (complexTypeCreator.scala: nullable = false),
-			// whatever their arguments: array(max(x)) IS NULL is false (live 3.5.10, conf-fuzz seed 9165)
+			// whatever their arguments: array(max(x)) IS NULL is false (live 3.5.10, conf-fuzz seed 9165); not
+			// map_from_arrays, which DuckDB's map(...) also binds and which is nullable
 			return true;
 		}
 		if (name == "spark_kernel" && !func.GetChildren().empty() && func.BindInfo()) {
@@ -21032,6 +21033,7 @@ static bool SparkNullIntolerantNode(const Expression &expr) {
 		    "spark_decimal_divide@@",    "spark_decimal_remainder@@",  "spark_ansi_nonzero(",
 		    "spark_cast_error@@",        "spark_raise_where_null@@",   "spark_ceil_to_long(",
 		    "spark_floor_to_long(",      "spark_seconds_to_instant@@", "spark_instant_value(",
+		    "spark_millis_to_instant@@",
 		    "spark_to_string@@",         "spark_string_to_integral(",  "spark_java_float_text(",
 		    "spark_string_to_date(",     "spark_string_to_binary(",    "spark_java_decimal_text(",
 		    "spark_wide_decimal_guard("};

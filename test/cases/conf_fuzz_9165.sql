@@ -46,3 +46,24 @@ SELECT g, CAST(timestamp_millis(bi) AS STRING) FROM cf65_t ORDER BY g, k;
 SELECT g, CAST(timestamp_seconds(bi) AS STRING) FROM cf65_t ORDER BY g, k;
 
 SELECT g, k ^ st.a <= bit_length(dg) div hour(timestamp_millis(bi)) FROM cf65_t ORDER BY g, k;
+
+-- map_from_arrays is nullable (not a constructor): its IS NULL is evaluated, and its length check raises
+-- @setup
+CREATE TABLE cf65_m (g INT, ak ARRAY<INT>, av ARRAY<STRING>, m MAP<INT, STRING>) USING parquet;
+
+-- @setup
+INSERT INTO cf65_m VALUES (1, NULL, NULL, NULL), (2, array(1, 2), array('a', 'b'), NULL);
+
+SELECT g, map_from_arrays(max(ak), max(av)) IS NULL FROM cf65_m GROUP BY g ORDER BY g;
+
+SELECT g FROM cf65_m GROUP BY g HAVING map_from_arrays(max(ak), max(av)) IS NULL ORDER BY g;
+
+SELECT g FROM cf65_m GROUP BY g HAVING coalesce(first(m), map_from_arrays(max(ak), max(av))) IS NULL ORDER BY g;
+
+-- timestamp_millis / timestamp_seconds are NULL only for a NULL input: IS [NOT] NULL of a literal folds, the overflow is
+-- never evaluated
+SELECT g FROM cf65_t WHERE g < 0 AND timestamp_millis(9223372036854776) IS NOT NULL ORDER BY g;
+
+SELECT g, timestamp_millis(9223372036854776) IS NULL FROM cf65_t ORDER BY g, k;
+
+SELECT g FROM cf65_t WHERE g < 0 AND timestamp_seconds(9223372036854776) IS NOT NULL ORDER BY g;
