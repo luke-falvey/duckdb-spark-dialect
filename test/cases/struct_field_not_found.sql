@@ -27,3 +27,9 @@ SELECT fnf.st.x FROM fnf;
 SELECT st['x'] FROM fnf;
 
 SELECT st.A, st.B.C, struct(i, s).S FROM fnf;
+
+SELECT transform(array(st), x -> x.missing) FROM fnf;
+
+SELECT transform(array(st), x -> x['missing']) FROM fnf;
+
+SELECT transform(array(1), x -> st.missing) FROM fnf;
