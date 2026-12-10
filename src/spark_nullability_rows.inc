@@ -124,6 +124,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"list_transform", SparkNullRule::CUSTOM, "ArrayTransform (argument.nullable)"},
     {"map_concat", SparkNullRule::CHILDREN, "MapConcat"},
     {"kernel:map_concat_duplicate_check", SparkNullRule::FIRST, "MapConcat's duplicate-key check (passes the map)"},
+    {"kernel:spark_hof_result", SparkNullRule::FIRST, "the dialect's never-folded tag (passes its value)"},
     // the dialect's plumbing
     {"kernel:spark_to_string@@", SparkNullRule::CUSTOM, "Cast(_, StringType)"},
     {"invoke", SparkNullRule::CUSTOM, "the dialect's evaluate-once wrapper: its lambda over the arguments"},

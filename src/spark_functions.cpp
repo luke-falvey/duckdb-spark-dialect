@@ -25994,6 +25994,8 @@ ExprP BindConfBool(FunctionBindExpressionInput &input) {
 }
 
 // map_concat: a NULL map makes the result NULL (DuckDB treats it as empty)
+ExprP SparkNeverFolded(Builder &b, ExprP value);
+
 ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	vector<ExprP> args;
@@ -26049,7 +26051,9 @@ ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 		result = b.Kernel(check_fn, std::move(result), std::move(all_keys));
 	}
 	auto type = result->GetReturnType();
-	return b.Case(std::move(any_null), b.NullOf(type), std::move(result));
+	// (MapConcat is never folded in Spark 3.5.10, not even map_concat(NULL, NULL): live, its optimized plan keeps the
+	// call, so a NULL argument makes no NULL literal for NullPropagation)
+	return SparkNeverFolded(b, b.Case(std::move(any_null), b.NullOf(type), std::move(result)));
 }
 
 //! (keys, values) -> keys, once each row's two lists have the same length (ArrayBasedMapBuilder.putAll checks it
@@ -28478,15 +28482,21 @@ ExprP BindInternalDouble(FunctionBindExpressionInput &input) {
 	return InternalDoubleCast(input.context, Arg(input, 0), false);
 }
 
-ExprP BindHofResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "hof_result", 1, 1);
-	Builder b(input.context);
-	auto value = Arg(input, 0);
+//! value, tagged as an expression Spark never folds (a higher-order function, or a class whose foldable is false even
+//! over literals, such as MapConcat): ContainsHigherOrderFunction reads the tag, so neither NullPropagation nor
+//! ConstantFolding emulation folds through it
+ExprP SparkNeverFolded(Builder &b, ExprP value) {
 	auto type = value->GetReturnType();
 	ScalarFunction marker(Identifier("spark_hof_result"), {type}, type, HofNullGuardKernel);
 	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	marker.SetStatisticsCallback(PassThroughStatistics);
 	return b.Kernel(marker, std::move(value));
+}
+
+ExprP BindHofResult(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "hof_result", 1, 1);
+	Builder b(input.context);
+	return SparkNeverFolded(b, Arg(input, 0));
 }
 
 bool IsHofNullGuard(const Expression &expr) {
