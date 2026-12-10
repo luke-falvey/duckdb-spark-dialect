@@ -217,3 +217,5 @@ SELECT count(map(NULL, 1), 1) FROM feo_u WHERE id < 0;
 SELECT count(DISTINCT map_keys(map(NULL, 1))[0], id) FROM feo_u WHERE id < 0;
 
 SELECT count(map(NULL, 1), coalesce(id, 0)) FROM feo_u WHERE id < 0;
+
+SELECT count(id, map(NULL, 1), id) FROM feo_u WHERE id < 0;

@@ -16384,7 +16384,7 @@ static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression
 
 static bool IsNullLiteralChain(const Expression &expr);
 
-//! The grammar's count(a, b, ...): CASE WHEN a IS NULL OR b IS NULL ... THEN NULL ELSE struct_pack(a, b, ...) END
+//! The grammar's count(a, b, ...): CASE WHEN a IS NULL OR b IS NULL ... THEN NULL ELSE struct_pack / row(a, b, ...) END
 //! (spark_grammar.cpp), not a user's CASE (count(CASE WHEN c THEN NULL ELSE struct(x) END) keeps x a conditional
 //! branch)
 static bool IsMultiArgumentCountCase(const Expression &expr) {
@@ -16394,8 +16394,12 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 	auto &case_expr = expr.Cast<BoundCaseExpression>();
 	auto &else_expr = case_expr.Else();
 	if (case_expr.CaseChecks().size() != 1 || !IsNullLiteralChain(*case_expr.CaseChecks()[0].then_expr) ||
-	    else_expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
-	    else_expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "struct_pack") {
+	    else_expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	// (row(...): the grammar's row binds to an unnamed struct where two fields share a name, count(c, m, c))
+	auto &pack = else_expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+	if (pack != "struct_pack" && pack != "row") {
 		return false;
 	}
 	auto &fields = else_expr.Cast<BoundFunctionExpression>().GetChildren();
@@ -16420,8 +16424,9 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 		bool found = false;
 		if (e.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
 			auto &operand = *e.Cast<BoundOperatorExpression>().GetChildren()[0];
-			for (idx_t i = 0; i < fields.size() && !found; i++) {
-				if (!checked[i] && operand.Equals(*fields[i])) {
+			// (every field it is: count(c, m, c) checks c once)
+			for (idx_t i = 0; i < fields.size(); i++) {
+				if (operand.Equals(*fields[i])) {
 					checked[i] = found = true;
 				}
 			}
