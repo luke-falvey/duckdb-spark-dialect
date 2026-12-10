@@ -121,6 +121,7 @@ namespace duckdb {
 bool SparkIsAggregateName(const string &name);
 
 LogicalType SparkCharType(idx_t length);
+bool SparkCharWriteCast(const LogicalType &target, const string &prefix, BoundCastInfo &out);
 
 using spark::ClassifySparkType;
 using spark::CoercionResult;
@@ -9142,6 +9143,16 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	}
 	if (IsNull(source) || source == Normalize(target)) {
 		return nullptr;
+	}
+	if (source.id() == LogicalTypeId::VARCHAR && !local && !driver) {
+		// a string into a CHAR(n) / VARCHAR(n) column, every policy: the write-side length check of a value a write
+		// task evaluates (a column, not a VALUES row or a constant Spark folds on the driver) fails inside
+		// FileFormatWriter.executeTask, which wraps it in TASK_WRITE_FAILED (live 3.5.10)
+		BoundCastInfo write_cast(DefaultCasts::ReinterpretCast);
+		auto prefix = StringUtil::Format("[TASK_WRITE_FAILED] Task failed while writing rows to `%s`. ", table);
+		if (SparkCharWriteCast(target, prefix, write_cast)) {
+			return BoundCastExpression::Create(std::move(e), target, std::move(write_cast));
+		}
 	}
 	if (legacy) {
 		auto value = SparkCast(b, std::move(e), target);
