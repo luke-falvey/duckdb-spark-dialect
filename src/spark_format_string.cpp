@@ -469,7 +469,8 @@ string Utf16Prefix(const string &text, int64_t units) {
 	for (idx_t i = 0; i < text.size() && have < units;) {
 		unsigned char c = text[i];
 		idx_t len = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-		int64_t width = len == 4 ? 2 : 1;
+		// (a stray continuation byte counts for nothing, as in Utf16Length)
+		int64_t width = (c & 0xC0) == 0x80 ? 0 : len == 4 ? 2 : 1;
 		if (have + width > units) {
 			out += '?';
 			break;
@@ -496,8 +497,11 @@ string Pad(string body, const Spec &spec, bool allow_zero) {
 		FormatHeapError();
 	}
 	// (the width counts a Java String's UTF-16 code units: '%5s' of an emoji pads three spaces; live 3.5.10)
+	if (spec.width < 0) {
+		return body;
+	}
 	auto length = Utf16Length(body);
-	if (spec.width < 0 || length >= int64_t(spec.width)) {
+	if (length >= int64_t(spec.width)) {
 		return body;
 	}
 	auto fill = idx_t(int64_t(spec.width) - length);
