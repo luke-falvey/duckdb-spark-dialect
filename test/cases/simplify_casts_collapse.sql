@@ -4,8 +4,9 @@
 -- into the one below it (a set operation's widening Project over its input, a subquery's or a CTE's select list), so an
 -- outer Cast(f AS DOUBLE) over an inner Cast(int AS FLOAT) becomes Cast(Cast(int AS FLOAT) AS DOUBLE) and then
 -- Cast(int AS DOUBLE): the FLOAT rounding is dropped (differential seed 9165: CAST(... AS FLOAT) EXCEPT a DOUBLE). A
--- projection that CollapseProject keeps apart (a non-cheap inner expression referenced twice, a Limit or an Aggregate
--- between) keeps it. Parquet tables: over VALUES ConvertToLocalRelation evaluates the inner projection first.
+-- projection that CollapseProject keeps apart (a non-cheap inner expression referenced twice, an Aggregate, a Sort, a
+-- Join or a DISTINCT between) keeps it; a LIMIT between does not (live: exact). Parquet tables: over VALUES
+-- ConvertToLocalRelation evaluates the inner projection first.
 
 -- @setup
 CREATE TABLE scc (i INT, bi BIGINT, db DOUBLE, k INT) USING parquet;

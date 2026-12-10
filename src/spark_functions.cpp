@@ -21846,6 +21846,8 @@ struct UpCastState {
 	//! materialized CTEs and their references by CTE index (Spark inlines a CTE, so CollapseProject reaches into it)
 	unordered_map<idx_t, LogicalMaterializedCTE *> ctes;
 	unordered_map<idx_t, vector<LogicalCTERef *>> cte_refs;
+	//! the Cast(operand AS DOUBLE) column a producer projection got for its column, shared by every consumer
+	map<pair<const LogicalProjection *, idx_t>, idx_t> collapsed_columns;
 };
 
 static void CollectUpCastCTEs(UpCastState &state, LogicalOperator &op) {
@@ -22067,10 +22069,19 @@ static void CollapsedFloatUpCasts(UpCastState &state, LogicalProjection &op) {
 			return;
 		}
 		// the producer also computes Cast(operand AS DOUBLE); the pass-through projections above it pass that on
-		bool try_cast = BoundCastExpression::IsTryCast(outer);
-		producer->expressions.push_back(BoundCastExpression::AddCastToType(state.probe.context, operand->Copy(),
-		                                                                   LogicalType::DOUBLE, try_cast));
-		ColumnBinding binding(producer->table_index, ProjectionIndex(producer->expressions.size() - 1));
+		// (a TRY_CAST and a CAST of an INT / BIGINT to DOUBLE are the same: neither fails, so one column serves both)
+		auto key = make_pair(static_cast<const LogicalProjection *>(producer), column);
+		auto cached = state.collapsed_columns.find(key);
+		idx_t double_column;
+		if (cached != state.collapsed_columns.end()) {
+			double_column = cached->second;
+		} else {
+			producer->expressions.push_back(
+			    BoundCastExpression::AddCastToType(state.probe.context, operand->Copy(), LogicalType::DOUBLE));
+			double_column = producer->expressions.size() - 1;
+			state.collapsed_columns[key] = double_column;
+		}
+		ColumnBinding binding(producer->table_index, ProjectionIndex(double_column));
 		for (auto it = path.rbegin(); it != path.rend(); ++it) {
 			if (it->projection) {
 				it->projection->expressions.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::DOUBLE, binding));
@@ -22145,6 +22156,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CollectProbeCTEs(*plan, up_casts.probe.ctes);
 	CollectUpCastCTEs(up_casts, *plan);
 	FloatUpCastPlan(up_casts, *plan);
+	if (!up_casts.collapsed_columns.empty()) {
+		// (the projections, LIMITs and CTE references above a producer got a column: their `types`)
+		plan->ResolveOperatorTypes();
+	}
 	TypeOfThroughUnionPlan(*plan);
 	auto values_nonnull = ValuesNonNullColumns(*plan);
 	// NullPropagation and SimplifyConditionals' equal branches, before ConstantFolding raises what they remove; before
