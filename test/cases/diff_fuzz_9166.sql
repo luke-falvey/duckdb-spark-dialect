@@ -25,3 +25,28 @@ SELECT i, array_distinct(array(CAST(s AS INT))) IS NULL, array_compact(array(CAS
 SELECT i, filter(arr, x -> x > 0) IS NULL, array_distinct(arr) IS NULL FROM df66_u ORDER BY i;
 
 SELECT count(map_filter(CASE WHEN i > 5 THEN NULL ELSE map(coalesce(vc, 'z'), a) END, (k, v) -> v > 0)) FROM df66_u;
+
+-- conf-fuzz seed 9166 #3: EqualNullSafe(l, NULL) is IsNull(l) (NullPropagation), so of a non-nullable l (isnotnull(..))
+-- it folds and l's raising operand is never evaluated
+-- @setup
+CREATE TABLE df66_p (id INT, i INT, b BOOLEAN) USING parquet;
+
+-- @setup
+INSERT INTO df66_p VALUES (1, 0, true), (2, 3, false), (3, NULL, NULL);
+
+SELECT b FROM df66_p WHERE isnotnull(pmod(id, i)) IS DISTINCT FROM NULL GROUP BY b ORDER BY b;
+
+SELECT b FROM df66_p WHERE isnotnull(pmod(id, i)) IS NOT DISTINCT FROM NULL GROUP BY b ORDER BY b;
+
+SELECT id, isnull(id div i) <=> NULL, NULL <=> isnotnull(id div i) FROM df66_p ORDER BY id;
+
+-- a nullable operand is evaluated
+SELECT id, (id div i) <=> NULL FROM df66_p WHERE i <> 0 ORDER BY id;
+
+-- conf-fuzz seed 9166 #6: timestamp_seconds of a DOUBLE is (d * 1e6).toLong, saturating at the long range, NULL for
+-- NaN / Infinity (an instant at the long range itself is DuckDB's infinity: timestamp-extreme-instants)
+SELECT CAST(timestamp_seconds(CAST(1.2e11 AS DOUBLE)) AS STRING), CAST(timestamp_seconds(CAST(-1.2e11 AS DOUBLE)) AS STRING), CAST(timestamp_seconds(CAST(1.5 AS DOUBLE)) AS STRING), CAST(timestamp_seconds(CAST(-0.0000015 AS DOUBLE)) AS STRING);
+
+SELECT CAST(timestamp_seconds(CAST('NaN' AS DOUBLE)) AS STRING), CAST(timestamp_seconds(CAST('Infinity' AS FLOAT)) AS STRING);
+
+SELECT id, CAST(timestamp_seconds(CAST(id AS DOUBLE) * 1e10) AS STRING) FROM df66_p ORDER BY id;
