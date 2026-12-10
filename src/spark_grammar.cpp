@@ -6878,8 +6878,14 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				}
 				// (a repeated field's placeholder, struct(x, x): named as Spark names it)
 				auto raw_field = args[i].GetName().GetIdentifierName();
-				auto field = StringUtil::StartsWith(raw_field, SPARK_DUP_FIELD_PREFIX) ? SparkVisibleName(raw_field)
-				                                                                       : raw_field;
+				auto field = raw_field;
+				if (StringUtil::StartsWith(raw_field, SPARK_DUP_FIELD_PREFIX)) {
+					// (a repeated empty name's visible name is "": its own placeholder again, printed ``)
+					field = SparkVisibleName(raw_field);
+					if (field.empty()) {
+						field = SPARK_EMPTY_NAME;
+					}
+				}
 				auto &value = args[i].GetExpression();
 				bool column = value.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
 				              StringUtil::CIEquals(value.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), field);

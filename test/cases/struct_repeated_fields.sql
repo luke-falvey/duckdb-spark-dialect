@@ -29,3 +29,5 @@ SELECT map_from_entries(array(struct(i, i))) FROM srf;
 SELECT inline(array(struct(i, i))) FROM srf;
 
 SELECT typeof(struct(i, i)), typeof(struct(i, s, i)) FROM srf;
+
+SELECT to_json(struct(1 AS ``, 2 AS ``)), to_json(struct(1 AS ``));
