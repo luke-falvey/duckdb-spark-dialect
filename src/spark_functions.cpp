@@ -22119,6 +22119,31 @@ static void DemoteCallMarksPlan(ClientContext &context, LogicalOperator &op) {
 	}
 }
 
+static bool IsFoldOnly(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_fold_only");
+}
+
+//! spark_fold_only(x) -> NULL of x's type, once RaiseFoldErrors has folded it (never evaluated row by row)
+static void StripFoldOnlyExpression(unique_ptr<Expression> &expr) {
+	if (IsFoldOnly(*expr)) {
+		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { StripFoldOnlyExpression(child); });
+}
+
+static void StripFoldOnlyPlan(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { StripFoldOnlyExpression(*expr); });
+	for (auto &child : op.children) {
+		StripFoldOnlyPlan(*child);
+	}
+}
+
 static void StripConditionalMarks(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		StripConditionalMarksExpression(**expr);
@@ -22513,6 +22538,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StoredIntervalPlan(input.optimizer.binder, *plan, false);
 		StripNullMapKeyLookupPlan(*plan);
 		StripConditionalMarks(*plan);
+		StripFoldOnlyPlan(*plan);
 		return;
 	}
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
@@ -22646,6 +22672,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	// the user's null-test markers (BindNullTestOperand) have served the passes above
 	StripNullTestOperandMarkers(*plan);
 	StripConditionalMarks(*plan);
+	StripFoldOnlyPlan(*plan);
 }
 
 //===----------------------------------------------------------------------===//
@@ -27130,6 +27157,13 @@ static void ConcatNullKernel(DataChunk &, ExpressionState &, Vector &result) {
 	ConstantVector::SetNull(result, true);
 }
 
+//! spark_fold_only(x): an argument Spark's ConstantFolding folds but never evaluates row by row (RaiseFoldErrors
+//! folds it; StripFoldOnlyPlan replaces it by a NULL of its type before the plan runs)
+static void FoldOnlyKernel(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
 ExprP BindConcat(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	if (input.children.empty()) {
@@ -27217,6 +27251,22 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	// after ConstantFolding, so Spark's Concat never evaluates what follows; differential seed 9139)
 	vector<ExprP> columns;
 	bool null_argument = false;
+	// ConstantFolding folds every child of a Concat that is not foldable, and a foldable Concat is evaluated with all
+	// its children (the interpreted eval does not stop at a NULL), so a foldable string / binary argument that fails
+	// raises next to a NULL one too (concat(CAST(NULL AS STRING), regexp_extract('0', '', 3)) over no rows raises, live
+	// 3.5.10); row by row it is never evaluated after the first NULL: kept for RaiseFoldErrors only (spark_fold_only).
+	// An array Concat with a NULL argument raises nothing (live 3.5.10)
+	vector<ExprP> fold_only;
+	if (!all_lists) {
+		for (auto &arg : args) {
+			if (arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg) && FoldFails(input.context, *arg)) {
+				auto type = arg->GetReturnType();
+				ScalarFunction fold_fn(Identifier("spark_fold_only"), {type}, type, FoldOnlyKernel);
+				fold_fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+				fold_only.push_back(b.Kernel(fold_fn, arg->Copy()));
+			}
+		}
+	}
 	for (auto &arg : args) {
 		Value folded;
 		// (a NULL-typed argument that is not constant, if(flag, raise_error(msg), NULL), is still evaluated and raises)
@@ -27246,6 +27296,11 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 		// an argument folds to NULL but DuckDB's binder did not see a NULL constant: the concatenation is that NULL (the
 		// columns before it still evaluated below), not an expression that evaluates the arguments after it
 		result = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
+	}
+	if (null_argument) {
+		for (auto &arg : fold_only) {
+			columns.push_back(std::move(arg));
+		}
 	}
 	if (!columns.empty() && IsNullConstant(*result)) {
 		vector<LogicalType> types;
