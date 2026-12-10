@@ -20695,7 +20695,10 @@ public:
 	optional_ptr<ClientContext> context;
 	unordered_map<const Expression *, bool> folds;
 	bool FoldedLiteral(const Expression &expr) {
-		if (!context || !expr.IsFoldable() || expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		// (a lambda is foldable, but no value: invoke(lambda, ...) binds one)
+		if (!context || !expr.IsFoldable() || expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ||
+		    expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA ||
+		    expr.GetReturnType().id() == LogicalTypeId::LAMBDA) {
 			return false;
 		}
 		auto known = folds.find(&expr);
@@ -20703,7 +20706,13 @@ public:
 			return known->second;
 		}
 		Value value;
-		bool folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+		bool folded = false;
+		try {
+			folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+		} catch (std::exception &) {
+			// (TryEvaluateScalar rethrows an internal error: not a value, so not a literal)
+			folded = false;
+		}
 		folds[&expr] = folded;
 		return folded;
 	}
@@ -21631,6 +21640,40 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 				before.push_back(std::move(original));
 				conjuncts.push_back(std::move(part));
 			}
+		}
+		// Spark evaluates a filter's conjuncts in order (FilterExec; the inferred isnotnull tests first): a conjunct
+		// that cannot raise, after one that can over the same tables, runs only where that one holds. DuckDB pushes it
+		// into the scan (and evaluates a fallible conjunct after the ones beside it), so a row it drops never raised:
+		// `10 / coalesce(x, 0) > 1 AND greatest(x, 0) > 0` raises in Spark for x NULL. It joins the fallible conjunct
+		// as CASE WHEN f THEN c ELSE false END (c cannot raise, so where f is NULL Spark's evaluation of it is unseen)
+		{
+			vector<unique_ptr<Expression>> merged;
+			vector<unordered_set<idx_t>> merged_tables;
+			vector<bool> merged_known;
+			vector<bool> merged_fallible;
+			for (auto &conjunct : conjuncts) {
+				unordered_set<idx_t> tables;
+				bool known = CollectTables(*conjunct, tables, unsafe);
+				bool fallible = SubtreeCanThrow(*conjunct);
+				idx_t target = DConstants::INVALID_INDEX;
+				if (!fallible && known && !tables.empty() && !conjunct->IsVolatile() && !ContainsSubquery(*conjunct)) {
+					for (idx_t i = merged.size(); i > 0; i--) {
+						if (merged_fallible[i - 1] && merged_known[i - 1] && merged_tables[i - 1] == tables) {
+							target = i - 1;
+							break;
+						}
+					}
+				}
+				if (target == DConstants::INVALID_INDEX) {
+					merged.push_back(std::move(conjunct));
+					merged_tables.push_back(std::move(tables));
+					merged_known.push_back(known);
+					merged_fallible.push_back(fallible);
+					continue;
+				}
+				merged[target] = b.Case(std::move(merged[target]), std::move(conjunct), b.Constant(Value::BOOLEAN(false)));
+			}
+			conjuncts = std::move(merged);
 		}
 		op.expressions = std::move(conjuncts);
 	}
