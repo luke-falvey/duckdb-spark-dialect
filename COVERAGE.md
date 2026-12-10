@@ -690,7 +690,7 @@ string_sweep_edges.sql                       PASS=17  LENIENT=0  PHASE=0  FAIL=0
 struct_field_not_found.sql                   PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-struct_repeated_fields.sql                   PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+struct_repeated_fields.sql                   PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 sweep_findings.sql                           PASS=50  LENIENT=2  PHASE=0  FAIL=0  XFAIL=9  XPASS=0
 tpch_small.sql                               PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 trim_call_arguments.sql                      PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -780,7 +780,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=85947  LENIENT=6014  PHASE=1297  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=85952  LENIENT=6014  PHASE=1297  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -1468,7 +1468,7 @@ string_sweep_edges.sql                       PASS=17  LENIENT=0  PHASE=0  FAIL=0
 struct_field_not_found.sql                   PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-struct_repeated_fields.sql                   PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+struct_repeated_fields.sql                   PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 sweep_findings.sql                           PASS=52  LENIENT=0  PHASE=0  FAIL=0  XFAIL=9  XPASS=0
 tpch_small.sql                               PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 trim_call_arguments.sql                      PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1558,7 +1558,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=93255  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=93260  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1578,7 +1578,7 @@ TOTAL                                        PASS=93255  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 49120 of 49122 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 49125 of 49127 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
