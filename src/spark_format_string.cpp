@@ -14,6 +14,9 @@
 
 namespace duckdb {
 
+//! (spark_library.cpp) the Java hashCode of a Spark value, or false for a type without one modelled
+bool SparkJavaHashCodeOf(const Value &value, int32_t &out);
+
 namespace {
 
 //! a finite decimal number: 0.d1d2d3... written as digits with the scientific exponent of d1
@@ -257,6 +260,174 @@ struct Spec {
 	throw InvalidInputException("%s (%s)", detail, what);
 }
 
+//! java.util.Formatter.Flags.toString: the flags in its own order
+string JavaFlags(const Spec &spec) {
+	string out;
+	out += spec.left ? "-" : "";
+	out += spec.alt ? "#" : "";
+	out += spec.plus ? "+" : "";
+	out += spec.space ? " " : "";
+	out += spec.zero ? "0" : "";
+	out += spec.comma ? "," : "";
+	out += spec.paren ? "(" : "";
+	out += spec.index == 0 ? "<" : "";
+	return out;
+}
+
+//! FormatSpecifier.toString (MissingFormatWidthException's message)
+string JavaSpecText(const Spec &spec, char conversion) {
+	string out = "%" + JavaFlags(spec);
+	if (spec.index > 0) {
+		out += std::to_string(spec.index) + "$";
+	}
+	if (spec.width != -1) {
+		out += std::to_string(spec.width);
+	}
+	if (spec.precision != -1) {
+		out += "." + std::to_string(spec.precision);
+	}
+	return out + conversion;
+}
+
+//! The checks java.util.Formatter's FormatSpecifier constructor makes while it parses the format (Spark 3.5 raises
+//! them as they are: no error class), whatever the argument (live 3.5.10 on JDK 17)
+void CheckJavaSpec(const Spec &spec, char written) {
+	char c = spec.conversion;
+	auto mismatch = [&](bool has, const char *flag) {
+		if (has) {
+			FormatError("FORMAT_FLAGS_CONVERSION_MISMATCH", string("Conversion = ") + c + ", Flags = " + flag);
+		}
+	};
+	auto missing_width = [&]() {
+		FormatError("MISSING_FORMAT_WIDTH", JavaSpecText(spec, written));
+	};
+	auto check_numeric = [&]() {
+		if (spec.width == -1 && (spec.left || spec.zero)) {
+			missing_width();
+		}
+		if ((spec.plus && spec.space) || (spec.left && spec.zero)) {
+			FormatError("ILLEGAL_FORMAT_FLAGS", "Flags = '" + JavaFlags(spec) + "'");
+		}
+	};
+	switch (c) {
+	case 'b':
+	case 'h':
+	case 's':
+		mismatch((c == 'b' || c == 'h') && spec.alt, "#");
+		if (spec.width == -1 && spec.left) {
+			missing_width();
+		}
+		mismatch(spec.plus, "+");
+		mismatch(spec.space, " ");
+		mismatch(spec.zero, "0");
+		mismatch(spec.comma, ",");
+		mismatch(spec.paren, "(");
+		break;
+	case 'c':
+		if (spec.precision != -1) {
+			FormatError("ILLEGAL_FORMAT_PRECISION", std::to_string(spec.precision));
+		}
+		mismatch(spec.alt, "#");
+		mismatch(spec.plus, "+");
+		mismatch(spec.space, " ");
+		mismatch(spec.zero, "0");
+		mismatch(spec.comma, ",");
+		mismatch(spec.paren, "(");
+		if (spec.width == -1 && spec.left) {
+			missing_width();
+		}
+		break;
+	case 'd':
+	case 'o':
+	case 'x':
+		check_numeric();
+		if (spec.precision != -1) {
+			FormatError("ILLEGAL_FORMAT_PRECISION", std::to_string(spec.precision));
+		}
+		if (c == 'd') {
+			mismatch(spec.alt, "#");
+		} else {
+			mismatch(spec.comma, ",");
+		}
+		break;
+	case 'e':
+	case 'f':
+	case 'g':
+	case 'a':
+		check_numeric();
+		if (c == 'a') {
+			mismatch(spec.paren, "(");
+			mismatch(spec.comma, ",");
+		} else if (c == 'e') {
+			mismatch(spec.comma, ",");
+		} else if (c == 'g') {
+			mismatch(spec.alt, "#");
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! Double.toHexString without its "0x" (sign dropped: the formatter prints |value|)
+string JavaHexDouble(double d) {
+	d = std::fabs(d);
+	if (d == 0.0) {
+		return "0.0p0";
+	}
+	uint64_t bits;
+	memcpy(&bits, &d, sizeof(bits));
+	int exponent = int((bits >> 52) & 0x7ff);
+	uint64_t significand = bits & 0xfffffffffffffULL;
+	char hex[20];
+	snprintf(hex, sizeof(hex), "%013llx", (unsigned long long)significand);
+	string digits(hex);
+	while (digits.size() > 1 && digits.back() == '0') {
+		digits.pop_back();
+	}
+	if (exponent == 0) {
+		return "0." + digits + "p-1022";
+	}
+	return "1." + digits + "p" + std::to_string(exponent - 1023);
+}
+
+//! Formatter.hexDouble: |d| with `prec` hex digits (0: all of them), rounded half to even on the significand
+string JavaHexDoublePrecision(double d, int prec) {
+	d = std::fabs(d);
+	if (!std::isfinite(d) || d == 0.0 || prec == 0 || prec >= 13) {
+		return JavaHexDouble(d);
+	}
+	int exponent = std::ilogb(d);
+	bool subnormal = exponent < -1022;
+	if (subnormal) {
+		d = std::ldexp(d, 54);
+	}
+	int precision = 1 + prec * 4;
+	int shift = 53 - precision;
+	uint64_t doppel;
+	memcpy(&doppel, &d, sizeof(doppel));
+	uint64_t significand = (doppel & 0x7fffffffffffffffULL) >> shift;
+	uint64_t rounding = doppel & ~(~uint64_t(0) << shift);
+	bool least_zero = (significand & 1) == 0;
+	bool round = ((uint64_t(1) << (shift - 1)) & rounding) != 0;
+	bool sticky = shift > 1 && (~(uint64_t(1) << (shift - 1)) & rounding) != 0;
+	if ((least_zero && round && sticky) || (!least_zero && round)) {
+		significand++;
+	}
+	uint64_t result_bits = significand << shift;
+	double result;
+	memcpy(&result, &result_bits, sizeof(result));
+	if (std::isinf(result)) {
+		return "1.0p1024";
+	}
+	auto text = JavaHexDouble(result);
+	if (!subnormal) {
+		return text;
+	}
+	auto p = text.find('p');
+	return text.substr(0, p) + "p" + std::to_string(std::stoi(text.substr(p + 1)) - 54);
+}
+
 int IntegerBits(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::TINYINT:
@@ -350,6 +521,73 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 		if (spec.precision >= 0 && idx_t(spec.precision) < body.size()) {
 			body = body.substr(0, idx_t(spec.precision));
 		}
+		break;
+	}
+	case 'h': {
+		// Integer.toHexString(arg.hashCode()) of the Java object Spark hands the formatter (a UTF8String: Murmur3,
+		// seed 42; a boxed number, boolean, a DATE's Integer, a TIMESTAMP's Long)
+		if (is_null) {
+			body = "null";
+		} else {
+			int32_t hash;
+			if (!SparkJavaHashCodeOf(value, hash)) {
+				FormatError("ILLEGAL_FORMAT_CONVERSION", "%h of " + type.ToString() + " is not supported");
+			}
+			char text[16];
+			snprintf(text, sizeof(text), "%x", uint32_t(hash));
+			body = text;
+		}
+		if (spec.precision >= 0 && idx_t(spec.precision) < body.size()) {
+			body = body.substr(0, idx_t(spec.precision));
+		}
+		break;
+	}
+	case 'a': {
+		// Formatter.print(double) for HEXADECIMAL_FLOAT (a FLOAT is widened first): sign, 0x, the zero padding,
+		// hexDouble's significand rounded to the precision (0: all of its digits), the zeros up to the precision, p
+		if (is_null) {
+			body = "null";
+			if (spec.precision >= 0 && idx_t(spec.precision) < body.size()) {
+				body = body.substr(0, idx_t(spec.precision));
+			}
+			word = true;
+			break;
+		}
+		if (!IsFloatingType(type)) {
+			FormatError("ILLEGAL_FORMAT_CONVERSION", "a != " + type.ToString());
+		}
+		double d = value.GetValue<double>();
+		if (std::isnan(d) || std::isinf(d)) {
+			body = std::isnan(d) ? "NaN" : SignedNumber(d < 0, "Infinity", spec);
+			word = true;
+			break;
+		}
+		int prec = spec.precision == -1 ? 0 : spec.precision == 0 ? 1 : spec.precision;
+		auto hex = JavaHexDoublePrecision(d, prec);
+		bool negative = std::signbit(d);
+		string out = negative ? "-" : spec.plus ? "+" : spec.space ? " " : "";
+		out += spec.upper ? "0X" : "0x";
+		if (spec.zero) {
+			auto zeros = int64_t(spec.width) - int64_t(hex.size()) - 2;
+			if (zeros > 0) {
+				out += string(idx_t(zeros), '0');
+			}
+		}
+		auto p = hex.find('p');
+		auto significand = hex.substr(0, p);
+		out += spec.upper ? StringUtil::Upper(significand) : significand;
+		if (prec != 0) {
+			auto dot = significand.find('.');
+			int64_t have = dot == string::npos ? 0 : int64_t(significand.size() - dot - 1);
+			if (dot == string::npos) {
+				out += ".";
+			}
+			if (have < prec) {
+				out += string(idx_t(prec - have), '0');
+			}
+		}
+		out += (spec.upper ? "P" : "p") + hex.substr(p + 1);
+		body = out;
 		break;
 	}
 	case 'c':
@@ -483,7 +721,7 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 	default:
 		FormatError("UNKNOWN_FORMAT_CONVERSION", string("%") + spec.conversion);
 	}
-	if (spec.upper && ((spec.conversion != 'e' && spec.conversion != 'g') || word)) {
+	if (spec.upper && ((spec.conversion != 'e' && spec.conversion != 'g' && spec.conversion != 'a') || word)) {
 		// Formatter applies String.toUpperCase(Locale.US): full case mapping (straße -> STRASSE)
 		body = SparkJavaUpperCase(body);
 	}
@@ -508,6 +746,8 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 	};
 	idx_t next_argument = 0;
 	int last_argument = -1;
+	// (Formatter.parse builds every specifier, and so checks it, before the first argument is read)
+	string missing;
 	for (idx_t i = 0; i < format.size();) {
 		if (format[i] != '%') {
 			add_literal(string(1, format[i++]));
@@ -576,41 +816,69 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 			FormatError("UNKNOWN_FORMAT_CONVERSION", "format string ends with '%'");
 		}
 		char conversion = format[i++];
+		char written = conversion;
 		if (conversion == '%') {
+			// Formatter.checkText: no precision, no flag but '-', which needs a width
+			if (spec.precision != -1) {
+				FormatError("ILLEGAL_FORMAT_PRECISION", std::to_string(spec.precision));
+			}
+			auto flags = JavaFlags(spec);
+			if (!flags.empty() && flags != "-") {
+				FormatError("ILLEGAL_FORMAT_FLAGS", "Flags = '" + flags + "'");
+			}
+			if (spec.left && spec.width == -1) {
+				FormatError("MISSING_FORMAT_WIDTH", JavaSpecText(spec, '%'));
+			}
 			add_literal(Pad("%", spec, false));
 			continue;
 		}
 		if (conversion == 'n') {
+			if (spec.width != -1) {
+				FormatError("ILLEGAL_FORMAT_WIDTH", std::to_string(spec.width));
+			}
+			if (!JavaFlags(spec).empty()) {
+				FormatError("ILLEGAL_FORMAT_FLAGS", "Flags = '" + JavaFlags(spec) + "'");
+			}
 			add_literal("\n");
 			continue;
+		}
+		// Formatter.Conversion.isValid: an upper-case form only for b h s c x e g a (and t, which Spark rejects too)
+		if (string("bhscdoxefga").find(conversion) == string::npos &&
+		    string("BHSCXEGA").find(conversion) == string::npos) {
+			FormatError("UNKNOWN_FORMAT_CONVERSION", string("Conversion = '") + conversion + "'");
 		}
 		if (isupper(uint8_t(conversion))) {
 			spec.upper = true;
 			conversion = char(tolower(conversion));
 		}
 		spec.conversion = conversion;
-		if (string("bscdxofeg").find(conversion) == string::npos) {
-			FormatError("UNKNOWN_FORMAT_CONVERSION", string("%") + format[i - 1]);
-		}
+		CheckJavaSpec(spec, written);
 		idx_t argument;
 		if (spec.index > 0) {
 			argument = idx_t(spec.index - 1);
 		} else if (spec.index == 0) {
 			if (last_argument < 0) {
-				FormatError("MISSING_FORMAT_ARGUMENT", "no previous argument");
+				if (missing.empty()) {
+					missing = "no previous argument";
+				}
+				argument = 0;
+			} else {
+				argument = idx_t(last_argument);
 			}
-			argument = idx_t(last_argument);
 		} else {
 			argument = next_argument++;
 		}
-		if (argument + 1 >= column_count) {
-			FormatError("MISSING_FORMAT_ARGUMENT", "format specifier requires argument " + std::to_string(argument + 1));
+		if (argument + 1 >= column_count && missing.empty()) {
+			missing = "format specifier requires argument " + std::to_string(argument + 1);
 		}
 		last_argument = int(argument);
 		pieces.emplace_back();
 		pieces.back().is_spec = true;
 		pieces.back().spec = spec;
 		pieces.back().argument = argument;
+	}
+	if (!missing.empty()) {
+		FormatError("MISSING_FORMAT_ARGUMENT", missing);
 	}
 	return pieces;
 }
