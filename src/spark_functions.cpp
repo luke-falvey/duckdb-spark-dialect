@@ -11248,6 +11248,15 @@ static bool CharLiteralPadding(ClientContext &context, vector<ExprP *> &operands
 		auto padded = make_uniq<BoundConstantExpression>(Value(literal.second + string(target - length, ' ')));
 		operand = VarcharRelabel(std::move(padded), type);
 	}
+	if (target == n) {
+		// the column compared as it is: the cast to STRING the comparison put on it becomes a relabelling that cannot
+		// fail, so the filter still reaches the scan's zonemaps (an aliased cast counts as fallible)
+		auto &operand = *operands[column_index];
+		if (operand->GetReturnType().id() == LogicalTypeId::VARCHAR && !operand->GetReturnType().HasAlias() &&
+		    BoundCastExpression::IsCast(*operand)) {
+			operand = VarcharRelabel(CharColumnOperand(*operand)->Copy(), operand->GetReturnType());
+		}
+	}
 	if (target > n) {
 		auto &operand = *operands[column_index];
 		auto type = operand->GetReturnType();
@@ -12666,7 +12675,13 @@ void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
 	    op.type == LogicalOperatorType::LOGICAL_ASOF_JOIN) {
 		// a join's equality / comparison conditions are two operands each, not comparison expressions: ON a.ch = b.c7
 		// pads the CHAR(5) side to 7 as in a WHERE (live 3.5.10)
-		for (auto &condition : op.Cast<LogicalComparisonJoin>().conditions) {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.join_type == JoinType::MARK) {
+			// an IN / EXISTS subquery's join: Spark's ApplyCharTypePadding pads In and comparisons, not an InSubquery
+			// (RewritePredicateSubquery runs after it): c5 IN (SELECT c7 ...) compares the values as they are
+			return;
+		}
+		for (auto &condition : join.conditions) {
 			if (!condition.IsComparison()) {
 				continue;
 			}

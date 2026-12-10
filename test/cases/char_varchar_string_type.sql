@@ -73,3 +73,12 @@ INSERT INTO cvs_out SELECT coalesce(vc, s), ch FROM cvs WHERE id = 2;
 INSERT INTO cvs_out SELECT vc, coalesce(s, ch) FROM cvs WHERE id = 1;
 
 SELECT CAST(coalesce(vc, s) AS VARCHAR(3)) FROM cvs WHERE id = 2;
+
+-- ===== an IN subquery is not padded (ApplyCharTypePadding matches In and comparisons, not InSubquery) =====
+SELECT id, ch IN (SELECT c7 FROM cvs WHERE c7 IS NOT NULL) FROM cvs ORDER BY id;
+
+SELECT id FROM cvs WHERE ch NOT IN (SELECT c7 FROM cvs WHERE c7 IS NOT NULL) ORDER BY id;
+
+SELECT id FROM cvs a WHERE a.ch IN (SELECT b.c7 FROM cvs b WHERE b.id = a.id) ORDER BY id;
+
+SELECT id FROM cvs a WHERE EXISTS (SELECT 1 FROM cvs b WHERE b.c7 = a.ch) ORDER BY id;

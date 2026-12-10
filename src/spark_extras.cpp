@@ -2624,16 +2624,28 @@ LogicalType SparkCharType(idx_t length) {
 
 namespace {
 
+unique_ptr<BaseStatistics> CharAsStringStatistics(CastStatisticsInput &input) {
+	return input.child_stats.ToUnique();
+}
+
+//! CHAR(n) / VARCHAR(n) read as a STRING: the value as it is, with its statistics (a filter on the column keeps its
+//! zonemap pruning)
+BoundCastInfo CharAsStringCast() {
+	BoundCastInfo info(DefaultCasts::ReinterpretCast);
+	info.SetStatisticsCallback(CharAsStringStatistics);
+	return info;
+}
+
 void RegisterCharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &char_type) {
 	casts.RegisterCastFunction(LogicalType::VARCHAR, char_type, BoundCastInfo(VarcharToChar, make_uniq<CharCastData>(n)),
 	                           1000);
-	casts.RegisterCastFunction(char_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+	casts.RegisterCastFunction(char_type, LogicalType::VARCHAR, CharAsStringCast(), 1);
 }
 
 void RegisterVarcharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &varchar_type) {
 	casts.RegisterCastFunction(LogicalType::VARCHAR, varchar_type,
 	                           BoundCastInfo(VarcharToSparkVarchar, make_uniq<CharCastData>(n)), 1000);
-	casts.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+	casts.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, CharAsStringCast(), 1);
 }
 
 //! the length modifier of spark_char(n) / spark_varchar(n)
