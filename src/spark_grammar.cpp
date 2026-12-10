@@ -5176,7 +5176,11 @@ bool InternalLambda(const ParsedExpression &expr, string &param, const ParsedExp
 	auto &lambda = expr.Cast<LambdaExpression>();
 	string error;
 	auto params = lambda.ExtractColumnRefExpressions(error);
-	if (!error.empty() || params.size() != 1) {
+	// (array_sort's comparator matrix takes the element's index too, as a second variable of the dialect's own)
+	if (!error.empty() || params.empty() || params.size() > 2 ||
+	    (params.size() == 2 &&
+	     !StringUtil::EndsWith(params[1].get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+	                           "_index"))) {
 		return false;
 	}
 	param = params[0].get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
@@ -5296,6 +5300,13 @@ bool HigherOrderRewriteName(const FunctionExpression &func, const string &name, 
 		auto inner = NamedCall(*outer_body, "list_transform", 2);
 		if (!inner || !InternalLambda(inner->GetArguments()[1].GetExpression(), right, inner_body)) {
 			return false;
+		}
+		// (spark_call_mark(CASE WHEN <same index> THEN 0 ELSE comparator_result(f) END): the diagonal is skipped)
+		if (auto mark = NamedCall(*inner_body, "spark_call_mark", 1)) {
+			auto &marked = mark->GetArguments()[0].GetExpression();
+			if (marked.GetExpressionClass() == ExpressionClass::CASE) {
+				inner_body = &marked.Cast<CaseExpression>().Else();
+			}
 		}
 		auto result = NamedCall(*inner_body, "comparator_result", 1);
 		if (!result || !SparkNameText(args[0].GetExpression(), array) ||
