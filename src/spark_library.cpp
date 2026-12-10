@@ -3886,14 +3886,20 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   Sha2Kernel));
 	reg(ScalarFunction(Identifier("sha2_impl"), {LogicalType::BLOB, LogicalType::INTEGER}, LogicalType::VARCHAR,
 	                   Sha2Kernel));
-	reg(ScalarFunction(Identifier("parse_url_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                   ParseUrlKernel));
 	{
+		// SPECIAL_HANDLING (the executors still make a NULL input NULL): DuckDB's binder would fold a call with a NULL
+		// constant argument to NULL and drop the others, which Spark's ConstantFolding folds (ParseUrl is not
+		// NullIntolerant: parse_url(CAST(NULL AS STRING), regexp_extract('0', '', 3)) over no rows raises, live 3.5.10)
+		ScalarFunction parse_url(Identifier("parse_url_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
+		                         LogicalType::VARCHAR, ParseUrlKernel);
+		parse_url.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		reg(parse_url);
 		// the key is a Java regex: an invalid one raises PatternSyntaxException when the row is read
 		ScalarFunction parse_url_key(Identifier("parse_url_impl"),
 		                             {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
 		                             LogicalType::VARCHAR, ParseUrlKeyKernel);
 		parse_url_key.SetFallible();
+		parse_url_key.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		reg(parse_url_key);
 	}
 	// (value as exact decimal text, digits or pattern, whether the value is a FLOAT / DOUBLE)

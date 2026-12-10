@@ -27217,6 +27217,16 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	// after ConstantFolding, so Spark's Concat never evaluates what follows; differential seed 9139)
 	vector<ExprP> columns;
 	bool null_argument = false;
+	// (ConstantFolding folds every child of a Concat that is not foldable, and a foldable Concat is evaluated with
+	// every child (its interpreted eval does not stop at a NULL): a foldable argument that fails raises wherever it
+	// is (concat(CAST(NULL AS STRING), regexp_extract('0', '', 3)) over no rows raises, live 3.5.10); kept as an
+	// argument of the NULL call, where RaiseFoldErrors folds it)
+	vector<ExprP> failing;
+	for (auto &arg : args) {
+		if (arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg) && FoldFails(input.context, *arg)) {
+			failing.push_back(arg->Copy());
+		}
+	}
 	for (auto &arg : args) {
 		Value folded;
 		// (a NULL-typed argument that is not constant, if(flag, raise_error(msg), NULL), is still evaluated and raises)
@@ -27246,6 +27256,11 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 		// an argument folds to NULL but DuckDB's binder did not see a NULL constant: the concatenation is that NULL (the
 		// columns before it still evaluated below), not an expression that evaluates the arguments after it
 		result = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
+	}
+	if (null_argument) {
+		for (auto &arg : failing) {
+			columns.push_back(std::move(arg));
+		}
 	}
 	if (!columns.empty() && IsNullConstant(*result)) {
 		vector<LogicalType> types;
