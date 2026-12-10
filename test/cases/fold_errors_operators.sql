@@ -181,3 +181,23 @@ SELECT count(CAST('x' AS INT), id) FROM feo_u WHERE id < 0;
 SELECT count(1 + CAST('x' AS INT)) FROM feo_u WHERE id < 0;
 
 SELECT count(map(NULL, 1)) OVER () FROM feo_u WHERE id < 0;
+
+-- an IN subquery's value under a conditional (Spark raises while running it), a user's CASE in count (a conditional
+-- branch), grouping sets
+SELECT CASE WHEN id > 5 THEN CAST('x' AS INT) IN (SELECT id FROM feo_u) END FROM feo_u WHERE id < 0;
+
+SELECT coalesce(id > 0, CAST('x' AS INT) IN (SELECT id FROM feo_u)) FROM feo_u WHERE id < 0;
+
+SELECT id FROM feo_u WHERE id < 0 AND CASE WHEN id > 5 THEN CAST('x' AS INT) IN (SELECT id FROM feo_u) END;
+
+SELECT CAST('x' AS INT) IN (SELECT id FROM feo_u) FROM feo_u WHERE id < 0;
+
+SELECT id FROM feo_u WHERE id < 0 AND CAST('x' AS INT) IN (SELECT id FROM feo_u);
+
+SELECT count(CASE WHEN id > 0 THEN NULL ELSE struct(CAST('x' AS INT)) END) FROM feo_u WHERE id < 0;
+
+SELECT count(CASE WHEN id > 0 THEN NULL ELSE named_struct('a', CAST('x' AS INT)) END) FROM feo_u WHERE id < 0;
+
+SELECT count(*) FROM feo_u WHERE id < 0 GROUP BY GROUPING SETS ((CAST('x' AS INT)), ());
+
+SELECT max(id) FROM feo_u WHERE id < 0 GROUP BY ROLLUP (id, CAST('x' AS INT));

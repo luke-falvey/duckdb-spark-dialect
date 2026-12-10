@@ -15743,8 +15743,8 @@ static bool SubtreeCanThrow(const Expression &expr) {
 //! An aggregate's FILTER (WHERE c) decides which rows reach it before Spark evaluates its argument (the aggregate's
 //! input is computed only for the rows that pass), so `min(split_part(g, ',', 0)) FILTER (WHERE b)` raises nothing when
 //! no row passes. DuckDB computes the arguments for every row below the aggregate: a computed argument becomes
-//! CASE WHEN c THEN arg END, which evaluates arg only where c holds (the FILTER still drops the other rows). Runs before
-//! the plan's errors are folded. A constant argument is left as it is (Spark folds it first, failing or not), and so
+//! CASE WHEN c THEN arg END, which evaluates arg only where c holds (the FILTER still drops the other rows). Runs after
+//! the plan's errors are folded (ConstantFolding folds the argument whatever the FILTER). A constant argument is left as it is (Spark folds it first, failing or not), and so
 //! is an aggregate with a volatile filter (it would be evaluated twice).
 //!
 //! Except what Spark evaluates first: its whole-stage HashAggregate eliminates the common subexpressions of all the
@@ -16382,6 +16382,46 @@ static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression
 	});
 }
 
+static bool IsNullLiteralChain(const Expression &expr);
+
+//! The grammar's count(a, b, ...): CASE WHEN a IS NULL OR b IS NULL ... THEN NULL ELSE struct_pack(a, b, ...) END
+//! (spark_grammar.cpp), not a user's CASE (count(CASE WHEN c THEN NULL ELSE struct(x) END) keeps x a conditional
+//! branch)
+static bool IsMultiArgumentCountCase(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &case_expr = expr.Cast<BoundCaseExpression>();
+	auto &else_expr = case_expr.Else();
+	if (case_expr.CaseChecks().size() != 1 || !IsNullLiteralChain(*case_expr.CaseChecks()[0].then_expr) ||
+	    else_expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    else_expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() != "struct_pack") {
+		return false;
+	}
+	auto &fields = else_expr.Cast<BoundFunctionExpression>().GetChildren();
+	vector<const Expression *> nulls;
+	std::function<void(const Expression &)> collect = [&](const Expression &e) {
+		if (e.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+			for (auto &child : e.Cast<BoundConjunctionExpression>().GetChildren()) {
+				collect(*child);
+			}
+		} else {
+			nulls.push_back(&e);
+		}
+	};
+	collect(*case_expr.CaseChecks()[0].when_expr);
+	if (fields.size() < 2 || nulls.size() != fields.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < fields.size(); i++) {
+		if (nulls[i]->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL ||
+		    !nulls[i]->Cast<BoundOperatorExpression>().GetChildren()[0]->Equals(*fields[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	if (IsNullMapKeyLookup(expr)) {
 		ThrowNullMapKey();
@@ -16420,15 +16460,10 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		if (name == "count" && children->size() == 1) {
 			vector<Expression *> counted {(*children)[0].get()};
 			auto &only = *(*children)[0];
-			if (only.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
-				auto &else_expr = only.Cast<BoundCaseExpression>().Else();
-				if (else_expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-				    else_expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
-				        "struct_pack") {
-					counted.clear();
-					for (auto &arg : else_expr.Cast<BoundFunctionExpression>().GetChildren()) {
-						counted.push_back(arg.get());
-					}
+			if (IsMultiArgumentCountCase(only)) {
+				counted.clear();
+				for (auto &arg : only.Cast<BoundCaseExpression>().Else().Cast<BoundFunctionExpression>().GetChildren()) {
+					counted.push_back(arg.get());
 				}
 			}
 			// NullPropagation, before ConstantFolding: Count(exprs) of arguments that are not nullable is Count(1),
