@@ -15,6 +15,7 @@
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/function/scalar/string_common.hpp"
@@ -4371,6 +4372,25 @@ void IntWrapKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                         [](int64_t x) { return int32_t(uint32_t(uint64_t(x))); });
 }
 
+//! int_wrap's statistics: the input's bounds when they fit an int (no wrap happens), else none (a wrap is not monotone),
+//! so a filter on datediff keeps the pruning the plain cast had
+static unique_ptr<BaseStatistics> IntWrapStatistics(ClientContext &, FunctionStatisticsInput &input) {
+	auto &child = input.child_stats[0];
+	auto result = NumericStats::CreateEmpty(LogicalType::INTEGER);
+	result.CopyValidity(child);
+	if (!NumericStats::HasMinMax(child)) {
+		return result.ToUnique();
+	}
+	auto lo = NumericStats::GetMin<int64_t>(child);
+	auto hi = NumericStats::GetMax<int64_t>(child);
+	if (lo < NumericLimits<int32_t>::Minimum() || hi > NumericLimits<int32_t>::Maximum()) {
+		return result.ToUnique();
+	}
+	NumericStats::SetMin(result, Value::INTEGER(int32_t(lo)));
+	NumericStats::SetMax(result, Value::INTEGER(int32_t(hi)));
+	return result.ToUnique();
+}
+
 //! repeat(s, n) / space(n): UTF8String.repeat builds the result in one byte[] of Math.multiplyExact(bytes, n) bytes, so
 //! past Integer.MAX_VALUE it is ArithmeticException "integer overflow", and past the JVM's largest array
 //! (Integer.MAX_VALUE - 2) OutOfMemoryError "Requested array size exceeds VM limit" (live 3.5.10, JDK 17: repeat('a',
@@ -4409,7 +4429,9 @@ static ScalarFunction FalliblePad(ScalarFunction function) {
 
 void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	auto big = LogicalType::BIGINT;
-	loader.RegisterFunction(ScalarFunction(Identifier("int_wrap"), {big}, LogicalType::INTEGER, IntWrapKernel));
+	ScalarFunction int_wrap(Identifier("int_wrap"), {big}, LogicalType::INTEGER, IntWrapKernel);
+	int_wrap.SetStatisticsCallback(IntWrapStatistics);
+	loader.RegisterFunction(int_wrap);
 	loader.RegisterFunction(ScalarFunction(Identifier("char_impl"), {LogicalType::BIGINT}, LogicalType::VARCHAR, CharKernel));
 	ScalarFunctionSet substr(Identifier("substr_impl"));
 	substr.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, big}, LogicalType::VARCHAR, SubstrKernel<false>));

@@ -39,3 +39,13 @@ SELECT s FROM f63 WHERE if(isnan(f), NULL, array(NULL))[2] NOT IN ('', date_form
 SELECT s, s NOT IN ('x', date_format(NULL, 'y')) FROM f63 ORDER BY s;
 
 SELECT s, if(isnan(f), NULL, array(NULL))[2] NOT IN ('', date_format(NULL, 'y')) FROM f63 ORDER BY s;
+
+SELECT s FROM f63 WHERE s NOT IN ('x', date_format(NULL, 'y'), CAST(CAST('a' AS INT) AS STRING));
+
+SELECT s FROM f63 WHERE if(isnan(f), NULL, array(NULL))[2] NOT IN ('', CAST(CAST('a' AS INT) AS STRING), date_format(NULL, 'y'));
+
+SELECT s FROM f63 WHERE if(isnan(f), NULL, array(NULL))[2] NOT IN ('', date_format(NULL, 'y'), CAST(CAST('a' AS INT) AS STRING));
+
+SELECT s FROM f63 WHERE s NOT IN ('', CAST(NULL AS STRING), CAST(CAST('a' AS INT) AS STRING));
+
+SELECT n FROM f63 WHERE datediff(date_from_unix_date(n), DATE '1970-01-01') > 100000 ORDER BY n;

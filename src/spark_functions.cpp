@@ -17374,18 +17374,25 @@ static bool InWithNullLiteral(ClientContext &context, const Expression &expr) {
 		// a list item that is NULL once ConstantFolding has run (the same batch as ReplaceNullWithFalseInPredicate):
 		// a NULL literal, or an item Spark folds to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI, conf-fuzz seed
 		// 9153; date_format(NULL, 'y'), whose session zone is foldable in Spark but VOLATILE in DuckDB, seed 9163)
+		// ConstantFolding runs first: an operand (value or item, before or after the NULL one) that raises when
+		// folded raises in Spark too, so the IN is not rewritten (NOT IN ('x', date_format(NULL, 'y'),
+		// CAST(CAST('a' AS INT) AS STRING)) raises CAST_INVALID_INPUT under ANSI; live 3.5.10)
 		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
-		for (idx_t i = 1; i < children.size(); i++) {
+		bool has_null = false;
+		for (idx_t i = 0; i < children.size(); i++) {
 			auto &child = *children[i];
-			if (IsNullConstant(child)) {
-				return true;
-			}
 			Value value;
-			if (SparkFoldExpression(context, child, value) == SparkFold::VALUE && value.IsNull()) {
-				return true;
+			auto fold = SparkFoldExpression(context, child, value);
+			if (fold == SparkFold::FAILS) {
+				return false;
+			}
+			if (i == 0) {
+				has_null = has_null || IsNullConstant(child);
+			} else {
+				has_null = has_null || IsNullConstant(child) || (fold == SparkFold::VALUE && value.IsNull());
 			}
 		}
-		return !children.empty() && IsNullConstant(*children[0]);
+		return has_null;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
 		// only OrderedIn's shape: WHEN x IS NULL THEN NULL, WHEN x = item THEN true ..., ELSE the IN (a CASE the user
