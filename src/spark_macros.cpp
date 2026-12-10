@@ -94,7 +94,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     // a NULL string is NULL also for n <= 0
-    {"right", "(s, n) AS right(" S "as_string(s), CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
+    // Spark's Right: If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))). s and n once each (a nested right
+    // is not copied): right_value builds the conditional where PushFoldableIntoBranches needs it (seed 9158: a constant
+    // len <= 0 is If(IsNull(str), NULL, '')), else the spark_right kernel
+    {"right", "(s, n) AS " S "right_value(" S "as_string(s), n)"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
                     "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
@@ -117,9 +120,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_count", "(s, p) AS CAST(len(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'))) AS INTEGER)"},
     // (Spark's replacement is NullIf(RegExpExtract(..), ''): a conditional, bound through case_when so the fold model
     // sees one)
-    {"regexp_substr", "(s, p) AS " S "case_when(regexp_matches(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), nullif(regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), ''), NULL)"},
-    {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
-                     "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL OR i IS NULL THEN NULL WHEN regexp_matches(s, " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
+    {"regexp_substr", "(s, p) AS " S "case_when(regexp_matches(" S "spark_push_barrier(s), " S "regex_pattern_arg(s, p, 'regexp_extract')), nullif(regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), ''), NULL)"},
+    {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(" S "spark_push_barrier(s), " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
+                     "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL OR i IS NULL THEN NULL WHEN regexp_matches(" S "spark_push_barrier(s), " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
     {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), 1) IS NOT NULL THEN regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), 1) END END, "
                        "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), i) IS NOT NULL THEN " S "regexp_extract_index(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), i) END END"},
     // a group that did not take part in a match is '' (RegExpExtractAll), where RE2 gives NULL
@@ -137,13 +140,16 @@ const SparkMacro SPARK_MACROS[] = {
                   "(s, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), CAST(l AS BIGINT))"},
     {"substring_index", "(s, d, c) AS " S "substring_index_impl(" S "as_string(s), " S "as_string(d), CAST(c AS BIGINT))"},
     // base64: spaces are skipped (not after the padding); other characters outside the alphabet are malformed
-    {"to_binary", "(s) AS unhex(" S "check_hex(s)), (s, f) AS CASE lower(f) WHEN 'hex' THEN unhex(" S "check_hex(s)) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
+    {"to_binary", "(s) AS unhex(" S "check_hex(s)), (s, f) AS CASE lower(" S "spark_push_barrier(f)) WHEN 'hex' THEN unhex(" S "check_hex(s)) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
     {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, " S "as_string_constant(f)))"},
     // Java's MIME decoder skips characters outside the base64 alphabet (whitespace, line breaks)
     {"unbase64", "(s) AS " S "unbase64_text(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
     // ... and decodes a last unit of two or three characters without its padding ('QQ' is 0x41)
     {"unbase64_text", "(t) AS from_base64(CASE WHEN contains(t, '=') THEN t ELSE t || repeat('=', CAST((4 - length(t) % 4) % 4 AS BIGINT)) END)"},
-    {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN array_to_string(list_transform(range(0, len(to_base64(" S "as_binary(b))), 76), lambda __l_i: substr(to_base64(" S "as_binary(b)), __l_i + 1, 76)), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
+    // (chunked: CRLF after every 76 characters, none at the end; base64 text has no CR / LF of its own. No lambda: a
+    // lambda's captured argument escapes the dialect's folds, so base64(CASE ... all values equal ...) evaluated its
+    // conditions; seed 9158)
+    {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN rtrim(regexp_replace(to_base64(" S "as_binary(b)), '(.{76})', '\\1' || chr(13) || chr(10), 'g'), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
     {"unhex", "(s) AS TRY(unhex(s))"},
     {"parse_url", "(u, p) AS " S "parse_url_impl(u, p), (u, p, k) AS " S "parse_url_impl(u, p, k)"},
     {"crc32", "(b) AS " S "crc32_impl(" S "as_binary(b))"},
@@ -236,8 +242,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"date_add", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
     {"dateadd", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
     {"date_sub", "(d, n) AS " S "date_sub_days(" S "as_date(d), " S "days_arg(n, 'date_sub'))"},
-    {"datediff", "(e, s) AS CAST(" S "as_date(e) - " S "as_date(s) AS INTEGER)"},
-    {"date_diff", "(e, s) AS CAST(" S "as_date(e) - " S "as_date(s) AS INTEGER)"},
+    // DateDiff is end - start in Java int arithmetic: it wraps, ANSI mode too (live 3.5.10: datediff(DATE '2024-02-29',
+    // date_from_unix_date(-2147483636)) is -2147463878; conf-fuzz seed 9163)
+    {"datediff", "(e, s) AS " S "int_wrap(" S "as_date(e) - " S "as_date(s))"},
+    {"date_diff", "(e, s) AS " S "int_wrap(" S "as_date(e) - " S "as_date(s))"},
     {"date_from_unix_date", "(n) AS DATE '1970-01-01' + CAST(n AS INTEGER)"},
     {"unix_date", "(d) AS CAST(" S "as_date(d) - DATE '1970-01-01' AS INTEGER)"},
     {"unix_seconds", "(t) AS CAST(floor(epoch(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_seconds'))))) AS BIGINT)"},
@@ -272,7 +280,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"date_trunc",
      "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
      "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
-     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(f)], " S "as_timestamp_gap(t))"},
+     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(" S "spark_push_barrier(f))], " S "as_timestamp_gap(t))"},
     {"date_part", "(f, t) AS " S "date_part_value(f, t)"},
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
     // `extract`(f, t), the function form called by its quoted name (EXTRACT(...) is SpExtractCall / ExtractExpression)
@@ -390,7 +398,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
     // ---- json ----
-    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(p, '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END"},
+    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(" S "spark_push_barrier(p), '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END"},
     {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(" S "spark_json_controls(j) AS JSON))) AS INTEGER) END"},
     {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(" S "spark_json_controls(j) AS JSON))) END"},
 
@@ -449,10 +457,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"current_user", "() AS current_user"},
     {"user", "() AS current_user"},
     {"session_user", "() AS current_user"},
-    {"input_file_name", "() AS ''"},
-    {"input_file_block_start", "() AS CAST(-1 AS BIGINT)"},
-    {"input_file_block_length", "() AS CAST(-1 AS BIGINT)"},
-    {"spark_partition_id", "() AS 0"},
+    // (Nondeterministic in Spark, never folded: one value, marked so that the dialect's rules do not fold it either;
+    // not volatile, which DuckDB rejects in a window's PARTITION BY / ORDER BY and under TRY)
+    {"input_file_name", "() AS " S "spark_nondeterministic_value('')"},
+    {"input_file_block_start", "() AS " S "spark_nondeterministic_value(CAST(-1 AS BIGINT))"},
+    {"input_file_block_length", "() AS " S "spark_nondeterministic_value(CAST(-1 AS BIGINT))"},
+    {"spark_partition_id", "() AS " S "spark_nondeterministic_value(0)"},
     {"bitmap_construct_agg", "(p) AS " S "bitmap_from_positions(list(p))"},
     {"bitmap_or_agg", "(b) AS " S "bitmap_or_list(list(b))"},
     {"bitmap_count", "(b) AS " S "bitmap_count_impl(b)"},

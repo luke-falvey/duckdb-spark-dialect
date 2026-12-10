@@ -166,7 +166,7 @@ example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) 
 
 [[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?is)\bWHERE\b(?:\s+false\s+OR\b)?(?!.*\bOR\b(?!\s+false\b)).*\bmap_contains_key\s*\(\s*(((nvl|coalesce|ifnull|map_filter)\s*\(\s*)?map\s*\(|CASE\b.*\bmap\s*\()'
+sql = '(?is)\bWHERE\b(?:\s+false\s+OR\b)?(?!.*\bOR\b(?!\s+false\b)).*\bmap_contains_key\s*\(\s*(((nvl|coalesce|ifnull|map_filter)\s*\(\s*)?map\s*\(|(CASE\b|if\s*\().*\bmap\s*\()'
 reason = """Plan-dependent in Spark 3.5.10: InferFiltersFromConstraints adds isnotnull(a) for every attribute a filter
 conjunct reaches through NullIntolerant expressions (ArrayContains, which map_contains_key is), and puts those inferred
 predicates first: `Filter (isnotnull(vc) AND array_contains(map_keys(map(concat(0, ch), b)), vc))`. A row whose lookup
@@ -178,7 +178,9 @@ coalesce(map(...), m) (seed 9132: WHERE map_contains_key(nvl(map(vc, ...), m), C
 AS STRING)) returns [] in Spark, the projection raises), and through map_filter (differential seed 9140: WHERE
 map_contains_key(map_filter(map(vc, NULL), (k, v) -> v > 0), vc) returns [] in Spark while the
 dialect raises; live 3.5.10 via D6b). Also when the map is a CASE with a map(...) branch (differential seed 9143: WHERE
-map_contains_key(CASE ... ELSE map(ch, ti) END, ch) returns rows in Spark, the projection raises). Not for a filter
+map_contains_key(CASE ... ELSE map(ch, ti) END, ch) returns rows in Spark, the projection raises), or an if(...) with a
+map(...) branch (conf-fuzz seed 9163: WHERE map_contains_key(if(map_contains_key(m, ..), CASE .. END, map(ch, i | id)),
+md5(vc)) plans `Filter (isnotnull(vc) AND ...)` and returns [] in Spark, the projection raises). Not for a filter
 with OR (except `x OR false` / `false OR x`, which BooleanSimplification reduces to x first; conf-fuzz seed 9154): InferFiltersFromConstraints infers only from
 conjuncts, and Or's per-row left-to-right short-circuit (WHERE vc IS NULL OR map_contains_key(map(vc, 1), 'x')) is
 deterministic in Spark, so the dialect emulates it rather than the entry hiding it (coordinator ruling, seed 9140)."""
@@ -222,17 +224,6 @@ first and raises NULL_MAP_KEY for a NULL g; the dialect models that path (OverLo
 oracle excludes ConvertToLocalRelation, so over the VALUES views t / u the two differ. Without OR the inferred-isnotnull
 entry above applies."""
 example = "WITH c AS (SELECT id, g, lpad(vc, 5, NULL) AS y FROM VALUES (1, 'a', 'x'), (7, CAST(NULL AS STRING), CAST(NULL AS STRING)) AS v(id, g, vc)) SELECT id FROM c WHERE map_contains_key(map(g, 1), y) OR id > 6"
-
-[[difference]]
-signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?i)count\s*\(\s*(CASE|map|named_struct|struct|array|map_\w+)\b'
-reason = """count(x) never evaluates an x that Spark 3.5.10 proves not nullable (NullPropagation rewrites it to count(1),
-Count.updateExpressions skips it), and Spark's nullability reaches through CASE / IF / coalesce branches, map_filter and
-friends, and columns of a VALUES table that holds no NULL (LocalRelation's attributes are nullable only if a value is).
-A map with a NULL key inside such an x is never built. The dialect applies the rule to a map / struct / array
-constructor argument (count_non_nullable.sql) but does not infer Spark's nullability of other expressions, so it
-evaluates them and raises NULL_MAP_KEY (differential seed 9102; Spark expert)."""
-example = "SELECT count(CASE WHEN b THEN map(s, 1) ELSE m END) FROM VALUES (true, CAST(NULL AS STRING), map('a', 1)) AS v(b, s, m)"
 
 [[difference]]
 signature = "mismatch|*"
@@ -360,16 +351,6 @@ derived column y = format_string(<literal format>, ...): Spark inlines y (Collap
 non-nullable FormatString (its nullable is its format's) folds to false, so ast[-1] is never evaluated. Written inline
 the dialect folds it too (SparkNonNullable); through the column it computes the projection (Spark expert, live 3.5.10)."""
 example = "WITH c AS (SELECT id, format_string('%s', a[-1]) AS y FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS a FROM range(2))) SELECT id FROM c WHERE y IS NULL OR id > 0"
-
-[[difference]]
-signature = "duck_error|*"
-sql = '''(?i)\belement_at\s*\(\s*array\s*\(\s*\)'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): element_at(array(), 1) has type VOID,
-and the analyzer's ImplicitTypeCasts replaces a VOID argument of an ExpectsInputTypes function that is not
-ImplicitCastInputTypes (timestamp_millis) by a NULL literal, so it is never evaluated; abs(element_at(array(), 1)) and
-the bare call raise in Spark too (Spark expert, live 3.5.10)."""
-example = "SELECT timestamp_millis(element_at(array(), 1)) FROM range(2)"
 
 [[difference]]
 signature = "*|Binder Error: *Ambiguous reference to column name*"
