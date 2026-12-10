@@ -22,3 +22,14 @@ SELECT count(DISTINCT if(b, try_cast(s AS INT) + 1, 5)), count(DISTINCT if(b, tr
 
 -- @set spark.sql.ansi.enabled=true
 SELECT if(b, try_cast(s AS INT) - 1, 5) AS v, count(*) FROM ubs GROUP BY 1;
+
+-- the overflow early return: the bounds of x + 1 / x * 2 do not fit a BIGINT (x holds its maximum on a row the CASE
+-- does not evaluate), and the result is unknown there too (engine review of the seed 9161 fix)
+-- @setup
+CREATE TABLE ubo (b BOOLEAN, x BIGINT) USING parquet;
+
+-- @setup
+INSERT INTO ubo VALUES (true, 1), (true, 2), (false, 9223372036854775807), (true, NULL);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT count(DISTINCT if(b, x + 1, 5)), count(DISTINCT if(b, x * 2, 5)) FROM ubo;
