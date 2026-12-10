@@ -3303,6 +3303,11 @@ private:
 			arg->SetAlias(field);
 			arguments[i] = FunctionArgument(std::move(arg));
 		}
+		if (name != "row") {
+			// (a name repeated across the expanded star, struct(t.*, i): system.spark.struct_star names the fields
+			// once DuckDB has expanded it)
+			func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("struct_star"));
+		}
 	}
 
 	//! aggregate / reduce (ArrayAggregate): the merge function's struct is the zero's type when it has the same fields

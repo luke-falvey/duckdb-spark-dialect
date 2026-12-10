@@ -28773,6 +28773,31 @@ bool IsHofResult(const Expression &expr) {
 	return kernel && StringUtil::StartsWith(kernel->key, "spark_hof_result(");
 }
 
+//! struct_star(args...): struct(...) with a star argument (struct(t.*, i), struct(*, i)), after DuckDB expanded the
+//! star: each argument named by its alias (the parser's name, a column's name; col<N> without one) and a repeated
+//! name by its placeholder (Spark's CreateStruct keeps both fields; live 3.5.10), then struct_pack
+ExprP BindStructStar(FunctionBindExpressionInput &input) {
+	vector<string> names;
+	for (idx_t i = 0; i < input.children.size(); i++) {
+		auto alias = input.children[i]->GetAlias().GetIdentifierName();
+		names.push_back(alias.empty() ? "col" + to_string(i + 1) : alias);
+	}
+	SparkStructFieldNames(names);
+	vector<pair<Identifier, ExprP>> arguments;
+	for (idx_t i = 0; i < input.children.size(); i++) {
+		arguments.emplace_back(Identifier(names[i]), std::move(input.children[i]));
+	}
+	auto &entry = Catalog::GetEntry<ScalarFunctionCatalogEntry>(
+	    input.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("struct_pack")));
+	FunctionBinder binder(input.context);
+	ErrorData error;
+	auto result = binder.BindScalarFunction(entry, std::move(arguments), error);
+	if (!result) {
+		error.Throw();
+	}
+	return result;
+}
+
 //! internal_double(x): CAST(x AS DOUBLE) inside a macro's implementation (format_number), no Cast in Spark's plan
 ExprP BindInternalDouble(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "internal_double", 1, 1);
@@ -32083,6 +32108,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"null_test_operand", BindNullTestOperand},
 	    {"hof_null_guard", BindHofNullGuard},
 	    {"hof_result", BindHofResult},
+	    {"struct_star", BindStructStar},
 	    {"internal_double", BindInternalDouble},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
