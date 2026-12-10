@@ -470,3 +470,18 @@ conf = { "spark.sql.session.timeZone" = "Australia/Lord_Howe" }
 reason = """The DST fall-back entry above for Australia/Lord_Howe, whose fall-back hour is half an hour (02:00 LHDT back
 to 01:30 LHST): 2024-04-07 01:45 LHST (15:15 UTC) is the dialect's 01:45 LHDT (14:45 UTC). Same scope (dst_fold_only)."""
 example = "SELECT timestamp_seconds(1712416500L) AS lhst, timestamp_seconds(1712414700L) AS lhdt"
+
+[[difference]]
+signature = "mismatch|*|value:float"
+sql = '(?is)\bAS\s+FLOAT\s*\).*\b(?:UNION|EXCEPT|INTERSECT|MINUS)\b|\b(?:UNION|EXCEPT|INTERSECT|MINUS)\b.*\bAS\s+FLOAT\s*\)|\(\s*SELECT\b(?:(?!\)\s*(?:AS\s+)?\w+\s*(?:$|\bWHERE\b|\bJOIN\b|,)).)*\bAS\s+FLOAT\s*\)|\bWITH\b.*\bAS\s+FLOAT\s*\)|\bAS\s+FLOAT\s*\)\s*(?:[-+*/%]|AS\s+DOUBLE\b)|[-+*/%]\s*CAST\s*\((?:(?!\bCAST\b).)*?\bAS\s+FLOAT\s*\)'
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+reason = """Oracle setting, not a dialect defect (differential seed 9165): SimplifyCasts' nested-cast rule (SPARK-37922)
+drops the FLOAT rounding of Cast(Cast(int AS FLOAT) AS DOUBLE), and over a projection of a projection CollapseProject
+builds that nesting first (a set operation's DOUBLE widening over a CAST(... AS FLOAT) select list, a subquery's or a
+CTE's FLOAT column cast to DOUBLE above; within one expression, a FLOAT cast widened by arithmetic with a DOUBLE or
+cast to DOUBLE). Over a VALUES inline table or a view of one (the fuzz views), DEFAULT Spark
+3.5.10 has ConvertToLocalRelation evaluate the inner projection first, with the rounding (live: SELECT CAST(i AS FLOAT)
+FROM VALUES (2147483647) AS v(i) EXCEPT SELECT 0D is 2147483648.0), and the dialect follows it; the fuzz oracle excludes
+that rule in Spark alone (table semantics) and gets the exact value. Over tables the dialect collapses like Spark
+(test/cases/simplify_casts_collapse.sql, simplify_casts.sql)."""
+example = "SELECT CAST(~k + (0 | st.a) AS FLOAT) FROM t EXCEPT SELECT 0 / d FROM u"

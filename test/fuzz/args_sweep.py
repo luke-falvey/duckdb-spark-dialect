@@ -187,15 +187,20 @@ def column_form(toks, slot, edge, original):
     return f"SELECT {exprs} FROM VALUES ({edge}), ({original}), (NULL), ({edge}) AS t(x)"
 
 
+def size_edge_ok(fn, kind, edge):
+    """False for a huge edge of a size function's numeric argument: both engines would allocate gigabytes."""
+    return not (fn in SIZE_FUNCTIONS and kind in ("int", "decimal", "double") and edge not in (
+        "0", "1", "-1", "2", "3", "NULL", "0.0", "0.1", "1.5D", "-2.5D", "0.0D", "-0.0D"))
+
+
 def variants(fn, example, rng, per_example):
     toks, sl = slots(example, fn)
     out = []
     for s in sl:
         original = " ".join(t for _, t in toks[s[0]:s[1]])
         for edge in EDGES[s[2]]:
-            if fn in SIZE_FUNCTIONS and s[2] in ("int", "decimal", "double") and edge not in (
-                    "0", "1", "-1", "2", "3", "NULL", "0.0", "0.1", "1.5D", "-2.5D", "0.0D", "-0.0D"):
-                continue  # huge sizes make both engines allocate gigabytes
+            if not size_edge_ok(fn, s[2], edge):
+                continue
             if edge == original:
                 continue
             out.append(("const", substitute(toks, {(s[0], s[1]): edge})))
@@ -206,8 +211,10 @@ def variants(fn, example, rng, per_example):
     if len(sl) >= 2:
         for _ in range(min(6, per_example // 4)):
             a, b = rng.sample(sl, 2)
-            out.append(("pair", substitute(toks, {(a[0], a[1]): rng.choice(EDGES[a[2]]),
-                                                 (b[0], b[1]): rng.choice(EDGES[b[2]])})))
+            # (the size filter too: range(-2147483648, 4, 127Y) has 16.9M rows, differential seed 9165)
+            ea = rng.choice([e for e in EDGES[a[2]] if size_edge_ok(fn, a[2], e)] or ["NULL"])
+            eb = rng.choice([e for e in EDGES[b[2]] if size_edge_ok(fn, b[2], e)] or ["NULL"])
+            out.append(("pair", substitute(toks, {(a[0], a[1]): ea, (b[0], b[1]): eb})))
     rng.shuffle(out)
     seen, uniq = set(), []
     for v in out:
