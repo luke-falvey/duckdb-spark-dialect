@@ -58,3 +58,5 @@ SELECT if(regexp_extract(m, '(a)', 5) = '', 1, 2) div 1 * 0 AS v FROM (SELECT ma
 SELECT if(regexp_extract(s, '(a)', 5) = '', 1, 2) div 1 * 0 AS v FROM VALUES ('a') t(s) GROUP BY if(regexp_extract(s, '(a)', 5) = '', 1, 2) div 1 * 0;
 
 WITH c AS (SELECT * FROM VALUES ('a') t(s)) SELECT if(a.s IS NULL, 1, 2) * 0 + if(regexp_extract(b.s, '(a)', 5) = '', 1, 2) div 1 * 0 AS v FROM c a, c b;
+
+WITH c AS (SELECT * FROM VALUES ('a') t(s)) SELECT if(regexp_extract(s, '(a)', 5) = '', 1, 2) div 1 * 0 AS v FROM c UNION ALL SELECT if(regexp_extract(s, '(a)', 5) = '', 1, 2) div 1 * 0 AS v FROM c;

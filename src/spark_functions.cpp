@@ -19588,7 +19588,8 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 	}
 }
 
-//! The CTEs referenced once whose definition is local data (Spark inlines such a CTE: a Project over VALUES)
+//! The CTEs whose definition is local data (Spark's InlineCTE inlines them, also when referenced twice: each reference
+//! is then a Project over VALUES)
 static thread_local const unordered_set<idx_t> *push_local_ctes = nullptr;
 
 //! The operator is VALUES data, or reads only it through Projects / Filters / Limits and once-referenced CTEs (Spark's
@@ -19640,7 +19641,7 @@ static void CountCteRefs(LogicalOperator &op, unordered_map<idx_t, idx_t> &refs,
 	}
 }
 
-//! The once-referenced CTEs over local data, a definition over an earlier such CTE included
+//! The CTEs over local data, a definition over an earlier such CTE included
 static unordered_set<idx_t> LocalOnceCtes(LogicalOperator &plan) {
 	unordered_map<idx_t, idx_t> refs;
 	unordered_map<idx_t, LogicalOperator *> definitions;
@@ -19650,7 +19651,7 @@ static unordered_set<idx_t> LocalOnceCtes(LogicalOperator &plan) {
 	while (changed) {
 		changed = false;
 		for (auto &entry : definitions) {
-			if (local.count(entry.first) || refs[entry.first] != 1) {
+			if (local.count(entry.first) || refs[entry.first] == 0) {
 				continue;
 			}
 			auto saved = push_local_ctes;
