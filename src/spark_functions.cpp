@@ -9144,14 +9144,23 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	if (IsNull(source) || source == Normalize(target)) {
 		return nullptr;
 	}
-	if (source.id() == LogicalTypeId::VARCHAR && !local && !driver) {
-		// a string into a CHAR(n) / VARCHAR(n) column, every policy: the write-side length check of a value a write
-		// task evaluates (a column, not a VALUES row or a constant Spark folds on the driver) fails inside
-		// FileFormatWriter.executeTask, which wraps it in TASK_WRITE_FAILED (live 3.5.10)
+	if (source.id() == LogicalTypeId::VARCHAR && !SparkConfBool(b.context, "spark.sql.legacy.charVarcharAsString")) {
+		// (charVarcharAsString: no length check at all, CharVarcharAsStringPlan)
+		// a string into a CHAR(n) / VARCHAR(n) column, every policy: the write-side length check
+		// (CharVarcharUtils.processStringForCharVarchar, a StaticInvoke, foldable over foldable input) of a constant is
+		// folded on the driver by ConstantFolding and raises as it is when the statement is planned, even over an empty
+		// table; of a value a write task evaluates (a column) it fails inside FileFormatWriter.executeTask, which wraps
+		// it in TASK_WRITE_FAILED (live 3.5.10)
 		BoundCastInfo write_cast(DefaultCasts::ReinterpretCast);
-		auto prefix = StringUtil::Format("[TASK_WRITE_FAILED] Task failed while writing rows to `%s`. ", table);
+		bool constant = e->IsFoldable() && !e->IsVolatile();
+		auto prefix = constant || local || driver ? string()
+		                                : StringUtil::Format("[TASK_WRITE_FAILED] Task failed while writing rows to `%s`. ", table);
 		if (SparkCharWriteCast(target, prefix, write_cast)) {
-			return BoundCastExpression::Create(std::move(e), target, std::move(write_cast));
+			auto cast = BoundCastExpression::Create(std::move(e), target, std::move(write_cast));
+			if (constant) {
+				ExpressionExecutor::EvaluateScalar(b.context, *cast); // raises a too long constant now
+			}
+			return cast;
 		}
 	}
 	if (legacy) {
@@ -9276,6 +9285,19 @@ struct StoreAssignRewriter {
 			}
 			auto target = cast.GetReturnType();
 			int target_start, target_end;
+			// a constant read through the projection: Spark folds its CHAR / VARCHAR write check on the driver
+			// (ConstantFolding over the StaticInvoke), so it raises unwrapped when the statement is planned, even over
+			// an empty table (live 3.5.10)
+			bool projected_constant = false;
+			if (!in_values && target.id() == LogicalTypeId::VARCHAR && target.HasAlias()) {
+				if (auto *projected = ProjectedExpression(op, BoundCastExpression::Child(cast))) {
+					if (projected != &BoundCastExpression::Child(cast) && projected->IsFoldable() && !projected->IsVolatile()) {
+						projected_constant = true;
+						auto copy = projected->Copy();
+						SparkStoreAssign(b, copy, target, table, "`" + column + "`", void_ok, false, false, true);
+					}
+				}
+			}
 			if (driver && SparkIntervalRange(target, target_start, target_end)) {
 				// INSERT ... SELECT <constant> into an interval range: Spark folds the cast through the projection on
 				// the driver, so a value it cannot convert is an error when the statement is planned
@@ -9287,7 +9309,8 @@ struct StoreAssignRewriter {
 				}
 			}
 			auto replacement = SparkStoreAssign(b, BoundCastExpression::ChildMutable(cast), target, table,
-			                                    "`" + column + "`", void_ok, false, in_values, driver);
+			                                    "`" + column + "`", void_ok, false, in_values,
+			                                    driver || projected_constant);
 			if (replacement) {
 				expr = std::move(replacement);
 			}

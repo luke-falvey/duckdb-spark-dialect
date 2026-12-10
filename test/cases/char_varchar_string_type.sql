@@ -82,3 +82,12 @@ SELECT id FROM cvs WHERE ch NOT IN (SELECT c7 FROM cvs WHERE c7 IS NOT NULL) ORD
 SELECT id FROM cvs a WHERE a.ch IN (SELECT b.c7 FROM cvs b WHERE b.id = a.id) ORDER BY id;
 
 SELECT id FROM cvs a WHERE EXISTS (SELECT 1 FROM cvs b WHERE b.c7 = a.ch) ORDER BY id;
+
+-- ===== a constant is checked on the driver (ConstantFolding), unwrapped, even over an empty table =====
+INSERT INTO cvs_out SELECT 'abcdefgh', 'x' FROM cvs;
+
+INSERT INTO cvs_out SELECT 'ok', 'abcdefgh' FROM cvs WHERE false;
+
+INSERT INTO cvs_out SELECT upper(s2) || 'abcdefgh', 'x' FROM cvs WHERE id = 1;
+
+INSERT INTO cvs_out VALUES ('abcdefgh', 'x');
