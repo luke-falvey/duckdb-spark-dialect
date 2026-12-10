@@ -19225,15 +19225,43 @@ static void SubstituteBranch(unique_ptr<Expression> &e, const BoundCaseExpressio
 	ExpressionIterator::EnumerateChildren(*e, [&](unique_ptr<Expression> &child) { SubstituteBranch(child, mark, branch); });
 }
 
-static bool ContainsSameConditions(const Expression &e, const BoundCaseExpression &mark) {
-	if (SameConditions(e, mark)) {
+//! (<CASE> IS NOT NULL), or an AND of them, over CASEs with mark's conditions: the operand's NULL test the dialect's
+//! ANSI checks take
+static bool OperandNullTest(const Expression &e, const BoundCaseExpression &mark) {
+	if (e.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+		auto &children = e.Cast<BoundOperatorExpression>().GetChildren();
+		return children.size() == 1 && SameConditions(*children[0], mark);
+	}
+	if (e.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : e.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (!OperandNullTest(*child, mark)) {
+				return false;
+			}
+		}
 		return true;
 	}
-	bool found = false;
-	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
-		found = found || ContainsSameConditions(child, mark);
-	});
-	return found;
+	return false;
+}
+
+//! Whether argument `i` of `func` is the dialect's own re-read of the pushed operand, which Spark's expression does not
+//! have: argument 1 of an ANSI cast's NULL check (spark_ansi_null_check(cast, <CASE> IS NOT NULL)) or the ANSI divisor
+//! check of div / % / pmod (spark_ansi_nonzero(<CASE> IS NOT NULL, divisor)). Nothing else reading the CASE is (a
+//! conditional the user wrote again, under a call Spark does not push into: if(c, 1, 2) - coalesce(if(c, 1, 2), 7))
+static bool DialectOperandReread(const BoundFunctionExpression &func, idx_t i, const Expression &arg,
+                                 const BoundCaseExpression &mark) {
+	if (i == 1 && SparkNullabilityKey(func) == "kernel:spark_ansi_null_check") {
+		return OperandNullTest(arg, mark);
+	}
+	const Expression *e = &arg;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &check = e->Cast<BoundFunctionExpression>();
+	return SparkNullabilityKey(check) == "kernel:spark_ansi_nonzero" && check.GetChildren().size() == 2 &&
+	       OperandNullTest(*check.GetChildren()[0], mark);
 }
 
 static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expression> &expr) {
@@ -19368,15 +19396,17 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 		if (i == case_index || spark_foldable(*children[i])) {
 			continue;
 		}
-		// an argument that reads the CASE again (the dialect's ANSI checks) is foldable in each branch; another
-		// conditional the user wrote as the other operand is not foldable (if(c, 1, 2) - if(c, 1, 2) stays)
-		if (spark_conditional(*children[i]) || !ContainsSameConditions(*children[i], case_expr)) {
+		// the dialect's ANSI check that reads the operand again is foldable in each branch (every branch, so that no
+		// column or volatile value is evaluated while planning); anything else is not foldable, as in Spark
+		if (!DialectOperandReread(func, i, *children[i], case_expr)) {
 			return;
 		}
-		auto substituted = children[i]->Copy();
-		SubstituteBranch(substituted, case_expr, 0);
-		if (!spark_foldable(*substituted)) {
-			return;
+		for (idx_t branch = 0; branch <= case_expr.CaseChecks().size(); branch++) {
+			auto substituted = children[i]->Copy();
+			SubstituteBranch(substituted, case_expr, branch);
+			if (!spark_foldable(*substituted)) {
+				return;
+			}
 		}
 	}
 	if (!case_expr.ElseExpression()) {

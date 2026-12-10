@@ -32,3 +32,19 @@ SELECT if(regexp_extract(s, '(a)', 5) = '', 4.0BD, 6.0BD) div 2 FROM pia_t;
 SELECT (if(regexp_extract(s, '(a)', 5) = '', 4, 6) % 2) / regexp_extract(s, '(a)', 5) FROM pia_t;
 
 SELECT CASE WHEN regexp_extract(s, '(a)', 5) = '' THEN 4 WHEN x > 5 THEN 8 ELSE 6 END % 2 FROM pia_t;
+
+-- Review: only the dialect's own re-read of the operand folds per branch; a conditional the user wrote again under
+-- a call Spark does not push into keeps the other operand unfoldable (Spark evaluates the condition), and no column or
+-- volatile value of another branch is read while planning.
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', 1, 2) - length(repeat('x', if(regexp_extract(s, '(a)', 5) = '', 1, 2))) FROM pia_t;
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', 2, 3) * (size(array(if(regexp_extract(s, '(a)', 5) = '', 2, 3))) - 1) FROM pia_t;
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', 1, 2) - coalesce(if(regexp_extract(s, '(a)', 5) = '', 1, 2), 7) FROM pia_t;
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', 1, 2) - greatest(if(regexp_extract(s, '(a)', 5) = '', 1, 2), 0) FROM pia_t;
+
+SELECT if(x > 0, 1, 2) - coalesce(if(x > 0, 1, x), 7) FROM pia_t;
+
+SELECT count(DISTINCT v) FROM (SELECT if(x > 5, 1, 2) - coalesce(if(x > 5, 1, rand()), 7) AS v FROM pia_t, range(3)) WHERE v IS NOT NULL;
