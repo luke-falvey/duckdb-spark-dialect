@@ -379,7 +379,8 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - A map with both `0.0` and `-0.0` as keys: Spark keeps two keys, and the dialect raises `DUPLICATED_MAP_KEY` (U10).
 - A query that selects no column: `` SELECT `(e|f)` `` under `quotedRegexColumnNames`, when no column matches,
   raises an error (U16).
-- `DATE` arithmetic that lands on DuckDB's three reserved day numbers fails; Spark wraps.
+- `DATE` arithmetic that lands on DuckDB's three reserved day numbers fails; Spark wraps. The same holds for
+  `date_from_unix_date` of `-2147483648`, `-2147483647` or `2147483647`, which Spark returns as dates (U14).
 - A DOUBLE `avg` / `sum` under `GROUPING SETS` / `ROLLUP` / `CUBE` whose partial sums pass 2^53 rounds differently:
   DuckDB combines the finest groups' states, Spark aggregates each set from the rows (U24).
 - A `BINARY` cast to `STRING` whose bytes are not valid UTF-8: Spark's string keeps the bytes, DuckDB's `VARCHAR`
