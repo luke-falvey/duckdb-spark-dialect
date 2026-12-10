@@ -44,4 +44,24 @@ SELECT element_at(array(regexp_extract(s, '', 3), s), 2) FROM xv;
 
 SELECT try_element_at(array(regexp_extract(s, '', 3), s), 2) FROM xv;
 
-SELECT element_at(map('a', regexp_extract(s, '', 3), 'b', s), 'b') FROM xv
+SELECT element_at(map('a', regexp_extract(s, '', 3), 'b', s), 'b') FROM xv;
+
+SELECT array(regexp_extract('a', '', 3), s)[1] FROM xv;
+
+SELECT get(array(regexp_extract('a', '', 3), s), 1) FROM xv;
+
+SELECT get(array(regexp_extract('a', '', 3), s), 5) FROM xv;
+
+SELECT array(regexp_extract('a', '', 3), s)[1] FROM xv WHERE false;
+
+SELECT id, array(regexp_extract('a', '', 3), s)[CAST(NULL AS INT)] FROM xv ORDER BY id;
+
+SELECT id, array(if(id > 0, s, regexp_extract('a', '', 3)), s)[1] FROM xv ORDER BY id;
+
+SELECT map('a', regexp_extract('a', '', 3), 'b', s)['b'] FROM xv;
+
+SELECT array(1 div 0, i)[1] FROM xv;
+
+SELECT array(2147483647 + 1, i)[1] FROM xv;
+
+SELECT array(CAST('x' AS INT), i)[1] FROM xv

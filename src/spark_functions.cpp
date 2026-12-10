@@ -26017,6 +26017,11 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 	    (base.IsFoldable() && key.IsFoldable())) {
 		return nullptr;
 	}
+	if (FoldFails(b.context, base)) {
+		// ConstantFolding, earlier in the batch, folds a key or value that is foldable and raises its failure first
+		// (map('a', regexp_extract('a', '', 3), 'b', s)['b'] raises; live 3.5.10, both modes)
+		return nullptr;
+	}
 	auto &map = base.Cast<BoundFunctionExpression>();
 	auto elements = [](const Expression &list_p) {
 		const Expression *list = &list_p;
@@ -26081,12 +26086,14 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 		if (simplify && base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 		    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
 		    !base->IsFoldable() && index->GetReturnType().id() == LogicalTypeId::INTEGER &&
-		    SparkFoldExpression(context, *index, value) == SparkFold::VALUE) {
+		    SparkFoldExpression(context, *index, value) == SparkFold::VALUE && !FoldFails(context, *base)) {
 			// SimplifyExtractValueOps: array(...)[i] and get(array(...), i) over the array constructor with an INT
 			// index ConstantFolding makes a literal (1 + 0 too; not a BIGINT or SMALLINT one) is its element, the
 			// others never evaluated, or NULL out of range (negative included), whatever ANSI says (live 3.5.10,
 			// conf-fuzz seed 9164: array(abs(i), bi % 1)[1] is bi % 1, abs(INT_MIN) raising nothing); a constant
-			// array is folded (and raises) by ConstantFolding first. element_at is not simplified
+			// array is folded (and raises) by ConstantFolding first, as is an element that folds and fails (it runs
+			// earlier in the batch: array(regexp_extract('a', '', 3), s)[1] raises, live). element_at is not
+			// simplified
 			auto size = static_cast<int64_t>(base->Cast<BoundFunctionExpression>().GetChildren().size());
 			if (!value.IsNull()) {
 				auto position = value.GetValue<int32_t>();
