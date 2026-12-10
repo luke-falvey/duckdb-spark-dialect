@@ -69,3 +69,24 @@ def test_input_abs_tol_bounds_the_entry():
                        [[("float", 1.0)]], [[("float", 1.0000001)]])
     # numbers only: a NULL against a value is never covered
     assert not covered(BIG, [[("float", 0.0)]], [[None]])
+
+
+# dst_fold_only: a mismatch is covered only when every differing TIMESTAMP is the earlier instant of the wall clock
+# Spark's later (fall-back) instant shares; a collapsed count, a missing row or any other value is not
+def test_dst_fold_only_scope():
+    import datetime as dt
+    la = "America/Los_Angeles"
+    pst = ("ts", dt.datetime(2023, 11, 5, 9, 30))   # 01:30 PST (the later instant)
+    pdt = ("ts", dt.datetime(2023, 11, 5, 8, 30))   # 01:30 PDT (the earlier one, same wall clock)
+    other = ("ts", dt.datetime(2023, 11, 5, 7, 30))
+    fold = lambda e, a, zone=la: compare.dst_fold_only("mismatch", res(e), res(a), zone)
+    assert fold([[pst]], [[pdt]])
+    assert fold([[("num", 1), pst]], [[("num", 1), pdt]])
+    assert not fold([[pdt]], [[pst]])                    # the other direction is not the collapse
+    assert not fold([[pst]], [[other]])                  # a different instant
+    assert not fold([[pst], [pdt]], [[pdt]])             # a missing row
+    assert not fold([[("num", 2)]], [[("num", 1)]])      # a collapsed count
+    assert not fold([[("num", 1), pst]], [[("num", 2), pdt]])
+    assert not fold([[pst]], [[pdt]], zone=None)         # no session zone
+    assert not fold([[pst]], [[pdt]], zone="UTC")        # no fall-back hour
+    assert not compare.dst_fold_only("duck_error", res([[pst]]), res([[pdt]]), la)
