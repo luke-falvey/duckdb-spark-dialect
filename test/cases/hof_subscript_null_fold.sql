@@ -49,3 +49,26 @@ SELECT try_element_at(transform(array(1), x -> x * 2), 5);
 SELECT transform(array(array(1)), x -> x)[0][-1];
 
 SELECT get(transform(array(1), x -> x * 2), -1);
+
+-- ===== a VOID / NULL-element array (nightly seed 9164 sweep-differential) =====
+-- @setup
+CREATE TABLE hsn_t (k INT, vc STRING) USING parquet;
+
+-- @setup
+INSERT INTO hsn_t VALUES (1, 'ab'), (NULL, NULL), (-3, 'k');
+
+SELECT transform(array(), x -> x)[-1];
+
+SELECT transform(array(), x -> x)[2];
+
+SELECT transform(array(), x -> x)[NULL];
+
+SELECT transform(array(NULL), x -> upper(x))[-1];
+
+SELECT transform(array(NULL), x -> raise_error('boom'))[-1];
+
+SELECT k, transform(array(), x -> x)[-1] || k FROM hsn_t;
+
+SELECT k, startswith(transform(array(NULL), x -> upper(x))[-1] || (~k), substring(vc, -1)) FROM hsn_t;
+
+SELECT k, transform(array(k), x -> x + 1)[-1], transform(array(k), x -> x + 1)[0] FROM hsn_t;
