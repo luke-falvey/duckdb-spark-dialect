@@ -12454,6 +12454,18 @@ static bool NonNullConstant(const Expression &expr) {
 	return IsSparkConstructor(*e) && !ContainsSubquery(*e) && !e->IsVolatile();
 }
 
+//! spark_null_item(NULL): an ANSI out-of-range item of the array constructor (SubscriptItem), which Spark declares not
+//! nullable (computeNullabilityFromArray); the table leaves it nullable for the dialect's own guards, a user's null
+//! test reads it through null_test_operand, an attribute it is through this
+static bool IsSparkNullItem(const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &f = e.Cast<BoundFunctionExpression>();
+	auto kernel = f.BindInfo() ? dynamic_cast<const SparkKernelData *>(f.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_null_item(");
+}
+
 //! The columns Spark declares not nullable from the plan's shape: a VALUES column whose every row is a non-nullable
 //! foldable value (a LocalRelation's attribute is nullable only where a row is), carried through projections that are
 //! plain column references and through CTE references; the null-supplying side of an outer join is not
@@ -12497,6 +12509,11 @@ static void CollectNonNullColumns(LogicalOperator &op, NonNullColumns &nonnull,
 				    nonnull.count({ref.Binding().table_index.index, ref.Binding().column_index.GetIndex()})) {
 					nonnull.emplace(projection.table_index.index, i);
 				}
+			} else if (!e.IsVolatile() && !ContainsSubquery(e) &&
+			           (NonNullableExpression(e) || IsSparkNullItem(e) || NonNullableOverColumns(e, nonnull))) {
+				// an alias of a non-nullable expression is a non-nullable attribute (array(s2, g)[3] AS y under
+				// ANSI: y IS NULL is false in the query above, live 3.5.10, seed 9166)
+				nonnull.emplace(projection.table_index.index, i);
 			}
 		}
 		break;
@@ -17811,6 +17828,65 @@ static bool NullIntolerantCall(const Expression &expr) {
 
 ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression &key, const LogicalType &value_type);
 
+//! (NullPropagationPlan) the plan's columns Spark declares not nullable (CollectNonNullColumns): IsNull of one folds
+static const NonNullColumns *null_propagation_nonnull = nullptr;
+
+//! NullPropagation: IsNull / IsNotNull of a non-nullable expression (SparkNonNullable) is false / true, its operand
+//! never evaluated (isnull(CAST(map(k, 2) AS STRING)) raises no NULL_MAP_KEY). IS UNKNOWN checks its operand first
+//! (check_arg). True when `expr` was folded
+static bool FoldNonNullTest(unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL &&
+	    expr->GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
+		return false;
+	}
+	auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
+	const Expression *operand = children.size() == 1 ? children[0].get() : nullptr;
+	while (operand && operand->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	       operand->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "check_arg" &&
+	       !operand->Cast<BoundFunctionExpression>().GetChildren().empty()) {
+		operand = operand->Cast<BoundFunctionExpression>().GetChildren()[0].get();
+	}
+	if (!operand || !(NonNullableExpression(*operand) ||
+	                  (null_propagation_nonnull && NonNullableOverColumns(*operand, *null_propagation_nonnull)))) {
+		return false;
+	}
+	auto alias = expr->GetAlias();
+	expr = make_uniq<BoundConstantExpression>(
+	    Value::BOOLEAN(expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL));
+	expr->SetAlias(alias);
+	return true;
+}
+
+//! FoldNonNullTest over `expr` bottom up, before the passes that rewrite its operands (NullConditionalConstantItems
+//! makes an ANSI out-of-range item of a literal array NULL, which hides that Spark declares it not nullable:
+//! nvl2(reverse(array(NULL)[5]), '', vc) is '' under ANSI, live 3.5.10, seed 9166)
+static void FoldNonNullTests(unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// In's ordered evaluation (WHEN v IS NULL THEN NULL WHEN v = item ... ELSE v IN (..)) keeps its first test for
+		// the passes that read that shape (OrderedInCase, NullConditionalConstantItems); NullPropagationExpression
+		// folds it after them
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		auto &checks = case_expr.CaseChecksMutable();
+		if (case_expr.ElseExpression() && case_expr.ElseExpression()->GetExpressionType() == ExpressionType::COMPARE_IN &&
+		    !checks.empty() && checks[0].when_expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
+			ExpressionIterator::EnumerateChildren(*checks[0].when_expr,
+			                                      [&](unique_ptr<Expression> &child) { FoldNonNullTests(child); });
+			FoldNonNullTests(checks[0].then_expr);
+			for (idx_t i = 1; i < checks.size(); i++) {
+				FoldNonNullTests(checks[i].when_expr);
+				FoldNonNullTests(checks[i].then_expr);
+			}
+			FoldNonNullTests(case_expr.ElseMutable());
+			return;
+		}
+	}
+	if (FoldNonNullTest(expr)) {
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { FoldNonNullTests(child); });
+	FoldNonNullTest(expr);
+}
+
 static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child, in_values);
@@ -18030,22 +18106,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
 	    expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
-		// NullPropagation: IsNull / IsNotNull of a non-nullable expression (SparkNonNullable) is false / true, its
-		// operand never evaluated (isnull(CAST(map(k, 2) AS STRING)) raises no NULL_MAP_KEY). IS UNKNOWN checks its operand
-		// first (check_arg)
-		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
-		const Expression *operand = children.size() == 1 ? children[0].get() : nullptr;
-		while (operand && operand->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-		       operand->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "check_arg" &&
-		       !operand->Cast<BoundFunctionExpression>().GetChildren().empty()) {
-			operand = operand->Cast<BoundFunctionExpression>().GetChildren()[0].get();
-		}
-		if (operand && NonNullableExpression(*operand)) {
-			auto alias = expr->GetAlias();
-			expr = make_uniq<BoundConstantExpression>(
-			    Value::BOOLEAN(expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL));
-			expr->SetAlias(alias);
-		}
+		FoldNonNullTest(expr);
 		return;
 	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE && !in_values) {
@@ -20449,6 +20510,7 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	// in an INSERT's VALUES cells), and ConvertToLocalRelation evaluates a Project / Filter / Limit over them before
 	// the push; a SELECT without FROM likewise. Over VALUES data an Aggregate's grouping keys and a Window's keys and
 	// arguments are a Project there (PullOutGroupingExpressions, ExtractWindowExpressions); its aggregates are pushed
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { FoldNonNullTests(*expr); });
 	bool child_local = op.children.size() == 1 && PushOverLocalData(*op.children[0]);
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && child_local) {
 		for (auto &expr : op.expressions) {
@@ -22611,7 +22673,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		auto local_ctes = LocalOnceCtes(*plan);
 		auto saved = push_local_ctes;
 		push_local_ctes = &local_ctes;
+		auto nonnull = ValuesNonNullColumns(*plan);
+		auto saved_nonnull = null_propagation_nonnull;
+		null_propagation_nonnull = &nonnull;
 		NullPropagationPlan(input.context, *plan);
+		null_propagation_nonnull = saved_nonnull;
 		push_local_ctes = saved;
 	}
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
@@ -25418,6 +25484,15 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto r = Arg(input, 1);
 	auto lt = Normalize(l->GetReturnType());
 	auto rt = Normalize(r->GetReturnType());
+	if (InSparkDialect(input.context) && IsNull(lt) != IsNull(rt) && (IsString(lt) || IsString(rt))) {
+		// a string compared with a VOID operand: type coercion replaces the VOID side by a NULL literal of the string
+		// type, which is never evaluated (live 3.5.10, both modes: '' >= element_at(array(), -1) and
+		// s = raise_error('x') are NULL, where i >= element_at(array(), -1) casts the item and raises; seed 9166)
+		auto &side = IsNull(lt) ? l : r;
+		if (!IsNullConstant(*side)) {
+			side = b.NullOf(side->GetReturnType());
+		}
+	}
 	if (InSparkDialect(input.context)) {
 		// a MAP (also inside a struct or an array) is neither orderable nor comparable for equality, also next to NULL
 		// (next to another type the operands differ first: BINARY_OP_DIFF_TYPES)
