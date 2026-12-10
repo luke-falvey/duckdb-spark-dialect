@@ -20480,8 +20480,11 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
 			name = key.substr(0, key.find('('));
 		}
+		// (the decimal kernels too: try_divide(dl0, 0 % d) evaluates 0 % d where dl0 is NULL, live 3.5.10)
 		bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
-		                   StringUtil::StartsWith(name, "spark_remainder") || name == "spark_kernel";
+		                   StringUtil::StartsWith(name, "spark_remainder") ||
+		                   StringUtil::StartsWith(name, "spark_decimal_divide") ||
+		                   StringUtil::StartsWith(name, "spark_decimal_remainder") || name == "spark_kernel";
 		bool null_intolerant = func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
 		                       !func.Function().HasBindLambdaCallback() && !right_first;
 		if (comparison || null_intolerant) {
@@ -20923,6 +20926,79 @@ static void FoldSucceedingConstants(ClientContext &context, unique_ptr<Expressio
 	                                      [&](unique_ptr<Expression> &child) { FoldSucceedingConstants(context, child); });
 }
 
+//! The attributes Spark's constraints make not NULL from a filter conjunct (scanNullIntolerantAttribute): a column
+//! reached from the conjunct's root through NullIntolerant expressions only (calls NULL for a NULL argument,
+//! comparisons, casts, NOT); a conjunction is split into its conjuncts first
+static void CollectInferredNotNull(const Expression &expr, vector<unique_ptr<Expression>> &out) {
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			CollectInferredNotNull(*child, out);
+		}
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		for (auto &known : out) {
+			if (known->Equals(expr)) {
+				return;
+			}
+		}
+		out.push_back(expr.Copy());
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// map_contains_key / array_contains as the dialect binds them: CASE WHEN c = false AND k IS NULL THEN false
+		// ELSE c END over c = list_contains(...), Spark's ArrayContains (NullIntolerant)
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		auto &else_expr = case_expr.Else();
+		if (case_expr.CaseChecks().size() == 1 && else_expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &name = else_expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+			bool contains = name == "list_contains" || name == "array_contains" || name == "map_contains";
+			bool repeated = false;
+			std::function<void(const Expression &)> find = [&](const Expression &e) {
+				repeated = repeated || e.Equals(else_expr);
+				ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { find(child); });
+			};
+			find(*case_expr.CaseChecks()[0].when_expr);
+			if (contains && repeated) {
+				CollectInferredNotNull(else_expr, out);
+			}
+		}
+		return;
+	}
+	bool through = BoundCastExpression::IsCast(expr) || expr.GetExpressionType() == ExpressionType::OPERATOR_CAST ||
+	               NullIntolerantCall(expr);
+	if (!through && expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto type = expr.GetExpressionType();
+		through = BoundComparisonExpression::IsComparison(expr) && type != ExpressionType::COMPARE_DISTINCT_FROM &&
+		          type != ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+	}
+	if (!through) {
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			return;
+		}
+		// (a conjunction below the root is no conjunct)
+		if (child.GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+		    child.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+			return;
+		}
+		CollectInferredNotNull(child, out);
+	});
+}
+
+static bool ReadsColumnRef(const Expression &expr, const Expression &column) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF && expr.Equals(column)) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ReadsColumnRef(child, column);
+	});
+	return found;
+}
+
 static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups) {
 	static const unordered_set<idx_t> NONE;
 	bool restricted = op.type == LogicalOperatorType::LOGICAL_FILTER ||
@@ -20955,6 +21031,14 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 		// THEN x END (Spark's And: a NULL left operand evaluates the right one)
 		Builder b(context);
 		vector<unique_ptr<Expression>> conjuncts;
+		// Spark's InferFiltersFromConstraints: isnotnull(a) for each attribute a conjunct reaches through
+		// NullIntolerant expressions (map_contains_key(CASE ... END, s2): s2), tested by whole-stage code before the
+		// first predicate that reads a (GeneratePredicateHelper; live 3.5.10, conf fuzz 9164: the CASE's map(ch, bi) of
+		// a row whose s2 is NULL is never built)
+		vector<unique_ptr<Expression>> inferred;
+		for (auto &expr : op.expressions) {
+			CollectInferredNotNull(*expr, inferred);
+		}
 		for (auto &expr : op.expressions) {
 			FoldSucceedingConstants(context, expr);
 			FactorOrConjuncts(expr);
@@ -20965,6 +21049,28 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 			bool volatile_before = false;
 			for (auto &part : parts) {
 				auto original = part->Copy();
+				unique_ptr<Expression> not_null;
+				if (!volatile_before && SubtreeCanThrow(*part)) {
+					for (auto &column : inferred) {
+						if (!ReadsColumnRef(*part, *column)) {
+							continue;
+						}
+						auto is_not_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL,
+						                                                      LogicalType::BOOLEAN);
+						is_not_null->GetChildrenMutable().push_back(column->Copy());
+						unique_ptr<Expression> test = std::move(is_not_null);
+						not_null = not_null ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+						                                                            std::move(not_null), std::move(test))
+						                    : std::move(test);
+					}
+				}
+				if (not_null && (before.empty() || volatile_before)) {
+					part = b.Case(std::move(not_null), std::move(part), b.NullOf(LogicalType::BOOLEAN));
+					volatile_before = volatile_before || original->IsVolatile();
+					before.push_back(std::move(original));
+					conjuncts.push_back(std::move(part));
+					continue;
+				}
 				if (!before.empty() && !volatile_before && SubtreeCanThrow(*part)) {
 					// only the conjuncts before it over the part's own tables (or fewer): Spark's PushPredicateThroughJoin
 					// moves a part over one side of a join below it, away from a conjunct that is the join key (which as
@@ -20994,16 +21100,26 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 							                : prior->Copy();
 						}
 					}
-					if (!condition) {
+					if (!condition && !not_null) {
 						volatile_before = volatile_before || original->IsVolatile();
 						before.push_back(std::move(original));
 						conjuncts.push_back(std::move(part));
 						continue;
 					}
-					vector<unique_ptr<Expression>> options;
-					options.push_back(std::move(condition));
-					options.push_back(b.Constant(Value::BOOLEAN(true)));
-					part = b.Case(b.Coalesce(std::move(options)), std::move(part), b.NullOf(LogicalType::BOOLEAN));
+					unique_ptr<Expression> when;
+					if (condition) {
+						vector<unique_ptr<Expression>> options;
+						options.push_back(std::move(condition));
+						options.push_back(b.Constant(Value::BOOLEAN(true)));
+						when = b.Coalesce(std::move(options));
+					}
+					if (not_null) {
+						// (the inferred tests first: they run before the predicate, the conjuncts before it in order)
+						when = when ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+						                                                    std::move(not_null), std::move(when))
+						            : std::move(not_null);
+					}
+					part = b.Case(std::move(when), std::move(part), b.NullOf(LogicalType::BOOLEAN));
 				}
 				volatile_before = volatile_before || original->IsVolatile();
 				before.push_back(std::move(original));
@@ -23091,6 +23207,9 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		                                 b.Cast(std::move(right), LogicalType::DOUBLE)),
 		                         interval_type, true);
 	}
+	// (the divisor as written: the overflow check below tests it for NULL, as the zero check leaves it; a copy of the
+	// check would make it a repeated subexpression, evaluated for every row: k <= 1 / d raised where k is NULL)
+	auto plain_right = right->Copy();
 	if (!TRY && AnsiEnabled(input.context) && IsNumeric(rt)) {
 		right = AnsiNonZero(b, std::move(right), left->Copy());
 	}
@@ -23105,7 +23224,7 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		vector<ExprP> inputs;
 		if (!TRY && AnsiEnabled(input.context)) {
 			inputs.push_back(left->Copy());
-			inputs.push_back(right->Copy());
+			inputs.push_back(std::move(plain_right));
 		}
 		auto quotient = b.Kernel(
 		    ScalarFunction(Identifier("spark_decimal_divide@@" + to_string(precision)), {wide_left, wide_right},
