@@ -16174,12 +16174,29 @@ static bool ContainsMapNullKeyRaise(const Expression &expr) {
 	return found;
 }
 
+static bool IsUserRaiseError(const Expression &expr);
+
+//! An And / Or (DuckDB evaluates every operand of one for a value; Spark's eval stops where it is decided) or a user's
+//! raise_error / assert_true (Spark never folds RaiseError) in the subtree
+static bool ContainsConjunctionOrUserRaise(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION || IsUserRaiseError(expr)) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsConjunctionOrUserRaise(child);
+	});
+	return found;
+}
+
 //! Foldable for Spark though not for DuckDB: over a constant map with a NULL key (CreateMap is foldable, and
 //! ConstantFolding raises NULL_MAP_KEY over no rows too: SELECT map(NULL, 1) FROM t WHERE false; conf-fuzz 9162-2).
-//! A lookup in such a map keeps its own mark's path (NullPropagation and the conditionals decide it first)
+//! A lookup in such a map keeps its own mark's path (NullPropagation and the conditionals decide it first); a subtree
+//! with an And / Or or a user's raise is folded by its parts instead (RaiseFoldErrors recurses: the conjunction walk
+//! short-circuits as Spark, a raise_error is not evaluated), not by DuckDB's executor whole
 static bool FoldsOnlyForSpark(const Expression &expr) {
 	return ContainsMapNullKeyRaise(expr) && !ContainsNullMapKeyLookup(expr) && SparkFoldableInput(expr) &&
-	       !SparkIsNondeterministic(expr);
+	       !SparkIsNondeterministic(expr) && !ContainsConjunctionOrUserRaise(expr);
 }
 
 [[noreturn]] void ThrowNullMapKey();

@@ -98,3 +98,26 @@ SELECT map(NULL, 1) FROM mnk_u;
 SELECT map(NULL, bi) FROM mnk_u;
 
 SELECT map_from_arrays(array(NULL), array(bi)) FROM mnk_u;
+
+-- an And / Or inside a foldable subtree short-circuits as Spark's eval (DuckDB evaluates every operand)
+SELECT NOT (true OR map_keys(map(NULL, 1)) = array(1)) FROM mnk_u;
+
+SELECT NOT (true OR map_keys(map(NULL, 1)) = array(1)) FROM mnk_u WHERE id < 0;
+
+-- a user's raise_error is never folded: a condition over it keeps the CASE conditional; a sibling still folds
+SELECT CASE WHEN raise_error('boom') IS NULL THEN map(NULL, 1) END FROM mnk_u WHERE id < 0;
+
+SELECT array(raise_error('boom'), map_keys(map(NULL, 1))[0]) FROM mnk_u WHERE id < 0;
+
+SELECT if(assert_true(1 = 1) IS NULL, map(NULL, 1), map(NULL, 2)) FROM mnk_u WHERE id < 0;
+
+-- a sort key and a grouping key over no rows
+SELECT id FROM mnk_u WHERE id < 0 ORDER BY map_keys(map(NULL, 1));
+
+SELECT count(*) FROM mnk_u WHERE id < 0 GROUP BY map_keys(map(NULL, 1));
+
+SELECT size(map_keys(map(NULL, 1))) > 0 AND id > 0 FROM mnk_u WHERE id < 0;
+
+SELECT coalesce(map_keys(map(NULL, 1)), array(id)) FROM mnk_u WHERE id < 0;
+
+SELECT abs(id) + size(map_keys(map(NULL, 1))) FROM mnk_u WHERE id < 0;
