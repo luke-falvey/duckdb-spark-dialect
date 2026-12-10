@@ -421,3 +421,12 @@ failing row comes first: `SELECT 1 INTERSECT SELECT pow(ai[3], 0) FROM VALUES (a
 live 3.5.10, local[2]). The dialect evaluates every row of the right side. INTERSECT ALL / EXCEPT ALL are not rewritten this way."""
 example = "SELECT true AS c0 FROM VALUES (1) AS a(x) INTERSECT SELECT map_contains_key(map(g, 1), 'b') AS c0 FROM VALUES ('b'), ('b'), (CAST(NULL AS STRING)) AS b(g)"
 spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+
+[[difference]]
+signature = "*lenient*|*"
+sql = '(?i)\bto_csv\s*\('
+reason = """Spark 3.5.10 defect, codegen-dependent (decision D7): to_csv of a struct with ONE field whose value is NULL raises a
+NullPointerException in generated code (live: SELECT to_csv(named_struct('a', IF(id = 0, NULL, id))) FROM range(2)),
+while the interpreted path (a VALUES inline table, ConvertToLocalRelation) and a folded literal give NULL; a struct with
+two or more fields prints the NULL field as empty (',1'). The dialect follows the interpreted answer, NULL."""
+example = "SELECT to_csv(named_struct('a', IF(id = 0, NULL, id))) FROM range(2)"
