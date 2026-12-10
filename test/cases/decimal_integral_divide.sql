@@ -1,0 +1,44 @@
+-- `div` of decimals (IntegralDivide): the operands keep their own types (no common decimal type), the exact quotient
+-- truncated toward zero, checked against DECIMAL(min(p1 - s1 + s2, 38), 0) (NULL, or NUMERIC_VALUE_OUT_OF_RANGE under
+-- ANSI), then wrapped to a BIGINT (Decimal.toLong keeps the low 64 bits). Live 3.5.10 goldens.
+-- @matrix spark.sql.ansi.enabled=false,true
+
+-- @setup
+CREATE TABLE did_t (id INT, a DECIMAL(38, 0), b DECIMAL(38, 10), c DECIMAL(5, 2), i INT, k INT) USING parquet;
+
+-- @setup
+INSERT INTO did_t VALUES (1, 99999999999999999999999999999999999999, 0.0000000001, -7.50, 2, NULL), (2, 10, 3.0000000000, 7.50, -2, 1), (3, 92233720368547758070, 10.0000000000, 0.01, 3, 1), (4, -9223372036854775808, 1.0000000000, -0.01, 0, 1), (5, NULL, 0.5000000000, NULL, 1, 1);
+
+SELECT id, a div b FROM did_t WHERE id > 1 ORDER BY id;
+
+SELECT id, a div b FROM did_t WHERE id = 1;
+
+SELECT id, k <= a div b FROM did_t ORDER BY id;
+
+SELECT id, c div b, b div c FROM did_t WHERE id > 1 AND id < 5 ORDER BY id;
+
+SELECT id, a div c FROM did_t WHERE id = 2 OR id = 3 OR id = 4 ORDER BY id;
+
+SELECT id, c div i FROM did_t WHERE i <> 0 ORDER BY id;
+
+SELECT id, a div i FROM did_t WHERE i <> 0 ORDER BY id;
+
+SELECT id, i div c FROM did_t WHERE c IS NOT NULL ORDER BY id;
+
+SELECT id, c div 2, c div -2, -c div 2 FROM did_t ORDER BY id;
+
+SELECT CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0)) div CAST(10.0 AS DECIMAL(3, 1));
+
+SELECT CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0)) div CAST(1.0 AS DECIMAL(2, 1));
+
+SELECT CAST(99999999999999999999999999999999999 AS DECIMAL(35, 0)) div 0.001;
+
+SELECT CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0)) div CAST(0.1 AS DECIMAL(2, 1));
+
+SELECT CAST(1234567890123456789012345678.9 AS DECIMAL(29, 1)) div CAST(0.0000000001 AS DECIMAL(10, 10));
+
+SELECT CAST(-1234567890123456789012345678.9 AS DECIMAL(29, 1)) div CAST(0.0000000003 AS DECIMAL(10, 10));
+
+SELECT CAST(9999999999 AS DECIMAL(10, 0)) div CAST(0.001 AS DECIMAL(3, 3)), CAST(-99999 AS DECIMAL(5, 0)) div CAST(0.01 AS DECIMAL(2, 2));
+
+SELECT typeof(CAST(1 AS DECIMAL(5, 0)) div CAST(0.01 AS DECIMAL(2, 2)));
