@@ -12844,14 +12844,16 @@ void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope, bool ha
 //! The operator produces at most one row, for NON_DETERMINISTIC_LATERAL_SUBQUERIES (Spark's maxRows <= 1)
 bool AtMostOneRow(LogicalOperator &op);
 
-//! The NULL_MAP_KEY / DUPLICATED_MAP_KEY check of a map's keys (BindMapFromArraysImpl): VOLATILE only so that a
-//! constant key list is not checked when the plan is optimized (Spark builds the map, and raises, per row)
+//! The NULL_MAP_KEY / DUPLICATED_MAP_KEY check of a map's keys, or the LAST_WIN dedup kernels (BindMapFromArraysImpl):
+//! VOLATILE only so that a key list that is not wholly constant is not checked when the plan is optimized (Spark
+//! builds the map, and raises, per row)
 bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
 	if (func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo()) {
 		return false;
 	}
 	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
-	return kernel && StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys");
+	return kernel && (StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys") ||
+	                  StringUtil::StartsWith(kernel->key, "map_dedup_"));
 }
 
 //! Expression::IsVolatile, except DuckDB's error() (VOLATILE so that it is not folded; raise_error and assert_true
@@ -26071,6 +26073,40 @@ void MapLengthCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
+//! map(NULL, v) / map_from_arrays(array(NULL, ...), v) for a row that reaches it (non-empty all-NULL keys, values not
+//! NULL): put's NULL_MAP_KEY, or putAll's length check before it (map_from_arrays of two constant arrays of different
+//! lengths: LENGTH_ERROR, decided when bound). One argument, the keys, as the key check IsSparkMapConstructor reads
+template <bool LENGTH_ERROR>
+void MapNullKeyRaiseKernel(DataChunk &args, ExpressionState &, Vector &) {
+	if (args.size() == 0) {
+		return;
+	}
+	if (LENGTH_ERROR) {
+		throw InvalidInputException(
+		    "[_LEGACY_ERROR_TEMP_2128] The key array and value array of MapData must have the same length.");
+	}
+	ThrowNullMapKey();
+}
+
+//! the per-row form, for keys or values that are not constant: putAll's length check (map_from_arrays), then
+//! NULL_MAP_KEY
+template <bool CHECK_LENGTHS>
+void MapNullKeyRowKernel(DataChunk &args, ExpressionState &, Vector &) {
+	if (args.size() == 0) {
+		return;
+	}
+	if (CHECK_LENGTHS) {
+		auto keys = args.data[0].GetValue(0);
+		auto values = args.data[1].GetValue(0);
+		if (!keys.IsNull() && !values.IsNull() &&
+		    ListValue::GetChildren(keys).size() != ListValue::GetChildren(values).size()) {
+			throw InvalidInputException(
+			    "[_LEGACY_ERROR_TEMP_2128] The key array and value array of MapData must have the same length.");
+		}
+	}
+	ThrowNullMapKey();
+}
+
 ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengths) {
 	CheckArgs(input, "map_from_arrays", 2, 2);
 	Builder b(input.context);
@@ -26111,18 +26147,41 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 			                                      make_uniq<BoundConstantExpression>(Value(map_type)), std::move(empty));
 		}
 		// keys of type array<void> that are not empty are all NULL (map(NULL, x), map_from_arrays(array(NULL), ...)):
-		// ArrayBasedMapBuilder raises NULL_MAP_KEY for the row, after putAll's length check (map_from_arrays)
-		auto key_count = b.Call("len", keys->Copy());
-		auto raise_message = make_uniq<BoundConstantExpression>(Value("[NULL_MAP_KEY] Cannot use null as map key."));
-		ExprP raise = b.Cast(b.Call("error", std::move(raise_message)), map_type);
-		if (check_lengths) {
-			auto length_message = make_uniq<BoundConstantExpression>(
-			    Value("[_LEGACY_ERROR_TEMP_2128] The key array and value array of MapData must have the same length."));
-			auto differ = b.Compare(ExpressionType::COMPARE_NOTEQUAL, key_count->Copy(), b.Call("len", values->Copy()));
-			raise = make_uniq<BoundCaseExpression>(std::move(differ),
-			                                       b.Cast(b.Call("error", std::move(length_message)), map_type),
-			                                       std::move(raise));
+		// ArrayBasedMapBuilder raises NULL_MAP_KEY for the row, after putAll's length check (map_from_arrays). A kernel,
+		// not DuckDB's VOLATILE error(): CreateMap / MapFromArrays are foldable when every child is, and ConstantFolding
+		// then raises it while optimizing, over no rows too (map(NULL, 1) ... WHERE id < 0; live 3.5.10). With a column
+		// child it is raised for a row only
+		Value constant_values;
+		if (keys->IsFoldable() && values->IsFoldable() && !keys->HasParameter() && !values->HasParameter() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *values, constant_values)) {
+			// the whole map is constant: a NULL values array makes a NULL map (MapFromArrays is null-safe); otherwise
+			// the map's form (map(<keys>, values), not nullable as CreateMap is: IsNull of it is folded first, live)
+			// over the raising keys, which ConstantFolding raises while optimizing
+			if (constant_values.IsNull()) {
+				return make_uniq<BoundConstantExpression>(Value(map_type));
+			}
+			// (MapFromArrays of two constant arrays is not nullable either; its length check comes first)
+			Value constant_keys_list;
+			bool length_error = false;
+			if (check_lengths && values->GetReturnType().id() == LogicalTypeId::LIST &&
+			    ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_keys_list) &&
+			    !constant_keys_list.IsNull()) {
+				length_error = ListValue::GetChildren(constant_keys_list).size() !=
+				               ListValue::GetChildren(constant_values).size();
+			}
+			ScalarFunction keys_fn(Identifier(length_error ? "map_null_key_raise_lengths" : "map_null_key_raise"),
+			                       {keys->GetReturnType()}, keys->GetReturnType(),
+			                       length_error ? MapNullKeyRaiseKernel<true> : MapNullKeyRaiseKernel<false>);
+			keys_fn.SetFallible();
+			auto raising_keys = b.Kernel(keys_fn, std::move(keys));
+			return b.Call("map", std::move(raising_keys), std::move(values));
 		}
+		auto key_count = b.Call("len", keys->Copy());
+		ScalarFunction raise_fn(Identifier(check_lengths ? "map_null_key_row_lengths" : "map_null_key_row"),
+		                        {keys->GetReturnType(), values->GetReturnType()}, map_type,
+		                        check_lengths ? MapNullKeyRowKernel<true> : MapNullKeyRowKernel<false>);
+		raise_fn.SetFallible();
+		ExprP raise = b.Kernel(raise_fn, keys->Copy(), values->Copy());
 		auto has_keys = b.Compare(ExpressionType::COMPARE_GREATERTHAN, std::move(key_count),
 		                          make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
 		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
@@ -26152,6 +26211,13 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		                       MapDedupIndexKernel<true>);
 		first_fn.SetFallible();
 		last_fn.SetFallible();
+		// as the key check below: not folded unless the whole map is constant (map(NULL || id, bi) over no rows builds
+		// no map and raises nothing; conf-fuzz 9162-2). The NULL key check is ArrayBasedMapBuilder.put's whatever the
+		// policy (Spark expert)
+		if (!keys->IsFoldable() || !values->IsFoldable()) {
+			first_fn.SetVolatile();
+			last_fn.SetVolatile();
+		}
 		auto first = b.Kernel(first_fn, keys->Copy());
 		auto last = b.Kernel(last_fn, keys->Copy());
 		auto new_keys = b.Call("list_select", std::move(keys), std::move(first));
@@ -29504,7 +29570,7 @@ static bool ConstantMapHasNullKey(ClientContext &context, const Expression &map)
 		return false;
 	}
 	try {
-		// (allow_unfoldable: the void-key builder's error() is VOLATILE for DuckDB)
+		// (allow_unfoldable: the key check and dedup kernels are VOLATILE for DuckDB unless keys and values fold for it)
 		ExpressionExecutor::EvaluateScalar(context, map, true);
 	} catch (std::exception &ex) {
 		// the map's builder (BindMapFromArraysImpl and siblings) raises NULL_MAP_KEY; other failures keep their own path
