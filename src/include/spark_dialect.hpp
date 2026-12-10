@@ -138,13 +138,15 @@ public:
 		return *context.registered_state->GetOrCreate<SparkStatementTextState>("spark_statement_text");
 	}
 };
-//! The query locations of the conditionals the user wrote in the statement being bound (If, CaseWhen, Coalesce and
+//! The select items of the statement being bound that are conditionals the user wrote (If, CaseWhen, Coalesce and
 //! the functions Spark replaces by them), collected before it is bound: a select item's bound root carries its column
 //! name instead of the conditional mark (ExpressionBinder::Bind copies the parsed alias), and its parsed node's location
 //! (SparkUserConditional)
 class SparkUserConditionalState final : public ClientContextState {
 public:
-	unordered_set<idx_t> locations;
+	//! a select item's location -> its name, for an item that is a conditional the user wrote and has a name (an
+	//! offset alone could be a view's, which indexes the view's own text)
+	unordered_map<idx_t, string> roots;
 	static SparkUserConditionalState &Get(ClientContext &context) {
 		return *context.registered_state->GetOrCreate<SparkUserConditionalState>("spark_user_conditionals");
 	}

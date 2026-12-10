@@ -16604,7 +16604,7 @@ const char *SparkConditionalAlias();
 static string SparkDisplayName(const Expression &expr);
 
 //! A CASE / COALESCE bound from a conditional the user wrote: the conditional mark, or (a select item's root, which
-//! carries its column name instead) the query location of a conditional the statement spells (the dialect's own CASE
+//! carries its column name instead) the location and name of a select item that is a conditional the statement spells (the dialect's own CASE
 //! at a select item's root carries its function's location: sqrt's guard in sqrt(if(..) - n))
 static bool SparkUserConditional(ClientContext &context, const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE &&
@@ -16618,7 +16618,10 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 	if (alias.empty() || alias == "__spark_null_guard" || !expr.GetQueryLocation().IsValid()) {
 		return false;
 	}
-	return SparkUserConditionalState::Get(context).locations.count(expr.GetQueryLocation().offset) > 0;
+	// (the item's name too: a view's offsets index the view's text and could coincide with the statement's)
+	auto &roots = SparkUserConditionalState::Get(context).roots;
+	auto found = roots.find(expr.GetQueryLocation().offset);
+	return found != roots.end() && found->second == alias.GetIdentifierName();
 }
 
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does
@@ -17223,11 +17226,21 @@ static void AnalysisNullabilityPlan(ClientContext &context, LogicalOperator &op,
 			AddAllColumns(*child, needed);
 		}
 		break;
-	default:
+	default: {
+		// a filter (HAVING) reads a grouping expression's output (Spark adds it to the Aggregate's outputs); any other
+		// operator (a window's ORDER BY) reads the grouping columns only as values, never their nullability
+		bool filter = op.type == LogicalOperatorType::LOGICAL_FILTER;
 		for (auto &expr : op.expressions) {
-			AddReferencedColumns(*expr, needed);
+			NeededColumns referenced;
+			AddReferencedColumns(*expr, referenced);
+			for (auto &column : referenced) {
+				if (filter || !group_tables.count(column.first)) {
+					needed.insert(column);
+				}
+			}
 		}
 		break;
+	}
 	}
 	for (auto &child : op.children) {
 		AnalysisNullabilityPlan(context, *child, needed, group_tables);

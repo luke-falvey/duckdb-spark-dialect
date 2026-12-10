@@ -99,3 +99,5 @@ SELECT element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2)) IS NUL
 SELECT greatest(0, element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2))) FROM ain;
 
 SELECT greatest(element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2)), 0) FROM ain
+
+SELECT element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2)) IS NULL AS z, rank() OVER (ORDER BY element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2))) FROM ain GROUP BY element_at(array(1, 2), if(regexp_extract('0', '', 3) = '', 1, 2))
