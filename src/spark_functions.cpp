@@ -19511,9 +19511,13 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 			}
 		}
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		PushFoldableIntoBranches(context, *expr);
-	});
+	if (op.type != LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+		// (not a VALUES row: its cells are cast to the INSERT target by SparkStoreAssign, which reads the CASEs the
+		// dialect builds there; Spark evaluates the rows at analysis)
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			PushFoldableIntoBranches(context, *expr);
+		});
+	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		SelfComparisonExpression(context, *expr);
 	});
