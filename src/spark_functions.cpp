@@ -15761,10 +15761,10 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 			RejectedAliasCastPlan(*statement.plan);
 		}
 		CheckOrderabilityPlan(*statement.plan, *dialect == "spark_strict");
-		if (*dialect == "spark_strict") {
-			// an array index the analyzer evaluates for an output column's nullability (MarkAnalysisIndex)
-			AnalysisNullabilityChecks(input.context, *statement.plan);
-		}
+		// an array index the analyzer evaluates for an output column's nullability (MarkAnalysisIndex): Spark raises
+		// it when the query is analyzed, also under a conditional or over a NULL array, which the fold model reaches
+		// no earlier (both dialects: the lenient one reports the error, at the analysis phase)
+		AnalysisNullabilityChecks(input.context, *statement.plan);
 		// an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL when the query is analyzed (Spark's parser raises
 		// it); the pre-optimizer pass below finds the literals already folded
 		TypedLiteralPlan(b, *statement.plan);
@@ -27737,8 +27737,21 @@ ExprP MarkAnalysisIndex(ClientContext &context, const LogicalType &base_type, co
 	if (type.id() != LogicalTypeId::LIST && type.id() != LogicalTypeId::ARRAY) {
 		return result;
 	}
+	// (the dialect's argument checks, check_arg(x, ..), are x to Spark: Length(RegExpExtract('0', '', 3)) is not
+	// nullable, so element_at(ai, length(regexp_extract('0', '', 3))) raises at analysis, live 3.5.10)
+	std::function<void(ExprP &)> unchecked = [&](ExprP &e) {
+		while (e->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		       e->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "check_arg" &&
+		       !e->Cast<BoundFunctionExpression>().GetChildren().empty()) {
+			ExprP inner = std::move(e->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
+			e = std::move(inner);
+		}
+		ExpressionIterator::EnumerateChildren(*e, [&](ExprP &child) { unchecked(child); });
+	};
+	auto index_unchecked = index.Copy();
+	unchecked(index_unchecked);
 	if (!SparkFoldableInput(index) || SparkIsNondeterministic(index) || ContainsSubquery(index) ||
-	    ContainsHigherOrderFunction(index) || SparkNullable(index, nullptr)) {
+	    ContainsHigherOrderFunction(index) || SparkNullable(*index_unchecked, nullptr)) {
 		return result;
 	}
 	Value ignored;

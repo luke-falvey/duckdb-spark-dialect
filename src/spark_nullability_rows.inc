@@ -28,6 +28,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"concat_ws", SparkNullRule::FIRST, "ConcatWs (the separator)"},
     {"format_string_impl", SparkNullRule::FIRST, "FormatString (the format)"},
     {"printf_impl", SparkNullRule::FIRST, "FormatString (the format)"},
+    {"length", SparkNullRule::CHILDREN, "Length (also DuckDB's length of a string or list: NULL only for a NULL argument)"},
     {"regexp_extract", SparkNullRule::CHILDREN, "RegExpExtract"},
     {"regexp_extract_index", SparkNullRule::CHILDREN, "RegExpExtract"},
     {"regexp_extract_row", SparkNullRule::CHILDREN, "RegExpExtract (a group index that is not a constant: '' when nothing matches)"},
