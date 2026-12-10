@@ -28683,8 +28683,9 @@ bool SparkEqualFoldedValues(ClientContext &context, const Expression &left, cons
 		return false;
 	}
 	auto fold = [&](const Expression &value, Value &result) {
-		return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
-		       !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
+		// (never a Nondeterministic value: spark_partition_id(), input_file_name(), reflect)
+		return value.IsFoldable() && !value.IsVolatile() && !SparkIsNondeterministic(value) &&
+		       !ContainsSubquery(value) && !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
 		       ExpressionExecutor::TryEvaluateScalar(context, value, result);
 	};
 	Value a, b;
