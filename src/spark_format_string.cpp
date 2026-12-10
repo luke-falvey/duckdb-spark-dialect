@@ -578,6 +578,11 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 			break;
 		}
 		int prec = spec.precision == -1 ? 0 : spec.precision == 0 ? 1 : spec.precision;
+		if (prec > MAX_FORMAT_EXPANSION || spec.width > MAX_FORMAT_EXPANSION) {
+			// (the zero padding and the zeros up to the precision are built on the heap too: live 3.5.10,
+			// %.1000000000a and %01000000000a raise, %.100000000a works)
+			FormatHeapError();
+		}
 		auto hex = JavaHexDoublePrecision(d, prec);
 		bool negative = std::signbit(d);
 		string out = negative ? "-" : spec.plus ? "+" : spec.space ? " " : "";
@@ -756,12 +761,15 @@ struct Piece {
 	//! MissingFormatArgumentException's message when the argument is not there: Formatter raises it when the print
 	//! loop reaches this specifier, after the conversions before it
 	string missing;
+	//! a %% padded past MAX_FORMAT_EXPANSION: OutOfMemoryError when the print loop reaches it (live 3.5.10:
+	//! format_string('%d %-999999999%', 'x') raises the %d's conversion error first)
+	bool heap_error = false;
 };
 
 vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 	vector<Piece> pieces;
 	auto add_literal = [&](const string &text) {
-		if (pieces.empty() || pieces.back().is_spec) {
+		if (pieces.empty() || pieces.back().is_spec || pieces.back().heap_error) {
 			pieces.emplace_back();
 		}
 		pieces.back().literal += text;
@@ -877,6 +885,11 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 			if (spec.left && spec.width == -1) {
 				FormatError("MISSING_FORMAT_WIDTH", JavaSpecText(spec, '%'));
 			}
+			if (spec.width > MAX_FORMAT_EXPANSION) {
+				pieces.emplace_back();
+				pieces.back().heap_error = true;
+				continue;
+			}
 			add_literal(Pad("%", spec, false));
 			continue;
 		}
@@ -955,6 +968,9 @@ struct ArgumentColumn {
 string FormatPieces(const vector<Piece> &pieces, DataChunk &args, vector<ArgumentColumn> &columns, idx_t row) {
 	string out;
 	for (auto &piece : pieces) {
+		if (piece.heap_error) {
+			FormatHeapError();
+		}
 		if (!piece.is_spec) {
 			out += piece.literal;
 			continue;

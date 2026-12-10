@@ -114,4 +114,14 @@ SELECT printf('%2147483648d', 1);
 
 SELECT length(format_string('%100000000d', 1)), length(format_string('%.10000000f', 1.0D));
 
-SELECT format_string('%2147483647d', 1)
+SELECT format_string('%2147483647d', 1);
+
+SELECT length(format_string('%.100000000a', 1.0D));
+
+SELECT format_string('%.1000000000a', 1.0D);
+
+SELECT format_string('%01000000000a', 1.0D);
+
+SELECT format_string('%d %-999999999%', 'x');
+
+SELECT format_string('%s %-999999999%', 'x')
