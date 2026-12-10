@@ -21846,8 +21846,9 @@ struct UpCastState {
 	//! materialized CTEs and their references by CTE index (Spark inlines a CTE, so CollapseProject reaches into it)
 	unordered_map<idx_t, LogicalMaterializedCTE *> ctes;
 	unordered_map<idx_t, vector<LogicalCTERef *>> cte_refs;
-	//! the Cast(operand AS DOUBLE) column a producer projection got for its column, shared by every consumer
-	map<pair<const LogicalProjection *, idx_t>, idx_t> collapsed_columns;
+	//! the column a producer projection (its Cast(operand AS DOUBLE)), a pass-through projection or a CTE (its
+	//! references) got for a column below it, shared by every consumer
+	map<pair<const void *, idx_t>, idx_t> collapsed_columns;
 };
 
 static void CollectUpCastCTEs(UpCastState &state, LogicalOperator &op) {
@@ -22070,7 +22071,7 @@ static void CollapsedFloatUpCasts(UpCastState &state, LogicalProjection &op) {
 		}
 		// the producer also computes Cast(operand AS DOUBLE); the pass-through projections above it pass that on
 		// (a TRY_CAST and a CAST of an INT / BIGINT to DOUBLE are the same: neither fails, so one column serves both)
-		auto key = make_pair(static_cast<const LogicalProjection *>(producer), column);
+		auto key = make_pair(static_cast<const void *>(producer), column);
 		auto cached = state.collapsed_columns.find(key);
 		idx_t double_column;
 		if (cached != state.collapsed_columns.end()) {
@@ -22084,19 +22085,30 @@ static void CollapsedFloatUpCasts(UpCastState &state, LogicalProjection &op) {
 		ColumnBinding binding(producer->table_index, ProjectionIndex(double_column));
 		for (auto it = path.rbegin(); it != path.rend(); ++it) {
 			if (it->projection) {
-				it->projection->expressions.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::DOUBLE, binding));
-				binding = ColumnBinding(it->projection->table_index,
-				                        ProjectionIndex(it->projection->expressions.size() - 1));
+				auto level = make_pair(static_cast<const void *>(it->projection), idx_t(binding.column_index));
+				auto passed = state.collapsed_columns.find(level);
+				if (passed == state.collapsed_columns.end()) {
+					it->projection->expressions.push_back(
+					    make_uniq<BoundColumnRefExpression>(LogicalType::DOUBLE, binding));
+					passed = state.collapsed_columns.emplace(level, it->projection->expressions.size() - 1).first;
+				}
+				binding = ColumnBinding(it->projection->table_index, ProjectionIndex(passed->second));
 				continue;
 			}
-			// (the definition's last output column: every reference of the CTE gets it)
+			// (the definition's last output column: every reference of the CTE gets it, once)
 			auto cte_index = it->cte_ref->cte_index.index;
-			state.ctes[cte_index]->column_count++;
-			for (auto ref : state.cte_refs[cte_index]) {
-				ref->chunk_types.push_back(LogicalType::DOUBLE);
-				ref->bound_columns.push_back(Identifier("__spark_double_" + to_string(ref->chunk_types.size())));
+			auto cte = state.ctes[cte_index];
+			auto level = make_pair(static_cast<const void *>(cte), idx_t(binding.column_index));
+			auto passed = state.collapsed_columns.find(level);
+			if (passed == state.collapsed_columns.end()) {
+				cte->column_count++;
+				for (auto ref : state.cte_refs[cte_index]) {
+					ref->chunk_types.push_back(LogicalType::DOUBLE);
+					ref->bound_columns.push_back(Identifier("__spark_double_" + to_string(ref->chunk_types.size())));
+				}
+				passed = state.collapsed_columns.emplace(level, it->cte_ref->chunk_types.size() - 1).first;
 			}
-			binding = ColumnBinding(it->cte_ref->table_index, ProjectionIndex(it->cte_ref->chunk_types.size() - 1));
+			binding = ColumnBinding(it->cte_ref->table_index, ProjectionIndex(passed->second));
 		}
 		auto alias = expr->GetAlias();
 		expr = make_uniq<BoundColumnRefExpression>(LogicalType::DOUBLE, binding);
