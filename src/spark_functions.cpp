@@ -3247,8 +3247,16 @@ U128 PowerOfTen(idx_t n) {
 
 //! Spark's decimal division: both operands as DECIMAL(38, s1) / DECIMAL(38, s2), the quotient rounded HALF_UP to the
 //! scale of the result DECIMAL(38, S) (the caller narrows it to Spark's precision); NULL when the divisor is zero or
-//! the quotient has more than `precision` digits. Exact, unlike a division through DOUBLE.
-void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx_t precision) {
+//! the quotient has more than `precision` digits (or the error overflow_message, in ANSI mode). Exact, unlike a division through DOUBLE.
+void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx_t precision,
+                         const string &overflow_message) {
+	// (ANSI: an overflow raises overflow_message here, where the operands are, instead of a NULL a caller re-tests)
+	auto overflow = [&]() -> optional<hugeint_t> {
+		if (!overflow_message.empty()) {
+			throw InvalidInputException(overflow_message);
+		}
+		return optional<hugeint_t>();
+	};
 	auto s1 = idx_t(DecimalType::GetScale(args.data[0].GetType()));
 	auto s2 = idx_t(DecimalType::GetScale(args.data[1].GetType()));
 	auto scale = idx_t(DecimalType::GetScale(result.GetType()));
@@ -3268,7 +3276,7 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 		    auto ub = ToU128(b < hugeint_t(0) ? -b : b);
 		    auto finish = [&](U128 q) -> optional<hugeint_t> {
 			    if (q >= limit) {
-				    return optional<hugeint_t>();
+				    return overflow();
 			    }
 			    auto value = FromU128(q);
 			    return negative ? optional<hugeint_t>(-value) : optional<hugeint_t>(value);
@@ -3310,7 +3318,7 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 			    // another digit is past `precision` digits once q has precision - 1 of them
 			    for (int64_t i = 0; i < shift; i++) {
 				    if (q >= digit_limit) {
-					    return optional<hugeint_t>();
+					    return overflow();
 				    }
 				    q = q * U128(10) + U128(next_digit());
 			    }
@@ -20599,6 +20607,11 @@ static void CollectAggregateGroups(LogicalOperator &op, unordered_set<idx_t> &gr
 //! the input it always evaluates (CASE's first condition, COALESCE's first argument), a higher-order function's
 //! arguments not at all. The result is the set of nodes that hold such a repeated subexpression that can raise.
 static bool CseLeaf(const Expression &expr) {
+	// (a foldable subtree is a literal by the time Spark's codegen counts: ConstantFolding runs first; the dialect's
+	// bindings repeat some, `d - 0.0` tests its bound literal for NULL)
+	if (expr.IsFoldable()) {
+		return true;
+	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
 	case ExpressionClass::BOUND_CONSTANT:
@@ -21160,6 +21173,10 @@ static bool StrictNullNode(const Expression &expr, vector<const Expression *> &c
 				checked_divisor = divisor_kernel && StringUtil::StartsWith(divisor_kernel->key, "spark_ansi_nonzero(");
 			}
 			return checked_divisor && all_children();
+		}
+		if (StringUtil::StartsWith(key, "spark_decimal_divide@@") && StringUtil::Contains(key, "@@ansi")) {
+			// (ANSI: an overflow raises, a zero divisor raised before)
+			return all_children();
 		}
 		// Add / Subtract / Multiply of integers (ANSI raises, otherwise wraps), UnaryMinus, Abs, Ceil / Floor, a cast
 		// to a string
@@ -23674,9 +23691,6 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		                                 b.Cast(std::move(right), LogicalType::DOUBLE)),
 		                         interval_type, true);
 	}
-	// (the divisor as written: the overflow check below tests it for NULL, as the zero check leaves it; a copy of the
-	// check would make it a repeated subexpression, evaluated for every row: k <= 1 / d raised where k is NULL)
-	auto plain_right = right->Copy();
 	if (!TRY && AnsiEnabled(input.context) && IsNumeric(rt)) {
 		right = AnsiNonZero(b, std::move(right), left->Copy());
 	}
@@ -23688,24 +23702,27 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		auto wide_left = LogicalType::DECIMAL(38, DecimalType::GetScale(left_type));
 		auto wide_right = LogicalType::DECIMAL(38, DecimalType::GetScale(right_type));
 		auto precision = idx_t(DecimalType::GetWidth(result_type));
-		vector<ExprP> inputs;
+		// ANSI: the kernel raises the overflow itself (Decimal.toPrecision without nullOnOverflow), from the operands it
+		// has; re-testing a NULL result against copies of the operands made a divisor expression a repeated
+		// subexpression, evaluated for every row (dl0 / (d - 0.00) raised where Spark never divides)
+		string overflow_message;
 		if (!TRY && AnsiEnabled(input.context)) {
-			inputs.push_back(left->Copy());
-			inputs.push_back(std::move(plain_right));
+			overflow_message = StringUtil::Format(
+			    "[NUMERIC_VALUE_OUT_OF_RANGE] The result cannot be represented as Decimal(%d, %d). If necessary set "
+			    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
+			    DecimalType::GetWidth(result_type), DecimalType::GetScale(result_type));
 		}
-		auto quotient = b.Kernel(
-		    ScalarFunction(Identifier("spark_decimal_divide@@" + to_string(precision)), {wide_left, wide_right},
-		                   LogicalType::DECIMAL(38, DecimalType::GetScale(result_type)),
-		                   [precision](DataChunk &args, ExpressionState &state, Vector &out) {
-			                   DecimalDivideKernel(args, state, out, precision);
-		                   }),
-		    b.Cast(std::move(left), wide_left), b.Cast(std::move(right), wide_right));
-		auto result = b.Cast(std::move(quotient), result_type);
-		if (!inputs.empty()) {
-			// the divisor is not zero here (AnsiNonZero): NULL is an overflow
-			return AnsiDecimalOverflowCheck(b, std::move(result), std::move(inputs), result_type);
+		ScalarFunction divide(Identifier("spark_decimal_divide@@" + to_string(precision) +
+		                                 (overflow_message.empty() ? "" : "@@ansi")),
+		                      {wide_left, wide_right}, LogicalType::DECIMAL(38, DecimalType::GetScale(result_type)),
+		                      [precision, overflow_message](DataChunk &args, ExpressionState &state, Vector &out) {
+			                      DecimalDivideKernel(args, state, out, precision, overflow_message);
+		                      });
+		if (!overflow_message.empty()) {
+			divide.SetFallible();
 		}
-		return result;
+		auto quotient = b.Kernel(divide, b.Cast(std::move(left), wide_left), b.Cast(std::move(right), wide_right));
+		return b.Cast(std::move(quotient), result_type);
 	}
 	return b.Kernel(ScalarFunction(Identifier("spark_divide"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 	                               LogicalType::DOUBLE, DoubleDivideKernel),
