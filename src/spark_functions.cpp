@@ -12282,6 +12282,21 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		auto &name = func.Function().GetName().GetIdentifierName();
+		if (name == "list_value" || name == "struct_pack" || name == "map") {
+			// CreateArray / CreateNamedStruct / CreateMap are never NULL (complexTypeCreator.scala: nullable = false),
+			// whatever their arguments: array(max(x)) IS NULL is false (live 3.5.10, conf-fuzz seed 9165)
+			return true;
+		}
+		if (name == "spark_kernel" && !func.GetChildren().empty() && func.BindInfo()) {
+			// array_sort's result wrapper (a HigherOrderFunction: nullable as its arguments are, array_sort(
+			// collect_set(x)) IS NULL is false, conf-fuzz seed 9165), and size (Size: nullable as its child is)
+			auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
+			if (kernel && (StringUtil::StartsWith(kernel->key, "spark_hof_result(") ||
+			               StringUtil::StartsWith(kernel->key, "spark_size_ansi(") ||
+			               StringUtil::StartsWith(kernel->key, "spark_size("))) {
+				return IsNonNullableAggregateValue(*func.GetChildren()[0], aggregates);
+			}
+		}
 		if ((name == "list_sort" || name == "list_reverse_sort" || name == "list_transform") &&
 		    !func.GetChildren().empty()) {
 			// SortArray / ArrayTransform are nullable as their array is: sort_array(collect_list(x)) IS NOT NULL is
@@ -23755,12 +23770,20 @@ ExprP DivisorFirst(Builder &b, ExprP quotient, ExprP divisor, bool zero_is_null)
 		// (soundex(s) as a divisor is NULL)
 		divisor = b.Cast(std::move(divisor), LogicalType::DOUBLE, true);
 	}
-	ExprP skip = b.IsNull(divisor->Copy());
+	// (the divisor once in the test: COALESCE(d = 0, true) rather than d IS NULL OR d = 0, which Spark's subexpression
+	// elimination, as the dialect counts it, would see as a repeated divisor and evaluate for every row: k <= x div
+	// hour(timestamp_millis(bi)) raised where k is NULL; conf-fuzz seed 9165)
+	ExprP skip;
 	if (zero_is_null && IsNumeric(Normalize(divisor->GetReturnType()))) {
 		auto zero = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
 		                                              b.Cast(std::move(divisor), LogicalType::DOUBLE),
 		                                              b.Constant(Value::DOUBLE(0)));
-		skip = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(skip), std::move(zero));
+		vector<ExprP> options;
+		options.push_back(std::move(zero));
+		options.push_back(b.Constant(Value::BOOLEAN(true)));
+		skip = b.Coalesce(std::move(options));
+	} else {
+		skip = b.IsNull(std::move(divisor));
 	}
 	return b.Case(std::move(skip), b.NullOf(type), std::move(quotient));
 }
@@ -25327,6 +25350,32 @@ ExprP BindZeroKey(FunctionBindExpressionInput &input) {
 	              b.Constant(Value::DOUBLE(0))));
 	return b.Case(std::move(is_negative_zero), b.Constant(Value::DOUBLE(-4.9406564584124654e-324)),
 	              std::move(as_double));
+}
+
+//! millis_exact(n): the instant (TIMESTAMP WITH TIME ZONE) of timestamp_millis. Spark's MillisToTimestamp takes the
+//! integral types and multiplies by 1000 with Math.multiplyExact: past the long range an ArithmeticException "long
+//! overflow", with or without ANSI (live 3.5.10, conf-fuzz seed 9165: DuckDB's own multiplication overflow leaked)
+ExprP BindMillisExact(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "millis_exact", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	ScalarFunction function(Identifier("spark_millis_to_instant@@"), {LogicalType::BIGINT}, LogicalType::TIMESTAMP_TZ,
+	                        [](DataChunk &args, ExpressionState &, Vector &result) {
+		                        UnaryExecutor::Execute<int64_t, timestamp_tz_t>(
+		                            args.data[0], result, args.size(), [&](int64_t millis) {
+			                            int64_t micros;
+			                            if (!TryMultiplyOperator::Operation(millis, Interval::MICROS_PER_MSEC, micros)) {
+				                            throw InvalidInputException("long overflow"); // Math.multiplyExact
+			                            }
+			                            if (!timestamp_t(micros).IsFinite()) {
+				                            throw ConversionException("Timestamp microseconds out of range: %lld",
+				                                                      (long long)micros);
+			                            }
+			                            return timestamp_tz_t(micros);
+		                            });
+	                        });
+	function.SetFallible();
+	return b.Kernel(function, b.Cast(std::move(value), LogicalType::BIGINT));
 }
 
 //! seconds_exact(n): the instant (TIMESTAMP WITH TIME ZONE) of timestamp_seconds. Integral and decimal seconds go
@@ -34084,6 +34133,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"days_arg", BindDaysArg},
 	    {"invalid_literal_days", BindInvalidLiteralDays},
 	    {"seconds_exact", BindSecondsExact},
+	    {"millis_exact", BindMillisExact},
 	    {"window_duration", BindWindowDuration},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},
