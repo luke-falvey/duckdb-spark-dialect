@@ -138,6 +138,19 @@ public:
 		return *context.registered_state->GetOrCreate<SparkStatementTextState>("spark_statement_text");
 	}
 };
+//! The select items of the statement being bound that are conditionals the user wrote (If, CaseWhen, Coalesce and
+//! the functions Spark replaces by them), collected before it is bound: a select item's bound root carries its column
+//! name instead of the conditional mark (ExpressionBinder::Bind copies the parsed alias), and its parsed node's location
+//! (SparkUserConditional)
+class SparkUserConditionalState final : public ClientContextState {
+public:
+	//! a named select item's location -> (its name, whether it is a conditional the user wrote); a view's items index
+	//! the view's own text, so only a location and name that both match decide
+	unordered_map<idx_t, std::pair<string, bool>> roots;
+	static SparkUserConditionalState &Get(ClientContext &context) {
+		return *context.registered_state->GetOrCreate<SparkUserConditionalState>("spark_user_conditionals");
+	}
+};
 //! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
 //! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
 string SparkDecimalLiteralType(const string &number, string &plain);

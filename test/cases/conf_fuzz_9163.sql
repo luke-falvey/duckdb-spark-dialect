@@ -75,3 +75,9 @@ SELECT s, coalesce(s, if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 'a
 SELECT s, right(s, if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 1, 2)) FROM f63 ORDER BY s;
 
 SELECT right('abc', if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 1, 2));
+
+SELECT sqrt(if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 4, 9) - n) FROM f63;
+
+SELECT sqrt(if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 4, 9) - n) AS x FROM f63;
+
+SELECT if(n > 0, if('x' NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 4, 9), 0) AS x FROM f63 ORDER BY n
