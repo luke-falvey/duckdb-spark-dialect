@@ -25953,34 +25953,12 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 		// Spark truncates the microseconds of a fraction ((d * 1e6).toLong); DuckDB's to_timestamp rounds them, so pass
 		// the truncated whole microseconds (to_timestamp's rounding gives them back exactly)
 		// a NaN or infinite value is NULL (SecondsToTimestamp: d.isNaN || d.isInfinite)
-		// (d * 1e6).toLong saturates at the long range (Java's double-to-long conversion): timestamp_seconds(1e30) is
-		// Long.MaxValue microseconds, not an error (conf-fuzz seed 9166; DuckDB's to_timestamp raised "Epoch seconds out
-		// of range"); an instant DuckDB cannot hold (its infinities) raises as timestamp_micros does
-		ScalarFunction function(
-		    Identifier("spark_double_seconds_to_instant@@"), {LogicalType::DOUBLE}, LogicalType::TIMESTAMP_TZ,
-		    [instant](DataChunk &args, ExpressionState &, Vector &result) {
-			    UnaryExecutor::Execute<double, timestamp_tz_t>(
-			        args.data[0], result, args.size(), [&](double seconds) -> optional<timestamp_tz_t> {
-				        if (std::isnan(seconds) || std::isinf(seconds)) {
-					        return optional<timestamp_tz_t>();
-				        }
-				        double scaled = std::trunc(seconds * 1000000.0);
-				        int64_t micros;
-				        if (scaled >= 9223372036854775807.0) {
-					        micros = NumericLimits<int64_t>::Maximum();
-				        } else if (scaled <= -9223372036854775808.0) {
-					        micros = NumericLimits<int64_t>::Minimum();
-				        } else {
-					        micros = int64_t(scaled);
-				        }
-				        if (micros == NumericLimits<int64_t>::Minimum()) {
-					        throw ConversionException("Timestamp microseconds out of range: %lld", (long long)micros);
-				        }
-				        return optional<timestamp_tz_t>(instant(micros));
-			        });
-		    });
-		function.SetFallible();
-		return b.Kernel(function, b.Cast(std::move(value), LogicalType::DOUBLE));
+		auto as_double = b.Cast(std::move(value), LogicalType::DOUBLE);
+		auto finite = b.Call("isfinite", as_double->Copy());
+		auto micros = b.Call("trunc", b.Op("*", std::move(as_double), b.Constant(Value::DOUBLE(1000000.0))));
+		auto instant = b.Call("to_timestamp", b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0))));
+		auto type = instant->GetReturnType();
+		return b.Case(std::move(finite), std::move(instant), b.NullOf(type));
 	}
 	return b.Call("to_timestamp", b.Cast(std::move(value), LogicalType::DOUBLE));
 }

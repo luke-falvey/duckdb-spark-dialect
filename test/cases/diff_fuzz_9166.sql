@@ -43,8 +43,9 @@ SELECT id, isnull(id div i) <=> NULL, NULL <=> isnotnull(id div i) FROM df66_p O
 -- a nullable operand is evaluated
 SELECT id, (id div i) <=> NULL FROM df66_p WHERE i <> 0 ORDER BY id;
 
--- conf-fuzz seed 9166 #6: timestamp_seconds of a DOUBLE is (d * 1e6).toLong, saturating at the long range, NULL for
--- NaN / Infinity (an instant at the long range itself is DuckDB's infinity: timestamp-extreme-instants)
+-- conf-fuzz seed 9166 #6: timestamp_seconds of a DOUBLE is (d * 1e6).toLong, NULL for NaN / Infinity; every value
+-- that does not saturate matches (a saturated one is the long range's instant, DuckDB's infinity: the
+-- timestamp-extreme-instants known difference, coordinator ruling)
 SELECT CAST(timestamp_seconds(CAST(1.2e11 AS DOUBLE)) AS STRING), CAST(timestamp_seconds(CAST(-1.2e11 AS DOUBLE)) AS STRING), CAST(timestamp_seconds(CAST(1.5 AS DOUBLE)) AS STRING), CAST(timestamp_seconds(CAST(-0.0000015 AS DOUBLE)) AS STRING);
 
 SELECT CAST(timestamp_seconds(CAST('NaN' AS DOUBLE)) AS STRING), CAST(timestamp_seconds(CAST('Infinity' AS FLOAT)) AS STRING);
