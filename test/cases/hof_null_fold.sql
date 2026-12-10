@@ -90,3 +90,35 @@ SELECT b FROM hnf_t WHERE (map_concat(map('a', 1), map('a', 2)) IS NULL AND NULL
 SELECT str_to_map('a:1,a:2') IS NULL, map_from_entries(array(struct('a', 1), struct('a', 2))) IS NOT NULL FROM hnf_t;
 
 SELECT str_to_map(s) IS NULL, map_from_entries(array(struct('a', 1), NULL)) IS NULL FROM hnf_t ORDER BY 1;
+
+-- ===== MapConcat is never folded, not even over literals (live: its optimized plan keeps map_concat(null, ...)) =====
+SELECT ascii(regexp_extract(s, '', 2)) + element_at(map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1)), 1) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + element_at(map_concat(map(1, 1), CAST(NULL AS MAP<INT, INT>)), 1) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + element_at(map_concat(CAST(NULL AS MAP<INT, INT>), CAST(NULL AS MAP<INT, INT>)), 1) FROM hnf_t;
+
+SELECT ascii(regexp_extract(s, '', 2)) + size(map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1))) FROM hnf_t;
+
+SELECT map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1)), map_concat(map(1, 1), map(2, 2)), map_concat(map(1, 1), map(1, 2)) IS NULL FROM hnf_t;
+
+-- ===== never folded: no error of its own over no rows; a conditional over one keeps its condition =====
+SELECT map_concat(map(1, 1), map(1, 2)) FROM hnf_t WHERE false;
+
+SELECT map_concat(map(1, 1), map(1, 2)) FROM hnf_t WHERE s = 'none';
+
+SELECT if(ascii(regexp_extract(s, '', 2)) > 0, map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1)), NULL) FROM hnf_t;
+
+SELECT CASE WHEN ascii(regexp_extract(s, '', 2)) > 0 THEN map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1)) END FROM hnf_t;
+
+SELECT if(ascii(regexp_extract(s, '', 2)) > 0, transform(CAST(NULL AS ARRAY<INT>), x -> x), NULL) FROM hnf_t;
+
+SELECT array_sort(array(3, 1, 2)), array_compact(array(1, NULL)) FROM hnf_t WHERE false;
+
+-- ===== a never-folded call is no fold failure for the rewrites that remove it (ReplaceNullWithFalseInPredicate,
+-- SimplifyBinaryComparison): its duplicate key is raised per row only =====
+SELECT b FROM hnf_t WHERE (size(map_concat(map(1, 1), map(1, 2))) > 0 AND NULL) OR b ORDER BY b;
+
+SELECT b FROM hnf_t WHERE element_at(map_concat(map(1, 1), map(1, 2)), 1) = 1 AND NULL OR b ORDER BY b;
+
+SELECT b FROM hnf_t WHERE size(map_concat(map(1, 1), map(1, 2))) = size(map_concat(map(1, 1), map(1, 2))) OR b ORDER BY b;

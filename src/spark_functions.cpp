@@ -16466,9 +16466,63 @@ static bool ContainsHigherOrderFunction(const Expression &expr) {
 //! fallible part of a projection's column that something reads (ColumnPruning drops the others first) is evaluated
 //! here and its error raised; the branches a conditional does not always take (CASE's THEN / ELSE and later WHENs,
 //! COALESCE's later arguments) are not, as Spark does not fold them.
+//! The call under a never-folded tag whose children are the Spark expression's own (map_concat's maps), or nullptr
+static Expression *NeverFoldedCall(Expression &value) {
+	if (value.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    value.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "map_concat") {
+		return &value;
+	}
+	Expression *found = nullptr;
+	ExpressionIterator::EnumerateChildren(value, [&](Expression &child) {
+		if (!found) {
+			found = NeverFoldedCall(child);
+		}
+	});
+	return found;
+}
+
+static bool HasListLambdaCall(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info && dynamic_cast<const ListLambdaBindData *>(info.get())) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || HasListLambdaCall(child); });
+	return found;
+}
+
+static void RaiseFoldErrors(ClientContext &context, Expression &expr);
+
+//! A macro Spark implements as a higher-order function (array_compact, array_sort(a)): only the parts outside its
+//! lambda calls are folded (the arguments), never the call
+static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression &expr) {
+	if (!HasListLambdaCall(expr)) {
+		RaiseFoldErrors(context, expr);
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
+		if (child.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
+			RaiseFoldErrorsOutsideLambdaCalls(context, child);
+		}
+	});
+}
+
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	if (IsNullMapKeyLookup(expr)) {
 		ThrowNullMapKey();
+	}
+	if (IsHofResult(expr) && !expr.Cast<BoundFunctionExpression>().GetChildren().empty()) {
+		// a call Spark never folds (MapConcat, a higher-order function): over no rows it raises nothing of its own;
+		// its arguments are folded (map_concat(map(1, 1), map(1, 2)) over no rows is empty, live 3.5.10)
+		auto &value = *expr.Cast<BoundFunctionExpression>().GetChildren()[0];
+		if (auto call = NeverFoldedCall(value)) {
+			ExpressionIterator::EnumerateChildren(*call, [&](Expression &arg) { RaiseFoldErrors(context, arg); });
+			return;
+		}
+		RaiseFoldErrorsOutsideLambdaCalls(context, value);
+		return;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
 		// And / Or (left-associative in Spark; flattened here): the leading run of foldable operands is one foldable
@@ -16635,9 +16689,44 @@ static SparkFold SparkFoldChildren(ClientContext &context, const Expression &exp
 	return fails ? SparkFold::FAILS : SparkFold::KEPT;
 }
 
+//! A never-folded call's own folding (as RaiseFoldErrors): its arguments, or the parts outside its lambda calls; KEPT
+//! unless one of them fails
+static SparkFold SparkFoldNeverFolded(ClientContext &context, const Expression &expr) {
+	bool fails = false;
+	std::function<void(const Expression &)> outside = [&](const Expression &e) {
+		if (fails) {
+			return;
+		}
+		if (!HasListLambdaCall(e)) {
+			Value ignored;
+			fails = SparkFoldExpression(context, e, ignored) == SparkFold::FAILS;
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+			if (child.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
+				outside(child);
+			}
+		});
+	};
+	auto &value = *expr.Cast<BoundFunctionExpression>().GetChildren()[0];
+	if (auto call = NeverFoldedCall(const_cast<Expression &>(value))) {
+		ExpressionIterator::EnumerateChildren(*call, [&](const Expression &arg) {
+			Value ignored;
+			fails = fails || SparkFoldExpression(context, arg, ignored) == SparkFold::FAILS;
+		});
+	} else {
+		outside(value);
+	}
+	return fails ? SparkFold::FAILS : SparkFold::KEPT;
+}
+
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value) {
 	if (IsNullMapKeyLookup(expr)) {
 		return SparkFold::FAILS;
+	}
+	if (IsHofResult(expr) && !expr.Cast<BoundFunctionExpression>().GetChildren().empty()) {
+		// a call Spark never folds (MapConcat, a higher-order function): only its arguments are folded
+		return SparkFoldNeverFolded(context, expr);
 	}
 	if ((expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) &&
@@ -17178,7 +17267,10 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 				return true;
 			}
 			Value result;
+			// (not what Spark never folds: map_concat(NULL, m), a higher-order function over a NULL array stay calls,
+			// and the CASE stays; live 3.5.10)
 			return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
+			       !ContainsHigherOrderFunction(value) &&
 			       ExpressionExecutor::TryEvaluateScalar(context, value, result) && result.IsNull();
 		};
 		bool else_null = else_expr && folds_to_null(*else_expr);
@@ -26647,6 +26739,8 @@ ExprP BindConfBool(FunctionBindExpressionInput &input) {
 }
 
 // map_concat: a NULL map makes the result NULL (DuckDB treats it as empty)
+ExprP SparkNeverFolded(Builder &b, ExprP value);
+
 ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	vector<ExprP> args;
@@ -26702,7 +26796,9 @@ ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 		result = b.Kernel(check_fn, std::move(result), std::move(all_keys));
 	}
 	auto type = result->GetReturnType();
-	return b.Case(std::move(any_null), b.NullOf(type), std::move(result));
+	// (MapConcat is never folded in Spark 3.5.10, not even map_concat(NULL, NULL): live, its optimized plan keeps the
+	// call, so a NULL argument makes no NULL literal for NullPropagation)
+	return SparkNeverFolded(b, b.Case(std::move(any_null), b.NullOf(type), std::move(result)));
 }
 
 //! (keys, values) -> keys, once each row's two lists have the same length (ArrayBasedMapBuilder.putAll checks it
@@ -29131,15 +29227,21 @@ ExprP BindInternalDouble(FunctionBindExpressionInput &input) {
 	return InternalDoubleCast(input.context, Arg(input, 0), false);
 }
 
-ExprP BindHofResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "hof_result", 1, 1);
-	Builder b(input.context);
-	auto value = Arg(input, 0);
+//! value, tagged as an expression Spark never folds (a higher-order function, or a class whose foldable is false even
+//! over literals, such as MapConcat): ContainsHigherOrderFunction reads the tag, so neither NullPropagation nor
+//! ConstantFolding emulation folds through it
+ExprP SparkNeverFolded(Builder &b, ExprP value) {
 	auto type = value->GetReturnType();
 	ScalarFunction marker(Identifier("spark_hof_result"), {type}, type, HofNullGuardKernel);
 	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	marker.SetStatisticsCallback(PassThroughStatistics);
 	return b.Kernel(marker, std::move(value));
+}
+
+ExprP BindHofResult(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "hof_result", 1, 1);
+	Builder b(input.context);
+	return SparkNeverFolded(b, Arg(input, 0));
 }
 
 bool IsHofNullGuard(const Expression &expr) {
