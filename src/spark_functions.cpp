@@ -16181,10 +16181,13 @@ static bool ContainsMapNullKeyRaise(const Expression &expr) {
 
 static bool IsUserRaiseError(const Expression &expr);
 
-//! An And / Or (DuckDB evaluates every operand of one for a value; Spark's eval stops where it is decided) or a user's
-//! raise_error / assert_true (Spark never folds RaiseError) in the subtree
+//! An And / Or (DuckDB evaluates every operand of one for a value; Spark's eval stops where it is decided), a user's
+//! raise_error / assert_true (Spark never folds RaiseError) or an aggregate / window call in the subtree
 static bool ContainsConjunctionOrUserRaise(const Expression &expr) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION || IsUserRaiseError(expr)) {
+	// (an aggregate or a window function is never folded either: its arguments are, by the recursion)
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION || IsUserRaiseError(expr) ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 		return true;
 	}
 	bool found = false;
@@ -16393,6 +16396,59 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		}
 		RaiseFoldErrorsOutsideLambdaCalls(context, value);
 		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+		// count(...) as Spark's Count(children): the dialect binds count(a, b) to count(CASE WHEN a IS NULL OR b IS NULL
+		// THEN NULL ELSE struct_pack(a, b) END), whose children are a and b (ConstantFolding folds them; the CASE is
+		// no conditional of Spark's)
+		bool is_window = expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW;
+		string name;
+		bool distinct;
+		const vector<unique_ptr<Expression>> *children;
+		if (is_window) {
+			auto &window = expr.Cast<BoundWindowExpression>();
+			name = window.AggregateFunction() ? window.AggregateFunction()->GetName().GetIdentifierName() : string();
+			distinct = window.Distinct();
+			children = &window.GetChildren();
+		} else {
+			auto &aggregate = expr.Cast<BoundAggregateExpression>();
+			name = aggregate.Function().GetName().GetIdentifierName();
+			distinct = aggregate.IsDistinct();
+			children = &aggregate.GetChildren();
+		}
+		if (name == "count" && children->size() == 1) {
+			vector<Expression *> counted {(*children)[0].get()};
+			auto &only = *(*children)[0];
+			if (only.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+				auto &else_expr = only.Cast<BoundCaseExpression>().Else();
+				if (else_expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				    else_expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+				        "struct_pack") {
+					counted.clear();
+					for (auto &arg : else_expr.Cast<BoundFunctionExpression>().GetChildren()) {
+						counted.push_back(arg.get());
+					}
+				}
+			}
+			// NullPropagation, before ConstantFolding: Count(exprs) of arguments that are not nullable is Count(1),
+			// in a window too (count(map(NULL, 1)) over no rows is 0, live 3.5.10); a DISTINCT count keeps them
+			bool nullable = false;
+			for (auto arg : counted) {
+				nullable = nullable || SparkNullable(*arg, nullptr);
+			}
+			bool fold_arguments = distinct || nullable;
+			ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
+				if (&child != &only) {
+					RaiseFoldErrors(context, child);
+				} else if (fold_arguments) {
+					for (auto arg : counted) {
+						RaiseFoldErrors(context, *arg);
+					}
+				}
+			});
+			return;
+		}
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
 		// And / Or (left-associative in Spark; flattened here): the leading run of foldable operands is one foldable
@@ -16873,9 +16929,34 @@ static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededCo
 				}
 			}
 		}
+		// Spark's ConstantFolding folds every operator's expressions, rows or no rows: an aggregate's and a window's
+		// (their arguments, FILTER, PARTITION BY / ORDER BY) and a join's condition (live 3.5.10: max(CAST('x' AS INT))
+		// and JOIN ... ON a.id = b.id AND CAST('x' AS INT) = 1 over no rows, WHERE false too, raise under ANSI).
+		// A grouping expression that is foldable whole is dropped (RemoveLiteralFromGroupExpressions) unless the
+		// select list reads it or grouping sets expand it (GROUP BY CAST('x' AS INT) alone does not raise)
+		bool folds = op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+		             op.type == LogicalOperatorType::LOGICAL_WINDOW ||
+		             op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		             op.type == LogicalOperatorType::LOGICAL_ANY_JOIN ||
+		             op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN;
+		if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			auto &aggregate = op.Cast<LogicalAggregate>();
+			for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+				auto &group = *aggregate.groups[i];
+				if (aggregate.grouping_sets.size() <= 1 && !needed.count({aggregate.group_index.index, i}) &&
+				    SparkFoldableInput(group) && !SparkIsNondeterministic(group)) {
+					unread.insert(&group);
+				}
+			}
+		}
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			AddReferencedColumns(**expr, needed);
-			if (op.type != LogicalOperatorType::LOGICAL_FILTER && !unread.count(expr->get())) {
+			if (op.type == LogicalOperatorType::LOGICAL_FILTER || unread.count(expr->get())) {
+				return;
+			}
+			if (folds) {
+				RaiseFoldErrors(context, **expr);
+			} else {
 				RaiseNullMapKeyLookups(**expr);
 			}
 		});
@@ -20150,7 +20231,6 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	LazyColumnsPlan(input.context, *plan);
 	NullPropagationPlan(input.context, *plan);
-	FilteredAggregateInputsPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
 		AddAllColumns(*plan, needed);
@@ -20167,6 +20247,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 			prepare.prepared->properties.always_require_rebind = true;
 		}
 	}
+	// after FoldErrorsPlan: ConstantFolding folds a FILTER aggregate's argument as any other (max(CAST('x' AS INT))
+	// FILTER (WHERE c) over no rows raises under ANSI, live 3.5.10); the CASE WHEN c THEN arg END built here would
+	// make it a conditional branch
+	FilteredAggregateInputsPlan(input.context, *plan);
 	StripNullMapKeyLookupPlan(*plan);
 	CollectSetDistinctPlan(*plan);
 	{
