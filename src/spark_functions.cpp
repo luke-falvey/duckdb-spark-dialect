@@ -19277,6 +19277,11 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 		return e.IsFoldable() && !e.IsVolatile() && !SparkIsNondeterministic(e) && !ContainsHigherOrderFunction(e) &&
 		       !ContainsSubquery(e) && !ContainsEltIndexError(e);
 	};
+	if (spark_foldable(*expr)) {
+		// ConstantFolding runs first and evaluates the whole expression (if(1/0 > 0, 1, 2) * 0 raises under ANSI): the
+		// fold model's (FoldErrorsPlan), not a push
+		return;
+	}
 	if (spark_conditional(*expr)) {
 		// SimplifyConditionals: a branch whose condition folds to false / NULL is dropped, one that folds to true ends
 		// the CASE (its value); the conditions before it must have been dropped
@@ -19491,6 +19496,35 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 	}
 }
 
+//! The operator is VALUES data, or reads only it through Projects / Filters / Limits / an Aggregate (Spark's
+//! ConvertToLocalRelation and the grouping keys PullOutGroupingExpressions projects over it), or a SELECT without FROM:
+//! Spark evaluates these before PushFoldableIntoBranches runs
+static bool PushOverLocalData(LogicalOperator &op) {
+	if (OverLocalRelation(op)) {
+		return true;
+	}
+	auto current = &op;
+	while (true) {
+		switch (current->type) {
+		case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		case LogicalOperatorType::LOGICAL_CHUNK_GET:
+		case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+			return true;
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+			if (current->children.size() != 1) {
+				return false;
+			}
+			current = current->children[0].get();
+			break;
+		default:
+			return false;
+		}
+	}
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
@@ -19511,9 +19545,10 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 			}
 		}
 	}
-	if (op.type != LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
-		// (not a VALUES row: its cells are cast to the INSERT target by SparkStoreAssign, which reads the CASEs the
-		// dialect builds there; Spark evaluates the rows at analysis)
+	if (!PushOverLocalData(op)) {
+		// (not over VALUES data: Spark evaluates the rows at analysis (SparkStoreAssign also reads the CASEs the dialect
+		// builds in an INSERT's VALUES cells), and ConvertToLocalRelation evaluates a Project / Filter / Limit over
+		// them before the push; a SELECT without FROM and grouping keys over VALUES likewise)
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			PushFoldableIntoBranches(context, *expr);
 		});
