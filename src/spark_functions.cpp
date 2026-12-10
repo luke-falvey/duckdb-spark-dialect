@@ -79,6 +79,8 @@
 #include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_delim_get.hpp"
+#include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/expression_barrier.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -20495,8 +20497,11 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
 			name = key.substr(0, key.find('('));
 		}
+		// (the decimal kernels too: try_divide(dl0, 0 % d) evaluates 0 % d where dl0 is NULL, live 3.5.10)
 		bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
-		                   StringUtil::StartsWith(name, "spark_remainder") || name == "spark_kernel";
+		                   StringUtil::StartsWith(name, "spark_remainder") ||
+		                   StringUtil::StartsWith(name, "spark_decimal_divide") ||
+		                   StringUtil::StartsWith(name, "spark_decimal_remainder") || name == "spark_kernel";
 		bool null_intolerant = func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
 		                       !func.Function().HasBindLambdaCallback() && !right_first;
 		if (comparison || null_intolerant) {
@@ -20938,7 +20943,533 @@ static void FoldSucceedingConstants(ClientContext &context, unique_ptr<Expressio
 	                                      [&](unique_ptr<Expression> &child) { FoldSucceedingConstants(context, child); });
 }
 
-static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups) {
+static bool ReadsColumnRef(const Expression &expr, const Expression &column) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF && expr.Equals(column)) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ReadsColumnRef(child, column);
+	});
+	return found;
+}
+
+//! A node Spark marks NullIntolerant, as the dialect binds it (InferFiltersFromConstraints follows the flag, not the
+//! semantics: Round, Size, StringTrim, StringLocate, Greatest, Concat, XxHash64, ToUnixTimestamp, Base64 or
+//! UrlDecode return NULL for a NULL argument but carry no flag; checked against live 3.5.10). An allowlist: a call
+//! the dialect binds to something else is not followed (no isnotnull is inferred through it)
+static bool SparkNullIntolerantNode(const Expression &expr) {
+	if (BoundCastExpression::IsCast(expr) || expr.GetExpressionType() == ExpressionType::OPERATOR_CAST ||
+	    expr.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		// (TRY_CAST included: Spark's Cast is NullIntolerant whatever its mode)
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	if (BoundComparisonExpression::IsComparison(expr)) {
+		auto type = expr.GetExpressionType();
+		return type != ExpressionType::COMPARE_DISTINCT_FROM && type != ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+	}
+	auto &bound = expr.Cast<BoundFunctionExpression>();
+	auto &name = bound.Function().GetName().GetIdentifierName();
+	if (name == "spark_kernel") {
+		auto kernel = bound.BindInfo() ? dynamic_cast<const SparkKernelData *>(bound.BindInfo().get()) : nullptr;
+		if (!kernel) {
+			return false;
+		}
+		// Add / Subtract / Multiply / Divide / IntegralDivide / Remainder / UnaryMinus / Abs (exact or not, decimal or
+		// not), Ceil / Floor, SecondsToTimestamp, Cast (to and from strings); spark_ansi_nonzero / spark_cast_error /
+		// spark_raise_where_null / spark_instant_value are the dialect's wrappers of a divisor, a cast, a decimal
+		// result and a timestamp
+		static const char *const KERNELS[] = {
+		    "spark_integral_op(",        "spark_integral_try_op(",     "spark_divide(",
+		    "spark_div(",                "spark_remainder(",           "spark_negate_exact(",
+		    "spark_negate(",             "spark_abs_exact(",           "spark_abs(",
+		    "spark_decimal_add_exact@@", "spark_decimal_subtract_exact@@", "spark_decimal_multiply_exact@@",
+		    "spark_decimal_divide@@",    "spark_decimal_remainder@@",  "spark_ansi_nonzero(",
+		    "spark_cast_error@@",        "spark_raise_where_null@@",   "spark_ceil_to_long(",
+		    "spark_floor_to_long(",      "spark_seconds_to_instant@@", "spark_instant_value(",
+		    "spark_to_string@@",         "spark_string_to_integral(",  "spark_java_float_text(",
+		    "spark_string_to_date(",     "spark_string_to_binary(",    "spark_java_decimal_text(",
+		    "spark_wide_decimal_guard("};
+		for (auto prefix : KERNELS) {
+			if (StringUtil::StartsWith(kernel->key, prefix)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	if (bound.Function().GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING) {
+		return false;
+	}
+	// Add / Subtract / Multiply / Remainder (DOUBLE, decimal), bitwise And / Or / Xor / Not, ShiftLeft / ShiftRight,
+	// BitwiseCount, Length, Upper, Lower, InitCap, Reverse, SoundEx, Md5, Sha1, Sha2, Crc32, Hex, Substring,
+	// StringInstr, StringRepeat, StringLPad / StringRPad, StringTranslate, StringSplit, Levenshtein, MapKeys,
+	// MapValues, ArrayContains, DateAdd / DateSub, DateDiff, Year / Month / Hour..., Exp, Sin..., OctetLength /
+	// BitLength, MakeDate, RegExpReplace, Encode, StringDecode, ToNumber / TryToNumber, GetArrayItem / ElementAt
+	// (the array: the dialect's index check is not followed), GetMapValue
+	static const unordered_set<string> FUNCTIONS = {
+	    "+",          "-",          "*",          "%",           "&",           "|",          "^",
+	    "~",          "<<",         ">>",         "shiftleft_impl", "shiftright_impl", "bit_count", "length",
+	    "upper",      "lower",      "initcap",    "reverse",     "soundex",     "md5",        "sha1",
+	    "sha256",     "crc32_impl", "hex",        "substr_impl", "instr",       "repeat_checked", "lpad_impl",
+	    "rpad_impl",  "translate",  "split_impl", "levenshtein_impl", "map_keys", "map_values", "list_contains",
+	    "array_contains", "date_add_days", "date_sub_days", "int_wrap", "year", "month", "day", "hour", "minute",
+	    "second",     "exp",        "sin",        "cos",         "tan",         "degrees",    "radians",
+	    "strlen",     "make_date_checked", "regexp_replace_java", "encode_charset", "decode_charset",
+	    "try_to_number_impl", "to_number_impl", "list_extract", "map_extract_value", "abs", "ceil", "floor"};
+	return FUNCTIONS.count(name) > 0;
+}
+
+//! Where a column a filter reads comes from, for InferFiltersFromConstraints: Spark first pushes the filter through
+//! Project / Aggregate (substituting an alias by its definition), so a column defined as coalesce(x, y) has no
+//! attribute behind it and nothing is inferred, while one defined through NullIntolerant nodes from columns is NULL
+//! with them. A correlated column (DuckDB's delim CTE / DelimGet) is never inferred: Spark pulls the correlated
+//! predicate up into the join before it infers, and the conjunct that reads it infers nothing.
+struct InferSources {
+	unordered_set<idx_t> tables;                 // table scans, aggregates' and windows' outputs
+	unordered_set<idx_t> correlated;             // DuckDB's delim CTE references, DelimGet
+	column_binding_set_t inferable;              // projection / group / CTE columns that are
+};
+
+static void CollectInferSources(LogicalOperator &op, InferSources &sources, column_binding_map_t<const Expression *> &defs,
+                                column_binding_map_t<ColumnBinding> &aliases,
+                                unordered_map<idx_t, LogicalOperator *> &ctes, unordered_set<idx_t> &delim_ctes) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		sources.tables.insert(op.Cast<LogicalGet>().table_index.index);
+		break;
+	case LogicalOperatorType::LOGICAL_WINDOW:
+		sources.tables.insert(op.Cast<LogicalWindow>().window_index.index);
+		break;
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		sources.tables.insert(aggregate.aggregate_index.index);
+		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+			defs[ColumnBinding(aggregate.group_index, ProjectionIndex(i))] = aggregate.groups[i].get();
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			defs[ColumnBinding(projection.table_index, ProjectionIndex(i))] = projection.expressions[i].get();
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_DELIM_GET:
+		sources.correlated.insert(op.Cast<LogicalDelimGet>().table_index.index);
+		break;
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+		auto &cte = op.Cast<LogicalMaterializedCTE>();
+		if (!op.children.empty()) {
+			ctes[cte.table_index.index] = op.children[0].get();
+		}
+		if (StringUtil::StartsWith(cte.ctename.GetIdentifierName(), "__duckdb_delim")) {
+			delim_ctes.insert(cte.table_index.index);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	for (auto &child : op.children) {
+		CollectInferSources(*child, sources, defs, aliases, ctes, delim_ctes);
+	}
+}
+
+static void CollectCteRefs(LogicalOperator &op, InferSources &sources, column_binding_map_t<ColumnBinding> &aliases,
+                           unordered_map<idx_t, LogicalOperator *> &ctes, unordered_set<idx_t> &delim_ctes) {
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		auto &ref = op.Cast<LogicalCTERef>();
+		auto cte = ctes.find(ref.cte_index.index);
+		if (delim_ctes.count(ref.cte_index.index)) {
+			sources.correlated.insert(ref.table_index.index);
+		} else if (cte != ctes.end()) {
+			auto bindings = cte->second->GetColumnBindings();
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				aliases[ColumnBinding(ref.table_index, ProjectionIndex(i))] = bindings[i];
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CollectCteRefs(*child, sources, aliases, ctes, delim_ctes);
+	}
+}
+
+static bool InferableColumn(const ColumnBinding &binding, const InferSources &sources,
+                            const column_binding_map_t<const Expression *> &defs,
+                            const column_binding_map_t<ColumnBinding> &aliases, column_binding_map_t<bool> &memo,
+                            idx_t depth);
+
+//! A node that is NULL exactly when one of its inputs is (never for non-NULL inputs), and that Spark flags
+//! NullIntolerant: an alias defined through such nodes only is NULL exactly when an attribute Spark infers under it is.
+//! Stricter than SparkNullIntolerantNode: get(a, 1), a map lookup, try_add or a cast that returns NULL for bad input
+//! are NULL for inputs that are not. `checked` receives the children that decide (an ANSI divisor check's first
+//! argument, `dividend IS NOT NULL`, never is NULL).
+static bool StrictNullNode(const Expression &expr, vector<const Expression *> &checked) {
+	auto all_children = [&]() {
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { checked.push_back(&child); });
+		return true;
+	};
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		return all_children();
+	}
+	if (BoundCastExpression::IsCast(expr)) {
+		// (a DuckDB cast raises for a value it cannot convert; TRY_CAST is NULL)
+		return !BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()) && all_children();
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	if (BoundComparisonExpression::IsComparison(expr)) {
+		auto type = expr.GetExpressionType();
+		return type != ExpressionType::COMPARE_DISTINCT_FROM && type != ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
+		       all_children();
+	}
+	auto &bound = expr.Cast<BoundFunctionExpression>();
+	auto &name = bound.Function().GetName().GetIdentifierName();
+	auto &children = bound.GetChildren();
+	if (name == "spark_kernel") {
+		auto kernel = bound.BindInfo() ? dynamic_cast<const SparkKernelData *>(bound.BindInfo().get()) : nullptr;
+		if (!kernel) {
+			return false;
+		}
+		auto &key = kernel->key;
+		if (StringUtil::StartsWith(key, "spark_ansi_nonzero(") && children.size() == 2) {
+			checked.push_back(children[1].get());
+			return true;
+		}
+		if (StringUtil::StartsWith(key, "spark_divide(") || StringUtil::StartsWith(key, "spark_div(") ||
+		    StringUtil::StartsWith(key, "spark_remainder(")) {
+			// only the ANSI form, whose divisor is checked (a zero divisor otherwise is NULL)
+			if (children.size() != 2) {
+				return false;
+			}
+			const Expression *divisor = children[1].get();
+			while (BoundCastExpression::IsCast(*divisor)) {
+				divisor = &BoundCastExpression::Child(divisor->Cast<BoundFunctionExpression>());
+			}
+			bool checked_divisor = false;
+			if (divisor->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    divisor->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "spark_kernel") {
+				auto &inner = divisor->Cast<BoundFunctionExpression>();
+				auto divisor_kernel =
+				    inner.BindInfo() ? dynamic_cast<const SparkKernelData *>(inner.BindInfo().get()) : nullptr;
+				checked_divisor = divisor_kernel && StringUtil::StartsWith(divisor_kernel->key, "spark_ansi_nonzero(");
+			}
+			return checked_divisor && all_children();
+		}
+		// Add / Subtract / Multiply of integers (ANSI raises, otherwise wraps), UnaryMinus, Abs, Ceil / Floor, a cast
+		// to a string
+		static const char *const KERNELS[] = {"spark_integral_op(",   "spark_negate_exact(", "spark_negate(",
+		                                      "spark_abs_exact(",     "spark_abs(",          "spark_ceil_to_long(",
+		                                      "spark_floor_to_long(", "spark_to_string@@"};
+		for (auto prefix : KERNELS) {
+			if (StringUtil::StartsWith(key, prefix)) {
+				return all_children();
+			}
+		}
+		return false;
+	}
+	if (bound.Function().GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING) {
+		return false;
+	}
+	static const unordered_set<string> FUNCTIONS = {
+	    "+",      "-",       "*",      "&",       "|",         "^",          "~",           "<<",
+	    ">>",     "length",  "strlen", "upper",   "lower",     "initcap",    "reverse",     "soundex",
+	    "md5",    "sha1",    "sha256", "crc32_impl", "hex",    "substr_impl", "translate",  "levenshtein_impl",
+	    "map_keys", "map_values", "year", "month", "day",      "hour",       "minute",      "second",
+	    "sin",    "cos",     "exp",    "degrees", "radians",   "bit_count",  "abs",         "ceil",
+	    "floor"};
+	return FUNCTIONS.count(name) > 0 && all_children();
+}
+
+//! Whether expr is NULL exactly when one of the (inferable) columns it reads is
+static bool InferableTree(const Expression &expr, const InferSources &sources,
+                          const column_binding_map_t<const Expression *> &defs,
+                          const column_binding_map_t<ColumnBinding> &aliases, column_binding_map_t<bool> &memo,
+                          idx_t depth) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return InferableColumn(expr.Cast<BoundColumnRefExpression>().Binding(), sources, defs, aliases, memo,
+		                       depth + 1);
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return !expr.Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	vector<const Expression *> checked;
+	if (!StrictNullNode(expr, checked)) {
+		return false;
+	}
+	for (auto child : checked) {
+		if (!InferableTree(*child, sources, defs, aliases, memo, depth)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool InferableColumn(const ColumnBinding &binding, const InferSources &sources,
+                            const column_binding_map_t<const Expression *> &defs,
+                            const column_binding_map_t<ColumnBinding> &aliases, column_binding_map_t<bool> &memo,
+                            idx_t depth) {
+	if (sources.tables.count(binding.table_index.index)) {
+		return true;
+	}
+	auto known = memo.find(binding);
+	if (known != memo.end()) {
+		return known->second;
+	}
+	if (depth > 64) {
+		return false;
+	}
+	bool result = false;
+	auto alias = aliases.find(binding);
+	auto def = defs.find(binding);
+	if (alias != aliases.end()) {
+		result = InferableColumn(alias->second, sources, defs, aliases, memo, depth + 1);
+	} else if (def != defs.end()) {
+		result = InferableTree(*def->second, sources, defs, aliases, memo, depth);
+	}
+	memo[binding] = result;
+	return result;
+}
+
+static InferSources CollectInferSources(LogicalOperator &plan) {
+	InferSources sources;
+	column_binding_map_t<const Expression *> defs;
+	column_binding_map_t<ColumnBinding> aliases;
+	unordered_map<idx_t, LogicalOperator *> ctes;
+	unordered_set<idx_t> delim_ctes;
+	CollectInferSources(plan, sources, defs, aliases, ctes, delim_ctes);
+	CollectCteRefs(plan, sources, aliases, ctes, delim_ctes);
+	// (resolved now: the expressions change as the guards are added)
+	column_binding_map_t<bool> memo;
+	for (auto &entry : defs) {
+		if (InferableColumn(entry.first, sources, defs, aliases, memo, 0)) {
+			sources.inferable.insert(entry.first);
+		}
+	}
+	for (auto &entry : aliases) {
+		if (InferableColumn(entry.first, sources, defs, aliases, memo, 0)) {
+			sources.inferable.insert(entry.first);
+		}
+	}
+	return sources;
+}
+
+static bool ReadsCorrelated(const Expression &expr, const InferSources &sources) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return sources.correlated.count(expr.Cast<BoundColumnRefExpression>().Binding().table_index.index) > 0;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ReadsCorrelated(child, sources);
+	});
+	return found;
+}
+
+//! The CASE the dialect binds a map_contains_key / array_contains to: CASE WHEN c = false AND k IS NULL THEN NULL (or
+//! false) ELSE c END, c = list_contains(...)
+static bool IsDialectContains(const BoundCaseExpression &case_expr) {
+	auto &else_expr = case_expr.Else();
+	if (case_expr.CaseChecks().size() != 1 || else_expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	// (THEN false in a filter, where NULL and false are alike)
+	auto &then_expr = *case_expr.CaseChecks()[0].then_expr;
+	if (then_expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+	    then_expr.GetReturnType() != LogicalType::BOOLEAN) {
+		return false;
+	}
+	auto &then_value = then_expr.Cast<BoundConstantExpression>().GetValue();
+	if (!then_value.IsNull() && BooleanValue::Get(then_value)) {
+		return false;
+	}
+	auto &name = else_expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+	if (name != "list_contains" && name != "array_contains" && name != "map_contains") {
+		return false;
+	}
+	auto &when = *case_expr.CaseChecks()[0].when_expr;
+	if (when.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+		return false;
+	}
+	bool repeated = false;
+	bool null_test = false;
+	for (auto &child : when.Cast<BoundConjunctionExpression>().GetChildren()) {
+		repeated = repeated || (child->GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
+		                        child->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		                        child->Cast<BoundFunctionExpression>().GetChildren()[0]->Equals(else_expr));
+		null_test = null_test || child->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL;
+	}
+	return repeated && null_test;
+}
+
+//! The attributes Spark's constraints make not NULL from a filter conjunct (scanNullIntolerantAttribute): a column
+//! reached from the conjunct's root through NullIntolerant expressions only (SparkNullIntolerantNode); a conjunction
+//! is split into its conjuncts first. Not from a conjunct that reads a correlated column.
+static void CollectInferredNotNull(const Expression &expr, const InferSources &sources,
+                                   vector<unique_ptr<Expression>> &out, bool root = true) {
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND && root) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			CollectInferredNotNull(*child, sources, out, true);
+		}
+		return;
+	}
+	if (root && ReadsCorrelated(expr, sources)) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		if (!sources.tables.count(binding.table_index.index) && !sources.inferable.count(binding)) {
+			return;
+		}
+		for (auto &known : out) {
+			if (known->Equals(expr)) {
+				return;
+			}
+		}
+		out.push_back(expr.Copy());
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// map_contains_key / array_contains as the dialect binds them, Spark's ArrayContains(MapKeys(m), k) (both
+		// NullIntolerant): CASE WHEN m IS NULL THEN NULL ELSE <contains> END over <contains> = CASE WHEN c = false AND
+		// k IS NULL THEN NULL ELSE c END, c = list_contains(...)
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		if (IsDialectContains(case_expr)) {
+			// (list_contains itself has NULL handling of its own)
+			ExpressionIterator::EnumerateChildren(case_expr.Else(), [&](const Expression &child) {
+				CollectInferredNotNull(child, sources, out, false);
+			});
+		} else if (case_expr.CaseChecks().size() == 1 && IsNullConstant(*case_expr.CaseChecks()[0].then_expr) &&
+		           case_expr.CaseChecks()[0].when_expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL &&
+		           case_expr.Else().GetExpressionClass() == ExpressionClass::BOUND_CASE &&
+		           IsDialectContains(case_expr.Else().Cast<BoundCaseExpression>())) {
+			ExpressionIterator::EnumerateChildren(*case_expr.CaseChecks()[0].when_expr, [&](const Expression &child) {
+				CollectInferredNotNull(child, sources, out, false);
+			});
+			CollectInferredNotNull(case_expr.Else(), sources, out, false);
+		}
+		return;
+	}
+	if (!SparkNullIntolerantNode(expr)) {
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			return;
+		}
+		// (a conjunction below the root is no conjunct)
+		if (child.GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+		    child.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+			return;
+		}
+		CollectInferredNotNull(child, sources, out, false);
+	});
+}
+
+//! Whether evaluating expr can still raise in a row where `column` is NULL, as DuckDB evaluates it (every child is
+//! evaluated; a call with default NULL handling, a cast, NOT or a comparison is NULL there without running). Only
+//! then does Spark's inferred isnotnull(column) change anything: `a1.k = a2.k - 53` raises nothing where k is NULL
+//! (and stays a hash join), `10 / coalesce(k, 0) > 1` still raises
+static bool CanThrowWhereNull(const Expression &expr, const Expression &column, bool &is_null) {
+	is_null = false;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		is_null = expr.Equals(column);
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		is_null = expr.Cast<BoundConstantExpression>().GetValue().IsNull();
+		return false;
+	}
+	bool child_null = false;
+	bool child_throws = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		bool null = false;
+		child_throws = CanThrowWhereNull(child, column, null) || child_throws;
+		child_null = child_null || null;
+	});
+	bool propagates = BoundCastExpression::IsCast(expr) || expr.GetExpressionType() == ExpressionType::OPERATOR_CAST ||
+	                  expr.GetExpressionType() == ExpressionType::OPERATOR_NOT;
+	if (!propagates && expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto type = expr.GetExpressionType();
+		propagates = (BoundComparisonExpression::IsComparison(expr) && type != ExpressionType::COMPARE_DISTINCT_FROM &&
+		              type != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
+		             expr.Cast<BoundFunctionExpression>().Function().GetNullHandling() ==
+		                 FunctionNullHandling::DEFAULT_NULL_HANDLING;
+	}
+	if (propagates && child_null) {
+		is_null = true;
+		return child_throws;
+	}
+	if (child_throws) {
+		return true;
+	}
+	// (the node's own fallibility: Expression::CanThrow also counts the children, decided above)
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && !BoundCastExpression::IsCast(expr)) {
+		return expr.Cast<BoundFunctionExpression>().Function().GetErrorMode() ==
+		       FunctionErrors::CAN_THROW_RUNTIME_ERROR;
+	}
+	return expr.CanThrow();
+}
+
+//! `c1 IS NOT NULL AND ...` of the inferred columns part reads where it can still raise with the column NULL
+static unique_ptr<Expression> InferredNotNullTest(const Expression &part, const vector<unique_ptr<Expression>> &inferred) {
+	unique_ptr<Expression> not_null;
+	for (auto &column : inferred) {
+		bool null = false;
+		if (!ReadsColumnRef(part, *column) || !CanThrowWhereNull(part, *column, null)) {
+			continue;
+		}
+		auto is_not_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+		is_not_null->GetChildrenMutable().push_back(column->Copy());
+		unique_ptr<Expression> test = std::move(is_not_null);
+		not_null = not_null ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(not_null),
+		                                                            std::move(test))
+		                    : std::move(test);
+	}
+	return not_null;
+}
+
+//! A join key `l = r` (each side over tables of its own) keeps its sides apart: Spark pushes each side's inferred
+//! isnotnull to that side of the join and evaluates the side there (a hash join's key), so each side is guarded by the
+//! tests of its own columns, and the comparison stays a join condition DuckDB can hash. Returns whether part is one.
+static bool GuardJoinKeySides(Builder &b, Expression &part, const vector<unique_ptr<Expression>> &inferred,
+                              const unordered_set<idx_t> &unsafe) {
+	if (part.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !BoundComparisonExpression::IsComparison(part) ||
+	    part.GetExpressionType() == ExpressionType::COMPARE_DISTINCT_FROM ||
+	    part.GetExpressionType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+		return false;
+	}
+	auto &children = part.Cast<BoundFunctionExpression>().GetChildrenMutable();
+	if (children.size() != 2) {
+		return false;
+	}
+	unordered_set<idx_t> left_tables;
+	unordered_set<idx_t> right_tables;
+	if (!CollectTables(*children[0], left_tables, unsafe) || !CollectTables(*children[1], right_tables, unsafe) ||
+	    left_tables.empty() || right_tables.empty()) {
+		return false;
+	}
+	for (auto table : left_tables) {
+		if (right_tables.count(table)) {
+			return false;
+		}
+	}
+	for (auto &side : children) {
+		auto not_null = InferredNotNullTest(*side, inferred);
+		if (not_null) {
+			auto type = side->GetReturnType();
+			side = b.Case(std::move(not_null), std::move(side), b.NullOf(type));
+		}
+	}
+	return true;
+}
+
+static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups,
+                               const InferSources &sources) {
 	static const unordered_set<idx_t> NONE;
 	bool restricted = op.type == LogicalOperatorType::LOGICAL_FILTER ||
 	                  op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
@@ -20970,6 +21501,14 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 		// THEN x END (Spark's And: a NULL left operand evaluates the right one)
 		Builder b(context);
 		vector<unique_ptr<Expression>> conjuncts;
+		// Spark's InferFiltersFromConstraints: isnotnull(a) for each attribute a conjunct reaches through
+		// NullIntolerant expressions (map_contains_key(CASE ... END, s2): s2), tested by whole-stage code before the
+		// first predicate that reads a (GeneratePredicateHelper; live 3.5.10, conf fuzz 9164: the CASE's map(ch, bi) of
+		// a row whose s2 is NULL is never built)
+		vector<unique_ptr<Expression>> inferred;
+		for (auto &expr : op.expressions) {
+			CollectInferredNotNull(*expr, sources, inferred);
+		}
 		for (auto &expr : op.expressions) {
 			FoldSucceedingConstants(context, expr);
 			FactorOrConjuncts(expr);
@@ -20980,6 +21519,18 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 			bool volatile_before = false;
 			for (auto &part : parts) {
 				auto original = part->Copy();
+				unique_ptr<Expression> not_null;
+				if (!volatile_before && SubtreeCanThrow(*part) && !GuardJoinKeySides(b, *part, inferred, unsafe)) {
+					not_null = InferredNotNullTest(*part, inferred);
+				}
+				if (not_null && before.empty()) {
+					part = b.Case(std::move(not_null), std::move(part), b.NullOf(LogicalType::BOOLEAN));
+					part->SetAlias(NULL_GUARD_ALIAS);
+					volatile_before = volatile_before || original->IsVolatile();
+					before.push_back(std::move(original));
+					conjuncts.push_back(std::move(part));
+					continue;
+				}
 				if (!before.empty() && !volatile_before && SubtreeCanThrow(*part)) {
 					// only the conjuncts before it over the part's own tables (or fewer): Spark's PushPredicateThroughJoin
 					// moves a part over one side of a join below it, away from a conjunct that is the join key (which as
@@ -21009,16 +21560,32 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 							                : prior->Copy();
 						}
 					}
-					if (!condition) {
+					if (!condition && !not_null) {
 						volatile_before = volatile_before || original->IsVolatile();
 						before.push_back(std::move(original));
 						conjuncts.push_back(std::move(part));
 						continue;
 					}
-					vector<unique_ptr<Expression>> options;
-					options.push_back(std::move(condition));
-					options.push_back(b.Constant(Value::BOOLEAN(true)));
-					part = b.Case(b.Coalesce(std::move(options)), std::move(part), b.NullOf(LogicalType::BOOLEAN));
+					bool condition_present = condition != nullptr;
+					unique_ptr<Expression> when;
+					if (condition) {
+						vector<unique_ptr<Expression>> options;
+						options.push_back(std::move(condition));
+						options.push_back(b.Constant(Value::BOOLEAN(true)));
+						when = b.Coalesce(std::move(options));
+					}
+					if (not_null) {
+						// (the inferred tests first: they run before the predicate, the conjuncts before it in order)
+						when = when ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+						                                                    std::move(not_null), std::move(when))
+						            : std::move(not_null);
+					}
+					bool inferred_only = !condition_present;
+					part = b.Case(std::move(when), std::move(part), b.NullOf(LogicalType::BOOLEAN));
+					if (inferred_only) {
+						// (a guard the statistics can fold: `x IS NOT NULL` of a column without NULLs)
+						part->SetAlias(NULL_GUARD_ALIAS);
+					}
 				}
 				volatile_before = volatile_before || original->IsVolatile();
 				before.push_back(std::move(original));
@@ -21052,14 +21619,15 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 		}
 	}
 	for (auto &child : op.children) {
-		NullGuardOperators(context, *child, groups);
+		NullGuardOperators(context, *child, groups, sources);
 	}
 }
 
 static void NullGuardPlan(ClientContext &context, LogicalOperator &op) {
 	unordered_set<idx_t> groups;
 	CollectAggregateGroups(op, groups);
-	NullGuardOperators(context, op, groups);
+	auto sources = CollectInferSources(op);
+	NullGuardOperators(context, op, groups, sources);
 }
 
 //! After DuckDB's optimizer: a guard whose condition the statistics folded (`x IS NOT NULL` of a column without NULLs)
@@ -23106,6 +23674,9 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		                                 b.Cast(std::move(right), LogicalType::DOUBLE)),
 		                         interval_type, true);
 	}
+	// (the divisor as written: the overflow check below tests it for NULL, as the zero check leaves it; a copy of the
+	// check would make it a repeated subexpression, evaluated for every row: k <= 1 / d raised where k is NULL)
+	auto plain_right = right->Copy();
 	if (!TRY && AnsiEnabled(input.context) && IsNumeric(rt)) {
 		right = AnsiNonZero(b, std::move(right), left->Copy());
 	}
@@ -23120,7 +23691,7 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		vector<ExprP> inputs;
 		if (!TRY && AnsiEnabled(input.context)) {
 			inputs.push_back(left->Copy());
-			inputs.push_back(right->Copy());
+			inputs.push_back(std::move(plain_right));
 		}
 		auto quotient = b.Kernel(
 		    ScalarFunction(Identifier("spark_decimal_divide@@" + to_string(precision)), {wide_left, wide_right},

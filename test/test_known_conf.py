@@ -120,7 +120,7 @@ def test_inferred_isnotnull_map_entry_or_false_only():
     """The inferred-isnotnull map lookup entry admits an OR only as `x OR false` / `false OR x`, which Spark's
     BooleanSimplification removes before InferFiltersFromConstraints (conf-fuzz seed 9154); any other OR is Spark's
     per-row short circuit, which the dialect emulates."""
-    entry = next(k for k in compare.load_known() if "BooleanSimplification reduces" in k.get("reason", ""))
+    entry = next(k for k in compare.load_known() if "seed 9164 #7" in k.get("reason", ""))
     sig = "duck_error|Invalid Input Error: [NULL_MAP_KEY] Cannot use null as map key."
     covers = lambda sql: compare.is_known(sig, [entry], sql) is not None
     assert covers("SELECT id FROM t WHERE map_contains_key(map(vc, nvl(i, k)), ch) OR false")
