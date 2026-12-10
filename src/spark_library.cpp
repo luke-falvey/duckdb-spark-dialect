@@ -4725,6 +4725,11 @@ static bool JavaHashCode(const Value &value, int32_t &out) {
 	}
 }
 
+//! The Java hashCode format_string's %h prints (Formatter: Integer.toHexString(arg.hashCode())), or false
+bool SparkJavaHashCodeOf(const Value &value, int32_t &out) {
+	return JavaHashCode(value, out);
+}
+
 //! mode_pick(histogram(x)): Spark's Mode (buffer.maxBy(_._2)): the most frequent value; of tied values the first in the
 //! slot order of its OpenHashMap (capacity 64, doubled while the keys exceed 0.7 of it; slot =
 //! murmur3_32(hashCode) & (capacity - 1)). Keys that share a slot (probing) depend on Spark's partition layout and
