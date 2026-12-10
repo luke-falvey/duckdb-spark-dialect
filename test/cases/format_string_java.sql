@@ -124,4 +124,32 @@ SELECT format_string('%01000000000a', 1.0D);
 
 SELECT format_string('%d %-999999999%', 'x');
 
-SELECT format_string('%s %-999999999%', 'x')
+SELECT format_string('%s %-999999999%', 'x');
+
+SELECT format_string('%00005d', 1);
+
+SELECT format_string('%--5s|', 'a');
+
+SELECT format_string('%-0-5d', 1);
+
+SELECT format_string('%++d', 1);
+
+SELECT format_string('%,,d', 1000);
+
+SELECT format_string('%<<s', 'a');
+
+SELECT format_string('%1$<s', 'a');
+
+SELECT format_string('%s %1$<s', 'a', 'b');
+
+SELECT format_string('%s %2$<s', 'a', 'b');
+
+SELECT format_string('%<s', 'a');
+
+SELECT format_string('%s %<-5s|', 'a');
+
+SELECT format_string('%5s|', 'é'), format_string('%5s|', '😀'), format_string('%-5s|', '日本');
+
+SELECT format_string('%.1s|', '😀b'), format_string('%.2s|', '😀b'), format_string('%.1s|', 'é');
+
+SELECT format_string('%5S|', 'é'), format_string('%-6S|', 'straße'), format_string('%5b|', true)
