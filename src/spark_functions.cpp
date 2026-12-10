@@ -9266,6 +9266,84 @@ const Expression *ProjectedExpression(LogicalOperator &op, const Expression &exp
 	return nullptr;
 }
 
+static void FoldedSourceLeaves(LogicalOperator &op, const ColumnBinding &binding, vector<const Expression *> &leaves,
+                               idx_t depth);
+
+//! The expressions column `column` of `node` is computed by where Spark's optimizer moves the INSERT's projection on to
+//! them: through projections and filters, into every branch of a UNION ALL (PushProjectionThroughUnion) and onto the left
+//! side of an INTERSECT / EXCEPT (FoldablePropagation over the semi / anti join); not through a UNION's Distinct
+//! (live 3.5.10)
+static void FoldedSourceLeaves(LogicalOperator &node, idx_t column, vector<const Expression *> &leaves, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	switch (node.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = node.Cast<LogicalProjection>();
+		if (column >= projection.expressions.size()) {
+			return;
+		}
+		auto &expr = *projection.expressions[column];
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			FoldedSourceLeaves(node, expr.Cast<BoundColumnRefExpression>().Binding(), leaves, depth + 1);
+		} else {
+			leaves.push_back(&expr);
+		}
+		return;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER: {
+		auto &filter = node.Cast<LogicalFilter>();
+		if (!filter.projection_map.empty()) {
+			if (column >= filter.projection_map.size()) {
+				return;
+			}
+			column = filter.projection_map[column].GetIndex();
+		}
+		if (!node.children.empty()) {
+			FoldedSourceLeaves(*node.children[0], column, leaves, depth + 1);
+		}
+		return;
+	}
+	case LogicalOperatorType::LOGICAL_UNION:
+		if (node.Cast<LogicalSetOperation>().setop_all) {
+			for (auto &child : node.children) {
+				FoldedSourceLeaves(*child, column, leaves, depth + 1);
+			}
+		}
+		return;
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+		// the Distinct DuckDB puts over an INTERSECT / EXCEPT (Spark's semi / anti join under an Aggregate); a UNION's
+		// Distinct stops the projection
+		if (!node.children.empty() && (node.children[0]->type == LogicalOperatorType::LOGICAL_INTERSECT ||
+		                               node.children[0]->type == LogicalOperatorType::LOGICAL_EXCEPT)) {
+			FoldedSourceLeaves(*node.children[0], column, leaves, depth + 1);
+		}
+		return;
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+		if (!node.Cast<LogicalSetOperation>().setop_all && !node.children.empty()) {
+			FoldedSourceLeaves(*node.children[0], column, leaves, depth + 1);
+		}
+		return;
+	default:
+		return;
+	}
+}
+
+//! FoldedSourceLeaves of the column a reference among `op`'s expressions reads from one of its children
+static void FoldedSourceLeaves(LogicalOperator &op, const ColumnBinding &binding, vector<const Expression *> &leaves,
+                               idx_t depth) {
+	for (auto &child : op.children) {
+		auto bindings = child->GetColumnBindings();
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			if (bindings[i] == binding) {
+				FoldedSourceLeaves(*child, i, leaves, depth);
+				return;
+			}
+		}
+	}
+}
+
 struct StoreAssignRewriter {
 	Builder &b;
 	const string &table;
@@ -9298,6 +9376,21 @@ struct StoreAssignRewriter {
 						projected_constant = true;
 						auto copy = projected->Copy();
 						SparkStoreAssign(b, copy, target, table, "`" + column + "`", void_ok, false, false, true);
+					}
+				}
+				auto &child = BoundCastExpression::Child(cast);
+				if (!projected_constant && child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					// a constant branch of a UNION ALL (or a constant under a filter, or the left side of an INTERSECT /
+					// EXCEPT): Spark moves the write check onto it and folds it there, so it raises unwrapped when the
+					// statement is planned, even where the branch reads no row; the other branches still fail in the
+					// write task (live 3.5.10)
+					vector<const Expression *> leaves;
+					FoldedSourceLeaves(op, child.Cast<BoundColumnRefExpression>().Binding(), leaves, 0);
+					for (auto leaf : leaves) {
+						if (leaf->IsFoldable() && !leaf->IsVolatile() && leaf->GetReturnType() == child.GetReturnType()) {
+							auto copy = leaf->Copy();
+							SparkStoreAssign(b, copy, target, table, "`" + column + "`", void_ok, false, false, true);
+						}
 					}
 				}
 			}
