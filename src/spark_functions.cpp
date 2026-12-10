@@ -16632,8 +16632,10 @@ static SparkFold SparkFoldChildren(ClientContext &context, const Expression &exp
 		return SparkFold::KEPT;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	    expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right") {
-		// Spark's Right is If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))): a conditional
+	    (expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right" ||
+	     SparkIsConditionalMark(expr))) {
+		// Spark's Right is If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))): a conditional (right_value's
+		// Substring carries the conditional mark)
 		return SparkFold::KEPT;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
@@ -26252,6 +26254,69 @@ ExprP BindNanvl(FunctionBindExpressionInput &input);
 template <bool IS_IF>
 ExprP BindCaseWhen(FunctionBindExpressionInput &input);
 
+//! right_value(str, pos, len) (the right macro: pos is -n, len is 0 where n <= 0): Spark's Right
+//! If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))). With a constant n <= 0 it is the marked conditional
+//! If(IsNull(str), NULL, '') (PushFoldableIntoBranches folds a call over it: right(ch, -1) / x, seed 9158), str copied
+//! once, so only while str is small (right nested 25 deep stays linear); otherwise Substring(str, pos, len), str once
+ExprP BindRightValue(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "right_value", 3, 3);
+	Builder b(input.context);
+	auto str = Arg(input, 0);
+	auto pos = Arg(input, 1);
+	auto len = Arg(input, 2);
+	std::function<idx_t(const Expression &)> size = [&](const Expression &e) -> idx_t {
+		idx_t total = 1;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+			if (total <= 64) {
+				total += size(child);
+			}
+		});
+		return total;
+	};
+	Value length;
+	if (len->IsFoldable() && !len->IsVolatile() && ExpressionExecutor::TryEvaluateScalar(input.context, *len, length) &&
+	    !length.IsNull() && length.GetValue<int64_t>() == 0 && size(*str) <= 64) {
+		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+		is_null->GetChildrenMutable().push_back(str->Copy());
+		vector<ExprP> args;
+		args.push_back(std::move(is_null));
+		args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)));
+		args.push_back(make_uniq<BoundConstantExpression>(Value("")));
+		return b.Spark("case_when", std::move(args));
+	}
+	// Spark never evaluates len for a NULL str (IsNull(str) first): where computing it can fail (a string n under
+	// ANSI: right(NULL, 'x') is NULL), the NULL test copies str; an n that cannot fail (an integral n, a constant) keeps
+	// str once
+	auto folds = [&](const Expression &e) {
+		Value value;
+		return e.IsFoldable() && !e.IsVolatile() && ExpressionExecutor::TryEvaluateScalar(input.context, e, value);
+	};
+	bool fallible = (!folds(*pos) && SubtreeCanThrow(*pos)) || (!folds(*len) && SubtreeCanThrow(*len));
+	ExprP guard;
+	if (fallible) {
+		guard = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+		guard->Cast<BoundOperatorExpression>().GetChildrenMutable().push_back(str->Copy());
+	}
+	vector<ExprP> args;
+	args.push_back(std::move(str));
+	args.push_back(std::move(pos));
+	args.push_back(std::move(len));
+	auto substring = b.Spark("substr_impl", std::move(args));
+	// (Right is a conditional in Spark: ConstantFolding defers what fails in it, SparkFoldChildren)
+	if (substring->GetAlias().empty()) {
+		substring->SetAlias(Identifier(SparkConditionalAlias()));
+	}
+	if (!guard) {
+		return substring;
+	}
+	auto type = substring->GetReturnType();
+	auto guarded = make_uniq<BoundCaseExpression>(std::move(guard), make_uniq<BoundConstantExpression>(Value(type)),
+	                                              std::move(substring));
+	// (Spark's If(IsNull(str), ...): a conditional)
+	guarded->SetAlias(Identifier(SparkConditionalAlias()));
+	return std::move(guarded);
+}
+
 ExprP BindCoalesceValue(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	vector<ExprP> args;
@@ -32655,6 +32720,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"typeof", BindTypeOf},
 	    {"array", BindArray},
 	    {"coalesce_value", BindMarkedConditional<BindCoalesceValue>},
+	    {"right_value", BindRightValue},
 	    {"ifnull_value", BindMarkedConditional<BindCoalesceValue>},
 	    {"in_list_value", BindInListValue},
 	    {"map_from_arrays", BindMapFromArrays},
