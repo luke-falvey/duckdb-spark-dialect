@@ -2698,8 +2698,9 @@ unique_ptr<BaseStatistics> AnsiIntegralStatistics(ClientContext &, FunctionStati
 	auto &stats = input.child_stats;
 	auto &expr = input.expr;
 	auto type = expr.GetReturnType();
-	// unknown bounds unless both inputs bound the result (CreateEmpty would claim an empty range, which a CASE merges
-	// into a constant's single value: a perfect hash aggregate sized by it overflows)
+	// a statistics callback that cannot bound its result returns Unknown, never Empty: CreateEmpty (min > max) is
+	// Merge's identity, so a CASE would merge it into a constant's single value and a perfect hash aggregate sized by
+	// that overflows (differential seed 9161; also the overflow early return below)
 	auto result = NumericStats::CreateUnknown(type);
 	result.CombineValidity(stats[0], stats[1]);
 	if (!NumericStats::HasMinMax(stats[0]) || !NumericStats::HasMinMax(stats[1])) {
@@ -31932,8 +31933,8 @@ void DateAddDaysKernel(DataChunk &args, ExpressionState &, Vector &result) {
 template <bool SUB>
 unique_ptr<BaseStatistics> DateAddDaysStatistics(ClientContext &, FunctionStatisticsInput &input) {
 	auto &stats = input.child_stats;
-	// unknown bounds unless both inputs bound the result (an empty range would merge into a CASE branch's constant
-	// and size a perfect hash aggregate too small: differential seed 9161)
+	// Unknown, never Empty, when the result cannot be bounded (as AnsiIntegralStatistics: an empty range would merge
+	// into a CASE branch's constant and size a perfect hash aggregate too small; differential seed 9161)
 	auto result = NumericStats::CreateUnknown(LogicalType::DATE);
 	result.CombineValidity(stats[0], stats[1]);
 	if (!NumericStats::HasMinMax(stats[0]) || !NumericStats::HasMinMax(stats[1])) {
