@@ -138,6 +138,17 @@ public:
 		return *context.registered_state->GetOrCreate<SparkStatementTextState>("spark_statement_text");
 	}
 };
+//! The query locations of the conditionals the user wrote in the statement being bound (If, CaseWhen, Coalesce and
+//! the functions Spark replaces by them), collected before it is bound: a select item's bound root carries its column
+//! name instead of the conditional mark (ExpressionBinder::Bind copies the parsed alias), and its parsed node's location
+//! (SparkUserConditional)
+class SparkUserConditionalState final : public ClientContextState {
+public:
+	unordered_set<idx_t> locations;
+	static SparkUserConditionalState &Get(ClientContext &context) {
+		return *context.registered_state->GetOrCreate<SparkUserConditionalState>("spark_user_conditionals");
+	}
+};
 //! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
 //! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
 string SparkDecimalLiteralType(const string &number, string &plain);

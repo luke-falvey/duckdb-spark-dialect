@@ -16603,12 +16603,28 @@ static SparkFold SparkFoldExpression(ClientContext &context, const Expression &e
 const char *SparkConditionalAlias();
 static string SparkDisplayName(const Expression &expr);
 
+//! A CASE / COALESCE bound from a conditional the user wrote: the conditional mark, or (a select item's root, which
+//! carries its column name instead) the query location of a conditional the statement spells (the dialect's own CASE
+//! at a select item's root carries its function's location: sqrt's guard in sqrt(if(..) - n))
+static bool SparkUserConditional(ClientContext &context, const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE &&
+	    expr.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
+		return false;
+	}
+	auto &alias = expr.GetAlias();
+	if (alias == SparkConditionalAlias()) {
+		return true;
+	}
+	if (alias.empty() || alias == "__spark_null_guard" || !expr.GetQueryLocation().IsValid()) {
+		return false;
+	}
+	return SparkUserConditionalState::Get(context).locations.count(expr.GetQueryLocation().offset) > 0;
+}
+
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does
 static SparkFold SparkFoldChildren(ClientContext &context, const Expression &expr) {
 	bool fails = false;
-	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
-	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	    !expr.GetAlias().empty() && expr.GetAlias() != "__spark_null_guard") {
+	if (SparkUserConditional(context, expr)) {
 		// (a select list's item carries its column name instead of the mark; the dialect's own CASEs carry none)
 		// a conditional the user wrote (If, CaseWhen, Coalesce, ...): ConstantFolding folds its children as
 		// conditional branches, every one of them, the first condition too: a failure there is deferred
@@ -17029,11 +17045,22 @@ static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededCo
 //! read as the expression's rule reads them (exists / forall stop at the first child that decides), down to a
 //! spark_analysis_index, whose index is evaluated there. Where the model has no rule for a function, Spark's default
 //! (children.exists(_.nullable)); a null test, an aggregate or a window function reads none.
-static void AnalysisNullability(ClientContext &context, const Expression &expr) {
+struct AnalysisIndexData;
+static const Expression *AnalysisIndexOf(const BoundFunctionExpression &func);
+
+static void AnalysisNullability(ClientContext &context, const Expression &expr, NeededColumns &reached) {
 	auto exists = [&](const vector<const Expression *> &children) {
 		for (auto child : children) {
-			AnalysisNullability(context, *child);
+			AnalysisNullability(context, *child, reached);
 			if (SparkNullable(*child, nullptr)) {
+				return;
+			}
+		}
+	};
+	auto forall = [&](const vector<const Expression *> &children) {
+		for (auto child : children) {
+			AnalysisNullability(context, *child, reached);
+			if (!SparkNullable(*child, nullptr)) {
 				return;
 			}
 		}
@@ -17060,11 +17087,9 @@ static void AnalysisNullability(ClientContext &context, const Expression &expr) 
 	case ExpressionType::OPERATOR_COALESCE:
 		// Coalesce: children.forall(_.nullable)
 		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
-			AnalysisNullability(context, *child);
-			if (!SparkNullable(*child, nullptr)) {
-				return;
-			}
+			children.push_back(child.get());
 		}
+		forall(children);
 		return;
 	default:
 		break;
@@ -17089,20 +17114,29 @@ static void AnalysisNullability(ClientContext &context, const Expression &expr) 
 		return;
 	case ExpressionClass::BOUND_FUNCTION:
 		break;
+	case ExpressionClass::BOUND_COLUMN_REF: {
+		// the column's own nullability: read where it is produced (a grouping expression only when reached)
+		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		reached.emplace(binding.table_index.index, binding.column_index.GetIndex());
+		return;
+	}
 	default:
-		// a column, a constant, an aggregate, a window function, a subquery, a lambda
+		// a constant, an aggregate, a window function, a subquery, a lambda
 		return;
 	}
 	auto &func = expr.Cast<BoundFunctionExpression>();
 	auto key = SparkNullabilityKey(func);
 	if (key == "kernel:spark_analysis_index") {
-		RaiseFoldErrors(context, const_cast<Expression &>(*func.GetChildren()[1]));
-		AnalysisNullability(context, *func.GetChildren()[0]);
+		if (auto index = AnalysisIndexOf(func)) {
+			auto copy = index->Copy();
+			RaiseFoldErrors(context, *copy);
+		}
+		AnalysisNullability(context, *func.GetChildren()[0], reached);
 		return;
 	}
 	if (BoundCastExpression::IsCast(expr)) {
 		// Cast: child.nullable || forceNullable
-		AnalysisNullability(context, BoundCastExpression::Child(func));
+		AnalysisNullability(context, BoundCastExpression::Child(func), reached);
 		return;
 	}
 	auto &name = func.Function().GetName().GetIdentifierName();
@@ -17116,12 +17150,18 @@ static void AnalysisNullability(ClientContext &context, const Expression &expr) 
 		switch (row->second->rule) {
 		case SparkNullRule::FIRST:
 			if (!func.GetChildren().empty()) {
-				AnalysisNullability(context, *func.GetChildren()[0]);
+				AnalysisNullability(context, *func.GetChildren()[0], reached);
 			}
 			return;
 		case SparkNullRule::CHILDREN:
-		case SparkNullRule::ANY:
 			break;
+		case SparkNullRule::ANY:
+			// Greatest / Least: children.forall(_.nullable)
+			for (auto &child : func.GetChildren()) {
+				children.push_back(child.get());
+			}
+			forall(children);
+			return;
 		default:
 			return;
 		}
@@ -17135,14 +17175,24 @@ static void AnalysisNullability(ClientContext &context, const Expression &expr) 
 //! (see MarkAnalysisIndex) the analyzer reads the nullability of every Project's and Aggregate's output column. Top
 //! down from the statement's output: the columns an operator reads; DuckDB's projection also holds an ORDER BY's
 //! expression the select list does not, which only the sort reads (Spark's Sort, not a Project: not read)
-static void AnalysisNullabilityPlan(ClientContext &context, LogicalOperator &op, NeededColumns &needed) {
+static void AnalysisNullabilityPlan(ClientContext &context, LogicalOperator &op, NeededColumns &needed,
+                                    const unordered_set<idx_t> &group_tables) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		// a Project's every output is read; a grouping expression below only where the walk reaches its column (a
+		// grouping expression's nullability is its own Aggregate output's: SELECT e IS NULL ... GROUP BY e reads none)
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < op.expressions.size(); i++) {
 			if (needed.count({projection.table_index.index, i})) {
-				AnalysisNullability(context, *op.expressions[i]);
-				AddReferencedColumns(*op.expressions[i], needed);
+				NeededColumns reached;
+				AnalysisNullability(context, *op.expressions[i], reached);
+				NeededColumns referenced;
+				AddReferencedColumns(*op.expressions[i], referenced);
+				for (auto &column : referenced) {
+					if (!group_tables.count(column.first) || reached.count(column)) {
+						needed.insert(column);
+					}
+				}
 			}
 		}
 		break;
@@ -17151,7 +17201,8 @@ static void AnalysisNullabilityPlan(ClientContext &context, LogicalOperator &op,
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
 			if (needed.count({aggregate.group_index.index, i})) {
-				AnalysisNullability(context, *aggregate.groups[i]);
+				NeededColumns reached;
+				AnalysisNullability(context, *aggregate.groups[i], reached);
 			}
 			AddReferencedColumns(*aggregate.groups[i], needed);
 		}
@@ -17179,14 +17230,25 @@ static void AnalysisNullabilityPlan(ClientContext &context, LogicalOperator &op,
 		break;
 	}
 	for (auto &child : op.children) {
-		AnalysisNullabilityPlan(context, *child, needed);
+		AnalysisNullabilityPlan(context, *child, needed, group_tables);
+	}
+}
+
+static void GroupTables(LogicalOperator &op, unordered_set<idx_t> &tables) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		tables.insert(op.Cast<LogicalAggregate>().group_index.index);
+	}
+	for (auto &child : op.children) {
+		GroupTables(*child, tables);
 	}
 }
 
 void AnalysisNullabilityChecks(ClientContext &context, LogicalOperator &plan) {
 	NeededColumns needed;
 	AddAllColumns(plan, needed);
-	AnalysisNullabilityPlan(context, plan, needed);
+	unordered_set<idx_t> group_tables;
+	GroupTables(plan, group_tables);
+	AnalysisNullabilityPlan(context, plan, needed, group_tables);
 }
 
 //! Spark's PushPredicateThroughNonJoin: a filter crosses a deterministic Project, also when it can raise, so a
@@ -18048,15 +18110,13 @@ static bool IsFalseConstant(const Expression &expr) {
 //! failure below it is kept, not raised. A foldable If / CaseWhen is evaluated whole (expressions.scala:47-97). The
 //! user's conditionals carry the conditional mark (or a select item's name in its place); the dialect's own CASEs
 //! carry none and are no conditional in Spark.
-static bool ConditionalForChildren(const Expression &expr, bool in_conditional) {
+static bool ConditionalForChildren(ClientContext &context, const Expression &expr, bool in_conditional) {
 	if (in_conditional) {
 		return true;
 	}
 	// (Spark's Right is If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))): a conditional too, as in
 	// SparkFoldChildren)
-	bool user_conditional = ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
-	                          expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	                         !expr.GetAlias().empty() && expr.GetAlias() != "__spark_null_guard") ||
+	bool user_conditional = SparkUserConditional(context, expr) ||
 	                        (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 	                         expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right");
 	if (!user_conditional) {
@@ -18143,7 +18203,7 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 		// the values first (ReplaceNullWithFalseInPredicate rewrites them bottom-up, UnwrapCastInBinaryComparison has
 		// made a comparison that is never true falseIfNotNull: conf-fuzz seed 9153, CASE WHEN c THEN 0.1D = k END is
 		// CASE WHEN c THEN false END), then the CASE whose values are all NULL or false
-		bool branch_conditional = ConditionalForChildren(*expr, conditional);
+		bool branch_conditional = ConditionalForChildren(context, *expr, conditional);
 		for (auto &check : case_expr.CaseChecksMutable()) {
 			FalseForNotInWithNull(context, check.then_expr, simplify, branch_conditional);
 		}
@@ -18217,7 +18277,7 @@ static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &
 	}
 	// (count_if's CASE is the argument of a count: a CASE WHEN p THEN true END the user wrote elsewhere, a filter's,
 	// has its condition rewritten as any other; conf-fuzz seed 9153)
-	bool child_conditional = ConditionalForChildren(*expr, in_conditional);
+	bool child_conditional = ConditionalForChildren(context, *expr, in_conditional);
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !(count_argument && CountIfCase(*expr))) {
 		bool simplify = !FoldFails(context, *expr);
 		auto &case_expr = expr->Cast<BoundCaseExpression>();
@@ -25325,11 +25385,32 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 //! call's nullability, which it does for a Project's or an Aggregate's output (through the expressions whose nullability
 //! is their children's): Spark raises the index's error at analysis there, and only when the query runs elsewhere (a
 //! filter, ORDER BY, under IS NULL or an aggregate; live 3.5.10). AnalysisNullabilityPlan raises it in spark_strict
-//! (the phase the dialect reports); otherwise an identity of `value` (the index, foldable, raises when it runs anyway),
+//! (the phase the dialect reports); otherwise an identity of `value` (the index is kept in its bind data, not run),
 //! nullable in both dialects: NullPropagation's isnull / count(x) read that nullability, so they raise in Spark and
 //! fold nothing here
 void AnalysisIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
+}
+
+//! the marker's index, kept out of its arguments: the call's NULL-array guard skips the index (BinaryExpression's
+//! nullSafeEval; ConstantFolding folds element_at(NULL, i) whole), so a copy that ran would raise where Spark does not
+struct AnalysisIndexData : public SparkKernelData {
+	AnalysisIndexData(string key_p, unique_ptr<Expression> index_p)
+	    : SparkKernelData(std::move(key_p)), index(std::move(index_p)) {
+	}
+	unique_ptr<Expression> index;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<AnalysisIndexData>(key, index->Copy());
+	}
+	bool Equals(const FunctionData &other) const override {
+		auto data = dynamic_cast<const AnalysisIndexData *>(&other);
+		return data && key == data->key && index->Equals(*data->index);
+	}
+};
+
+static const Expression *AnalysisIndexOf(const BoundFunctionExpression &func) {
+	auto data = func.BindInfo() ? dynamic_cast<const AnalysisIndexData *>(func.BindInfo().get()) : nullptr;
+	return data ? data->index.get() : nullptr;
 }
 
 static bool SparkFoldableInput(const Expression &expr);
@@ -25349,14 +25430,15 @@ ExprP MarkAnalysisIndex(ClientContext &context, const LogicalType &base_type, co
 	}
 	Builder b(context);
 	auto value_type = result->GetReturnType();
-	ScalarFunction marker(Identifier("spark_analysis_index"), {value_type, index.GetReturnType()}, value_type,
-	                      AnalysisIndexKernel);
+	ScalarFunction marker(Identifier("spark_analysis_index"), {value_type}, value_type, AnalysisIndexKernel);
 	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	marker.SetFallible();
-	vector<ExprP> args;
-	args.push_back(std::move(result));
-	args.push_back(index.Copy());
-	return b.Kernel(marker, std::move(args));
+	auto marked = b.Kernel(marker, std::move(result));
+	if (marked->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &bind_info = marked->Cast<BoundFunctionExpression>().BindInfoMutable();
+		auto key = bind_info->Cast<SparkKernelData>().key;
+		bind_info = make_uniq<AnalysisIndexData>(key, index.Copy());
+	}
+	return marked;
 }
 
 ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked) {

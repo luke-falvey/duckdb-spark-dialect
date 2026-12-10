@@ -7978,10 +7978,87 @@ void ArrayStructFieldsInStatement(ClientContext &context, SQLStatement &statemen
 	}
 }
 
+//! (see SparkUserConditionalState) the locations of the user's conditionals in a query, its subqueries included
+void CollectUserConditionals(QueryNode &node, unordered_set<idx_t> &locations, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	static const unordered_set<string> CONDITIONALS = {"if",       "if_value", "iff",    "case_when", "coalesce",
+	                                                   "coalesce_value", "ifnull", "ifnull_value", "nvl", "nvl2",
+	                                                   "nullif",   "nanvl",    "nanvl_impl", "decode"};
+	std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::CASE ||
+		    (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		     CONDITIONALS.count(StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())))) {
+			if (expr.GetQueryLocation().IsValid()) {
+				locations.insert(expr.GetQueryLocation().offset);
+			}
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				CollectUserConditionals(*subquery.SubqueryMutable()->node, locations, depth + 1);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { visit(child); });
+	};
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    node, [&](unique_ptr<ParsedExpression> &expr) {
+		    if (expr) {
+			    visit(*expr);
+		    }
+	    },
+	    [](TableRef &) {});
+}
+
+void CollectUserConditionalsInStatement(SQLStatement &statement, unordered_set<idx_t> &locations, idx_t depth = 0) {
+	if (depth > 8) {
+		return;
+	}
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+		if (statement.Cast<SelectStatement>().node) {
+			CollectUserConditionals(*statement.Cast<SelectStatement>().node, locations, 0);
+		}
+		break;
+	case StatementType::INSERT_STATEMENT: {
+		auto &insert = statement.Cast<InsertStatement>();
+		if (insert.node && insert.node->select_statement && insert.node->select_statement->node) {
+			CollectUserConditionals(*insert.node->select_statement->node, locations, 0);
+		}
+		break;
+	}
+	case StatementType::EXPLAIN_STATEMENT:
+		if (statement.Cast<ExplainStatement>().stmt) {
+			CollectUserConditionalsInStatement(*statement.Cast<ExplainStatement>().stmt, locations, depth + 1);
+		}
+		break;
+	case StatementType::CREATE_STATEMENT: {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query &&
+		    info.Cast<CreateTableInfo>().query->node) {
+			CollectUserConditionals(*info.Cast<CreateTableInfo>().query->node, locations, 0);
+		} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query &&
+		           info.Cast<CreateViewInfo>().query->node) {
+			CollectUserConditionals(*info.Cast<CreateViewInfo>().query->node, locations, 0);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
 } // namespace
 
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
+	if (!ProbingUnusedCtes()) {
+		// (a probe of unreferenced CTEs binds the statement's own nodes: the locations stay)
+		auto &conditionals = SparkUserConditionalState::Get(input.context).locations;
+		conditionals.clear();
+		CollectUserConditionalsInStatement(statement, conditionals);
+	}
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
 		// (a probe of unreferenced CTEs is made of nodes this hook has already rewritten)
 		return;
