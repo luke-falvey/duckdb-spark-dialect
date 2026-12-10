@@ -79,6 +79,8 @@ field_access_names.sql                       PASS=3  LENIENT=0  PHASE=0  FAIL=0 
 float_text.sql                               PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_errors_filter.sql[ansi.enabled=false]   PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_errors_filter.sql[ansi.enabled=true]    PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+fold_errors_operators.sql[ansi.enabled=false] PASS=101  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+fold_errors_operators.sql[ansi.enabled=true] PASS=101  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_order_followups.sql                     PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 format_string_java.sql                       PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 from_json_datetime_patterns.sql              PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -765,7 +767,7 @@ types__named_struct_names.sql[ansi.enabled=true] PASS=34  LENIENT=0  PHASE=0  FA
 types__offset_window_default.sql[ansi.enabled=false] PASS=32  LENIENT=7  PHASE=6  FAIL=0  XFAIL=0  XPASS=0
 types__offset_window_default.sql[ansi.enabled=true] PASS=32  LENIENT=7  PHASE=6  FAIL=0  XFAIL=0  XPASS=0
 types__offset_window_null_treatment.sql[ansi.enabled=false] PASS=12  LENIENT=4  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
-types__offset_window_null_treatment.sql[ansi.enabled=true] PASS=11  LENIENT=5  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
+types__offset_window_null_treatment.sql[ansi.enabled=true] PASS=11  LENIENT=4  PHASE=3  FAIL=0  XFAIL=0  XPASS=0
 types__stack_row_count.sql[ansi.enabled=false] PASS=38  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__stack_row_count.sql[ansi.enabled=true] PASS=39  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__timestamp_far_values.sql              PASS=12  LENIENT=3  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
@@ -784,7 +786,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=86148  LENIENT=6014  PHASE=1297  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=86350  LENIENT=6013  PHASE=1298  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -861,6 +863,8 @@ field_access_names.sql                       PASS=3  LENIENT=0  PHASE=0  FAIL=0 
 float_text.sql                               PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_errors_filter.sql[ansi.enabled=false]   PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_errors_filter.sql[ansi.enabled=true]    PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+fold_errors_operators.sql[ansi.enabled=false] PASS=101  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+fold_errors_operators.sql[ansi.enabled=true] PASS=101  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_order_followups.sql                     PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 format_string_java.sql                       PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 from_json_datetime_patterns.sql              PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1566,7 +1570,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=93456  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=93658  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1575,7 +1579,7 @@ TOTAL                                        PASS=93456  LENIENT=0  PHASE=0  FAI
 - **0** have at least one failing example: 
 - **17** have no documentation examples (operators and cast functions), covered by `test/cases/operators.sql` and `test/cases/literals_types.sql`: `!=`, `<>`, `between`, `bigint`, `binary`, `boolean`, `case`, `date`, `decimal`, `double`, `float`, `int`, `smallint`, `string`, `timestamp`, `tinyint`, `||`
 
-6014 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
+6013 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
 
 ## Remaining failures
 
@@ -1586,13 +1590,13 @@ TOTAL                                        PASS=93456  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 49233 of 49235 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 49317 of 49319 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 42156 of 42172 compared cases (100.0%): every case where Spark and the dialect both raise an error; 986 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 42274 of 42290 compared cases (100.0%): every case where Spark and the dialect both raise an error; 986 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 42163 of 42172 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 42281 of 42290 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
@@ -1713,7 +1717,7 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `membership_struct_names` | 32 | 20 | 12 | 0 |  |
 | `named_struct_names` | 68 | 68 | 0 | 0 |  |
 | `offset_window_default` | 90 | 64 | 14 | 12 |  |
-| `offset_window_null_treatment` | 36 | 23 | 9 | 4 |  |
+| `offset_window_null_treatment` | 36 | 23 | 8 | 5 |  |
 | `stack_row_count` | 78 | 77 | 1 | 0 |  |
 | `timestamp_far_values` | 19 | 12 | 3 | 0 | timestamp-extreme-instants: 4 |
 | `timestamp_string_subtraction` | 124 | 124 | 0 | 0 |  |
