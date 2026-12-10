@@ -16669,6 +16669,34 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 	return shape;
 }
 
+static bool SparkUserConditional(ClientContext &context, const Expression &expr);
+static bool IsNullConstant(const Expression &expr);
+
+enum class SparkFold : uint8_t;
+static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
+
+//! A value Spark has as a NULL literal before ConstantFolding reaches the call: a NULL constant, also cast or under the
+//! dialect's identity markers (CAST(NULL AS INT) binds to spark_kernel(NULL::INTEGER)); a column's VOID value is not
+static bool NullLiteralThroughCasts(ClientContext &context, const Expression &expr);
+
+//! In / NOT IN of a NULL literal value, or a dialect CASE whose first condition is `<NULL literal> IS NULL` (In's
+//! ordered evaluation, a null guard): NullPropagation makes it NULL before ConstantFolding sees its children
+static bool NullPropagatedFirst(ClientContext &context, const Expression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN || expr.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		return !children.empty() && NullLiteralThroughCasts(context, *children[0]);
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+	if (checks.empty() || checks[0].when_expr->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL) {
+		return false;
+	}
+	auto &tested = checks[0].when_expr->Cast<BoundOperatorExpression>().GetChildren();
+	return !tested.empty() && NullLiteralThroughCasts(context, *tested[0]);
+}
+
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	if (IsNullMapKeyLookup(expr)) {
 		ThrowNullMapKey();
@@ -16771,11 +16799,21 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		}
 		return;
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
-	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	    SparkUserConditional(context, expr)) {
 		// a conditional that is not foldable itself: ConstantFolding folds its children with isConditionalBranch =
 		// true (all of them, the first condition included) and keeps the one that fails for evaluation (it raises
 		// when a row reaches it, unless SimplifyConditionals drops it first)
+		return;
+	}
+	// (a CASE / COALESCE the dialect builds for a call that is no conditional in Spark, In's ordered evaluation or a
+	// call's null guard: ConstantFolding folds the call's children, and raises: i NOT IN (s, CAST('a' AS INT)) over
+	// no rows raises CAST_INVALID_INPUT under ANSI, live 3.5.10)
+	if (NullPropagatedFirst(context, expr)) {
+		// NullPropagation runs before ConstantFolding: In of a NULL literal, or a null-intolerant call guarded on a
+		// NULL literal input, is NULL, its other children never folded (CAST(NULL AS INT) NOT IN (s, CAST('a' AS
+		// INT)) returns rows, live 3.5.10)
 		return;
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
@@ -17132,6 +17170,14 @@ static SparkFold SparkFoldExpression(ClientContext &context, const Expression &e
 static bool FoldFails(ClientContext &context, const Expression &expr) {
 	Value ignored;
 	return SparkFoldExpression(context, expr, ignored) == SparkFold::FAILS;
+}
+
+static bool NullLiteralThroughCasts(ClientContext &context, const Expression &expr) {
+	if (IsNullConstant(expr)) {
+		return true;
+	}
+	Value value;
+	return expr.IsFoldable() && SparkFoldExpression(context, expr, value) == SparkFold::VALUE && value.IsNull();
 }
 
 using NeededColumns = std::set<std::pair<idx_t, idx_t>>;
@@ -17615,6 +17661,14 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child, in_values);
 	});
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable() &&
+	    !SparkUserConditional(context, *expr) && FoldFails(context, *expr)) {
+		// a CASE the dialect builds for a call that is no conditional in Spark (In's ordered evaluation: WHEN v IS NULL
+		// THEN NULL ... ELSE v IN (..)): ConstantFolding raises a part of it that fails first, so no branch is dropped
+		// before it (live 3.5.10, ANSI: CAST(<void value> AS INT) NOT IN (CAST(s AS INT), NULL, CAST('a' AS INT))
+		// raises CAST_INVALID_INPUT, where IS NULL of the void value folding to true dropped the IN)
+		return;
+	}
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable()) {
 		// (a foldable CASE is ConstantFolding's: Spark evaluates it whole first, and raises what it raises)
 		// SimplifyConditionals: a branch whose condition folds to false or NULL is dropped, one that folds to true is
