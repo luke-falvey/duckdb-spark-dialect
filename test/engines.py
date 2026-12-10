@@ -915,6 +915,30 @@ def _abs_if_path(binary):
     return str(Path(binary).resolve()) if os.sep in binary or Path(binary).exists() else binary
 
 
+def process_group_rss(pgid):
+    """The resident set size, in bytes, of every process in a process group (Linux /proc; 0 where unavailable)."""
+    total = 0
+    page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as f:
+                stat = f.read().decode("ascii", "replace")
+        except OSError:
+            continue  # the process exited
+        # the command name is in parentheses and may hold spaces: the fields after it are space-separated
+        fields = stat[stat.rfind(")") + 2:].split()
+        # fields[0] is the state (field 3 of stat(5)): pgrp is field 5, rss (pages) field 24
+        if len(fields) > 21 and fields[2] == str(pgid):
+            total += int(fields[21]) * page
+    return total
+
+
 class ShellRunner:
     """Runs statements through a `duckdb` shell binary that has the extension statically linked.
 
@@ -964,6 +988,10 @@ class ShellRunner:
         if self.extension:
             lines.append(f"LOAD '{self.extension}';")
         lines.append("SET TimeZone = 'UTC';")
+        if self.memory_limit:
+            lines.append(f"SET memory_limit = '{self.memory_limit}';")
+        if self.max_temp_directory_size:
+            lines.append(f"SET max_temp_directory_size = '{self.max_temp_directory_size}';")
         if self.dialect:
             lines.append(f"SET current_dialect = '{self.dialect}';")
         for i, sql in enumerate(statements):
@@ -975,6 +1003,19 @@ class ShellRunner:
     # a statement can print without bound (a huge range(), repeat(), explode()); the shell's output goes to files in the
     # working directory instead of memory, and the shell is stopped once they grow past this many bytes
     max_output = 256 << 20
+    # ... or grow without bound in memory: a non-terminating recursive CTE (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL
+    # SELECT + 1 FROM r WHERE n < 3) ..., native DuckDB behaviour) grew ~14 MB/s in release and several times that
+    # under AddressSanitizer, until the runner itself was starved (nightly seed 9166, mutate-sanitizer). RLIMIT_AS is
+    # unusable with ASan's shadow memory, so the runner reads the process group's resident set from /proc and stops
+    # the batch past this many bytes, reported like a timeout (not a finding)
+    # (3 GB: a hosted runner has 7 GB, shared with the Python harness; repeat('a', 2147483646) peaks at 2.4 GB in release
+    # and finishes)
+    max_rss = 3 << 30
+    # DuckDB's own buffer limit in the shell (an ordinary error past it, which the shell pass does not report), and its
+    # spill limit: past memory_limit a recursive CTE's ColumnDataCollection spills to the temp directory instead
+    memory_limit = "2GB"
+    max_temp_directory_size = "2GB"
+    _rss_interval = 0.5
     # how much of each output the runner keeps as text: the start and the end (a sanitizer report is at the end)
     _EXCERPT = 1 << 20
 
@@ -994,11 +1035,16 @@ class ShellRunner:
             feeder.start()
             stopped = None
             deadline = time.monotonic() + limit
+            next_rss = time.monotonic() + self._rss_interval
             while p.poll() is None:
                 if time.monotonic() > deadline:
                     stopped = "batch timed out"
                 elif os.fstat(out_f.fileno()).st_size + os.fstat(err_f.fileno()).st_size > self.max_output:
                     stopped = f"batch output passed {self.max_output >> 20} MB"
+                elif self.max_rss and time.monotonic() >= next_rss:
+                    next_rss = time.monotonic() + self._rss_interval
+                    if process_group_rss(p.pid) > self.max_rss:
+                        stopped = f"batch passed {self.max_rss / (1 << 30):g} GB RSS"
                 if stopped:
                     # the whole process group, so nothing it started keeps writing to the output files
                     try:
