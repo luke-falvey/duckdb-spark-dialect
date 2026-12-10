@@ -3607,13 +3607,31 @@ bool IsSparkWhitespace(char c) {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (unsigned char)c <= 0x20;
 }
 
+//! UTF8String.trimAll: Spark's string -> date / timestamp parse first drops the bytes that are Java whitespace or ISO
+//! controls at either end (byte by byte, so 0x00-0x20 and DEL; a multi-byte UTF-8 character is never trimmed)
+bool IsSparkTrimAllByte(char c) {
+	return (unsigned char)c <= 0x20 || c == '\x7f';
+}
+
+void SparkTrimAll(string &s) {
+	idx_t begin = 0, end = s.size();
+	while (begin < end && IsSparkTrimAllByte(s[begin])) {
+		begin++;
+	}
+	while (end > begin && IsSparkTrimAllByte(s[end - 1])) {
+		end--;
+	}
+	s = s.substr(begin, end - begin);
+}
+
+//! trimAll as a view: the string -> boolean / date casts
 string_t TrimView(string_t s) {
 	auto data = s.GetData();
 	idx_t begin = 0, end = s.GetSize();
-	while (begin < end && IsSparkWhitespace(data[begin])) {
+	while (begin < end && IsSparkTrimAllByte(data[begin])) {
 		begin++;
 	}
-	while (end > begin && IsSparkWhitespace(data[end - 1])) {
+	while (end > begin && IsSparkTrimAllByte(data[end - 1])) {
 		end--;
 	}
 	return string_t(data + begin, UnsafeNumericCast<uint32_t>(end - begin));
@@ -3903,7 +3921,7 @@ int32_t StringZoneKind(const string &trimmed, string &name) {
 void StringZoneKindKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, int32_t>(args.data[0], result, args.size(), [](string_t s) {
 		auto str = s.GetString();
-		StringUtil::Trim(str);
+		SparkTrimAll(str);
 		string name;
 		return StringZoneKind(str, name);
 	});
@@ -3912,7 +3930,7 @@ void StringZoneKindKernel(DataChunk &args, ExpressionState &, Vector &result) {
 void StringZoneNameKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
 		auto str = s.GetString();
-		StringUtil::Trim(str);
+		SparkTrimAll(str);
 		string name;
 		StringZoneKind(str, name);
 		return StringVector::AddString(result, name);
@@ -3939,10 +3957,18 @@ bool SparkTimestampZoneIsValid(const string &zone, bool special_word) {
 	}
 }
 
+struct SparkTimestampShape;
+bool ScanSparkTimestamp(const char *bytes, idx_t size, SparkTimestampShape &out);
+bool ScanSparkTimestampText(const string &text);
+
 void StringWithoutNtzZoneKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) -> optional<string_t> {
 		auto str = s.GetString();
-		StringUtil::Trim(str);
+		SparkTrimAll(str);
+		// the same segment rules as the TIMESTAMP cast (a year has 4 to 6 digits): DuckDB's parse below reads more
+		if (!str.empty() && !ScanSparkTimestampText(str)) {
+			return optional<string_t>();
+		}
 		auto sep = str.find_first_of(" T");
 		if (sep == string::npos) {
 			return s;
@@ -3975,7 +4001,7 @@ void StringToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result)
 	                                              [](string_t s) -> optional<timestamp_t> {
 		                                              timestamp_t ts;
 		                                              auto str = s.GetString();
-		                                              StringUtil::Trim(str);
+		                                              SparkTrimAll(str);
 		                                              if (!ParseSparkTimestamp(str, ts)) {
 			                                              return optional<timestamp_t>();
 		                                              }
@@ -4081,6 +4107,11 @@ bool ScanSparkTimestamp(const char *bytes, idx_t size, SparkTimestampShape &out)
 	return end_segment(i);
 }
 
+bool ScanSparkTimestampText(const string &text) {
+	SparkTimestampShape shape;
+	return ScanSparkTimestamp(text.data(), text.size(), shape);
+}
+
 //! A zone text of a timestamp string as Spark's getZoneId reads it (ZoneId.of with SHORT_IDS): an offset as the suffix
 //! `+hh:mm[:ss]` (with its seconds east in `offset`), or a region id in `name`. false: ZoneId.of rejects it
 bool ResolveSparkStringZone(const string &zone, string &suffix, int64_t &offset, string &name) {
@@ -4172,10 +4203,10 @@ void StringTodayTimeKernel(ClientContext &context, const string &zone, DataChunk
 	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
 		    auto data = input.GetData();
 		    idx_t start = 0, end = input.GetSize();
-		    while (start < end && StringUtil::CharacterIsSpace(data[start])) {
+		    while (start < end && IsSparkTrimAllByte(data[start])) {
 			    start++;
 		    }
-		    while (end > start && StringUtil::CharacterIsSpace(data[end - 1])) {
+		    while (end > start && IsSparkTrimAllByte(data[end - 1])) {
 			    end--;
 		    }
 		    if (start == end) {
