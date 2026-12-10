@@ -3247,8 +3247,16 @@ U128 PowerOfTen(idx_t n) {
 
 //! Spark's decimal division: both operands as DECIMAL(38, s1) / DECIMAL(38, s2), the quotient rounded HALF_UP to the
 //! scale of the result DECIMAL(38, S) (the caller narrows it to Spark's precision); NULL when the divisor is zero or
-//! the quotient has more than `precision` digits. Exact, unlike a division through DOUBLE.
-void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx_t precision) {
+//! the quotient has more than `precision` digits (or the error overflow_message, in ANSI mode). Exact, unlike a division through DOUBLE.
+void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx_t precision,
+                         const string &overflow_message) {
+	// (ANSI: an overflow raises overflow_message here, where the operands are, instead of a NULL a caller re-tests)
+	auto overflow = [&]() -> optional<hugeint_t> {
+		if (!overflow_message.empty()) {
+			throw InvalidInputException(overflow_message);
+		}
+		return optional<hugeint_t>();
+	};
 	auto s1 = idx_t(DecimalType::GetScale(args.data[0].GetType()));
 	auto s2 = idx_t(DecimalType::GetScale(args.data[1].GetType()));
 	auto scale = idx_t(DecimalType::GetScale(result.GetType()));
@@ -3268,7 +3276,7 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 		    auto ub = ToU128(b < hugeint_t(0) ? -b : b);
 		    auto finish = [&](U128 q) -> optional<hugeint_t> {
 			    if (q >= limit) {
-				    return optional<hugeint_t>();
+				    return overflow();
 			    }
 			    auto value = FromU128(q);
 			    return negative ? optional<hugeint_t>(-value) : optional<hugeint_t>(value);
@@ -3310,7 +3318,7 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 			    // another digit is past `precision` digits once q has precision - 1 of them
 			    for (int64_t i = 0; i < shift; i++) {
 				    if (q >= digit_limit) {
-					    return optional<hugeint_t>();
+					    return overflow();
 				    }
 				    q = q * U128(10) + U128(next_digit());
 			    }
@@ -12251,8 +12259,8 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 		}
 		if (fallback->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 			// an empty list_value() (collect_list's []), a struct / map constructor: never NULL
-			auto &fallback_name = fallback->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-			return fallback_name == "list_value" || fallback_name == "struct_pack" || fallback_name == "map";
+			// (not map_from_arrays: IsSparkConstructor tells the map constructor from it)
+			return IsSparkConstructor(*fallback);
 		}
 		return fallback->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 		       !fallback->Cast<BoundConstantExpression>().GetValue().IsNull();
@@ -12274,6 +12282,46 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		auto &name = func.Function().GetName().GetIdentifierName();
+		if (IsSparkConstructor(expr)) {
+			// CreateArray / CreateNamedStruct / CreateMap are never NULL (complexTypeCreator.scala: nullable = false),
+			// whatever their arguments: array(max(x)) IS NULL is false (live 3.5.10, conf-fuzz seed 9165); not
+			// map_from_arrays, which DuckDB's map(...) also binds and which is nullable
+			return true;
+		}
+		if (name == "map" && func.GetChildren().size() == 2) {
+			// map_from_arrays (MapFromArrays: nullable as its arrays are, left.nullable || right.nullable; py4j 3.5.10):
+			// map_from_arrays(collect_list(x), collect_list(s)) IS NOT NULL is true without evaluating either
+			auto unwrap = [](const Expression *list) -> const Expression * {
+				// the key checks (map_duplicate_check_keys, map_length_check(keys, values), which returns its keys) and
+				// LAST_WIN's list_select, as IsSparkMapConstructor reads them
+				while (list->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+					auto &call = list->Cast<BoundFunctionExpression>();
+					auto &call_name = call.Function().GetName().GetIdentifierName();
+					auto kernel = call.BindInfo() ? dynamic_cast<const SparkKernelData *>(call.BindInfo().get()) : nullptr;
+					bool length_check = kernel && StringUtil::StartsWith(kernel->key, "map_length_check") &&
+					                    call.GetChildren().size() == 2;
+					if (call_name == "list_value" ||
+					    !(call.GetChildren().size() == 1 || length_check ||
+					      (call_name == "list_select" && call.GetChildren().size() == 2))) {
+						break;
+					}
+					list = call.GetChildren()[0].get();
+				}
+				return list;
+			};
+			return IsNonNullableAggregateValue(*unwrap(func.GetChildren()[0].get()), aggregates) &&
+			       IsNonNullableAggregateValue(*unwrap(func.GetChildren()[1].get()), aggregates);
+		}
+		if (name == "spark_kernel" && !func.GetChildren().empty() && func.BindInfo()) {
+			// array_sort's result wrapper (a HigherOrderFunction: nullable as its arguments are, array_sort(
+			// collect_set(x)) IS NULL is false, conf-fuzz seed 9165), and size (Size: nullable as its child is)
+			auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
+			if (kernel && (StringUtil::StartsWith(kernel->key, "spark_hof_result(") ||
+			               StringUtil::StartsWith(kernel->key, "spark_size_ansi(") ||
+			               StringUtil::StartsWith(kernel->key, "spark_size("))) {
+				return IsNonNullableAggregateValue(*func.GetChildren()[0], aggregates);
+			}
+		}
 		if ((name == "list_sort" || name == "list_reverse_sort" || name == "list_transform") &&
 		    !func.GetChildren().empty()) {
 			// SortArray / ArrayTransform are nullable as their array is: sort_array(collect_list(x)) IS NOT NULL is
@@ -15784,7 +15832,8 @@ bool AtMostOneRow(LogicalOperator &op) {
 	}
 }
 
-static vector<vector<const Expression *>> SparkRepeatedFallible(const vector<vector<const Expression *>> &groups);
+static vector<vector<const Expression *>> SparkRepeatedFallible(ClientContext &context,
+                                                                 const vector<vector<const Expression *>> &groups);
 
 static ExprP CseIsNull(const Expression &e, bool negate = false) {
 	auto result = make_uniq<BoundOperatorExpression>(
@@ -16034,7 +16083,7 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 				groups[i].push_back(fragment.get());
 			}
 		}
-		repeated = SparkRepeatedFallible(groups);
+		repeated = SparkRepeatedFallible(context, groups);
 	}
 	for (idx_t i = 0; i < op.expressions.size(); i++) {
 		auto &expr = op.expressions[i];
@@ -20807,6 +20856,33 @@ private:
 	}
 	unordered_map<const Expression *, hash_t> hashes;
 	unordered_map<hash_t, vector<std::pair<const Expression *, idx_t>>> buckets;
+public:
+	//! Set for Spark's counting: a foldable subtree that evaluates is a literal to Spark's codegen (ConstantFolding
+	//! runs first); one that fails stays unfolded (ConstantFolding keeps a failing fold under a conditional) and counts
+	optional_ptr<ClientContext> context;
+	unordered_map<const Expression *, bool> folds;
+	bool FoldedLiteral(const Expression &expr) {
+		if (!context) {
+			return false;
+		}
+		auto known = folds.find(&expr);
+		if (known != folds.end()) {
+			return known->second;
+		}
+		// (a lambda is foldable, but no value: invoke(lambda, ...) binds one; and only what can raise matters to the
+		// counts, while evaluating costs: a subtree that cannot is left counted. Expression::CanThrow covers the
+		// subtree, once: SubtreeCanThrow per node would be cubic in a deep chain)
+		bool folded = false;
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
+		    expr.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA &&
+		    expr.GetReturnType().id() != LogicalTypeId::LAMBDA && expr.IsFoldable() && expr.CanThrow()) {
+			Value value;
+			folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+		}
+		folds[&expr] = folded;
+		return folded;
+	}
+
 };
 
 static void CseCount(const Expression &expr, CseCounts &counts) {
@@ -20864,7 +20940,8 @@ static bool MarkEager(const Expression &expr, CseCounts &counts,
 		holds = MarkEager(child, counts, eager) || holds;
 	});
 	if (!holds && !CseLeaf(expr) && expr.CanThrow()) {
-		holds = counts.CountOf(expr) >= 2;
+		// (a repeated foldable subtree that folds is a literal to Spark, not hoisted)
+		holds = counts.CountOf(expr) >= 2 && !counts.FoldedLiteral(expr);
 	}
 	if (holds) {
 		eager.insert(&expr);
@@ -20919,23 +20996,11 @@ static bool NeedsEagerArgument(const Expression &child, const vector<unique_ptr<
 	return false;
 }
 
-unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const Expression *> &roots) {
-	CseCounts counts;
-	for (auto root : roots) {
-		CseCount(*root, counts);
-	}
-	unordered_set<const Expression *> hoisted;
-	for (auto root : roots) {
-		MarkEager(*root, counts, hoisted);
-	}
-	return hoisted;
-}
-
 //! FilteredAggregateInputsPlan: the update expressions of an aggregate operator's functions (one group per function),
 //! counted together as EquivalentExpressions counts them; per group, from the top of each root, the nodes that occur
 //! twice or more and can raise (the subexpressions Spark's whole-stage HashAggregate evaluates before the FILTERs)
 static void CollectRepeatedFallible(const Expression &expr, CseCounts &counts, vector<const Expression *> &out) {
-	if (!CseLeaf(expr) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
+	if (!CseLeaf(expr) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr) && !counts.FoldedLiteral(expr)) {
 		out.push_back(&expr);
 		return;
 	}
@@ -20943,8 +21008,10 @@ static void CollectRepeatedFallible(const Expression &expr, CseCounts &counts, v
 	                                      [&](const Expression &child) { CollectRepeatedFallible(child, counts, out); });
 }
 
-static vector<vector<const Expression *>> SparkRepeatedFallible(const vector<vector<const Expression *>> &groups) {
+static vector<vector<const Expression *>> SparkRepeatedFallible(ClientContext &context,
+                                                                 const vector<vector<const Expression *>> &groups) {
 	CseCounts counts;
+	counts.context = &context;
 	for (auto &group : groups) {
 		for (auto root : group) {
 			CseCount(*root, counts);
@@ -21117,6 +21184,7 @@ static bool SparkNullIntolerantNode(const Expression &expr) {
 		    "spark_decimal_divide@@",    "spark_decimal_remainder@@",  "spark_ansi_nonzero(",
 		    "spark_cast_error@@",        "spark_raise_where_null@@",   "spark_ceil_to_long(",
 		    "spark_floor_to_long(",      "spark_seconds_to_instant@@", "spark_instant_value(",
+		    "spark_millis_to_instant@@",
 		    "spark_to_string@@",         "spark_string_to_integral(",  "spark_java_float_text(",
 		    "spark_string_to_date(",     "spark_string_to_binary(",    "spark_java_decimal_text(",
 		    "spark_wide_decimal_guard("};
@@ -21287,6 +21355,10 @@ static bool StrictNullNode(const Expression &expr, vector<const Expression *> &c
 				checked_divisor = divisor_kernel && StringUtil::StartsWith(divisor_kernel->key, "spark_ansi_nonzero(");
 			}
 			return checked_divisor && all_children();
+		}
+		if (StringUtil::StartsWith(key, "spark_decimal_divide@@") && StringUtil::Contains(key, "@@ansi")) {
+			// (ANSI: an overflow raises, a zero divisor raised before)
+			return all_children();
 		}
 		// Add / Subtract / Multiply of integers (ANSI raises, otherwise wraps), UnaryMinus, Abs, Ceil / Floor, a cast
 		// to a string
@@ -21595,6 +21667,52 @@ static bool GuardJoinKeySides(Builder &b, Expression &part, const vector<unique_
 	return true;
 }
 
+//! A predicate Spark translates to a data source filter (DataSourceStrategy.translateFilter): a comparison of a column
+//! with a literal, IS [NOT] NULL of a column, IN of literals, and AND / OR / NOT of those. Spark pushes it to Parquet,
+//! whose row-group statistics may skip rows before the Filter evaluates anything, so where it runs depends on the files
+static bool SparkSourceFilter(const Expression &expr) {
+	auto is_column = [](const Expression &e) {
+		const Expression *inner = &e;
+		while (BoundCastExpression::IsCast(*inner)) {
+			inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
+		}
+		return inner->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+	};
+	auto type = expr.GetExpressionType();
+	if (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (!SparkSourceFilter(*child)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (type == ExpressionType::OPERATOR_NOT) {
+		return SparkSourceFilter(*expr.Cast<BoundOperatorExpression>().GetChildren()[0]);
+	}
+	if (type == ExpressionType::OPERATOR_IS_NULL || type == ExpressionType::OPERATOR_IS_NOT_NULL) {
+		return is_column(*expr.Cast<BoundOperatorExpression>().GetChildren()[0]);
+	}
+	if (type == ExpressionType::COMPARE_IN) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		if (children.empty() || !is_column(*children[0])) {
+			return false;
+		}
+		for (idx_t i = 1; i < children.size(); i++) {
+			if (!children[i]->IsFoldable()) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && BoundComparisonExpression::IsComparison(expr)) {
+		auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
+		return children.size() == 2 && ((is_column(*children[0]) && children[1]->IsFoldable()) ||
+		                                 (children[0]->IsFoldable() && is_column(*children[1])));
+	}
+	return false;
+}
+
 static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups,
                                const InferSources &sources) {
 	static const unordered_set<idx_t> NONE;
@@ -21608,6 +21726,7 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 	    op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		// a projection's list; an aggregate's inputs (all its aggregates together)
 		CseCounts counts;
+		counts.context = &context;
 		for (auto &expr : op.expressions) {
 			if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 				ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &child) { CseCount(child, counts); });
@@ -21718,6 +21837,43 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 				before.push_back(std::move(original));
 				conjuncts.push_back(std::move(part));
 			}
+		}
+		// Spark evaluates a filter's conjuncts in order (FilterExec; the inferred isnotnull tests first): a conjunct
+		// that cannot raise, after one that can over the same tables, runs only where that one holds. DuckDB pushes it
+		// into the scan (and evaluates a fallible conjunct after the ones beside it), so a row it drops never raised:
+		// `10 / coalesce(x, 0) > 1 AND greatest(x, 0) > 0` raises in Spark for x NULL. It joins the fallible conjunct
+		// as CASE WHEN f THEN c ELSE false END (c cannot raise, so where f is NULL Spark's evaluation of it is unseen)
+		{
+			vector<unique_ptr<Expression>> merged;
+			vector<unordered_set<idx_t>> merged_tables;
+			vector<bool> merged_known;
+			vector<bool> merged_fallible;
+			for (auto &conjunct : conjuncts) {
+				unordered_set<idx_t> tables;
+				bool known = CollectTables(*conjunct, tables, unsafe);
+				bool fallible = SubtreeCanThrow(*conjunct);
+				idx_t target = DConstants::INVALID_INDEX;
+				// (one table only: a join key stays a join condition, which the join tests first; and not what Spark
+				// pushes to Parquet, whose row-group statistics may skip the row first, by the files)
+				if (!fallible && known && tables.size() == 1 && !conjunct->IsVolatile() && !ContainsSubquery(*conjunct) &&
+				    !SparkSourceFilter(*conjunct)) {
+					for (idx_t i = merged.size(); i > 0; i--) {
+						if (merged_fallible[i - 1] && merged_known[i - 1] && merged_tables[i - 1] == tables) {
+							target = i - 1;
+							break;
+						}
+					}
+				}
+				if (target == DConstants::INVALID_INDEX) {
+					merged.push_back(std::move(conjunct));
+					merged_tables.push_back(std::move(tables));
+					merged_known.push_back(known);
+					merged_fallible.push_back(fallible);
+					continue;
+				}
+				merged[target] = b.Case(std::move(merged[target]), std::move(conjunct), b.Constant(Value::BOOLEAN(false)));
+			}
+			conjuncts = std::move(merged);
 		}
 		op.expressions = std::move(conjuncts);
 	}
@@ -24057,12 +24213,20 @@ ExprP DivisorFirst(Builder &b, ExprP quotient, ExprP divisor, bool zero_is_null)
 		// (soundex(s) as a divisor is NULL)
 		divisor = b.Cast(std::move(divisor), LogicalType::DOUBLE, true);
 	}
-	ExprP skip = b.IsNull(divisor->Copy());
+	// (the divisor once in the test: COALESCE(d = 0, true) rather than d IS NULL OR d = 0, which Spark's subexpression
+	// elimination, as the dialect counts it, would see as a repeated divisor and evaluate for every row: k <= x div
+	// hour(timestamp_millis(bi)) raised where k is NULL; conf-fuzz seed 9165)
+	ExprP skip;
 	if (zero_is_null && IsNumeric(Normalize(divisor->GetReturnType()))) {
 		auto zero = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
 		                                              b.Cast(std::move(divisor), LogicalType::DOUBLE),
 		                                              b.Constant(Value::DOUBLE(0)));
-		skip = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(skip), std::move(zero));
+		vector<ExprP> options;
+		options.push_back(std::move(zero));
+		options.push_back(b.Constant(Value::BOOLEAN(true)));
+		skip = b.Coalesce(std::move(options));
+	} else {
+		skip = b.IsNull(std::move(divisor));
 	}
 	return b.Case(std::move(skip), b.NullOf(type), std::move(quotient));
 }
@@ -24091,9 +24255,6 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		                                 b.Cast(std::move(right), LogicalType::DOUBLE)),
 		                         interval_type, true);
 	}
-	// (the divisor as written: the overflow check below tests it for NULL, as the zero check leaves it; a copy of the
-	// check would make it a repeated subexpression, evaluated for every row: k <= 1 / d raised where k is NULL)
-	auto plain_right = right->Copy();
 	if (!TRY && AnsiEnabled(input.context) && IsNumeric(rt)) {
 		right = AnsiNonZero(b, std::move(right), left->Copy());
 	}
@@ -24105,24 +24266,27 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		auto wide_left = LogicalType::DECIMAL(38, DecimalType::GetScale(left_type));
 		auto wide_right = LogicalType::DECIMAL(38, DecimalType::GetScale(right_type));
 		auto precision = idx_t(DecimalType::GetWidth(result_type));
-		vector<ExprP> inputs;
+		// ANSI: the kernel raises the overflow itself (Decimal.toPrecision without nullOnOverflow), from the operands it
+		// has; re-testing a NULL result against copies of the operands made a divisor expression a repeated
+		// subexpression, evaluated for every row (dl0 / (d - 0.00) raised where Spark never divides)
+		string overflow_message;
 		if (!TRY && AnsiEnabled(input.context)) {
-			inputs.push_back(left->Copy());
-			inputs.push_back(std::move(plain_right));
+			overflow_message = StringUtil::Format(
+			    "[NUMERIC_VALUE_OUT_OF_RANGE] The result cannot be represented as Decimal(%d, %d). If necessary set "
+			    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
+			    DecimalType::GetWidth(result_type), DecimalType::GetScale(result_type));
 		}
-		auto quotient = b.Kernel(
-		    ScalarFunction(Identifier("spark_decimal_divide@@" + to_string(precision)), {wide_left, wide_right},
-		                   LogicalType::DECIMAL(38, DecimalType::GetScale(result_type)),
-		                   [precision](DataChunk &args, ExpressionState &state, Vector &out) {
-			                   DecimalDivideKernel(args, state, out, precision);
-		                   }),
-		    b.Cast(std::move(left), wide_left), b.Cast(std::move(right), wide_right));
-		auto result = b.Cast(std::move(quotient), result_type);
-		if (!inputs.empty()) {
-			// the divisor is not zero here (AnsiNonZero): NULL is an overflow
-			return AnsiDecimalOverflowCheck(b, std::move(result), std::move(inputs), result_type);
+		ScalarFunction divide(Identifier("spark_decimal_divide@@" + to_string(precision) +
+		                                 (overflow_message.empty() ? "" : "@@ansi")),
+		                      {wide_left, wide_right}, LogicalType::DECIMAL(38, DecimalType::GetScale(result_type)),
+		                      [precision, overflow_message](DataChunk &args, ExpressionState &state, Vector &out) {
+			                      DecimalDivideKernel(args, state, out, precision, overflow_message);
+		                      });
+		if (!overflow_message.empty()) {
+			divide.SetFallible();
 		}
-		return result;
+		auto quotient = b.Kernel(divide, b.Cast(std::move(left), wide_left), b.Cast(std::move(right), wide_right));
+		return b.Cast(std::move(quotient), result_type);
 	}
 	return b.Kernel(ScalarFunction(Identifier("spark_divide"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 	                               LogicalType::DOUBLE, DoubleDivideKernel),
@@ -25629,6 +25793,32 @@ ExprP BindZeroKey(FunctionBindExpressionInput &input) {
 	              b.Constant(Value::DOUBLE(0))));
 	return b.Case(std::move(is_negative_zero), b.Constant(Value::DOUBLE(-4.9406564584124654e-324)),
 	              std::move(as_double));
+}
+
+//! millis_exact(n): the instant (TIMESTAMP WITH TIME ZONE) of timestamp_millis. Spark's MillisToTimestamp takes the
+//! integral types and multiplies by 1000 with Math.multiplyExact: past the long range an ArithmeticException "long
+//! overflow", with or without ANSI (live 3.5.10, conf-fuzz seed 9165: DuckDB's own multiplication overflow leaked)
+ExprP BindMillisExact(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "millis_exact", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	ScalarFunction function(Identifier("spark_millis_to_instant@@"), {LogicalType::BIGINT}, LogicalType::TIMESTAMP_TZ,
+	                        [](DataChunk &args, ExpressionState &, Vector &result) {
+		                        UnaryExecutor::Execute<int64_t, timestamp_tz_t>(
+		                            args.data[0], result, args.size(), [&](int64_t millis) {
+			                            int64_t micros;
+			                            if (!TryMultiplyOperator::Operation(millis, Interval::MICROS_PER_MSEC, micros)) {
+				                            throw InvalidInputException("long overflow"); // Math.multiplyExact
+			                            }
+			                            if (!timestamp_t(micros).IsFinite()) {
+				                            throw ConversionException("Timestamp microseconds out of range: %lld",
+				                                                      (long long)micros);
+			                            }
+			                            return timestamp_tz_t(micros);
+		                            });
+	                        });
+	function.SetFallible();
+	return b.Kernel(function, b.Cast(std::move(value), LogicalType::BIGINT));
 }
 
 //! seconds_exact(n): the instant (TIMESTAMP WITH TIME ZONE) of timestamp_seconds. Integral and decimal seconds go
@@ -34422,6 +34612,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"days_arg", BindDaysArg},
 	    {"invalid_literal_days", BindInvalidLiteralDays},
 	    {"seconds_exact", BindSecondsExact},
+	    {"millis_exact", BindMillisExact},
 	    {"window_duration", BindWindowDuration},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},

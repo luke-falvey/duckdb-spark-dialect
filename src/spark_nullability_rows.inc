@@ -17,6 +17,10 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     // collection
     {"kernel:spark_size", SparkNullRule::NEVER, "Size, legacySizeOfNull (ANSI off, spark.sql.legacy.sizeOfNull=true)"},
     {"kernel:spark_size_ansi", SparkNullRule::CHILDREN, "Size (ANSI on, or spark.sql.legacy.sizeOfNull=false)"},
+    {"kernel:spark_millis_to_instant@@", SparkNullRule::CHILDREN, "MillisToTimestamp (Math.multiplyExact raises, never NULL)"},
+    {"kernel:spark_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of an integral (Math.multiplyExact raises)"},
+    {"kernel:spark_decimal64_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of a decimal (longValueExact raises)"},
+    {"kernel:spark_decimal_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of a decimal (longValueExact raises)"},
     {"list_concat", SparkNullRule::ANY, "the dialect's array_insert body (DuckDB's list_concat skips a NULL list)"},
     // string
     {"||", SparkNullRule::CHILDREN, "Concat"},

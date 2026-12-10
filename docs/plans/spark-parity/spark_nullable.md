@@ -34,6 +34,10 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_null_map_key_lookup` | CHILDREN | a lookup in a constant map with a NULL key (an identity; NullMapKeyLookupPlan) | — |
 | `kernel:spark_size` | NEVER | Size, legacySizeOfNull (ANSI off, spark.sql.legacy.sizeOfNull=true) | Size collectionOperations.scala:110 |
 | `kernel:spark_size_ansi` | CHILDREN | Size (ANSI on, or spark.sql.legacy.sizeOfNull=false) | Size collectionOperations.scala:110 |
+| `kernel:spark_millis_to_instant@@` | CHILDREN | MillisToTimestamp (Math.multiplyExact raises, never NULL) | MillisToTimestamp datetimeExpressions.scala:662 |
+| `kernel:spark_seconds_to_instant@@` | CHILDREN | SecondsToTimestamp of an integral (Math.multiplyExact raises) | SecondsToTimestamp datetimeExpressions.scala:596 |
+| `kernel:spark_decimal64_seconds_to_instant@@` | CHILDREN | SecondsToTimestamp of a decimal (longValueExact raises) | SecondsToTimestamp datetimeExpressions.scala:596 |
+| `kernel:spark_decimal_seconds_to_instant@@` | CHILDREN | SecondsToTimestamp of a decimal (longValueExact raises) | SecondsToTimestamp datetimeExpressions.scala:596 |
 | `list_concat` | ANY | the dialect's array_insert body (DuckDB's list_concat skips a NULL list) | — |
 | `||` | CHILDREN | Concat | Concat collectionOperations.scala:2557 |
 | `concat` | CHILDREN | Concat | Concat collectionOperations.scala:2557 |
