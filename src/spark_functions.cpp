@@ -23052,10 +23052,8 @@ ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 		return AnsiCastValue(b, std::move(e), target);
 	}
 	if (AnsiEnabled(b.context) && IsString(source) && !IsString(target) && !IsNull(target)) {
-		auto copy = e->Copy();
-		vector<ExprP> inputs;
-		inputs.push_back(std::move(copy));
-		return AnsiNullCheck(b, SparkCast(b, std::move(e), target), std::move(inputs));
+		// Spark's implicit Cast is an ANSI cast: its CAST_INVALID_INPUT names the value and both types
+		return AnsiCastValue(b, std::move(e), target);
 	}
 	if (AnsiEnabled(b.context) && IsDecimal(source) && IsDecimal(target) && IntegerDigits(source) >= 0 &&
 	    IntegerDigits(source) > IntegerDigits(target) && !e->IsVolatile() && !e->HasSubquery()) {
