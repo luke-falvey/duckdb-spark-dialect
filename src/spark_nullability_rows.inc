@@ -6,6 +6,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     // markers and tags the dialect binds
     {"kernel:spark_not_nullable", SparkNullRule::NEVER, "GetArrayItem / ElementAt over CreateArray (computeNullabilityFromArray)"},
     {"kernel:spark_not_null_item", SparkNullRule::NEVER, "ElementAt over CreateArray at a constant index (computeNullabilityFromArray)"},
+    {"kernel:spark_analysis_index", SparkNullRule::ALWAYS, "ElementAt / GetArrayItem whose foldable index fails: its nullability evaluates the index (MarkAnalysisIndex), so nothing folds it"},
     {"kernel:spark_void_item", SparkNullRule::CUSTOM, "GetArrayItem over CreateArray of NULLs (computeNullabilityFromArray, ANSI)"},
     {"kernel:spark_nullable_value", SparkNullRule::ALWAYS, "ElementAt (SplitPart's replacement: nullable, its default '' aside)"},
     {"kernel:spark_null_test_operand", SparkNullRule::CHILDREN, "the user's null-test operand marker (an identity)"},
