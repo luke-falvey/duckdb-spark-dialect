@@ -41,6 +41,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"*", SparkNullRule::CHILDREN, "Multiply"},
     {"+", SparkNullRule::CHILDREN, "Add"},
     {"-", SparkNullRule::CHILDREN, "Subtract"},
+    {"int_wrap", SparkNullRule::CHILDREN, "DateDiff (end - start in Java int arithmetic, wrapped; never NULL for non-NULL input)"},
     {"array_join_impl", SparkNullRule::CHILDREN, "ArrayJoin"},
     {"bitmap_count_impl", SparkNullRule::CHILDREN, "BitmapCount"},
     {"char_impl", SparkNullRule::CHILDREN, "Chr"},

@@ -242,8 +242,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"date_add", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
     {"dateadd", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
     {"date_sub", "(d, n) AS " S "date_sub_days(" S "as_date(d), " S "days_arg(n, 'date_sub'))"},
-    {"datediff", "(e, s) AS CAST(" S "as_date(e) - " S "as_date(s) AS INTEGER)"},
-    {"date_diff", "(e, s) AS CAST(" S "as_date(e) - " S "as_date(s) AS INTEGER)"},
+    // DateDiff is end - start in Java int arithmetic: it wraps, ANSI mode too (live 3.5.10: datediff(DATE '2024-02-29',
+    // date_from_unix_date(-2147483636)) is -2147463878; conf-fuzz seed 9163)
+    {"datediff", "(e, s) AS " S "int_wrap(" S "as_date(e) - " S "as_date(s))"},
+    {"date_diff", "(e, s) AS " S "int_wrap(" S "as_date(e) - " S "as_date(s))"},
     {"date_from_unix_date", "(n) AS DATE '1970-01-01' + CAST(n AS INTEGER)"},
     {"unix_date", "(d) AS CAST(" S "as_date(d) - DATE '1970-01-01' AS INTEGER)"},
     {"unix_seconds", "(t) AS CAST(floor(epoch(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_seconds'))))) AS BIGINT)"},

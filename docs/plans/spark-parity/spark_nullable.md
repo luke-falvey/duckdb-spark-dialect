@@ -56,6 +56,7 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `*` | CHILDREN | Multiply | Multiply arithmetic.scala:585 |
 | `+` | CHILDREN | Add | Add arithmetic.scala:422 |
 | `-` | CHILDREN | Subtract | Subtract arithmetic.scala:509 |
+| `int_wrap` | CHILDREN | DateDiff (end - start as Java int, wrapped) | DateDiff datetimeExpressions.scala |
 | `array_join_impl` | CHILDREN | ArrayJoin | ArrayJoin collectionOperations.scala:1827 |
 | `bitmap_count_impl` | CHILDREN | BitmapCount | — |
 | `char_impl` | CHILDREN | Chr | Chr stringExpressions.scala:2373 |

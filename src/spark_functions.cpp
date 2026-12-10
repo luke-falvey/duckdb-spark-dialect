@@ -17830,25 +17830,32 @@ static bool IsTrueConstant(const Expression &expr) {
 }
 
 //! An IN whose value or list holds a NULL literal (as bound: x IN (...), or its CASE WHEN x IS NULL ... ELSE x IN END)
-static bool InWithNullLiteral(ClientContext &context, const Expression &expr) {
+static bool InWithNullLiteral(ClientContext &context, const Expression &expr, bool conditional) {
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
 		// a list item that is NULL once ConstantFolding has run (the same batch as ReplaceNullWithFalseInPredicate):
-		// a NULL literal, or a foldable item that evaluates to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI;
-		// conf-fuzz seed 9153)
+		// a NULL literal, or an item Spark folds to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI, conf-fuzz seed
+		// 9153; date_format(NULL, 'y'), whose session zone is foldable in Spark but VOLATILE in DuckDB, seed 9163)
+		// ConstantFolding runs first: an operand (value or item, before or after the NULL one) that raises when
+		// folded raises in Spark too, so the IN is not rewritten (WHERE s NOT IN ('x', date_format(NULL, 'y'),
+		// CAST(CAST('a' AS INT) AS STRING)) raises CAST_INVALID_INPUT under ANSI; live 3.5.10), except under a
+		// non-foldable If / CaseWhen, whose children ConstantFolding folds as conditional branches (a failure is
+		// kept, not raised): if(g NOT IN (regexp_extract('0', '', 3), NULL), 1, 0) is 0 (live 3.5.10, seed 9131)
 		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
-		for (idx_t i = 1; i < children.size(); i++) {
+		bool has_null = false;
+		for (idx_t i = 0; i < children.size(); i++) {
 			auto &child = *children[i];
-			if (IsNullConstant(child)) {
-				return true;
-			}
 			Value value;
-			if (child.IsFoldable() && !child.IsVolatile() && !ContainsSubquery(child) &&
-			    !ContainsHigherOrderFunction(child) && !ContainsEltIndexError(child) &&
-			    ExpressionExecutor::TryEvaluateScalar(context, child, value) && value.IsNull()) {
-				return true;
+			auto fold = SparkFoldExpression(context, child, value);
+			if (fold == SparkFold::FAILS && !conditional) {
+				return false;
+			}
+			if (i == 0) {
+				has_null = has_null || IsNullConstant(child);
+			} else {
+				has_null = has_null || IsNullConstant(child) || (fold == SparkFold::VALUE && value.IsNull());
 			}
 		}
-		return !children.empty() && IsNullConstant(*children[0]);
+		return has_null;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
 		// only OrderedIn's shape: WHEN x IS NULL THEN NULL, WHEN x = item THEN true ..., ELSE the IN (a CASE the user
@@ -17866,7 +17873,7 @@ static bool InWithNullLiteral(ClientContext &context, const Expression &expr) {
 				return false;
 			}
 		}
-		return InWithNullLiteral(context, *case_expr.ElseExpression());
+		return InWithNullLiteral(context, *case_expr.ElseExpression(), conditional);
 	}
 	return false;
 }
@@ -18149,12 +18156,37 @@ static bool IsFalseConstant(const Expression &expr) {
 	return !value.IsNull() && value.type().id() == LogicalTypeId::BOOLEAN && !value.GetValue<bool>();
 }
 
-static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression> &expr, bool simplify) {
+//! Spark's ConstantFolding folds the children of a ConditionalExpression that is not foldable (If, CaseWhen, Coalesce,
+//! NaNvl, and what is replaced by them) as conditional branches, and the flag is inherited by every descendant: a
+//! failure below it is kept, not raised. A foldable If / CaseWhen is evaluated whole (expressions.scala:47-97). The
+//! user's conditionals carry the conditional mark (or a select item's name in its place); the dialect's own CASEs
+//! carry none and are no conditional in Spark.
+static bool ConditionalForChildren(const Expression &expr, bool in_conditional) {
+	if (in_conditional) {
+		return true;
+	}
+	// (Spark's Right is If(IsNull(str), NULL, If(len <= 0, '', Substring(str, -len))): a conditional too, as in
+	// SparkFoldChildren)
+	bool user_conditional = ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	                          expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	                         !expr.GetAlias().empty() && expr.GetAlias() != "__spark_null_guard") ||
+	                        (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	                         expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "right");
+	if (!user_conditional) {
+		return false;
+	}
+	bool foldable = SparkFoldableInput(expr) && !SparkIsNondeterministic(expr) && !ContainsSubquery(expr) &&
+	                !ContainsHigherOrderFunction(expr);
+	return !foldable;
+}
+
+static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression> &expr, bool simplify,
+                                  bool conditional = false) {
 	if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
 	    expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
 		auto &children = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
 		for (auto &child : children) {
-			FalseForNotInWithNull(context, child, simplify);
+			FalseForNotInWithNull(context, child, simplify, conditional);
 		}
 		// BooleanSimplification, after the NULLs became false: x AND false is false and x OR false is x, x never
 		// evaluated or kept (conf-fuzz 9153: WHERE (vc < 1.5) AND NULL OR id > 6 raises no CAST_INVALID_INPUT)
@@ -18224,11 +18256,12 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 		// the values first (ReplaceNullWithFalseInPredicate rewrites them bottom-up, UnwrapCastInBinaryComparison has
 		// made a comparison that is never true falseIfNotNull: conf-fuzz seed 9153, CASE WHEN c THEN 0.1D = k END is
 		// CASE WHEN c THEN false END), then the CASE whose values are all NULL or false
+		bool branch_conditional = ConditionalForChildren(*expr, conditional);
 		for (auto &check : case_expr.CaseChecksMutable()) {
-			FalseForNotInWithNull(context, check.then_expr, simplify);
+			FalseForNotInWithNull(context, check.then_expr, simplify, branch_conditional);
 		}
 		if (case_expr.ElseExpression()) {
-			FalseForNotInWithNull(context, case_expr.ElseMutable(), simplify);
+			FalseForNotInWithNull(context, case_expr.ElseMutable(), simplify, branch_conditional);
 		}
 		bool all_never = !case_expr.ElseExpression() || never(*case_expr.ElseExpression());
 		bool deterministic = true;
@@ -18252,7 +18285,7 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_NOT) {
 		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
-		if (children.size() == 1 && InWithNullLiteral(context, *children[0])) {
+		if (children.size() == 1 && InWithNullLiteral(context, *children[0], conditional)) {
 			auto alias = expr->GetAlias();
 			expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
 			expr->SetAlias(alias);
@@ -18290,12 +18323,14 @@ static bool CountIfCase(const Expression &expr) {
 	return IsTrueConstant(UncastConstant(*case_expr.CaseChecks()[0].then_expr));
 }
 
-static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &expr, bool count_argument = false) {
+static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &expr, bool count_argument = false,
+                                bool in_conditional = false) {
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
 		return;
 	}
 	// (count_if's CASE is the argument of a count: a CASE WHEN p THEN true END the user wrote elsewhere, a filter's,
 	// has its condition rewritten as any other; conf-fuzz seed 9153)
+	bool child_conditional = ConditionalForChildren(*expr, in_conditional);
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !(count_argument && CountIfCase(*expr))) {
 		bool simplify = !FoldFails(context, *expr);
 		auto &case_expr = expr->Cast<BoundCaseExpression>();
@@ -18320,13 +18355,13 @@ static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &
 		for (auto &check : expr->Cast<BoundCaseExpression>().CaseChecksMutable()) {
 			// (a condition of a CASE ConstantFolding does not fail on: rewritten; one that folds whole and fails (CASE
 			// WHEN CAST('x' AS INT) > 0 AND NULL THEN 1 ELSE 2 END) raises in Spark: kept)
-			FalseForNotInWithNull(context, check.when_expr, simplify);
+			FalseForNotInWithNull(context, check.when_expr, simplify, child_conditional);
 		}
 	}
 	bool is_count = expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
 	                expr->Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() == "count";
 	ExpressionIterator::EnumerateChildren(
-	    *expr, [&](unique_ptr<Expression> &child) { FalseCaseConditions(context, child, is_count); });
+	    *expr, [&](unique_ptr<Expression> &child) { FalseCaseConditions(context, child, is_count, child_conditional); });
 }
 
 //! CollapseProject inlines a projection's columns into the operators above it before NullPropagation runs, so a column
