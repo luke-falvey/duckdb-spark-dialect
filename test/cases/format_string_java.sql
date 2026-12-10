@@ -61,3 +61,27 @@ SELECT format_string('%#x|%-5d|%,d|%#o|%5%|%%|%n', 255, 3, 1234567, 8);
 SELECT format_string('%d %F', 1);
 
 SELECT format_string('%F %d');
+
+SELECT format_string('%.2n');
+
+SELECT format_string('%+ E', 1.0D);
+
+SELECT format_string('%-08X', 1);
+
+SELECT format_string('%012a|%+012a|% 012a|%#a|%a|%.1a', -1.5D, 1.5D, 1.5D, 1.5D, -0.0D, 1e-320D);
+
+SELECT format_string('%d %s', 'abc');
+
+SELECT format_string('%d %s', CAST(NULL AS STRING));
+
+SELECT format_string('%<s');
+
+SELECT format_string('%s %s', 'a');
+
+SELECT format_string('%5.2');
+
+SELECT format_string('%-!');
+
+SELECT format_string('abc%');
+
+SELECT format_string('%.3H|%H', 'hello', CAST(NULL AS STRING));

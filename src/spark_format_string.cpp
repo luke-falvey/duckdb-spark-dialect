@@ -261,9 +261,11 @@ struct Spec {
 }
 
 //! java.util.Formatter.Flags.toString: the flags in its own order
-string JavaFlags(const Spec &spec) {
+string JavaFlags(const Spec &spec, bool with_upper = false) {
 	string out;
 	out += spec.left ? "-" : "";
+	// (Flags.toString writes UPPERCASE as '^'; FormatSpecifier.toString removes it)
+	out += with_upper && spec.upper ? "^" : "";
 	out += spec.alt ? "#" : "";
 	out += spec.plus ? "+" : "";
 	out += spec.space ? " " : "";
@@ -306,7 +308,7 @@ void CheckJavaSpec(const Spec &spec, char written) {
 			missing_width();
 		}
 		if ((spec.plus && spec.space) || (spec.left && spec.zero)) {
-			FormatError("ILLEGAL_FORMAT_FLAGS", "Flags = '" + JavaFlags(spec) + "'");
+			FormatError("ILLEGAL_FORMAT_FLAGS", "Flags = '" + JavaFlags(spec, true) + "'");
 		}
 	};
 	switch (c) {
@@ -568,7 +570,8 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 		string out = negative ? "-" : spec.plus ? "+" : spec.space ? " " : "";
 		out += spec.upper ? "0X" : "0x";
 		if (spec.zero) {
-			auto zeros = int64_t(spec.width) - int64_t(hex.size()) - 2;
+			// (the sign counts too: JDK-8262351, fixed in 17)
+			auto zeros = int64_t(spec.width) - int64_t(hex.size()) - 2 - (negative || spec.plus || spec.space ? 1 : 0);
 			if (zeros > 0) {
 				out += string(idx_t(zeros), '0');
 			}
@@ -734,6 +737,9 @@ struct Piece {
 	bool is_spec = false;
 	Spec spec;
 	idx_t argument = 0;
+	//! MissingFormatArgumentException's message when the argument is not there: Formatter raises it when the print
+	//! loop reaches this specifier, after the conversions before it
+	string missing;
 };
 
 vector<Piece> ParseFormat(const string &format, idx_t column_count) {
@@ -746,14 +752,19 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 	};
 	idx_t next_argument = 0;
 	int last_argument = -1;
-	// (Formatter.parse builds every specifier, and so checks it, before the first argument is read)
-	string missing;
 	for (idx_t i = 0; i < format.size();) {
 		if (format[i] != '%') {
 			add_literal(string(1, format[i++]));
 			continue;
 		}
 		i++;
+		idx_t i_start = i;
+		// (a specifier Formatter's pattern does not match: UnknownFormatConversionException of the character right
+		// after '%', or '%' itself at the end: '%5.2' is Conversion = '5', 'abc%' Conversion = '%')
+		auto unmatched = [&]() {
+			FormatError("UNKNOWN_FORMAT_CONVERSION",
+			            string("Conversion = '") + (i_start < format.size() ? format[i_start] : '%') + "'");
+		};
 		Spec spec;
 		// argument index: digits followed by '$', or '<'
 		idx_t start = i;
@@ -805,7 +816,7 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 		if (i < format.size() && format[i] == '.') {
 			i++;
 			if (i >= format.size() || !isdigit(uint8_t(format[i]))) {
-				FormatError("UNKNOWN_FORMAT_CONVERSION", "bad precision");
+				unmatched();
 			}
 			spec.precision = 0;
 			while (i < format.size() && isdigit(uint8_t(format[i]))) {
@@ -813,9 +824,12 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 			}
 		}
 		if (i >= format.size()) {
-			FormatError("UNKNOWN_FORMAT_CONVERSION", "format string ends with '%'");
+			unmatched();
 		}
 		char conversion = format[i++];
+		if (conversion != '%' && !isalpha(uint8_t(conversion))) {
+			unmatched();
+		}
 		char written = conversion;
 		if (conversion == '%') {
 			// Formatter.checkText: no precision, no flag but '-', which needs a width
@@ -833,6 +847,9 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 			continue;
 		}
 		if (conversion == 'n') {
+			if (spec.precision != -1) {
+				FormatError("ILLEGAL_FORMAT_PRECISION", std::to_string(spec.precision));
+			}
 			if (spec.width != -1) {
 				FormatError("ILLEGAL_FORMAT_WIDTH", std::to_string(spec.width));
 			}
@@ -854,13 +871,12 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 		spec.conversion = conversion;
 		CheckJavaSpec(spec, written);
 		idx_t argument;
+		string missing;
 		if (spec.index > 0) {
 			argument = idx_t(spec.index - 1);
 		} else if (spec.index == 0) {
 			if (last_argument < 0) {
-				if (missing.empty()) {
-					missing = "no previous argument";
-				}
+				missing = "Format specifier '" + JavaSpecText(spec, written) + "'";
 				argument = 0;
 			} else {
 				argument = idx_t(last_argument);
@@ -868,17 +884,15 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 		} else {
 			argument = next_argument++;
 		}
-		if (argument + 1 >= column_count && missing.empty()) {
-			missing = "format specifier requires argument " + std::to_string(argument + 1);
+		if (missing.empty() && argument + 1 >= column_count) {
+			missing = "Format specifier '" + JavaSpecText(spec, written) + "'";
 		}
 		last_argument = int(argument);
 		pieces.emplace_back();
 		pieces.back().is_spec = true;
 		pieces.back().spec = spec;
-		pieces.back().argument = argument;
-	}
-	if (!missing.empty()) {
-		FormatError("MISSING_FORMAT_ARGUMENT", missing);
+		pieces.back().argument = missing.empty() ? argument : 0;
+		pieces.back().missing = missing;
 	}
 	return pieces;
 }
@@ -910,6 +924,9 @@ string FormatPieces(const vector<Piece> &pieces, DataChunk &args, vector<Argumen
 		if (!piece.is_spec) {
 			out += piece.literal;
 			continue;
+		}
+		if (!piece.missing.empty()) {
+			FormatError("MISSING_FORMAT_ARGUMENT", piece.missing);
 		}
 		auto &spec = piece.spec;
 		auto &column = columns[piece.argument + 1];
