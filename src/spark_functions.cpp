@@ -2698,7 +2698,9 @@ unique_ptr<BaseStatistics> AnsiIntegralStatistics(ClientContext &, FunctionStati
 	auto &stats = input.child_stats;
 	auto &expr = input.expr;
 	auto type = expr.GetReturnType();
-	auto result = NumericStats::CreateEmpty(type);
+	// unknown bounds unless both inputs bound the result (CreateEmpty would claim an empty range, which a CASE merges
+	// into a constant's single value: a perfect hash aggregate sized by it overflows)
+	auto result = NumericStats::CreateUnknown(type);
 	result.CombineValidity(stats[0], stats[1]);
 	if (!NumericStats::HasMinMax(stats[0]) || !NumericStats::HasMinMax(stats[1])) {
 		return result.ToUnique();
@@ -31645,7 +31647,9 @@ void DateAddDaysKernel(DataChunk &args, ExpressionState &, Vector &result) {
 template <bool SUB>
 unique_ptr<BaseStatistics> DateAddDaysStatistics(ClientContext &, FunctionStatisticsInput &input) {
 	auto &stats = input.child_stats;
-	auto result = NumericStats::CreateEmpty(LogicalType::DATE);
+	// unknown bounds unless both inputs bound the result (an empty range would merge into a CASE branch's constant
+	// and size a perfect hash aggregate too small: differential seed 9161)
+	auto result = NumericStats::CreateUnknown(LogicalType::DATE);
 	result.CombineValidity(stats[0], stats[1]);
 	if (!NumericStats::HasMinMax(stats[0]) || !NumericStats::HasMinMax(stats[1])) {
 		return result.ToUnique();
