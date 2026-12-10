@@ -5069,6 +5069,11 @@ bool WideDecimalText(const string &raw, string &plain, bool &unsupported) {
 		out = digits + string(size_t(-scale), '0');
 	} else if (precision > scale) {
 		out = digits.substr(0, size_t(precision - scale)) + "." + digits.substr(size_t(precision - scale));
+	} else if (scale - precision > 60) {
+		// the first significant digit is past the 61st fractional place: 0 at every scale a DECIMAL has (HALF_UP looks
+		// at the first dropped digit only), and '1e-999999999' must not expand to a gigabyte of zeros
+		out = "0";
+		negative = false;
 	} else {
 		out = "0." + string(size_t(scale - precision), '0') + digits;
 	}
@@ -5076,7 +5081,10 @@ bool WideDecimalText(const string &raw, string &plain, bool &unsupported) {
 	return true;
 }
 
-//! a numeric string with an exponent that has more than 38 integer digits is not a decimal (NULL), even when zero
+//! A numeric string with an exponent: NULL when it has more than 38 integer digits (even when zero), otherwise its
+//! plain expansion, which DuckDB's string -> DECIMAL cast parses exactly. Spark parses the text with BigDecimal and
+//! changes the precision HALF_UP; DuckDB's cast rejects an exponent, and the DOUBLE fallback lost digits
+//! (CAST('2.33272954785290853953E-18' AS DECIMAL(38, 38)), P7)
 void WideDecimalGuardKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(),
 	                                           [&](string_t input) -> optional<string_t> {
@@ -5084,8 +5092,11 @@ void WideDecimalGuardKernel(DataChunk &args, ExpressionState &, Vector &result) 
 		                                           string plain;
 		                                           bool unsupported = false;
 		                                           if (text.find_first_of("eE") != string::npos &&
-		                                               WideDecimalText(text, plain, unsupported) && unsupported) {
-			                                           return optional<string_t>();
+		                                               WideDecimalText(text, plain, unsupported)) {
+			                                           if (unsupported) {
+				                                           return optional<string_t>();
+			                                           }
+			                                           return StringVector::AddString(result, plain);
 		                                           }
 		                                           return StringVector::AddString(result, input);
 	                                           });
