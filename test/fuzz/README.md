@@ -54,8 +54,8 @@ the dialect, the seed, both engines' results, and a `signature` that groups find
 
 Everything is reproducible from the seed: the same seed and budget generate the same inputs.
 
-The fuzz tables `t` and `u` are views of VALUES, and the Spark oracle keeps its default `ConvertToLocalRelation`
-over them, as the dialect models it (`--table-semantics` excludes the rule, as the oracle did before round 42).
+The fuzz tables `t` and `u` are views of VALUES. The Spark oracle excludes `ConvertToLocalRelation`, so it plans them
+as tables (the default before round 42 and again from round 43; `--local-relation` keeps the rule, round 42's default).
 Both plans are Spark's, and the rule cuts both ways (it can make Spark evaluate less: a filter no row passes leaves an
 empty LocalRelation, so a failing constant above it is never folded, seed 9167). A `mismatch`, `duck_error` or
 `strict_reject` is therefore run again in Spark under the other setting of the rule; where that result agrees with the

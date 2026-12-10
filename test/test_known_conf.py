@@ -334,3 +334,10 @@ def test_local_relation_only_signature():
     rec = {"kind": "local_relation_only", "dialect": "spark", "sql": SQL_9167,
            "duck": {"error": "Invalid Input Error: " + NULL_MAP_KEY}}
     assert triage.signature(rec).startswith("local_relation_only|spark|Invalid Input Error: [NULL_MAP_KEY]")
+
+
+def test_oracle_default_is_table_semantics():
+    # round 43: the oracle excludes ConvertToLocalRelation again by default; --local-relation keeps the rule
+    import inspect
+    import differential
+    assert inspect.signature(differential.Differential.__init__).parameters["table_semantics"].default is True
