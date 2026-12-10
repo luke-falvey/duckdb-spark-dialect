@@ -738,7 +738,8 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
         except Exception as e:  # noqa: BLE001
             elapsed = time.perf_counter() - start
             stage, e = bind_error_fallback(sql, stage, e, con.execute)
-            text = first_line(e)
+            # (a Python MemoryError while the rows are converted has no message: name it)
+            text = first_line(e) or f"{type(e).__name__} (no message; stage {stage})"
             if isinstance(e, duckdb.InterruptException) or "INTERRUPT" in text.upper():
                 status = "timeout"
             elif duck_internal_error(text, type(e).__name__):

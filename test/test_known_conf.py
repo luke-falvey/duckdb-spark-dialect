@@ -177,3 +177,40 @@ def test_duck_runner_keeps_settings_for_a_restart(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "run", lambda sql, **kw: SimpleNamespace(ok=False))
     runner.set_setting(ntz, "BOGUS")
     assert runner.replay == ["CREATE VIEW t"]
+
+
+def test_args_sweep_pairs_skip_huge_size_edges():
+    """A size function's huge numeric edges are skipped in the slot pairs too, not only alone: the pair
+    range(-2147483648, 4, 127Y) asked for 16.9M rows and the dialect worker ran out of memory fetching them
+    (differential seed 9165)."""
+    import random
+    import args_sweep
+    huge = ("2147483647", "-2147483648", "9223372036854775807L", "-9223372036854775808L", "100", "127Y", "-128Y",
+            "32767S")
+    for seed in range(40):
+        for kind, sql in args_sweep.variants("range", "SELECT * FROM range(0, 4, 2)", random.Random(seed), 40):
+            assert not any(f" {h} " in f" {sql} " or f"( {h} " in sql or f" {h} )" in sql for h in huge), (kind, sql)
+    # other functions keep every edge
+    assert args_sweep.size_edge_ok("abs", "int", "-2147483648")
+    assert not args_sweep.size_edge_ok("range", "int", "-2147483648")
+
+
+def test_float_up_cast_values_entry_scope():
+    """The FLOAT up-cast oracle entry (differential seed 9165) covers a FLOAT cast that a set operation, a subquery or
+    CTE, arithmetic or an outer DOUBLE cast widens, under the oracle's ConvertToLocalRelation exclusion only."""
+    entry = next(k for k in compare.load_known() if "seed 9165" in k.get("reason", ""))
+    assert entry["spark_conf"] == {"spark.sql.optimizer.excludedRules":
+                                   "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation"}
+    sig = "mismatch||value:float"
+    covers = lambda sql: compare.is_known(sig, [entry], sql) is not None
+    assert covers("SELECT CAST(~k + (0 | st.a) AS FLOAT) FROM t EXCEPT SELECT 0 / d FROM u")
+    assert covers("SELECT 0D UNION ALL SELECT CAST(k AS FLOAT) FROM t")
+    assert covers("SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(k AS FLOAT) AS f FROM t)")
+    assert covers("WITH c AS (SELECT CAST(bi AS FLOAT) AS f FROM t) SELECT f + 0D FROM c")
+    assert covers("SELECT CAST(k + 2147483600 AS FLOAT) + 0D FROM t")
+    assert covers("SELECT 0D * CAST(k AS FLOAT) FROM t")
+    assert covers("SELECT CAST(CAST(k AS FLOAT) AS DOUBLE) FROM t")
+    assert not covers("SELECT CAST(k AS FLOAT) FROM t")
+    assert not covers("SELECT CAST(s AS FLOAT), k + 1 FROM t")
+    assert not covers("SELECT k FROM t WHERE k IN (SELECT 1)")
+    assert compare.is_known("mismatch||value:num", [entry], "SELECT CAST(k AS FLOAT) + 0D FROM t") is None
