@@ -21908,7 +21908,23 @@ static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, 
 	if (in_conditional && (expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias())) {
 		expr.SetAlias(Identifier(""));
 	}
-	bool conditional = in_conditional || SparkUserConditional(context, expr) ||
+	// decode(e, s1, r1, ..., d) is CaseWhen in Spark, and the grammar spells it as a CASE with no conditional mark: its
+	// conditions are all `e IS NOT DISTINCT FROM s` (a CASE of that shape the dialect builds otherwise is only demoted,
+	// leaving its calls as they were); a call's own CASE is no conditional (a view's select item, named by it)
+	auto decode_case = [&]() {
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+			return false;
+		}
+		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+		for (auto &check : checks) {
+			if (check.when_expr->GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+				return false;
+			}
+		}
+		return !checks.empty();
+	};
+	bool conditional = in_conditional || decode_case() ||
+	                   (!SparkCallCase(context, expr) && SparkUserConditional(context, expr)) ||
 	                   (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && SparkIsConditionalMark(expr));
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
 		DemoteCallMarksExpression(context, child, conditional);

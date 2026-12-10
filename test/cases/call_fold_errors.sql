@@ -82,3 +82,18 @@ SELECT sum(if(true, array_position(ai, length(regexp_extract('0', '', 3))), 0)) 
 SELECT if(true, element_at(m, regexp_extract('0', '', 3)), 0) = 1 FROM cfe WHERE false;
 
 SELECT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) AS x FROM cfe WHERE false;
+
+SELECT NOT decode(1, 1, array_contains(ai, length(regexp_extract('0', '', 3))), false) FROM cfe WHERE false;
+
+SELECT NOT decode(NULL, NULL, array_contains(ai, length(regexp_extract('0', '', 3))), false) AS x FROM cfe WHERE false;
+
+SELECT NOT decode(2, 1, false, array_contains(ai, length(regexp_extract('0', '', 3)))) FROM cfe WHERE false;
+
+SELECT decode(2, 1, 'q', split_part(s, regexp_extract('0', '', 3), 1)) || 'a' FROM cfe WHERE false;
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW cfe_v AS SELECT id, array_contains(ai, length(regexp_extract('0', '', 3))) AS x FROM cfe;
+
+SELECT x FROM cfe_v WHERE false;
+
+SELECT id FROM cfe_v WHERE id > 5;
