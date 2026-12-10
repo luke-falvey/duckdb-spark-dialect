@@ -1670,6 +1670,11 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 	auto &message = error.RawMessage();
 	auto &node = *statement.node;
 	if (error.Type() == ExceptionType::BINDER) {
+		if (StringUtil::StartsWith(message, "Could not find key ") && StringUtil::Contains(message, " in struct")) {
+			// a struct field a column path or a subscript names that the struct lacks (st.x, st.b.d, st['x']):
+			// ExtractValue.findField
+			return "[FIELD_NOT_FOUND] ";
+		}
 		if (StringUtil::StartsWith(message, "GROUP BY clause cannot contain window functions")) {
 			// CheckAnalysis checks the Aggregate's select list (MISSING_AGGREGATION, a column read outside an aggregate
 			// that is no grouping column) before the operator's window (UNSUPPORTED_EXPR_FOR_OPERATOR)
@@ -25121,7 +25126,12 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 			return b.Call("struct_extract", std::move(base),
 			              b.Constant(Value(children[found.GetIndex()].first.GetIdentifierName())));
 		}
-		throw BinderException("No such struct field %s in %s", name, SparkTypeName(type));
+		// ExtractValue.findField: FIELD_NOT_FOUND, listing the fields as Spark names them
+		string fields;
+		for (auto &child : children) {
+			fields += (fields.empty() ? "`" : ", `") + SparkVisibleName(child.first.GetIdentifierName()) + "`";
+		}
+		throw BinderException("[FIELD_NOT_FOUND] No such struct field `%s` in %s.", name, fields);
 	}
 	if (type.id() != LogicalTypeId::STRUCT && type.id() != LogicalTypeId::MAP && type.id() != LogicalTypeId::LIST &&
 	    !IsNull(type)) {
