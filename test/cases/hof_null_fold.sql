@@ -101,3 +101,16 @@ SELECT ascii(regexp_extract(s, '', 2)) + element_at(map_concat(CAST(NULL AS MAP<
 SELECT ascii(regexp_extract(s, '', 2)) + size(map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1))) FROM hnf_t;
 
 SELECT map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1)), map_concat(map(1, 1), map(2, 2)), map_concat(map(1, 1), map(1, 2)) IS NULL FROM hnf_t;
+
+-- ===== never folded: no error of its own over no rows; a conditional over one keeps its condition =====
+SELECT map_concat(map(1, 1), map(1, 2)) FROM hnf_t WHERE false;
+
+SELECT map_concat(map(1, 1), map(1, 2)) FROM hnf_t WHERE s = 'none';
+
+SELECT if(ascii(regexp_extract(s, '', 2)) > 0, map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1)), NULL) FROM hnf_t;
+
+SELECT CASE WHEN ascii(regexp_extract(s, '', 2)) > 0 THEN map_concat(CAST(NULL AS MAP<INT, INT>), map(1, 1)) END FROM hnf_t;
+
+SELECT if(ascii(regexp_extract(s, '', 2)) > 0, transform(CAST(NULL AS ARRAY<INT>), x -> x), NULL) FROM hnf_t;
+
+SELECT array_sort(array(3, 1, 2)), array_compact(array(1, NULL)) FROM hnf_t WHERE false;
