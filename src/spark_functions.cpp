@@ -11416,8 +11416,12 @@ bool IsErrorCall(const Expression &expr) {
 	if (BoundCastExpression::IsCast(*e)) {
 		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
 	}
-	return e->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	       e->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "error";
+	// (raise_shared: error() in array_insert_shared, the body of a nested array_insert's invoke)
+	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &name = e->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+	return name == "error" || name == "raise_shared";
 }
 
 } // namespace
@@ -11813,7 +11817,7 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		}
 		return SparkNullable(*children[0]->Cast<BoundLambdaExpression>().LambdaExpr(), &arguments);
 	}
-	if (string(key) == "error") {
+	if (string(key) == "error" || string(key) == "raise_shared") {
 		// ArrayInsert's index-0 branch once its constant position is folded (the macro's ELSE): ArrayInsert is nullable
 		// only when its array or position is (differential seed 9133); any other error(...) raises where Spark's
 		// RaiseError is nullable
