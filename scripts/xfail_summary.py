@@ -231,7 +231,12 @@ def main():
               "spelled `UTC+h` / `UT+h` depend on Spark's JVM. On JDK 17 (CI's, which records the goldens), "
               "java.util.TimeZone does not know the id java.time gives it (`UTC+05:00`) and falls back to GMT, so "
               "SimpleDateFormat prints the UTC wall clock. JDK 21 reads it as +05:00. The dialect follows JDK 17 "
-              "(`test/cases/legacy_format_offset_zones.sql`)."]
+              "(`test/cases/legacy_format_offset_zones.sql`).",
+              "- `element_at` / `try_element_at` with the index -2147483648 over an array Spark holds as UnsafeArrayData "
+              "(`sequence(1, 1000)`, a column): Spark 3.5.10's numElements + index overflows and reads outside the array, "
+              "giving whatever memory holds (a NULL in args_sweep seed 9160) or a JVM crash (SIGSEGV, live 3.5.10). "
+              "Undefined (D7): the dialect keeps its deterministic out-of-range answer (spark_strict: the unclassified "
+              "ArrayIndexOutOfBoundsException). Fuzzer known differences, lenient and strict entries."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():

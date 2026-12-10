@@ -194,6 +194,24 @@ bool SparkIsAggregateName(const string &name);
 bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 
 
+//! A DOUBLE cast the dialect adds inside a function's implementation (Spark's plan has no Cast there): tagged by its
+//! alias, so that the SimplifyCasts emulation (FloatUpCastPlan) leaves Cast(Cast(int, FLOAT), DOUBLE) alone
+static constexpr const char *SPARK_INTERNAL_CAST = "__spark_internal_cast";
+
+//! (only a cast made here: an expression that is DOUBLE already, a user's CAST(... AS DOUBLE) included, is returned as it
+//! is, untagged)
+unique_ptr<Expression> InternalDoubleCast(ClientContext &context, unique_ptr<Expression> expr, bool try_cast) {
+	if (expr->GetReturnType().id() == LogicalTypeId::DOUBLE) {
+		return expr;
+	}
+	auto before = expr.get();
+	auto result = BoundCastExpression::AddCastToType(context, std::move(expr), LogicalType::DOUBLE, try_cast);
+	if (result.get() != before && BoundCastExpression::IsCast(*result)) {
+		result->SetAlias(Identifier(SPARK_INTERNAL_CAST));
+	}
+	return result;
+}
+
 namespace {
 
 using ExprP = unique_ptr<Expression>;
@@ -506,6 +524,10 @@ LogicalType BinaryCollated(const LogicalType &type) {
 	}
 }
 
+static bool ContainsHigherOrderFunction(const Expression &expr);
+//! the alias of Builder::Call's stand-in for a constant higher-order argument
+static constexpr const char *HOF_PLACEHOLDER = "__spark_hof_placeholder";
+
 struct Builder {
 	explicit Builder(ClientContext &context_p) : context(context_p) {
 	}
@@ -533,8 +555,55 @@ struct Builder {
 				arg->SetReturnType(BinaryCollated(type));
 			}
 		}
+		// DuckDB's binder folds a call of a function with default NULL handling when a constant argument evaluates to
+		// NULL; a user's higher-order function over a NULL literal is no constant to Spark (map_filter(NULL, f) is
+		// NULL row by row, never folded), so such an argument is bound as a placeholder and put back after
+		vector<pair<idx_t, ExprP>> held;
+		for (idx_t i = 0; i < args.size(); i++) {
+			if (args[i]->IsFoldable() && ContainsHigherOrderFunction(*args[i])) {
+				auto placeholder = make_uniq<BoundReferenceExpression>(args[i]->GetReturnType(), storage_t(0));
+				placeholder->SetAlias(Identifier(HOF_PLACEHOLDER));
+				held.emplace_back(i, std::move(args[i]));
+				args[i] = std::move(placeholder);
+			}
+		}
+		vector<const Expression *> placeholders;
+		for (auto &entry : held) {
+			placeholders.push_back(args[entry.first].get());
+		}
 		FunctionBinder binder(context);
-		return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier(name), std::move(args), is_operator);
+		auto result =
+		    binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier(name), std::move(args), is_operator);
+		for (idx_t i = 0; i < held.size() && result; i++) {
+			bool restored = false;
+			std::function<void(unique_ptr<Expression> &)> restore = [&](unique_ptr<Expression> &e) {
+				if (restored) {
+					return;
+				}
+				if (e.get() == placeholders[i]) {
+					e = std::move(held[i].second);
+					restored = true;
+					return;
+				}
+				ExpressionIterator::EnumerateChildren(*e, restore);
+			};
+			restore(result);
+			if (!restored) {
+				throw InternalException("spark dialect: a higher-order argument of %s was not kept", name);
+			}
+		}
+		if (!held.empty() && result) {
+			// (a binder that copied a placeholder would read input column 0 at run time)
+			std::function<void(const Expression &)> check = [&](const Expression &e) {
+				if (e.GetExpressionClass() == ExpressionClass::BOUND_REF &&
+				    e.GetAlias().GetIdentifierName() == HOF_PLACEHOLDER) {
+					throw InternalException("spark dialect: a higher-order argument of %s was copied", name);
+				}
+				ExpressionIterator::EnumerateChildren(e, check);
+			};
+			check(*result);
+		}
+		return result;
 	}
 	ExprP Call(const string &name, ExprP a) {
 		vector<ExprP> args;
@@ -841,6 +910,9 @@ bool IsNullLiteralArgument(const Expression &e) {
 //! NULL, so its other children are never evaluated, and a scalar subquery among them never runs (no
 //! SCALAR_SUBQUERY_TOO_MANY_ROWS, no error of its own). Such a subquery argument is replaced by a NULL of its type
 //! before DuckDB plans it; the call is bound with the same argument types (and keeps its analysis errors).
+bool IsHofNullGuard(const Expression &expr);
+static bool ContainsEltIndexError(const Expression &e);
+
 bool NullPropagation(FunctionBindExpressionInput &input) {
 	static const unordered_set<string> NULL_INTOLERANT = {
 	    "add",    "subtract", "multiply", "divide", "div",    "remainder",  "mod",       "negative",  "positive",
@@ -872,8 +944,11 @@ bool NullPropagation(FunctionBindExpressionInput &input) {
 		}
 		// (only when an argument is left unevaluated by it: otherwise the call is NULL for that argument anyway)
 		Value value;
+		// (not a user's higher-order function or an elt: Spark never folds those, transform(NULL, x -> x) is NULL only
+		// when evaluated, after the arguments before it)
 		if ((has_subquery || can_throw) && constant->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
-		    constant->IsFoldable() && !ContainsSubquery(*constant) &&
+		    constant->IsFoldable() && !ContainsSubquery(*constant) && !ContainsHigherOrderFunction(*constant) &&
+		    !ContainsEltIndexError(*constant) &&
 		    ExpressionExecutor::TryEvaluateScalar(input.context, *constant, value) && value.IsNull()) {
 			has_null = true;
 			break;
@@ -11698,6 +11773,34 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		}
 		return SparkNullable(inner, sources);
 	}
+	if (string(key) == "list_transform") {
+		// ArrayTransform.nullable is argument.nullable (the lambda's result is an element)
+		return children.empty() || SparkNullable(*children[0], sources);
+	}
+	if (string(key) == "kernel:map_null_for_null_entry") {
+		// MapFromEntries is NULL for a NULL entry: not nullable over a non-nullable list whose entries are never NULL
+		// (a struct per element: the dialect's list_transform(..., lambda: {key, value}), array(struct(...), ...))
+		if (children.empty() || SparkNullable(*children[0], sources)) {
+			return true;
+		}
+		auto &entries = *children[0];
+		if (IsListValueOfNonNullable(entries)) {
+			return false;
+		}
+		if (entries.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		    entries.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_transform") {
+			for (auto &child : entries.Cast<BoundFunctionExpression>().GetChildren()) {
+				if (child->GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
+					continue;
+				}
+				auto body = child->Cast<BoundLambdaExpression>().LambdaExpr().get();
+				return !(body && body->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				         body->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+				             "struct_pack");
+			}
+		}
+		return true;
+	}
 	if (string(key) == "make_timestamp") {
 		// DuckDB's make_timestamp(micros): the epoch-microseconds form the dialect builds (MillisToTimestamp,
 		// SecondsToTimestamp: NullIntolerant, nullable when the child is); any other arity stands for Spark's make_timestamp,
@@ -16308,12 +16411,48 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 //! A call to one of Spark's higher-order functions (transform, filter, exists, aggregate, ...): Spark never folds one
 //! (HigherOrderFunction keeps Expression.foldable = false), even over a literal array. DuckDB folds it like any other
 //! call with constant arguments.
-static bool ContainsHigherOrderFunction(const Expression &expr) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
-		if (info && dynamic_cast<const ListLambdaBindData *>(info.get())) {
-			return true;
+//! The dialect's own lambdas (the macros' and the grammar's: array_max, array_distinct, sort_array, base64, ...) are not
+//! Spark higher-order functions: Spark folds those functions. A macro's lambda names every parameter with the reserved
+//! `__l_` prefix (the grammar's `__spark_` lambdas implement user higher-order functions: zip_with, map_filter, a
+//! transform's index or lambda-less argument); a user's lambda variable named `__l_...` collides (documented). Any other lambda, a user's `x -> ...` (also one that ignores its
+//! parameter), stays a higher-order function; a user's lambda inside a dialect lambda's body is found by the recursion
+//! (seed 9156: array_max(array_intersect(NULL, ai)) + x folds to NULL, as Spark's NullPropagation folds it).
+//! A call of a list function whose lambda is a user's (a Spark higher-order function: never NullIntolerant, never
+//! folded), or a dialect lambda over one
+bool IsHofResult(const Expression &expr);
+
+static bool IsHigherOrderCall(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	if (IsHofResult(expr)) {
+		return true;
+	}
+	auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+	auto lambda = info ? dynamic_cast<const ListLambdaBindData *>(info.get()) : nullptr;
+	if (!lambda) {
+		return false;
+	}
+	// the call's lambda keeps its parameter names: a macro's names all start with `__l_` (a user's names are the
+	// user's; the grammar's `__spark_` lambdas implement user higher-order functions)
+	bool dialect = false;
+	for (auto &child : expr.Cast<BoundFunctionExpression>().GetChildren()) {
+		if (child->GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
+			continue;
 		}
+		auto &names = child->Cast<BoundLambdaExpression>().ParameterNames();
+		dialect = !names.empty();
+		for (auto &name : names) {
+			dialect = dialect && StringUtil::StartsWith(name.GetIdentifierName(), "__l_");
+		}
+	}
+	// a user's higher-order function inside a dialect lambda's body counts too
+	return !dialect || !lambda->lambda_expr || ContainsHigherOrderFunction(*lambda->lambda_expr);
+}
+
+static bool ContainsHigherOrderFunction(const Expression &expr) {
+	if (IsHigherOrderCall(expr)) {
+		return true;
 	}
 	bool found = false;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
@@ -16858,7 +16997,9 @@ static bool NullIntolerantCall(const Expression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
 		auto &func = expr.Cast<BoundFunctionExpression>().Function();
-		if (func.GetStability() == FunctionStability::VOLATILE) {
+		// (a Spark higher-order function is no NullIntolerant expression: map_filter(NULL, f), the grammar's
+		// list_filter over map_entries(NULL), is NULL row by row, never folded)
+		if (func.GetStability() == FunctionStability::VOLATILE || IsHigherOrderCall(expr)) {
 			return false;
 		}
 		// ArrayContains (array_contains, and map_contains_key as array_contains(map_keys(m), k)) is NullIntolerant;
@@ -16866,6 +17007,16 @@ static bool NullIntolerantCall(const Expression &expr) {
 		static const unordered_set<string> CONTAINS = {"list_contains", "array_contains", "map_contains"};
 		if (CONTAINS.count(func.GetName().GetIdentifierName())) {
 			return true;
+		}
+		// the integral arithmetic kernels (+ - * and their try_ forms) are NULL for a NULL argument, as Spark's
+		// NullIntolerant arithmetic: x + <a value that folds to NULL here> is NULL, x never evaluated (seed 9156)
+		auto &bound = expr.Cast<BoundFunctionExpression>();
+		if (func.GetName().GetIdentifierName() == "spark_kernel" && bound.BindInfo()) {
+			auto kernel = dynamic_cast<const SparkKernelData *>(bound.BindInfo().get());
+			if (kernel && (StringUtil::StartsWith(kernel->key, "spark_integral_op(") ||
+			               StringUtil::StartsWith(kernel->key, "spark_integral_try_op("))) {
+				return true;
+			}
 		}
 		if (func.GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING) {
 			return false;
@@ -16946,6 +17097,10 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		for (auto &check : checks) {
 			auto &when = *check.when_expr;
 			Value value;
+			if (IsHofNullGuard(when)) {
+				kept.push_back(std::move(check));
+				continue;
+			}
 			if (never_true(when)) {
 				continue;
 			}
@@ -20287,6 +20442,111 @@ static void NullSetOperandPlan(unique_ptr<LogicalOperator> &op) {
 	}
 }
 
+//! SimplifyCasts' nested-cast rule (SPARK-37922): Cast(Cast(e, FLOAT), DOUBLE) is Cast(e, DOUBLE) when Cast.canUpCast
+//! holds for both steps, which numeric precedence grants INT and BIGINT to FLOAT, so the FLOAT rounding is dropped
+//! (2147483647 stays exact). The only nested up-cast that changes a value; TINYINT / SMALLINT are exact in a FLOAT, and
+//! DECIMAL never up-casts to FLOAT. Spark runs it in the operator batch, after the early ConvertToLocalRelation has
+//! evaluated a Project / Filter / Limit chain over VALUES as written, and after ConstantFolding (with
+//! FoldablePropagation through projections and inner joins) has folded a constant operand with its rounding: those keep
+//! it (live 3.5.10; conf-fuzz seed 9154)
+struct UpCastState {
+	explicit UpCastState(ClientContext &context) : probe(context) {
+	}
+	ProbeState probe;
+	//! projections and filters that held an inlined one-row subquery (one_row_value) as bound: ConvertToLocalRelation
+	//! runs before OptimizeOneRowRelationSubquery, so their ScalarSubquery (Unevaluable) keeps them from converting
+	unordered_set<const LogicalOperator *> subquery_ops;
+};
+
+static bool HasOneRowValue(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "one_row_value") {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || HasOneRowValue(child); });
+	return found;
+}
+
+static void CollectOneRowValueOps(LogicalOperator &op, unordered_set<const LogicalOperator *> &ops) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		for (auto &expr : op.expressions) {
+			if (HasOneRowValue(*expr)) {
+				ops.insert(&op);
+				break;
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CollectOneRowValueOps(*child, ops);
+	}
+}
+
+//! OverLocalRelation, where an operator that held a one-row subquery breaks the chain
+static bool OverLocalRelationBeforeSubqueries(const UpCastState &state, LogicalOperator &op) {
+	for (auto current = &op; current; current = current->children.size() == 1 ? current->children[0].get() : nullptr) {
+		if (state.subquery_ops.count(current)) {
+			return false;
+		}
+		if (current->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		    current->type != LogicalOperatorType::LOGICAL_FILTER && current->type != LogicalOperatorType::LOGICAL_LIMIT) {
+			break;
+		}
+	}
+	return OverLocalRelation(op);
+}
+
+static void CollapseFloatUpCasts(UpCastState &state, unique_ptr<Expression> &expr, LogicalOperator &scope) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		CollapseFloatUpCasts(state, child, scope);
+	});
+	if (!BoundCastExpression::IsCast(*expr) || expr->GetReturnType().id() != LogicalTypeId::DOUBLE ||
+	    expr->GetAlias().GetIdentifierName() == SPARK_INTERNAL_CAST) {
+		return;
+	}
+	auto &outer = expr->Cast<BoundFunctionExpression>();
+	auto &inner = BoundCastExpression::ChildMutable(outer);
+	if (!BoundCastExpression::IsCast(*inner) || inner->GetReturnType().id() != LogicalTypeId::FLOAT) {
+		return;
+	}
+	auto &operand = BoundCastExpression::ChildMutable(inner->Cast<BoundFunctionExpression>());
+	auto source = operand->GetReturnType().id();
+	if (source != LogicalTypeId::INTEGER && source != LogicalTypeId::BIGINT) {
+		return;
+	}
+	// (a constant operand is folded first, with its FLOAT rounding)
+	Value folded;
+	if (operand->IsFoldable() || FoldProbe(state.probe, *operand, scope, folded)) {
+		return;
+	}
+	bool try_cast = BoundCastExpression::IsTryCast(outer);
+	auto alias = expr->GetAlias();
+	expr = BoundCastExpression::AddCastToType(state.probe.context, std::move(operand), LogicalType::DOUBLE, try_cast);
+	if (!alias.empty()) {
+		expr->SetAlias(alias);
+	}
+}
+
+static void FloatUpCastPlan(UpCastState &state, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		FloatUpCastPlan(state, *child);
+	}
+	// (not what ConvertToLocalRelation evaluates first: a projection or filter over VALUES data, and a window's inputs,
+	// which Spark projects below the Window)
+	bool local = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET ||
+	             ((op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER ||
+	               op.type == LogicalOperatorType::LOGICAL_WINDOW) &&
+	              !state.subquery_ops.count(&op) && op.children.size() == 1 &&
+	              OverLocalRelationBeforeSubqueries(state, *op.children[0]));
+	if (local) {
+		return;
+	}
+	auto &scope = op.children.size() == 1 ? *op.children[0] : op;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		CollapseFloatUpCasts(state, *expr, scope);
+	});
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -20305,7 +20565,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		CartesianProductErrorPlan(input.context, *plan);
 	}
 	CalendarDistinctPlan(*plan);
+	UpCastState up_casts(input.context);
+	CollectOneRowValueOps(*plan, up_casts.subquery_ops);
 	StripOneRowValuesPlan(*plan);
+	CollectProbeCTEs(*plan, up_casts.probe.ctes);
+	FloatUpCastPlan(up_casts, *plan);
 	TypeOfThroughUnionPlan(*plan);
 	auto values_nonnull = ValuesNonNullColumns(*plan);
 	// NullPropagation and SimplifyConditionals' equal branches, before ConstantFolding raises what they remove; before
@@ -22239,9 +22503,11 @@ ExprP BindRemainderImpl(FunctionBindExpressionInput &input) {
 			left = b.Cast(std::move(left), LogicalType::FLOAT);
 			right = b.Cast(std::move(right), LogicalType::FLOAT);
 		}
+		// (the kernel's own DOUBLE widening, no Cast in Spark's plan: SimplifyCasts never sees it)
 		auto result = b.Kernel(ScalarFunction(Identifier("spark_remainder"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 		                                      LogicalType::DOUBLE, DoubleRemainderKernel),
-		                       b.Cast(std::move(left), LogicalType::DOUBLE), b.Cast(std::move(right), LogicalType::DOUBLE));
+		                       InternalDoubleCast(input.context, std::move(left), false),
+		                       InternalDoubleCast(input.context, std::move(right), false));
 		return stays_float ? b.Cast(std::move(result), LogicalType::FLOAT) : std::move(result);
 	}
 	// integers mixed with decimals; anything else (intervals, ...) is a type error as in Spark
@@ -28771,6 +29037,62 @@ ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
 	return value;
 }
 
+//! hof_null_guard(c): c, the condition of the guard the grammar wraps around a function Spark returns NULL for a NULL
+//! array or map argument of, row by row (zip_with, map_zip_with, arrays_zip: NullIfAnyNull). Tagged: the dialect's
+//! SimplifyConditionals leaves it alone (Spark never folds those functions over a NULL literal when another argument
+//! is a column; differential seed 9156's review)
+void HofNullGuardKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
+//! hof_result(x): x, the value of a macro Spark implements as a higher-order function (array_compact, array_sort(a)):
+//! ContainsHigherOrderFunction reads it as one
+bool IsHofResult(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_hof_result(");
+}
+
+//! internal_double(x): CAST(x AS DOUBLE) inside a macro's implementation (format_number), no Cast in Spark's plan
+ExprP BindInternalDouble(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "internal_double", 1, 1);
+	return InternalDoubleCast(input.context, Arg(input, 0), false);
+}
+
+ExprP BindHofResult(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "hof_result", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = value->GetReturnType();
+	ScalarFunction marker(Identifier("spark_hof_result"), {type}, type, HofNullGuardKernel);
+	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	marker.SetStatisticsCallback(PassThroughStatistics);
+	return b.Kernel(marker, std::move(value));
+}
+
+bool IsHofNullGuard(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_hof_null_guard(");
+}
+
+ExprP BindHofNullGuard(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "hof_null_guard", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = value->GetReturnType();
+	ScalarFunction marker(Identifier("spark_hof_null_guard"), {type}, type, HofNullGuardKernel);
+	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	marker.SetStatisticsCallback(PassThroughStatistics);
+	return b.Kernel(marker, std::move(value));
+}
+
 //! Two values Spark's ConstantFolding makes literals that Literal.equals reads as the same (-0.0 and 0.0, NaNs, nested
 //! too); not an interval (CalendarInterval compares field by field, DuckDB's Value equality reads 1 month as 30 days),
 //! nor what Spark never folds (an elt, a higher-order function)
@@ -32054,6 +32376,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},
 	    {"null_test_operand", BindNullTestOperand},
+	    {"hof_null_guard", BindHofNullGuard},
+	    {"hof_result", BindHofResult},
+	    {"internal_double", BindInternalDouble},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
 	    {"pad_text_or_binary", BindPadTextOrBinary},

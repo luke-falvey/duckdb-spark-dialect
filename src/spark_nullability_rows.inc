@@ -120,6 +120,13 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_nested_convert@@", SparkNullRule::CHILDREN, "Cast(nested types)"},
     {"make_timestamp", SparkNullRule::CUSTOM, "MillisToTimestamp / MicrosToTimestamp (the one-argument epoch form)"},
     {"timezone", SparkNullRule::CHILDREN, "the dialect's time-zone conversion of a timestamp (FromUTCTimestamp / ToUTCTimestamp, NullIntolerant)"},
+    // maps built from entries (StringToMap / MapFromEntries: str_to_map, map_from_entries, map_filter, transform_*)
+    {"map_from_entries", SparkNullRule::CHILDREN, "MapFromEntries / StringToMap (over the dialect's entry checks)"},
+    {"kernel:map_duplicate_check_entries", SparkNullRule::CHILDREN, "MapFromEntries' duplicate-key check (raises)"},
+    {"kernel:map_null_for_null_entry", SparkNullRule::CUSTOM, "MapFromEntries (a NULL entry makes the map NULL)"},
+    {"list_transform", SparkNullRule::CUSTOM, "ArrayTransform (argument.nullable)"},
+    {"map_concat", SparkNullRule::CHILDREN, "MapConcat"},
+    {"kernel:map_concat_duplicate_check", SparkNullRule::FIRST, "MapConcat's duplicate-key check (passes the map)"},
     // the dialect's plumbing
     {"kernel:spark_to_string@@", SparkNullRule::CUSTOM, "Cast(_, StringType)"},
     {"invoke", SparkNullRule::CUSTOM, "the dialect's evaluate-once wrapper: its lambda over the arguments"},
