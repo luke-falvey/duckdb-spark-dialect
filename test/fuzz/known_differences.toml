@@ -484,4 +484,4 @@ cast to DOUBLE). Over a VALUES inline table or a view of one (the fuzz views), D
 FROM VALUES (2147483647) AS v(i) EXCEPT SELECT 0D is 2147483648.0), and the dialect follows it; the fuzz oracle excludes
 that rule in Spark alone (table semantics) and gets the exact value. Over tables the dialect collapses like Spark
 (test/cases/simplify_casts_collapse.sql, simplify_casts.sql)."""
-example = "SELECT CAST(~k + i AS FLOAT) FROM VALUES (2147483647, -1) AS v(i, k) EXCEPT SELECT 0D"
+example = "SELECT CAST(~k + i AS FLOAT) FROM VALUES (2147483583, -1) AS v(i, k) EXCEPT SELECT 0D"

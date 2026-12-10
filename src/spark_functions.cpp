@@ -21938,13 +21938,26 @@ struct CollapseHop {
 	LogicalCTERef *cte_ref = nullptr;
 };
 
-//! The projection a column of `op` comes from, through LIMITs, projections that pass a column on unchanged and
-//! references to materialized CTEs (CollapseProject merges those first; Spark inlines a CTE): the producing projection
-//! and its column, or nullptr. `path` gets the steps above the producer, top first
+//! The projection a column of `op` comes from, through LIMITs and filters, projections that pass a column on
+//! unchanged and references to materialized CTEs (CollapseProject merges those first; Spark inlines a CTE): the
+//! producing projection and its column, or nullptr. `path` gets the steps above the producer, top first
 static LogicalProjection *CollapsedProducer(UpCastState &state, LogicalOperator &op, ColumnBinding binding,
                                             idx_t &column, vector<CollapseHop> *path) {
 	auto current = &op;
-	while (current->type == LogicalOperatorType::LOGICAL_LIMIT && current->children.size() == 1) {
+	// (PushPredicateThroughNonJoin moves a filter, rand() included, below the projection first; not below a LIMIT:
+	// a filter over a LIMIT keeps the projections apart, live 3.5.10)
+	bool filtered = false;
+	while (current->children.size() == 1) {
+		if (current->type == LogicalOperatorType::LOGICAL_LIMIT) {
+			if (filtered) {
+				return nullptr;
+			}
+		} else if (current->type == LogicalOperatorType::LOGICAL_FILTER &&
+		           current->Cast<LogicalFilter>().projection_map.empty()) {
+			filtered = true;
+		} else {
+			break;
+		}
 		current = current->children[0].get();
 	}
 	if (current->type == LogicalOperatorType::LOGICAL_CTE_REF) {

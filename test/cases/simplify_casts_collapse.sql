@@ -1,3 +1,4 @@
+-- @exact
 -- sqlfluff:max_line_length:160
 -- noqa: disable=LT08
 -- SimplifyCasts' nested-cast rule (SPARK-37922) across projections: Spark's CollapseProject first merges a projection
@@ -109,3 +110,11 @@ SELECT CAST(~k + i AS FLOAT) FROM VALUES (2147483647, -1) AS v(i, k) EXCEPT SELE
 WITH c AS (SELECT CAST(i AS FLOAT) AS f, i FROM scc) SELECT CAST(a.f AS DOUBLE), CAST(b.f AS DOUBLE) + 0D FROM c a JOIN c b USING (i);
 
 WITH c AS (SELECT CAST(bi AS FLOAT) AS f FROM scc) SELECT CAST(f AS DOUBLE) FROM c UNION ALL SELECT CAST(f AS DOUBLE) + f FROM c;
+
+SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(i AS FLOAT) AS f FROM scc) WHERE rand() >= 0;
+
+SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(i AS FLOAT) AS f, k FROM scc) WHERE k > 0 AND f > 0;
+
+SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(i AS FLOAT) AS f FROM scc LIMIT 5) WHERE f > 0;
+
+SELECT CAST(f AS DOUBLE) FROM (SELECT * FROM (SELECT CAST(i AS FLOAT) AS f FROM scc) WHERE f > 0 LIMIT 5);
