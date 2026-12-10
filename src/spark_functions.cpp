@@ -26291,8 +26291,8 @@ ExprP BindRightValue(FunctionBindExpressionInput &input) {
 	if (!IsNumeric(len_type) && !IsString(len_type) && !IsNull(len_type)) {
 		// Right's inputs are ImplicitCastInputTypes (STRING, INT): only a number or a string casts to INT
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"right\" due to data type "
-		                      "mismatch: Parameter 2 requires the \"INT\" type, however \"%s\" has the type \"%s\".",
-		                      input.children[1]->ToString(), SparkTypeName(len_type));
+		                      "mismatch: Parameter 2 requires the \"INT\" type, however the argument has the type \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(len_type)));
 	}
 	auto len = SparkImplicitCast(b, Arg(input, 1), LogicalType::INTEGER);
 	std::function<idx_t(const Expression &)> size = [&](const Expression &e) -> idx_t {
@@ -26317,7 +26317,8 @@ ExprP BindRightValue(FunctionBindExpressionInput &input) {
 		args.push_back(make_uniq<BoundConstantExpression>(Value("")));
 		return b.Spark("case_when", std::move(args));
 	}
-	bool guarded = !constant && SubtreeCanThrow(*len) && small;
+	// a volatile str is not copied into the guard (it would draw twice)
+	bool guarded = !constant && SubtreeCanThrow(*len) && small && !str->IsVolatile() && !SparkIsNondeterministic(*str);
 	ExprP guard;
 	if (guarded) {
 		guard = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
