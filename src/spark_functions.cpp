@@ -19010,6 +19010,8 @@ static bool SparkPushableCall(const BoundFunctionExpression &func) {
 	    "kernel:spark_decimal_add_wide@@", "kernel:spark_decimal_subtract_wide@@",
 	    // BinaryMathExpression
 	    "kernel:spark_atan2", "pow", "power", "hypot",
+	    // Cast under ANSI: the dialect's check of a cast's NULL result (its second argument the input's IS NOT NULL)
+	    "kernel:spark_ansi_null_check",
 	    // RoundBase
 	    "kernel:spark_round", "kernel:spark_bround",
 	    // StringPredicate, StringRegexExpression
@@ -19034,6 +19036,49 @@ static bool SparkPushableCall(const BoundFunctionExpression &func) {
 		return true;
 	}
 	return (arity == 1 && UNARY.count(key)) || (arity == 2 && BINARY.count(key));
+}
+
+//! Whether `e` is a CASE with the conditions of `mark` (the same conditions, in order, and an ELSE): in a row both take
+//! the same branch (the conditions are deterministic)
+static bool SameConditions(const Expression &e, const BoundCaseExpression &mark) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &other = e.Cast<BoundCaseExpression>();
+	if (!other.ElseExpression() || other.CaseChecks().size() != mark.CaseChecks().size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < mark.CaseChecks().size(); i++) {
+		if (!other.CaseChecks()[i].when_expr->Equals(*mark.CaseChecks()[i].when_expr)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! `e` in the rows where `mark` takes its branch `branch` (its ELSE past the last check): every CASE with mark's
+//! conditions is that branch's value (the dialect's ANSI checks read the CASE again: x % 2 checks (x IS NOT NULL))
+static void SubstituteBranch(unique_ptr<Expression> &e, const BoundCaseExpression &mark, idx_t branch) {
+	if (SameConditions(*e, mark)) {
+		auto &other = e->Cast<BoundCaseExpression>();
+		auto type = e->GetReturnType();
+		auto value = branch < other.CaseChecks().size() ? other.CaseChecks()[branch].then_expr->Copy()
+		                                                : other.ElseExpression()->Copy();
+		e = Expression::PreserveReturnType(type, std::move(value));
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*e, [&](unique_ptr<Expression> &child) { SubstituteBranch(child, mark, branch); });
+}
+
+static bool ContainsSameConditions(const Expression &e, const BoundCaseExpression &mark) {
+	if (SameConditions(e, mark)) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+		found = found || ContainsSameConditions(child, mark);
+	});
+	return found;
 }
 
 static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expression> &expr) {
@@ -19096,6 +19141,45 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 		}
 		return;
 	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// a CASE the dialect builds around a call (div's / pmod's divisor guard, CASE WHEN (1 IS NULL OR 1 = 0) THEN
+		// NULL ELSE ... END): a NULL branch whose condition folds to false or NULL is never taken (only those are
+		// dropped: one that folds to true may be the guard's error), and with none left the CASE is its ELSE, the call
+		// Spark has, which a call above can push into
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		if (!case_expr.ElseExpression()) {
+			return;
+		}
+		auto &checks = case_expr.CaseChecksMutable();
+		vector<BoundCaseCheck> kept;
+		for (auto &check : checks) {
+			Value condition;
+			// (only a NULL value: a branch whose value Spark's ConstantFolding evaluates, elt's, stays for the fold
+			// model, which raises what fails in it)
+			const Expression *then_value = check.then_expr.get();
+			while (BoundCastExpression::IsCast(*then_value)) {
+				then_value = &BoundCastExpression::Child(then_value->Cast<BoundFunctionExpression>());
+			}
+			if (IsNullConstant(*then_value) && spark_foldable(*check.when_expr) &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *check.when_expr, condition) &&
+			    (condition.IsNull() || !condition.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>())) {
+				continue;
+			}
+			kept.push_back(std::move(check));
+		}
+		checks = std::move(kept);
+		if (checks.empty() && case_expr.ElseExpression()->GetReturnType() == expr->GetReturnType()) {
+			auto alias = expr->GetAlias();
+			auto value = std::move(case_expr.ElseMutable());
+			expr = std::move(value);
+			if (!alias.empty()) {
+				expr->SetAlias(alias);
+			}
+			// the ELSE (a call over a pushed CASE) may push now
+			PushFoldableIntoBranches(context, expr);
+		}
+		return;
+	}
 	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return;
 	}
@@ -19116,17 +19200,30 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 	}
 	idx_t case_index = DConstants::INVALID_INDEX;
 	for (idx_t i = 0; i < children.size(); i++) {
-		auto &child = *children[i];
-		if (spark_conditional(child) && case_index == DConstants::INVALID_INDEX) {
+		if (spark_conditional(*children[i])) {
 			case_index = i;
-		} else if (!spark_foldable(child)) {
-			return;
+			break;
 		}
 	}
 	if (case_index == DConstants::INVALID_INDEX) {
 		return;
 	}
 	auto &case_expr = children[case_index]->Cast<BoundCaseExpression>();
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (i == case_index || spark_foldable(*children[i])) {
+			continue;
+		}
+		// an argument that reads the CASE again (the dialect's ANSI checks) is foldable in each branch; another
+		// conditional the user wrote as the other operand is not foldable (if(c, 1, 2) - if(c, 1, 2) stays)
+		if (spark_conditional(*children[i]) || !ContainsSameConditions(*children[i], case_expr)) {
+			return;
+		}
+		auto substituted = children[i]->Copy();
+		SubstituteBranch(substituted, case_expr, 0);
+		if (!spark_foldable(*substituted)) {
+			return;
+		}
+	}
 	if (!case_expr.ElseExpression()) {
 		return;
 	}
@@ -19166,9 +19263,9 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 		}
 	}
 	vector<Value> results;
-	for (auto value : values) {
+	for (idx_t branch = 0; branch < values.size(); branch++) {
 		auto call = expr->Copy();
-		call->Cast<BoundFunctionExpression>().GetChildrenMutable()[case_index] = value->Copy();
+		SubstituteBranch(call, case_expr, branch);
 		try {
 			results.push_back(ExpressionExecutor::EvaluateScalar(context, *call));
 		} catch (std::exception &ex) {
