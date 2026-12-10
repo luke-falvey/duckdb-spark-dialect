@@ -446,7 +446,7 @@ config = "ansi.enabled=true"
 sql = 'FROM c a LEFT JOIN c b ON a\.id = b\.id \+ 100 WHERE a\.id > 0 AND \(b\.id IS NULL OR b\.x = .\{x=1\}.\)'
 
 [[xfail]]
-id = "char-length-write-task-error-class"
+id = "error-class-char-length-write-task"
 reason = "an INSERT ... SELECT whose value from a column exceeds a CHAR(n) / VARCHAR(n) column's length: Spark's write task wraps the length check in TASK_WRITE_FAILED (FileFormatWriter.executeTask; live 3.5.10), the dialect raises EXCEED_LIMIT_LENGTH unwrapped (both dialects raise; spark_strict compares the class). Predates the CHAR / VARCHAR string-type round (phase 2c); the CAST_OVERFLOW_IN_TABLE_INSERT path already wraps (StoreAssignmentCast)"
 file = "char_varchar_string_type.sql"
 config = "ansi.enabled=false"
@@ -454,7 +454,7 @@ dialects = ["spark_strict"]
 cases = [28]
 
 [[xfail]]
-id = "char-length-write-task-error-class"
+id = "error-class-char-length-write-task"
 reason = "an INSERT ... SELECT whose value from a column exceeds a CHAR(n) / VARCHAR(n) column's length: Spark's write task wraps the length check in TASK_WRITE_FAILED (FileFormatWriter.executeTask; live 3.5.10), the dialect raises EXCEED_LIMIT_LENGTH unwrapped (both dialects raise; spark_strict compares the class). Predates the CHAR / VARCHAR string-type round (phase 2c); the CAST_OVERFLOW_IN_TABLE_INSERT path already wraps (StoreAssignmentCast)"
 file = "char_varchar_string_type.sql"
 config = "ansi.enabled=true"
