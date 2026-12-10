@@ -16696,10 +16696,25 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr);
 
 //! A macro Spark implements as a higher-order function (array_compact, array_sort(a)): only the parts outside its
 //! lambda calls are folded (the arguments), never the call
+static void RaiseFoldErrorsInLambdaBody(ClientContext &context, Expression &expr);
+
 static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression &expr) {
 	if (!HasListLambdaCall(expr)) {
 		RaiseFoldErrors(context, expr);
 		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// a lambda call (the macro's own, or a user's higher-order function in its argument): its body's parts that
+		// read no lambda variable are folded as Spark folds them (array_sort(transform(ai, x -> x + <failing>))
+		// raises over no rows, live 3.5.10)
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
 		if (child.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
