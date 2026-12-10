@@ -30,7 +30,7 @@ SELECT id FROM cf66_t WHERE s >= element_at(array(), -1);
 
 SELECT id FROM cf66_t WHERE element_at(array(), -1) < '';
 
-SELECT id, s = element_at(array(), -1), '' <=> element_at(array(), -1) FROM cf66_t ORDER BY id;
+SELECT id, s = element_at(array(), -1) AS c1, '' <=> element_at(array(), -1) AS c2 FROM cf66_t ORDER BY id;
 
 SELECT id FROM cf66_t WHERE '' >= array()[3];
 
