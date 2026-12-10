@@ -127,6 +127,8 @@ class Differential:
             rec["max_abs_diff"] = absd  # ... and one with an input_abs_tol within that fraction of the inputs
         if getattr(self, "conf", None):
             rec["conf"] = dict(self.conf)  # reduce.py and replays reproduce the finding under these settings
+        if compare.dst_fold_only(kind, s, duck, (getattr(self, "conf", None) or {}).get("spark.sql.session.timeZone")):
+            rec["dst_fold"] = True  # only the DST fall-back collapse: an entry with dst_fold = true covers it
         rec["signature"] = triage.signature(rec)
         return rec
 
@@ -245,7 +247,7 @@ def main():
                 reduced_sigs.add(pre)
                 rec = diff.reduce(rec)
             k = compare.is_known(rec["signature"], known, rec["sql"], rec.get("max_rel_diff"), rec.get("conf"),
-                                 rec.get("max_abs_diff"))
+                                 rec.get("max_abs_diff"), rec.get("dst_fold", False))
             rec["known"] = bool(k)
             counts[("known:" if k else "") + kind] += 1
             findings.append(rec)

@@ -894,6 +894,16 @@ CHECKS += [
      ("error", INCOMPATIBLE.format(op="INTERSECT ALL", col="first", t1="BOOLEAN", t2="INT")), ["spark_strict"]),
 ]
 
+# ANSI: a string a TIMESTAMP_NTZ cannot take names TIMESTAMP_NTZ in CAST_INVALID_INPUT (Spark 3.5.10, conf fuzz 9163-2;
+# the goldens compare only the class)
+NTZ_MALFORMED = "of the type \"STRING\" cannot be cast to \"TIMESTAMP_NTZ\" because it is malformed"
+CHECKS += [
+    ("ntz_cast_error_names_ntz", None, ("script", ["set spark.sql.ansi.enabled = true"], "SELECT CAST('123-3-3' AS TIMESTAMP_NTZ)"),
+     ("error", "[CAST_INVALID_INPUT] The value '123-3-3' " + NTZ_MALFORMED)),
+    ("ntz_to_timestamp_ntz_error_names_ntz", None, ("script", ["set spark.sql.ansi.enabled = true"], "SELECT to_timestamp_ntz('0-3-3')"),
+     ("error", "[CAST_INVALID_INPUT] The value '0-3-3' " + NTZ_MALFORMED)),
+]
+
 def _concurrent(databases, dialect, sql, threads=8, runs=200):
     """Runs `sql` `runs` times on each of `threads` threads, alternating the databases; the distinct results"""
     import threading

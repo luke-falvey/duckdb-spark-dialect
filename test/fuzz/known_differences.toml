@@ -226,17 +226,6 @@ entry above applies."""
 example = "WITH c AS (SELECT id, g, lpad(vc, 5, NULL) AS y FROM VALUES (1, 'a', 'x'), (7, CAST(NULL AS STRING), CAST(NULL AS STRING)) AS v(id, g, vc)) SELECT id FROM c WHERE map_contains_key(map(g, 1), y) OR id > 6"
 
 [[difference]]
-signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?i)count\s*\(\s*(CASE|map|named_struct|struct|array|map_\w+)\b'
-reason = """count(x) never evaluates an x that Spark 3.5.10 proves not nullable (NullPropagation rewrites it to count(1),
-Count.updateExpressions skips it), and Spark's nullability reaches through CASE / IF / coalesce branches, map_filter and
-friends, and columns of a VALUES table that holds no NULL (LocalRelation's attributes are nullable only if a value is).
-A map with a NULL key inside such an x is never built. The dialect applies the rule to a map / struct / array
-constructor argument (count_non_nullable.sql) but does not infer Spark's nullability of other expressions, so it
-evaluates them and raises NULL_MAP_KEY (differential seed 9102; Spark expert)."""
-example = "SELECT count(CASE WHEN b THEN map(s, 1) ELSE m END) FROM VALUES (true, CAST(NULL AS STRING), map('a', 1)) AS v(b, s, m)"
-
-[[difference]]
 signature = "mismatch|*"
 sql = '(?i)\b(var_pop|var_samp|variance|stddev_pop|stddev_samp|stddev|std|skewness|kurtosis|covar_pop|covar_samp|corr|regr_slope|regr_intercept|regr_r2|regr_sxx|regr_syy|regr_sxy)\s*\('
 rel_tol = 1e-7
@@ -364,16 +353,6 @@ the dialect folds it too (SparkNonNullable); through the column it computes the 
 example = "WITH c AS (SELECT id, format_string('%s', a[-1]) AS y FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS a FROM range(2))) SELECT id FROM c WHERE y IS NULL OR id > 0"
 
 [[difference]]
-signature = "duck_error|*"
-sql = '''(?i)\belement_at\s*\(\s*array\s*\(\s*\)'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): element_at(array(), 1) has type VOID,
-and the analyzer's ImplicitTypeCasts replaces a VOID argument of an ExpectsInputTypes function that is not
-ImplicitCastInputTypes (timestamp_millis) by a NULL literal, so it is never evaluated; abs(element_at(array(), 1)) and
-the bare call raise in Spark too (Spark expert, live 3.5.10)."""
-example = "SELECT timestamp_millis(element_at(array(), 1)) FROM range(2)"
-
-[[difference]]
 signature = "*|Binder Error: *Ambiguous reference to column name*"
 sql = '(?is)\bUSING\s*\([^)]*\).*\bJOIN\b.*\bUSING\s*\('
 reason = """A chained JOIN ... USING whose key several relations on the left expose: Spark (commonNaturalJoinProcessing)
@@ -453,3 +432,46 @@ NullPointerException in generated code (live: SELECT to_csv(named_struct('a', IF
 while the interpreted path (a VALUES inline table, ConvertToLocalRelation) and a folded literal give NULL; a struct with
 two or more fields prints the NULL field as empty (',1'). The dialect follows the interpreted answer, NULL."""
 example = "SELECT to_csv(named_struct('a', IF(id = 0, NULL, id))) FROM range(2)"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?is)\b(AND|OR)\s*\(\s*(false|true)\s+(AND|OR)\b'''
+reason = """A parenthesized And / Or decided by its leading literal, after a column operand: Spark parses
+`id > 0 AND (false AND e)` as And(id > 0, And(false, e)) and its ConstantFolding evaluates the nested And whole, which
+stops at false, so e's fold error (an ANSI cast, NULL_MAP_KEY) is never raised; DuckDB flattens nested And / Or before
+the dialect sees the plan, and the unparenthesized `id > 0 AND false AND e` (And(And(id > 0, false), e)) folds e on its
+own and raises in Spark too, so the dialect raises for both (live 3.5.10; coordinator: not fixed)."""
+example = "SELECT id > 0 AND (false AND CAST('x' AS INT) = 1) FROM range(2)"
+conf = { "spark.sql.ansi.enabled" = "true" }
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '''(?is)\b(AND|OR)\s*\(\s*(false|true)\s+(AND|OR)\b.*\bmap\s*\('''
+reason = """The entry above without ANSI, for a map built from a NULL key: `id > 0 AND (false AND map(CAST(NULL AS INT),
+1)[1] = 1)` is false in Spark (ConstantFolding evaluates the nested And whole and never builds the map), the dialect
+raises NULL_MAP_KEY as DuckDB flattens nested And / Or first (live 3.5.10, default conf; coordinator: not fixed)."""
+example = "SELECT id > 0 AND (false AND map(CAST(NULL AS INT), 1)[1] = 1) FROM range(2)"
+
+[[difference]]
+signature = "mismatch|*"
+dst_fold = true
+conf = { "spark.sql.session.timeZone" = "America/Los_Angeles" }
+reason = """Owner decision (documented, not emulated; the redesign is a planned item): the dialect represents a Spark
+TIMESTAMP as the session wall clock (one naive DuckDB TIMESTAMP), so in a zone with daylight saving the two instants of
+the repeated fall-back hour share one value. Inside one expression the instant is kept (unix_seconds(timestamp_seconds(s))
+round-trips, CAST AS STRING agrees), but a value that comes out of the query, or passes an aggregate, DISTINCT, GROUP BY,
+a subquery column, a join key or a set operation, is the wall clock, which resolves to the earlier offset (and interval
+arithmetic adds to the wall clock: 01:30 PDT + 30 minutes is Spark's 01:00 PST, the dialect's 02:00 PST): Spark's
+2023-11-05 01:30 PST (09:30 UTC) is the dialect's 01:30 PDT (08:30 UTC). Covered only when every differing value is such a
+pair (compare.dst_fold_only: Spark's instant is the later of an ambiguous wall clock, the dialect's the earlier); a
+collapsed count or group is not. The fix is representing Spark TIMESTAMP as TIMESTAMP WITH TIME ZONE
+(docs: known_differences.md). Conf fuzz seed 9154-2: timestamp_seconds(hash(hash(id))), instant -576080137."""
+example = "SELECT timestamp_seconds(1699176600L) AS pst, timestamp_seconds(1699173000L) AS pdt, timestamp_seconds(-576080137L) AS t1951"
+
+[[difference]]
+signature = "mismatch|*"
+dst_fold = true
+conf = { "spark.sql.session.timeZone" = "Australia/Lord_Howe" }
+reason = """The DST fall-back entry above for Australia/Lord_Howe, whose fall-back hour is half an hour (02:00 LHDT back
+to 01:30 LHST): 2024-04-07 01:45 LHST (15:15 UTC) is the dialect's 01:45 LHDT (14:45 UTC). Same scope (dst_fold_only)."""
+example = "SELECT timestamp_seconds(1712416500L) AS lhst, timestamp_seconds(1712414700L) AS lhdt"

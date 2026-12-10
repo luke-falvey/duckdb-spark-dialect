@@ -3723,6 +3723,24 @@ string SparkResolveRegexColumnNames(const string &name) {
 	}
 }
 
+//! raise_shared(message): raises `message` on every row it is evaluated on. error() without VOLATILE: a lambda body
+//! that calls error() makes its invoke() volatile (DuckDB's PropagateLambdaProperties), which folds, CSE and filter
+//! pushdown then skip; array_insert_shared (spark_macros.cpp), bound inside an invoke, raises through this instead.
+//! Constant folding of a constant call raises and is caught (TryEvaluateScalar), so the call stays for run time.
+static void RaiseSharedKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat message;
+	args.data[0].ToUnifiedFormat(args.size(), message);
+	auto messages = UnifiedVectorFormat::GetData<string_t>(message);
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto index = message.sel->get_index(i);
+		if (message.validity.RowIsValid(index)) {
+			throw InvalidInputException(messages[index].GetString());
+		}
+	}
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
 void RegisterSparkLibrary(ExtensionLoader &loader) {
 	// only kernels that can raise are declared fallible (DuckDB then keeps them from being pushed below joins and into
 	// aggregates); the others are registered plainly: split (invalid regex), encode / decode (unknown charset),
@@ -3734,6 +3752,12 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		RegisterFallible(loader, std::move(fn));
 	};
 	RegisterSparkStringKernels(loader);
+	{
+		ScalarFunction raise_shared(Identifier("raise_shared"), {LogicalType::VARCHAR}, LogicalType::SQLNULL,
+		                            RaiseSharedKernel);
+		raise_shared.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		reg_fallible(std::move(raise_shared));
+	}
 	{
 		ScalarFunction regex_column(Identifier("regex_column_match"),
 		                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT},

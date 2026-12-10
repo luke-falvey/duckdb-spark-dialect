@@ -209,6 +209,69 @@ def abs_diff_of(kind, spark, duck, ordered=False):
     return max_abs_diff(e, a)
 
 
+def _dst_fold_pair(expected, actual, zone):
+    """A dialect TIMESTAMP that is the earlier of the two instants Spark's instant shares its session wall clock with
+    (a DST fall-back hour of `zone`): Spark's value is the later (fold=1) instant, the dialect's the earlier (fold=0)
+    one of the same wall clock. Values are the harness's normalized ("ts", naive UTC datetime) pairs."""
+    import datetime as dt
+    if not (isinstance(expected, tuple) and isinstance(actual, tuple) and expected[:1] == ("ts",) == actual[:1]):
+        return False
+    instant = expected[1].replace(tzinfo=dt.timezone.utc)
+    wall = instant.astimezone(zone).replace(tzinfo=None)
+    early, late = wall.replace(tzinfo=zone, fold=0), wall.replace(tzinfo=zone, fold=1)
+    if early.utcoffset() == late.utcoffset():
+        return False  # not an ambiguous wall clock
+    return (late.astimezone(dt.timezone.utc).replace(tzinfo=None) == expected[1]
+            and early.astimezone(dt.timezone.utc).replace(tzinfo=None) == actual[1])
+
+
+def _dst_fold_value(expected, actual, zone):
+    """`actual` equals `expected` except for TIMESTAMP values that are _dst_fold_pair (also inside lists, maps and
+    structs); returns None when they differ otherwise, else whether such a pair was seen."""
+    if expected == actual:
+        return False
+    if _dst_fold_pair(expected, actual, zone):
+        return True
+    if (isinstance(expected, tuple) and isinstance(actual, tuple) and len(expected) == 2 == len(actual)
+            and expected[0] == actual[0] and isinstance(expected[1], list) and isinstance(actual[1], list)
+            and len(expected[1]) == len(actual[1])):
+        seen = False
+        for e, a in zip(expected[1], actual[1]):
+            r = _dst_fold_value(e, a, zone)
+            if r is None:
+                return None
+            seen = seen or r
+        return seen
+    return None
+
+
+def dst_fold_only(kind, spark, duck, zone_id, ordered=False):
+    """Whether a mismatch is only the dialect's DST fall-back collapse: under a session zone with daylight saving, the
+    dialect represents a TIMESTAMP as the session wall clock, so an instant in the repeated hour comes back as the
+    earlier instant of that wall clock (docs: known_differences.md). Every differing value must be such a pair, row
+    for row; any other difference (a value, a count, a missing row) is not covered."""
+    from harness import zone_from_spark
+    zone = zone_from_spark(zone_id) if zone_id else None
+    if kind != "mismatch" or zone is None or not spark.ok or not duck.ok or len(spark.rows) != len(duck.rows):
+        return False
+    e, a = spark.rows, duck.rows
+    if not ordered:
+        # pair rows by their non-timestamp columns first, so a shifted instant does not reorder them
+        def key(row):
+            return repr([v if not (isinstance(v, tuple) and v[:1] == ("ts",)) else None for v in row])
+        e, a = sorted(e, key=key), sorted(a, key=key)
+    seen = False
+    for er, ar in zip(e, a):
+        if len(er) != len(ar):
+            return False
+        for ev, av in zip(er, ar):
+            r = _dst_fold_value(ev, av, zone)
+            if r is None:
+                return False
+            seen = seen or r
+    return seen
+
+
 def conf_matches(entry_conf, conf):
     """An entry's optional `conf` table holds for a finding drawn under `conf` (a {key: value} dict, or None for the
     default settings): every key is set to that value (compared as lower-case strings, so TOML true and "true" agree).
@@ -219,14 +282,15 @@ def conf_matches(entry_conf, conf):
     return all(k in conf and str(conf[k]).lower() == str(v).lower() for k, v in entry_conf.items())
 
 
-def is_known(signature, known, sql=None, rel_diff=None, conf=None, abs_diff=None):
+def is_known(signature, known, sql=None, rel_diff=None, conf=None, abs_diff=None, dst_fold=False):
     """The known difference that covers a finding: its `signature` glob matches, its optional `sql` regular
     expression is found in the query, for an entry with a `rel_tol` the finding differs from Spark only in numbers, by
     at most that relative difference (`rel_diff`, from rel_diff_of), for an entry with an `input_abs_tol` the finding
     differs only in numbers, by at most that fraction of the query's largest numeric literal (`abs_diff`, from
     abs_diff_of; input_scale: a cancellation error scales with the inputs, not with the result, which can be 0), and
     for an entry with a `conf` table the finding's settings (`conf`, the --conf-fuzz draw) hold each of its key/values
-    (conf_matches)."""
+    (conf_matches), and for an entry with `dst_fold = true` the finding is only the DST fall-back collapse
+    (`dst_fold`, from dst_fold_only)."""
     import re
     for k in known:
         if not fnmatch.fnmatchcase(signature, k["signature"]):
@@ -238,6 +302,8 @@ def is_known(signature, known, sql=None, rel_diff=None, conf=None, abs_diff=None
         if "input_abs_tol" in k and (abs_diff is None or abs_diff > k["input_abs_tol"] * input_scale(sql)):
             continue
         if not conf_matches(k.get("conf"), conf):
+            continue
+        if k.get("dst_fold") and not dst_fold:
             continue
         return k
     return None

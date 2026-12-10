@@ -3398,6 +3398,7 @@ private:
 			InlineOneRowSubquery(expr);
 		}
 		HoistLambdaSubqueries(expr);
+		ShareNestedArrayInsert(expr);
 		if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 			// DuckDB rejects volatile PARTITION BY / ORDER BY keys of a window: these keep the plain inlined value
 			auto &window = expr->Cast<WindowExpression>();
@@ -3464,6 +3465,141 @@ private:
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(node,
 		                                                     [&](unique_ptr<ParsedExpression> &child) { visit(*child); });
 		return found;
+	}
+
+	//! The array macros that read their first argument several times (array_insert about ten, array_widen in the
+	//! set functions twice more) and so bind it once when it nests another of them
+	static const unordered_set<string> &SharedArrayCalls() {
+		static const unordered_set<string> names = {"array_insert", "array_union", "array_intersect", "array_except",
+		                                            "arrays_overlap"};
+		return names;
+	}
+
+	//! Does `expr` read an unqualified column `name` anywhere?
+	static bool ReadsName(const ParsedExpression &expr, const string &name) {
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    StringUtil::CIEquals(expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), name)) {
+			return true;
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || ReadsName(child, name); });
+		return found;
+	}
+
+	//! Does `expr` contain a subquery anywhere?
+	static bool ContainsParsedSubquery(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return true;
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || ContainsParsedSubquery(child); });
+		return found;
+	}
+
+	//! Does `expr` read a column (or a parameter or a subquery: anything that is not a constant) anywhere?
+	static bool ReadsColumn(const ParsedExpression &expr) {
+		auto cls = expr.GetExpressionClass();
+		if (cls == ExpressionClass::COLUMN_REF || cls == ExpressionClass::PARAMETER || cls == ExpressionClass::SUBQUERY ||
+		    cls == ExpressionClass::STAR) {
+			return true;
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || ReadsColumn(child); });
+		return found;
+	}
+
+	//! Does `expr` call one of SharedArrayCalls (or the shared form a nested call became) anywhere?
+	static bool CallsArrayInsert(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+			if (SharedArrayCalls().count(StringUtil::Lower(name)) || StringUtil::CIEquals(name, "array_insert_shared")) {
+				return true;
+			}
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || CallsArrayInsert(child); });
+		return found;
+	}
+
+	//! array_insert(<array that calls array_insert>, p, v): the array macro reads its array about ten times, so a nested
+	//! call would bind 10^depth copies (conf fuzz seed 9153: a 3.9s plan). The call becomes
+	//!   invoke(lambda __spark_ia: array_insert_shared(__spark_ia, p, v), <array>)   (__spark_ia, "_" appended while taken)
+	//! which binds the array once (spark_macros.cpp array_insert_shared). Spark evaluates the array first on every
+	//! row, as invoke does; the position and the value stay in the body (their columns captured), evaluated where the
+	//! macro evaluates them. Any other array_insert (a column, a literal, array(...)) binds as before.
+	void ShareNestedArrayInsert(ExprPtr &expr) {
+		if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return;
+		}
+		auto &func = expr->Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		bool insert = name == "array_insert";
+		auto &schema = func.GetQualifiedName().Schema().GetIdentifierName();
+		if ((!schema.empty() && !StringUtil::CIEquals(schema, SPARK_SCHEMA)) || !SharedArrayCalls().count(name) ||
+		    func.GetArguments().size() != (insert ? 3 : 2) || func.Filter() || func.Distinct()) {
+			return;
+		}
+		for (auto &arg : func.GetArguments()) {
+			if (arg.HasName()) {
+				return;
+			}
+		}
+		// (an array that reads no column, array_insert(array(1), 1, 2), is a constant: it binds and folds as before,
+		// so count / IS NULL of a nested constant call still fold as Spark's NullPropagation does)
+		auto &array_arg = func.GetArguments()[0].GetExpression();
+		if (!CallsArrayInsert(array_arg) || !ReadsColumn(array_arg)) {
+			return;
+		}
+		// (the other arguments move into the lambda body, where DuckDB binds no subquery: such a call keeps the macro)
+		for (idx_t i = 1; i < func.GetArguments().size(); i++) {
+			if (ContainsParsedSubquery(func.GetArguments()[i].GetExpression())) {
+				return;
+			}
+		}
+		auto alias = expr->GetAlias();
+		auto &args = func.GetArgumentsMutable();
+		auto array = std::move(args[0].GetExpressionMutable());
+		// (a set function's body raises nothing at run time: it stays the public macro)
+		// (a name no enclosing lambda and no other argument uses, so that a user's lambda parameter is not captured; the
+		// same for the same call wherever it is written, so that a GROUP BY expression still matches its copy in the
+		// select list or in a lambda)
+		string param = "__spark_ia";
+		auto taken = [&](const string &name) {
+			for (auto &scope_params : lambda_params) {
+				if (scope_params.count(name)) {
+					return true;
+				}
+			}
+			for (idx_t i = 1; i < func.GetArguments().size(); i++) {
+				if (ReadsName(func.GetArguments()[i].GetExpression(), name)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		while (taken(param)) {
+			param += "_";
+		}
+		vector<ExprPtr> body_args;
+		body_args.push_back(make_uniq<ColumnRefExpression>(Identifier(param)));
+		for (idx_t i = 1; i < args.size(); i++) {
+			body_args.push_back(std::move(args[i].GetExpressionMutable()));
+		}
+		ExprPtr body = make_uniq<FunctionExpression>(
+		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+		                  Identifier(insert ? "array_insert_shared" : name)),
+		    std::move(body_args));
+		auto lambda = make_uniq<LambdaExpression>(vector<string> {param}, std::move(body));
+		lambda->GetLambdaSyntaxTypeMutable() = LambdaSyntaxType::LAMBDA_KEYWORD;
+		vector<ExprPtr> invoke_args;
+		invoke_args.push_back(std::move(lambda));
+		invoke_args.push_back(std::move(array));
+		expr = make_uniq<FunctionExpression>(Identifier("invoke"), std::move(invoke_args));
+		expr->SetAlias(alias);
 	}
 
 	//! A scalar subquery in the body of a lambda argument: Spark runs it once (a subquery that is not a one-row

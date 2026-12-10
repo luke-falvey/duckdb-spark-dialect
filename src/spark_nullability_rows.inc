@@ -10,6 +10,9 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_void_item", SparkNullRule::CUSTOM, "GetArrayItem over CreateArray of NULLs (computeNullabilityFromArray, ANSI)"},
     {"kernel:spark_nullable_value", SparkNullRule::ALWAYS, "ElementAt (SplitPart's replacement: nullable, its default '' aside)"},
     {"kernel:spark_null_test_operand", SparkNullRule::CHILDREN, "the user's null-test operand marker (an identity)"},
+    {"spark_nondeterministic_value", SparkNullRule::CHILDREN, "SparkPartitionID / InputFileName / InputFileBlock* (not nullable): the Nondeterministic-value marker (an identity)"},
+    {"spark_push_barrier", SparkNullRule::CHILDREN, "the macros' push barrier (an identity)"},
+    {"spark_nondeterministic_nullable", SparkNullRule::ALWAYS, "CallMethodViaReflection (nullable): the Nondeterministic-value marker of reflect / java_method / try_reflect"},
     {"kernel:spark_null_map_key_lookup", SparkNullRule::CHILDREN, "a lookup in a constant map with a NULL key (an identity; NullMapKeyLookupPlan)"},
     // collection
     {"kernel:spark_size", SparkNullRule::NEVER, "Size, legacySizeOfNull (ANSI off, spark.sql.legacy.sizeOfNull=true)"},
