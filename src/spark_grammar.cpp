@@ -2183,8 +2183,15 @@ ExprPtr TransformStructCtor(PEGTransformer &t, ParseResult &pr) {
 			index++;
 		}
 	}
-	if (fields.empty()) {
-		return StructPack(std::move(fields));
+	// (a repeated name, struct(x, x) or struct(1 AS a, 2 AS a), is Spark's too: CreateStruct keeps both fields; each
+	// is named by its placeholder, as named_struct's)
+	vector<string> names;
+	for (auto &field : fields) {
+		names.push_back(field.first);
+	}
+	SparkStructFieldNames(names);
+	for (idx_t i = 0; i < fields.size(); i++) {
+		fields[i].first = names[i];
 	}
 	return StructPack(std::move(fields));
 }
@@ -2893,10 +2900,15 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	if (name == "struct") {
 		auto args = TakeArguments(func);
+		// (a repeated name, struct(x, x) or struct(1 AS a, 2 AS a), is Spark's too: its placeholder, as named_struct's)
+		vector<string> names;
+		for (idx_t i = 0; i < args.size(); i++) {
+			names.push_back(DefaultFieldName(*args[i], i));
+		}
+		SparkStructFieldNames(names);
 		vector<pair<string, ExprPtr>> fields;
 		for (idx_t i = 0; i < args.size(); i++) {
-			auto field_name = DefaultFieldName(*args[i], i);
-			fields.emplace_back(field_name, std::move(args[i]));
+			fields.emplace_back(names[i], std::move(args[i]));
 		}
 		return StructPack(std::move(fields));
 	}
@@ -6864,7 +6876,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				if (!SparkNameText(args[i].GetExpression(), part)) {
 					return false;
 				}
-				auto field = args[i].GetName().GetIdentifierName();
+				// (a repeated field's placeholder, struct(x, x): named as Spark names it)
+				auto raw_field = args[i].GetName().GetIdentifierName();
+				auto field = StringUtil::StartsWith(raw_field, SPARK_DUP_FIELD_PREFIX) ? SparkVisibleName(raw_field)
+				                                                                       : raw_field;
 				auto &value = args[i].GetExpression();
 				bool column = value.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
 				              StringUtil::CIEquals(value.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), field);
