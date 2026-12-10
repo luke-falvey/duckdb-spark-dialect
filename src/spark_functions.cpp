@@ -3233,10 +3233,14 @@ U128 PowerOfTen(idx_t n) {
 
 //! `div` of two decimals (Spark's IntegralDivide: Decimal.quot of the operands as they are, no common type): the
 //! quotient of a / 10^s1 by b / 10^s2 truncated toward zero, NULL for a zero divisor (ANSI checked it before); a
-//! quotient of more than 38 digits (only possible when p1 - s1 + s2 > 38) does not fit the result type bounded to
-//! DECIMAL(38, 0): NULL, or under ANSI the error `overflow`. Then wrapped to 64 bits (Decimal.toLong).
+//! quotient of 10^38 or more does not fit the result type DECIMAL(min(p1 - s1 + s2, 38), 0) (it is always below
+//! 10^(p1 - s1 + s2), so 10^38 is the only bound that can be reached): NULL, or under ANSI the error `overflow`. Then
+//! wrapped to 64 bits (Decimal.toLong).
 void DecimalIntDivKernel(DataChunk &args, ExpressionState &, Vector &result, int s1, int s2, const string &overflow) {
 	const U128 limit = PowerOfTen(38);
+	// q = a / (b * 10^(s1 - s2)) or (a * 10^(s2 - s1)) / b; |a|, |b| < 10^38
+	const U128 mult = PowerOfTen(idx_t(s1 >= s2 ? s1 - s2 : s2 - s1));
+	const U128 bound = (limit - U128(1)) / mult; // b * mult (a * mult) cannot exceed 10^38 - 1 up to here
 	BinaryExecutor::Execute<hugeint_t, hugeint_t, int64_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](hugeint_t a, hugeint_t b) -> optional<int64_t> {
 		    if (b == hugeint_t(0)) {
@@ -3246,12 +3250,10 @@ void DecimalIntDivKernel(DataChunk &args, ExpressionState &, Vector &result, int
 		    U128 ua = ToU128(a < hugeint_t(0) ? -a : a), ub = ToU128(b < hugeint_t(0) ? -b : b);
 		    U128 q;
 		    if (s1 >= s2) {
-			    // a / (b * 10^(s1 - s2)): a divisor past 10^38 exceeds every dividend
-			    U128 scaled = ub;
-			    for (int i = s2; i < s1 && scaled < limit; i++) {
-				    scaled *= U128(10);
-			    }
-			    q = scaled < limit ? ua / scaled : U128(0);
+			    // a divisor past 10^38 - 1 exceeds every dividend
+			    q = ub > bound ? U128(0) : ua / (ub * mult);
+		    } else if (ua <= bound) {
+			    q = ua * mult / ub;
 		    } else {
 			    // (a * 10^(s2 - s1)) / b, one decimal digit at a time: the remainder stays below b < 10^38, and
 			    // r * 10 (as ten additions) below 2b < 2^128
@@ -24717,8 +24719,8 @@ ExprP BindDivImpl(FunctionBindExpressionInput &input) {
 		                b.Cast(std::move(left), LogicalType::BIGINT), b.Cast(std::move(right), LogicalType::BIGINT));
 	}
 	if ((IsDecimal(lt) || IsDecimal(rt)) && (IsDecimal(lt) || IsIntegral(lt)) && (IsDecimal(rt) || IsIntegral(rt))) {
-		// Spark: both operands are cast (NULL on overflow) to the wider decimal type, the quotient is truncated and
-		// wrapped to a BIGINT (Decimal.toLong)
+		// Spark: the operands as they are (no common decimal type), the quotient truncated, checked against
+		// DECIMAL(min(p1 - s1 + s2, 38), 0) and wrapped to a BIGINT (Decimal.toLong)
 		auto ld = IsDecimal(lt) ? lt : left_decimal;
 		auto rd = IsDecimal(rt) ? rt : right_decimal;
 		int s1 = DecimalType::GetScale(ld), s2 = DecimalType::GetScale(rd);
