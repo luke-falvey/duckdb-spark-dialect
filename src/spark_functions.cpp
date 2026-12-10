@@ -21018,7 +21018,7 @@ static bool SparkNullIntolerantNode(const Expression &expr) {
 	    "array_contains", "date_add_days", "date_sub_days", "int_wrap", "year", "month", "day", "hour", "minute",
 	    "second",     "exp",        "sin",        "cos",         "tan",         "degrees",    "radians",
 	    "strlen",     "make_date_checked", "regexp_replace_java", "encode_charset", "decode_charset",
-	    "try_to_number_impl", "to_number_impl", "list_extract", "map_extract_value"};
+	    "try_to_number_impl", "to_number_impl", "list_extract", "map_extract_value", "abs", "ceil", "floor"};
 	return FUNCTIONS.count(name) > 0;
 }
 
@@ -21103,7 +21103,90 @@ static bool InferableColumn(const ColumnBinding &binding, const InferSources &so
                             const column_binding_map_t<ColumnBinding> &aliases, column_binding_map_t<bool> &memo,
                             idx_t depth);
 
-//! Whether expr is NULL with (and, for Spark, through NullIntolerant nodes reaches) the columns it reads
+//! A node that is NULL exactly when one of its inputs is (never for non-NULL inputs), and that Spark flags
+//! NullIntolerant: an alias defined through such nodes only is NULL exactly when an attribute Spark infers under it is.
+//! Stricter than SparkNullIntolerantNode: get(a, 1), a map lookup, try_add or a cast that returns NULL for bad input
+//! are NULL for inputs that are not. `checked` receives the children that decide (an ANSI divisor check's first
+//! argument, `dividend IS NOT NULL`, never is NULL).
+static bool StrictNullNode(const Expression &expr, vector<const Expression *> &checked) {
+	auto all_children = [&]() {
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { checked.push_back(&child); });
+		return true;
+	};
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		return all_children();
+	}
+	if (BoundCastExpression::IsCast(expr)) {
+		// (a DuckDB cast raises for a value it cannot convert; TRY_CAST is NULL)
+		return !BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()) && all_children();
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	if (BoundComparisonExpression::IsComparison(expr)) {
+		auto type = expr.GetExpressionType();
+		return type != ExpressionType::COMPARE_DISTINCT_FROM && type != ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
+		       all_children();
+	}
+	auto &bound = expr.Cast<BoundFunctionExpression>();
+	auto &name = bound.Function().GetName().GetIdentifierName();
+	auto &children = bound.GetChildren();
+	if (name == "spark_kernel") {
+		auto kernel = bound.BindInfo() ? dynamic_cast<const SparkKernelData *>(bound.BindInfo().get()) : nullptr;
+		if (!kernel) {
+			return false;
+		}
+		auto &key = kernel->key;
+		if (StringUtil::StartsWith(key, "spark_ansi_nonzero(") && children.size() == 2) {
+			checked.push_back(children[1].get());
+			return true;
+		}
+		if (StringUtil::StartsWith(key, "spark_divide(") || StringUtil::StartsWith(key, "spark_div(") ||
+		    StringUtil::StartsWith(key, "spark_remainder(")) {
+			// only the ANSI form, whose divisor is checked (a zero divisor otherwise is NULL)
+			if (children.size() != 2) {
+				return false;
+			}
+			const Expression *divisor = children[1].get();
+			while (BoundCastExpression::IsCast(*divisor)) {
+				divisor = &BoundCastExpression::Child(divisor->Cast<BoundFunctionExpression>());
+			}
+			bool checked_divisor = false;
+			if (divisor->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    divisor->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "spark_kernel") {
+				auto &inner = divisor->Cast<BoundFunctionExpression>();
+				auto divisor_kernel =
+				    inner.BindInfo() ? dynamic_cast<const SparkKernelData *>(inner.BindInfo().get()) : nullptr;
+				checked_divisor = divisor_kernel && StringUtil::StartsWith(divisor_kernel->key, "spark_ansi_nonzero(");
+			}
+			return checked_divisor && all_children();
+		}
+		// Add / Subtract / Multiply of integers (ANSI raises, otherwise wraps), UnaryMinus, Abs, Ceil / Floor, a cast
+		// to a string
+		static const char *const KERNELS[] = {"spark_integral_op(",   "spark_negate_exact(", "spark_negate(",
+		                                      "spark_abs_exact(",     "spark_abs(",          "spark_ceil_to_long(",
+		                                      "spark_floor_to_long(", "spark_to_string@@"};
+		for (auto prefix : KERNELS) {
+			if (StringUtil::StartsWith(key, prefix)) {
+				return all_children();
+			}
+		}
+		return false;
+	}
+	if (bound.Function().GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING) {
+		return false;
+	}
+	static const unordered_set<string> FUNCTIONS = {
+	    "+",      "-",       "*",      "&",       "|",         "^",          "~",           "<<",
+	    ">>",     "length",  "strlen", "upper",   "lower",     "initcap",    "reverse",     "soundex",
+	    "md5",    "sha1",    "sha256", "crc32_impl", "hex",    "substr_impl", "translate",  "levenshtein_impl",
+	    "map_keys", "map_values", "year", "month", "day",      "hour",       "minute",      "second",
+	    "sin",    "cos",     "exp",    "degrees", "radians",   "bit_count",  "abs",         "ceil",
+	    "floor"};
+	return FUNCTIONS.count(name) > 0 && all_children();
+}
+
+//! Whether expr is NULL exactly when one of the (inferable) columns it reads is
 static bool InferableTree(const Expression &expr, const InferSources &sources,
                           const column_binding_map_t<const Expression *> &defs,
                           const column_binding_map_t<ColumnBinding> &aliases, column_binding_map_t<bool> &memo,
@@ -21113,16 +21196,18 @@ static bool InferableTree(const Expression &expr, const InferSources &sources,
 		                       depth + 1);
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-		return true;
+		return !expr.Cast<BoundConstantExpression>().GetValue().IsNull();
 	}
-	if (!SparkNullIntolerantNode(expr)) {
+	vector<const Expression *> checked;
+	if (!StrictNullNode(expr, checked)) {
 		return false;
 	}
-	bool result = true;
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-		result = result && InferableTree(child, sources, defs, aliases, memo, depth);
-	});
-	return result;
+	for (auto child : checked) {
+		if (!InferableTree(*child, sources, defs, aliases, memo, depth)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static bool InferableColumn(const ColumnBinding &binding, const InferSources &sources,
@@ -21319,7 +21404,15 @@ static bool CanThrowWhereNull(const Expression &expr, const Expression &column, 
 		is_null = true;
 		return child_throws;
 	}
-	return child_throws || expr.CanThrow();
+	if (child_throws) {
+		return true;
+	}
+	// (the node's own fallibility: Expression::CanThrow also counts the children, decided above)
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && !BoundCastExpression::IsCast(expr)) {
+		return expr.Cast<BoundFunctionExpression>().Function().GetErrorMode() ==
+		       FunctionErrors::CAN_THROW_RUNTIME_ERROR;
+	}
+	return expr.CanThrow();
 }
 
 //! `c1 IS NOT NULL AND ...` of the inferred columns part reads where it can still raise with the column NULL

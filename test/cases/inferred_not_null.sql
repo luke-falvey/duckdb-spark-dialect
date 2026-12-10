@@ -59,6 +59,16 @@ SELECT id FROM (SELECT id, if(x IS NULL, y, x) AS c FROM inn_t) WHERE 10 / coale
 
 SELECT c FROM (SELECT coalesce(x, y) AS c FROM inn_t GROUP BY coalesce(x, y)) WHERE 10 / coalesce(c, 0) > 1 AND abs(c) > 0 ORDER BY c;
 
+-- not an alias that can be NULL where its inputs are not (get(a, 1) past the end): Spark infers isnotnull(a) only
+SELECT id FROM (SELECT id, get(a, 1) AS c FROM inn_t) WHERE 10 / coalesce(c, 0) > 1 AND abs(c) > 0 ORDER BY id;
+
+SELECT id FROM (SELECT id, try_add(x, 2147483647) AS c FROM inn_t) WHERE 10 / coalesce(c, 0) > 1 AND abs(c) > 0 ORDER BY id;
+
+-- an alias of a checked division (its zero check is never NULL)
+SELECT id FROM (SELECT id, x / 1 AS c FROM inn_t) WHERE 10 / coalesce(c, 0) > 1 AND abs(c) > 0 ORDER BY id;
+
+SELECT id FROM (SELECT id, x % 7 AS c FROM inn_t) WHERE 10 / coalesce(c, 0) > 1 AND abs(c) > 0 ORDER BY id;
+
 -- a correlated column is not inferred
 SELECT id FROM inn_o WHERE EXISTS (SELECT 1 FROM inn_i WHERE 10 / coalesce(inn_o.x, 0) > 1 AND inn_i.y = inn_o.x) ORDER BY id;
 
