@@ -2562,6 +2562,12 @@ bool ConstructorOperandHasNoSideEffect(const ParsedExpression &expr, bool &cast,
 			        "DECIMAL") {
 				return true; // a decimal literal (1.5)
 			}
+			if (args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+				// CAST(NULL AS type): NullPropagation makes it a NULL literal before ConstantFolding, under ANSI too
+				// (size(map(CAST(NULL AS STRING), 1)) is 1, live 3.5.10)
+				return true;
+			}
 			cast = true; // CAST(x AS type)
 			return ConstructorOperandHasNoSideEffect(args[0].GetExpression(), cast, depth + 1);
 		}
