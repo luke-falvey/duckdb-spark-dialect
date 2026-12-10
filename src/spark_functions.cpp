@@ -590,6 +590,14 @@ struct Builder {
 				ExpressionIterator::EnumerateChildren(*e, restore);
 			};
 			restore(result);
+			if (!restored && name == "list_extract" && result->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+			    result->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+				// the binder folded the call to NULL over another constant argument that is NULL (a NULL index:
+				// transform(array(1), f)[NULL], nightly seed 9164): the constant higher-order argument is dropped as
+				// Spark's NullPropagation drops it (a NULL literal child of a NULL-intolerant expression). Only
+				// list_extract: a NULL fold over another function is still an internal error
+				return result;
+			}
 			if (!restored) {
 				throw InternalException("spark dialect: a higher-order argument of %s was not kept", name);
 			}
@@ -11265,6 +11273,13 @@ void NotNullableMarkerKernel(DataChunk &args, ExpressionState &, Vector &result)
 //! spark_null_item(value): `value` (a NULL), tagged for null_test_operand (see BindSubscriptImpl)
 void NullItemKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
+}
+
+//! spark_out_of_range_item(array): NULL, after its array argument is evaluated. Deliberately no statistics callback:
+//! "always NULL" statistics would let the optimizer fold IS NULL over it to TRUE and skip a raise in the array
+void OutOfRangeItemKernel(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
 }
 
 //! the stand-in of a spark_not_nullable marker, or nullptr
@@ -26659,6 +26674,20 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 			auto checked = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
 			auto result = b.Call("list_extract", std::move(base), std::move(checked));
 			return not_nullable ? MarkNotNullable(b, std::move(result)) : std::move(result);
+		}
+		Value constant_index;
+		if (ContainsHigherOrderFunction(*base) && idx->IsFoldable() && !idx->IsVolatile() &&
+		    ExpressionExecutor::TryEvaluateScalar(context, *idx, constant_index) && !constant_index.IsNull() &&
+		    (constant_index.GetValue<int64_t>() < 0 ||
+		     constant_index.GetValue<int64_t>() == NumericLimits<int64_t>::Maximum())) {
+			// a constant index out of range (spark_index is NULL): DuckDB's binder would fold list_extract to NULL and
+			// drop the array; Spark's GetArrayItem evaluates its array first (only a NULL literal index is folded by
+			// NullPropagation), so transform(array(1), x -> raise_error('boom'))[-1] raises. The item is NULL after
+			// the array is evaluated (nightly seed 9164)
+			auto element = ListType::GetChildType(type);
+			ScalarFunction dropped(Identifier("spark_out_of_range_item"), {type}, element, OutOfRangeItemKernel);
+			dropped.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			return b.Kernel(dropped, std::move(base));
 		}
 		auto one_based = b.Kernel(ScalarFunction(Identifier("spark_index"), {LogicalType::BIGINT}, LogicalType::BIGINT,
 		                                         SparkIndexKernel),

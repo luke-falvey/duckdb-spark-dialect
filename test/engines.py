@@ -876,7 +876,30 @@ class DuckRunner:
             r = self.run(sql)
             if not r.ok:
                 raise RuntimeError(f"duckdb setup failed: {sql[:200]}: {r.error}")
+            # (a statement run again, e.g. the fuzz tables re-created under a new time zone, moves to the end)
+            if sql in self.replay:
+                self.replay.remove(sql)
             self.replay.append(sql)
+
+    def set_setting(self, key, value):
+        """`SET key = value`, kept for a restart: the worker replays it in order with the setup statements (an
+        internal error restarts the worker; without it the queries after one ran under the default settings,
+        conf-fuzz seed 9164)."""
+        sql = f"SET {key} = {value}"
+        r = self.run(sql)
+        if r.ok:
+            self._forget_setting(key)
+            self.replay.append(sql)
+        return r
+
+    def reset_setting(self, key):
+        """`RESET key`: a restarted worker starts from the default, so the kept `SET key` is dropped."""
+        r = self.run(f"RESET {key}")
+        self._forget_setting(key)
+        return r
+
+    def _forget_setting(self, key):
+        self.replay = [sql for sql in self.replay if not re.fullmatch(rf"SET {re.escape(key)} = .*", sql, re.S)]
 
 
 # ----------------------------------------------------------------------------------------------

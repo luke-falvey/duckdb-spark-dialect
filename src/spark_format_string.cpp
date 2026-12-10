@@ -449,8 +449,21 @@ bool IsFloatingType(const LogicalType &type) {
 	return type.id() == LogicalTypeId::DOUBLE || type.id() == LogicalTypeId::FLOAT;
 }
 
+//! java.util.Formatter builds a padded value or a %f / %e / %g's digits on the JVM heap: with a 2 GB driver a width or
+//! precision of 10^8 works and 1.5 * 10^8 fails with OutOfMemoryError (live 3.5.10, JDK 17; the limit depends on the
+//! heap, as format_number's MAX_FORMAT_NUMBER_DIGITS). Past this one the dialect raises that error instead of building
+//! the value
+constexpr int32_t MAX_FORMAT_EXPANSION = 100000000;
+
+[[noreturn]] void FormatHeapError() {
+	throw InvalidInputException("java.lang.OutOfMemoryError: Java heap space");
+}
+
 string Pad(string body, const Spec &spec, bool allow_zero) {
-	if (spec.width < 0 || int(body.size()) >= spec.width) {
+	if (spec.width > MAX_FORMAT_EXPANSION) {
+		FormatHeapError();
+	}
+	if (spec.width < 0 || int64_t(body.size()) >= int64_t(spec.width)) {
 		return body;
 	}
 	auto fill = idx_t(spec.width) - body.size();
@@ -565,6 +578,11 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 			break;
 		}
 		int prec = spec.precision == -1 ? 0 : spec.precision == 0 ? 1 : spec.precision;
+		if (prec > MAX_FORMAT_EXPANSION || spec.width > MAX_FORMAT_EXPANSION) {
+			// (the zero padding and the zeros up to the precision are built on the heap too: live 3.5.10,
+			// %.1000000000a and %01000000000a raise, %.100000000a works)
+			FormatHeapError();
+		}
 		auto hex = JavaHexDoublePrecision(d, prec);
 		bool negative = std::signbit(d);
 		string out = negative ? "-" : spec.plus ? "+" : spec.space ? " " : "";
@@ -695,6 +713,9 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 		Number n = IsFloatingType(type) ? NumberFromDouble(value.GetValue<double>(), false)
 		                                : NumberFromDecimal(value.ToString());
 		int precision = spec.precision < 0 ? 6 : spec.precision;
+		if (precision > MAX_FORMAT_EXPANSION) {
+			FormatHeapError();
+		}
 		string text;
 		if (spec.conversion == 'f') {
 			string integral, fraction;
@@ -740,12 +761,15 @@ struct Piece {
 	//! MissingFormatArgumentException's message when the argument is not there: Formatter raises it when the print
 	//! loop reaches this specifier, after the conversions before it
 	string missing;
+	//! a %% padded past MAX_FORMAT_EXPANSION: OutOfMemoryError when the print loop reaches it (live 3.5.10:
+	//! format_string('%d %-999999999%', 'x') raises the %d's conversion error first)
+	bool heap_error = false;
 };
 
 vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 	vector<Piece> pieces;
 	auto add_literal = [&](const string &text) {
-		if (pieces.empty() || pieces.back().is_spec) {
+		if (pieces.empty() || pieces.back().is_spec || pieces.back().heap_error) {
 			pieces.emplace_back();
 		}
 		pieces.back().literal += text;
@@ -767,13 +791,27 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 		};
 		Spec spec;
 		// argument index: digits followed by '$', or '<'
+		// (digits are read saturating: Integer.parseInt of a value past Integer.MAX_VALUE fails, and FormatSpecifier
+		// reports it as the index / width / precision exception with Integer.MIN_VALUE, after the specifier matched)
+		auto read_number = [&](bool &overflow) {
+			int64_t value = 0;
+			while (i < format.size() && isdigit(uint8_t(format[i]))) {
+				if (value <= NumericLimits<int32_t>::Maximum()) {
+					value = value * 10 + (format[i] - '0');
+				}
+				i++;
+			}
+			overflow = value > NumericLimits<int32_t>::Maximum();
+			return overflow ? NumericLimits<int32_t>::Minimum() : int32_t(value);
+		};
+		bool index_overflow = false;
+		bool width_overflow = false;
+		bool precision_overflow = false;
 		idx_t start = i;
-		int number = 0;
-		while (i < format.size() && isdigit(uint8_t(format[i]))) {
-			number = number * 10 + (format[i] - '0');
-			i++;
-		}
+		bool number_overflow = false;
+		int number = read_number(number_overflow);
 		if (i < format.size() && format[i] == '$' && i > start) {
+			index_overflow = number_overflow;
 			if (number == 0) {
 				// java.util.Formatter (spark.sql.legacy.allowZeroIndexInFormatString lets such a format through)
 				FormatError("ILLEGAL_FORMAT_ARGUMENT_INDEX", "Illegal format argument index = 0");
@@ -808,20 +846,14 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 			}
 		}
 		if (i < format.size() && isdigit(uint8_t(format[i]))) {
-			spec.width = 0;
-			while (i < format.size() && isdigit(uint8_t(format[i]))) {
-				spec.width = spec.width * 10 + (format[i++] - '0');
-			}
+			spec.width = read_number(width_overflow);
 		}
 		if (i < format.size() && format[i] == '.') {
 			i++;
 			if (i >= format.size() || !isdigit(uint8_t(format[i]))) {
 				unmatched();
 			}
-			spec.precision = 0;
-			while (i < format.size() && isdigit(uint8_t(format[i]))) {
-				spec.precision = spec.precision * 10 + (format[i++] - '0');
-			}
+			spec.precision = read_number(precision_overflow);
 		}
 		if (i >= format.size()) {
 			unmatched();
@@ -829,6 +861,16 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 		char conversion = format[i++];
 		if (conversion != '%' && !isalpha(uint8_t(conversion))) {
 			unmatched();
+		}
+		// FormatSpecifier's constructor: index(), flags(), width(), precision(), each failing on its overflow
+		if (index_overflow) {
+			FormatError("ILLEGAL_FORMAT_ARGUMENT_INDEX", "Format argument index: (not representable as int)");
+		}
+		if (width_overflow) {
+			FormatError("ILLEGAL_FORMAT_WIDTH", std::to_string(NumericLimits<int32_t>::Minimum()));
+		}
+		if (precision_overflow) {
+			FormatError("ILLEGAL_FORMAT_PRECISION", std::to_string(NumericLimits<int32_t>::Minimum()));
 		}
 		char written = conversion;
 		if (conversion == '%') {
@@ -842,6 +884,11 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 			}
 			if (spec.left && spec.width == -1) {
 				FormatError("MISSING_FORMAT_WIDTH", JavaSpecText(spec, '%'));
+			}
+			if (spec.width > MAX_FORMAT_EXPANSION) {
+				pieces.emplace_back();
+				pieces.back().heap_error = true;
+				continue;
 			}
 			add_literal(Pad("%", spec, false));
 			continue;
@@ -921,6 +968,9 @@ struct ArgumentColumn {
 string FormatPieces(const vector<Piece> &pieces, DataChunk &args, vector<ArgumentColumn> &columns, idx_t row) {
 	string out;
 	for (auto &piece : pieces) {
+		if (piece.heap_error) {
+			FormatHeapError();
+		}
 		if (!piece.is_spec) {
 			out += piece.literal;
 			continue;
