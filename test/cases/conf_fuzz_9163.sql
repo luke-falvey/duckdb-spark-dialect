@@ -49,3 +49,11 @@ SELECT s FROM f63 WHERE if(isnan(f), NULL, array(NULL))[2] NOT IN ('', date_form
 SELECT s FROM f63 WHERE s NOT IN ('', CAST(NULL AS STRING), CAST(CAST('a' AS INT) AS STRING));
 
 SELECT n FROM f63 WHERE datediff(date_from_unix_date(n), DATE '1970-01-01') > 100000 ORDER BY n;
+
+SELECT s FROM f63 WHERE s NOT IN (regexp_extract('0', '', 3), NULL);
+
+SELECT s, if(s NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), 1, 0) FROM f63 ORDER BY s;
+
+SELECT s, CASE WHEN s NOT IN (regexp_extract('0', '', 3), NULL) THEN 1 ELSE 2 END FROM f63 ORDER BY s;
+
+SELECT s FROM f63 WHERE if(s NOT IN (CAST(CAST('a' AS INT) AS STRING), NULL), true, s = 'a') ORDER BY s;
