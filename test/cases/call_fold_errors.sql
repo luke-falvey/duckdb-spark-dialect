@@ -97,3 +97,21 @@ CREATE OR REPLACE TEMPORARY VIEW cfe_v AS SELECT id, array_contains(ai, length(r
 SELECT x FROM cfe_v WHERE false;
 
 SELECT id FROM cfe_v WHERE id > 5;
+
+SELECT right(split_part(s, regexp_extract('0', '', 3), 1), 2) FROM cfe WHERE false;
+
+SELECT right(get_json_object(s, regexp_extract('0', '', 3)), i) AS r FROM cfe WHERE false;
+
+SELECT right(split_part(s, regexp_extract('0', '', 3), 1), 2) || 'a' FROM cfe WHERE false;
+
+SELECT regr_avgx(array_position(ai, length(regexp_extract('0', '', 3))), i) FROM cfe WHERE false;
+
+SELECT regr_avgy(i, array_position(ai, length(regexp_extract('0', '', 3)))) FROM cfe WHERE false;
+
+SELECT regr_sxx(CAST(array_position(ai, length(regexp_extract('0', '', 3))) AS DOUBLE), 1.0D) FROM cfe WHERE false;
+
+SELECT regr_syy(CAST(array_position(ai, length(regexp_extract('0', '', 3))) AS DOUBLE), 1.0D) FROM cfe WHERE false;
+
+SELECT regr_avgx(array_position(ai, length(regexp_extract('0', '', 3))), i) OVER () FROM cfe WHERE false;
+
+SELECT regr_slope(CAST(array_position(ai, length(regexp_extract('0', '', 3))) AS DOUBLE), 1.0D) FROM cfe WHERE false;

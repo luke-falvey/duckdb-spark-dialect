@@ -21923,9 +21923,22 @@ static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, 
 		}
 		return !checks.empty();
 	};
+	// right(str, len) is If(IsNull(str), NULL, If(len <= 0, '', Substring(..))) in Spark: its kernel's conditional mark
+	// gives way to the column name at a select item's root (as in SparkFoldChildren); regr_avgx / regr_avgy / regr_sxx
+	// / regr_syy aggregate If(..(y, x).., v, NULL) (the OVER () form raises: its arguments are folded as a window's)
+	auto conditional_call = [&]() {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+			return SparkIsConditionalMark(expr) || name == "right" || name == "spark_right";
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+			auto &name = expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
+			return name == "regr_avgx" || name == "regr_avgy" || name == "regr_sxx" || name == "regr_syy";
+		}
+		return false;
+	};
 	bool conditional = in_conditional || decode_case() ||
-	                   (!SparkCallCase(context, expr) && SparkUserConditional(context, expr)) ||
-	                   (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && SparkIsConditionalMark(expr));
+	                   (!SparkCallCase(context, expr) && SparkUserConditional(context, expr)) || conditional_call();
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
 		DemoteCallMarksExpression(context, child, conditional);
 	});
