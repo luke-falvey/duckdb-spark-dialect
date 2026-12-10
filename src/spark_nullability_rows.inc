@@ -129,6 +129,11 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     // maps built from entries (StringToMap / MapFromEntries: str_to_map, map_from_entries, map_filter, transform_*)
     {"map_from_entries", SparkNullRule::CHILDREN, "MapFromEntries / StringToMap (over the dialect's entry checks)"},
     {"kernel:map_duplicate_check_entries", SparkNullRule::CHILDREN, "MapFromEntries' duplicate-key check (raises)"},
+    {"map", SparkNullRule::CHILDREN, "MapFromArrays (left.nullable || right.nullable; CreateMap is IsSparkConstructor, never NULL)"},
+    {"kernel:map_duplicate_check_keys", SparkNullRule::CHILDREN, "map_from_arrays' duplicate-key check (raises)"},
+    {"kernel:map_length_check", SparkNullRule::CHILDREN, "map_from_arrays' length check (raises; returns the keys)"},
+    {"list_sort", SparkNullRule::CHILDREN, "SortArray / ArraySort (nullable as the array; the order arguments are constants)"},
+    {"list_reverse_sort", SparkNullRule::CHILDREN, "SortArray descending (nullable as the array)"},
     {"kernel:map_null_for_null_entry", SparkNullRule::CUSTOM, "MapFromEntries (a NULL entry makes the map NULL)"},
     {"list_transform", SparkNullRule::CUSTOM, "ArrayTransform (argument.nullable)"},
     {"map_concat", SparkNullRule::CHILDREN, "MapConcat"},
