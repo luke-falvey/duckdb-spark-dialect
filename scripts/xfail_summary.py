@@ -253,7 +253,9 @@ def main():
               "the fuzz views raises in Spark grouped by g but not over the parquet tables. The dialect checks every "
               "addition the same way, in its own order, so either engine can raise where the other does not; a "
               "final-only range check would diverge from Spark's per-row semantics. Fuzzer known difference "
-              "(`duck_error` ARITHMETIC_OVERFLOW long overflow with `sum(` under ANSI).",
+              "(`duck_error` ARITHMETIC_OVERFLOW long overflow with `sum(` under ANSI). Masking risk: Spark's aggregate "
+              "and its BIGINT `+` / `-` / `*` raise the same message, which the dialect must keep, so the entry also "
+              "covers a genuine long overflow the dialect raised elsewhere in a statement that contains `sum(`.",
               "- TIMESTAMP values in a daylight-saving fall-back hour (owner decision: documented, not emulated). The "
               "dialect represents a Spark TIMESTAMP as the session wall clock (a naive DuckDB TIMESTAMP), so under a "
               "session zone with DST the two instants of the repeated hour share one value. Inside one expression the "

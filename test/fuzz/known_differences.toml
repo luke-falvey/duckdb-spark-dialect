@@ -511,5 +511,7 @@ REPARTITION(3); over local[2] VALUES (1L), (MIN), (-1L) overflows and VALUES (MI
 DISTINCT the order is also the hash-distinct order (sum(DISTINCT least(bi, k)) over the fuzz views raises in Spark
 grouped by g, not over the parquet tables). The dialect checks every addition the same way in its own order; Spark
 succeeding means the exact total fits, so the dialect's overflow there is an order artefact. Covers only the dialect
-raising where Spark succeeds."""
+raising where Spark succeeds. Masking risk (accepted by the coordinator): Spark's BIGINT + / - / * raise the same
+"long overflow" message, which the dialect keeps, so a genuine over-raise elsewhere in a statement with sum( is
+covered too; the signature cannot tell where the overflow came from."""
 example = "SELECT sum(v) FROM VALUES (9223372036854775807L), (1L), (-1L) AS t(v)"
