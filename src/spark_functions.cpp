@@ -19588,9 +19588,11 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 	}
 }
 
-//! The operator is VALUES data, or reads only it through Projects / Filters / Limits / an Aggregate (Spark's
-//! ConvertToLocalRelation and the grouping keys PullOutGroupingExpressions projects over it), or a SELECT without FROM:
-//! Spark evaluates these before PushFoldableIntoBranches runs
+//! The CTEs referenced once whose definition is local data (Spark inlines such a CTE: a Project over VALUES)
+static thread_local const unordered_set<idx_t> *push_local_ctes = nullptr;
+
+//! The operator is VALUES data, or reads only it through Projects / Filters / Limits and once-referenced CTEs (Spark's
+//! ConvertToLocalRelation shapes), or a SELECT without FROM: Spark evaluates these before PushFoldableIntoBranches
 static bool PushOverLocalData(LogicalOperator &op) {
 	if (OverLocalRelation(op)) {
 		return true;
@@ -19602,10 +19604,19 @@ static bool PushOverLocalData(LogicalOperator &op) {
 		case LogicalOperatorType::LOGICAL_CHUNK_GET:
 		case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
 			return true;
+		case LogicalOperatorType::LOGICAL_CTE_REF:
+			return push_local_ctes &&
+			       push_local_ctes->count(current->Cast<LogicalCTERef>().cte_index.index) > 0;
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			// (a WITH inside a derived table: its query reads the CTE)
+			if (current->children.size() != 2) {
+				return false;
+			}
+			current = current->children[1].get();
+			break;
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 		case LogicalOperatorType::LOGICAL_FILTER:
 		case LogicalOperatorType::LOGICAL_LIMIT:
-		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 			if (current->children.size() != 1) {
 				return false;
 			}
@@ -19615,6 +19626,44 @@ static bool PushOverLocalData(LogicalOperator &op) {
 			return false;
 		}
 	}
+}
+
+static void CountCteRefs(LogicalOperator &op, unordered_map<idx_t, idx_t> &refs,
+                         unordered_map<idx_t, LogicalOperator *> &definitions) {
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		refs[op.Cast<LogicalCTERef>().cte_index.index]++;
+	} else if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && !op.children.empty()) {
+		definitions[op.Cast<LogicalMaterializedCTE>().table_index.index] = op.children[0].get();
+	}
+	for (auto &child : op.children) {
+		CountCteRefs(*child, refs, definitions);
+	}
+}
+
+//! The once-referenced CTEs over local data, a definition over an earlier such CTE included
+static unordered_set<idx_t> LocalOnceCtes(LogicalOperator &plan) {
+	unordered_map<idx_t, idx_t> refs;
+	unordered_map<idx_t, LogicalOperator *> definitions;
+	CountCteRefs(plan, refs, definitions);
+	unordered_set<idx_t> local;
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (auto &entry : definitions) {
+			if (local.count(entry.first) || refs[entry.first] != 1) {
+				continue;
+			}
+			auto saved = push_local_ctes;
+			push_local_ctes = &local;
+			bool over = PushOverLocalData(*entry.second);
+			push_local_ctes = saved;
+			if (over) {
+				local.insert(entry.first);
+				changed = true;
+			}
+		}
+	}
+	return local;
 }
 
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
@@ -19637,10 +19686,16 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 			}
 		}
 	}
-	if (!PushOverLocalData(op)) {
-		// (not over VALUES data: Spark evaluates the rows at analysis (SparkStoreAssign also reads the CASEs the dialect
-		// builds in an INSERT's VALUES cells), and ConvertToLocalRelation evaluates a Project / Filter / Limit over
-		// them before the push; a SELECT without FROM and grouping keys over VALUES likewise)
+	// not over VALUES data: Spark evaluates the rows at analysis (SparkStoreAssign also reads the CASEs the dialect builds
+	// in an INSERT's VALUES cells), and ConvertToLocalRelation evaluates a Project / Filter / Limit over them before
+	// the push; a SELECT without FROM likewise. Over VALUES data an Aggregate's grouping keys and a Window's keys and
+	// arguments are a Project there (PullOutGroupingExpressions, ExtractWindowExpressions); its aggregates are pushed
+	bool child_local = op.children.size() == 1 && PushOverLocalData(*op.children[0]);
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && child_local) {
+		for (auto &expr : op.expressions) {
+			PushFoldableIntoBranches(context, expr);
+		}
+	} else if (!(op.type == LogicalOperatorType::LOGICAL_WINDOW && child_local) && !PushOverLocalData(op)) {
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			PushFoldableIntoBranches(context, *expr);
 		});
@@ -20741,7 +20796,13 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		NullColumnsPlan(input.context, *plan, nulls, cte_nulls);
 	}
 	LazyColumnsPlan(input.context, *plan);
-	NullPropagationPlan(input.context, *plan);
+	{
+		auto local_ctes = LocalOnceCtes(*plan);
+		auto saved = push_local_ctes;
+		push_local_ctes = &local_ctes;
+		NullPropagationPlan(input.context, *plan);
+		push_local_ctes = saved;
+	}
 	FilteredAggregateInputsPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
