@@ -9105,6 +9105,9 @@ ExprP BindInsertStoreCheck(FunctionBindExpressionInput &input) {
 //! `local`: the value is a cell of a VALUES list, which Spark's optimizer evaluates on the driver
 //! (ConvertToLocalRelation); `driver`: the statement reads no relation, so a value outside an array or a map is a
 //! constant Spark folds on the driver. A failure elsewhere runs in the write task.
+//! false under EXPLAIN / PREPARE: a constant's CHAR / VARCHAR length check is not raised while binding
+static thread_local bool store_assign_check_constants = true;
+
 ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const string &table, const string &path,
                        bool void_ok = false, bool checked = false, bool local = false, bool driver = false) {
 	auto source = Normalize(e->GetReturnType());
@@ -9157,7 +9160,7 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 		                                : StringUtil::Format("[TASK_WRITE_FAILED] Task failed while writing rows to `%s`. ", table);
 		if (SparkCharWriteCast(target, prefix, write_cast)) {
 			auto cast = BoundCastExpression::Create(std::move(e), target, std::move(write_cast));
-			if (constant) {
+			if (constant && store_assign_check_constants) {
 				ExpressionExecutor::EvaluateScalar(b.context, *cast); // raises a too long constant now
 			}
 			return cast;
@@ -9487,6 +9490,17 @@ bool ReadsRelation(LogicalOperator &op) {
 }
 
 void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_EXPLAIN || op.type == LogicalOperatorType::LOGICAL_PREPARE) {
+		// (no constant is checked while the statement is only explained or prepared: Spark's EXPLAIN reports a
+		// planning error as a row, and a prepared statement raises when it is executed)
+		auto saved = store_assign_check_constants;
+		store_assign_check_constants = false;
+		for (auto &child : op.children) {
+			StoreAssignPlan(context, *child);
+		}
+		store_assign_check_constants = saved;
+		return;
+	}
 	for (auto &child : op.children) {
 		StoreAssignPlan(context, *child);
 	}
