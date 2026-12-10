@@ -151,6 +151,29 @@ reason = """timestamp_micros(Long.MaxValue): Spark's instant of INT64_MAX micros
 example = "SELECT timestamp_micros(9223372036854775807L)"
 
 [[difference]]
+signature = "duck_error|*Conversion Error: Epoch seconds out of range*"
+sql = '(?i)\btimestamp_seconds\s*\('
+reason = """timestamp_seconds of a fractional (DOUBLE / DECIMAL) argument beyond the microsecond range:
+Spark computes (d * 1e6).toLong, which saturates to Long.MaxValue / Long.MinValue microseconds, so 1E300D, 9.3E18D,
+1.0E14D and -1E300D are the instants INT64_MAX / INT64_MIN; DuckDB's timestamp holds neither (they are its +/-infinity)
+and its epoch conversion raises (timestamp-extreme-instants, docs/plans/spark-parity/engine_limits.md; differential
+seed 9166 conf-fuzz #6: timestamp_seconds(abs(coalesce(a.bi, b.g))) over a string holding a huge number)."""
+example = "SELECT timestamp_seconds(1E300D)"
+
+[[difference]]
+signature = "lenient_runtime|*"
+sql = '(?is)\b(?:map_filter|filter|array_distinct|array_compact|map|named_struct|array|struct)\s*\(.*\)\s+IS\s+(?:NOT\s+)?NULL\b|\bcount\s*\(\s*(?:map_filter|filter|array_distinct|array_compact|map|named_struct|array|struct)\s*\('
+reason = """Plan-dependent, not a target (coordinator ruling, differential seed 9166 with the oracle keeping
+ConvertToLocalRelation): over an inline VALUES table or a view of one (the fuzz views), Spark 3.5.10's early
+ConvertToLocalRelation evaluates a Project / Filter row by row before NullPropagation, so `e IS [NOT] NULL` or
+count(e) of a constructor that is never NULL (map(...), map_filter / filter / array_distinct / array_compact of one,
+array / struct / named_struct) evaluates e and raises its error (NULL_MAP_KEY for map(IF(i > 0, NULL, i), 1)). Over a
+table NullPropagation folds the test first and nothing is evaluated; the dialect folds as over a table (round 41 /
+P7's 9166 nullability model). Recorded as lenient_runtime (Spark fails at run time, the dialect returns rows), which
+does not fail the gate."""
+example = "SELECT i FROM VALUES (1), (2) AS t(i) WHERE map_filter(map(IF(i > 0, NULL, i), 1), (k, v) -> v > 0) IS NOT NULL"
+
+[[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
 sql = '(?i)(size|cardinality|array_size)\s*\(\s*((nvl|coalesce|ifnull)\s*\(\s*)?map\s*\('
 reason = """Plan-dependent in Spark 3.5.10: size(map(k, v, ...)) of columns and literals is folded to the number of pairs

@@ -214,3 +214,31 @@ def test_float_up_cast_values_entry_scope():
     assert not covers("SELECT CAST(s AS FLOAT), k + 1 FROM t")
     assert not covers("SELECT k FROM t WHERE k IN (SELECT 1)")
     assert compare.is_known("mismatch||value:num", [entry], "SELECT CAST(k AS FLOAT) + 0D FROM t") is None
+
+
+def test_timestamp_seconds_saturation_entry_scope():
+    """timestamp_seconds of a fractional argument beyond the microsecond range saturates to the INT64 instants in Spark,
+    which DuckDB cannot hold (differential seed 9166): only that error, only that function (also the sweep's
+    signature, which names the function)."""
+    entry = next(k for k in compare.load_known() if "seed 9166 conf-fuzz #6" in k.get("reason", ""))
+    sig = "duck_error|Conversion Error: Epoch seconds out of range for TIMESTAMP WITH TIME ZONE"
+    assert compare.is_known(sig, [entry], "SELECT timestamp_seconds(1E300D)") is entry
+    assert compare.is_known(sig, [entry], "SELECT timestamp_seconds ( abs ( coalesce ( a . bi , b . g ) ) ) FROM t a") is entry
+    assert compare.is_known(sig, [entry], "SELECT to_timestamp(1E300D)") is None
+    assert compare.is_known(sig, [entry], "SELECT timestamp_millis(1E300D)") is None
+    sweep = "duck_error|timestamp_seconds|Conversion Error: Epoch seconds out of range for TIMESTAMP WITH TIME ZONE"
+    assert compare.is_known(sweep, [entry], "SELECT timestamp_seconds(1E300D)") is entry
+    assert compare.is_known("duck_error|Conversion Error: something else", [entry], "SELECT timestamp_seconds(1)") is None
+
+
+def test_values_eager_evaluation_entry_scope():
+    """The ConvertToLocalRelation eager-evaluation entry (seed 9166) covers only a lenient_runtime null test or count
+    of a never-NULL constructor."""
+    entry = next(k for k in compare.load_known() if "evaluates a Project / Filter row by row" in k.get("reason", ""))
+    sig = "lenient_runtime|[NULL_MAP_KEY] Cannot use null as map key."
+    covers = lambda s, sql: compare.is_known(s, [entry], sql) is not None
+    assert covers(sig, "SELECT id FROM t WHERE map_filter(map(IF(i > 0, NULL, i), 1), (k, v) -> v > 0) IS NOT NULL")
+    assert covers(sig, "SELECT id, map(IF(i > 0, NULL, i), 1) IS NULL FROM t")
+    assert covers(sig, "SELECT count(map(IF(i > 0, NULL, i), 1)) FROM t")
+    assert not covers(sig, "SELECT map(IF(i > 0, NULL, i), 1) FROM t")
+    assert not covers("duck_error|[NULL_MAP_KEY] Cannot use null as map key.", "SELECT id FROM t WHERE map(i, 1) IS NOT NULL")
