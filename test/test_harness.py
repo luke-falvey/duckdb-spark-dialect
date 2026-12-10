@@ -433,6 +433,8 @@ def test_shell_runner_stops_unbounded_memory(tmp_path):
     assert (status, index, detail) == ("timeout", 1, "batch passed 0.0976562 GB RSS")
     # the runner's script bounds DuckDB's own buffers too
     assert "SET memory_limit = '2GB';" in runner._script(["SELECT 1"])
+    assert "SET max_temp_directory_size = '2GB';" in runner._script(["SELECT 1"])
+    assert ShellRunner.max_rss == 3 << 30
 
 
 def test_shell_runner_reports(tmp_path):

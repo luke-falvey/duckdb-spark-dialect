@@ -990,6 +990,8 @@ class ShellRunner:
         lines.append("SET TimeZone = 'UTC';")
         if self.memory_limit:
             lines.append(f"SET memory_limit = '{self.memory_limit}';")
+        if self.max_temp_directory_size:
+            lines.append(f"SET max_temp_directory_size = '{self.max_temp_directory_size}';")
         if self.dialect:
             lines.append(f"SET current_dialect = '{self.dialect}';")
         for i, sql in enumerate(statements):
@@ -1006,9 +1008,13 @@ class ShellRunner:
     # under AddressSanitizer, until the runner itself was starved (nightly seed 9166, mutate-sanitizer). RLIMIT_AS is
     # unusable with ASan's shadow memory, so the runner reads the process group's resident set from /proc and stops
     # the batch past this many bytes, reported like a timeout (not a finding)
-    max_rss = 4 << 30
-    # DuckDB's own buffer limit in the shell (an ordinary error past it, which the shell pass does not report)
+    # (3 GB: a hosted runner has 7 GB, shared with the Python harness; repeat('a', 2147483646) peaks at 2.4 GB in release
+    # and finishes)
+    max_rss = 3 << 30
+    # DuckDB's own buffer limit in the shell (an ordinary error past it, which the shell pass does not report), and its
+    # spill limit: past memory_limit a recursive CTE's ColumnDataCollection spills to the temp directory instead
     memory_limit = "2GB"
+    max_temp_directory_size = "2GB"
     _rss_interval = 0.5
     # how much of each output the runner keeps as text: the start and the end (a sanitizer report is at the end)
     _EXCERPT = 1 << 20
