@@ -15792,7 +15792,8 @@ bool AtMostOneRow(LogicalOperator &op) {
 	}
 }
 
-static vector<vector<const Expression *>> SparkRepeatedFallible(const vector<vector<const Expression *>> &groups);
+static vector<vector<const Expression *>> SparkRepeatedFallible(ClientContext &context,
+                                                                 const vector<vector<const Expression *>> &groups);
 
 static ExprP CseIsNull(const Expression &e, bool negate = false) {
 	auto result = make_uniq<BoundOperatorExpression>(
@@ -16042,7 +16043,7 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 				groups[i].push_back(fragment.get());
 			}
 		}
-		repeated = SparkRepeatedFallible(groups);
+		repeated = SparkRepeatedFallible(context, groups);
 	}
 	for (idx_t i = 0; i < op.expressions.size(); i++) {
 		auto &expr = op.expressions[i];
@@ -20607,11 +20608,6 @@ static void CollectAggregateGroups(LogicalOperator &op, unordered_set<idx_t> &gr
 //! the input it always evaluates (CASE's first condition, COALESCE's first argument), a higher-order function's
 //! arguments not at all. The result is the set of nodes that hold such a repeated subexpression that can raise.
 static bool CseLeaf(const Expression &expr) {
-	// (a foldable subtree is a literal by the time Spark's codegen counts: ConstantFolding runs first; the dialect's
-	// bindings repeat some, `d - 0.0` tests its bound literal for NULL)
-	if (expr.IsFoldable()) {
-		return true;
-	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
 	case ExpressionClass::BOUND_CONSTANT:
@@ -20693,10 +20689,34 @@ private:
 	}
 	unordered_map<const Expression *, hash_t> hashes;
 	unordered_map<hash_t, vector<std::pair<const Expression *, idx_t>>> buckets;
+public:
+	//! Set for Spark's counting: a foldable subtree that evaluates is a literal to Spark's codegen (ConstantFolding
+	//! runs first); one that fails stays unfolded (ConstantFolding keeps a failing fold under a conditional) and counts
+	optional_ptr<ClientContext> context;
+	unordered_map<const Expression *, bool> folds;
+	bool FoldedLiteral(const Expression &expr) {
+		if (!context || !expr.IsFoldable() || expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			return false;
+		}
+		auto known = folds.find(&expr);
+		if (known != folds.end()) {
+			return known->second;
+		}
+		Value value;
+		bool folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+		folds[&expr] = folded;
+		return folded;
+	}
 };
 
+//! A leaf of Spark's subexpression elimination: CseLeaf, or a foldable subtree Spark has folded to a literal (the
+//! dialect's bindings repeat some: `d - 0.0` tests its bound literal for NULL, dl0 / (d - 0.0) stayed eager)
+static bool SparkCseLeaf(const Expression &expr, CseCounts &counts) {
+	return CseLeaf(expr) || counts.FoldedLiteral(expr);
+}
+
 static void CseCount(const Expression &expr, CseCounts &counts) {
-	if (CseLeaf(expr)) {
+	if (SparkCseLeaf(expr, counts)) {
 		return;
 	}
 	bool deterministic = expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
@@ -20749,7 +20769,7 @@ static bool MarkEager(const Expression &expr, CseCounts &counts,
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 		holds = MarkEager(child, counts, eager) || holds;
 	});
-	if (!holds && !CseLeaf(expr) && expr.CanThrow()) {
+	if (!holds && !SparkCseLeaf(expr, counts) && expr.CanThrow()) {
 		holds = counts.CountOf(expr) >= 2;
 	}
 	if (holds) {
@@ -20821,7 +20841,7 @@ unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const 
 //! counted together as EquivalentExpressions counts them; per group, from the top of each root, the nodes that occur
 //! twice or more and can raise (the subexpressions Spark's whole-stage HashAggregate evaluates before the FILTERs)
 static void CollectRepeatedFallible(const Expression &expr, CseCounts &counts, vector<const Expression *> &out) {
-	if (!CseLeaf(expr) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
+	if (!SparkCseLeaf(expr, counts) && counts.CountOf(expr) >= 2 && SubtreeCanThrow(expr)) {
 		out.push_back(&expr);
 		return;
 	}
@@ -20829,8 +20849,10 @@ static void CollectRepeatedFallible(const Expression &expr, CseCounts &counts, v
 	                                      [&](const Expression &child) { CollectRepeatedFallible(child, counts, out); });
 }
 
-static vector<vector<const Expression *>> SparkRepeatedFallible(const vector<vector<const Expression *>> &groups) {
+static vector<vector<const Expression *>> SparkRepeatedFallible(ClientContext &context,
+                                                                 const vector<vector<const Expression *>> &groups) {
 	CseCounts counts;
+	counts.context = &context;
 	for (auto &group : groups) {
 		for (auto root : group) {
 			CseCount(*root, counts);
@@ -21498,6 +21520,7 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 	    op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		// a projection's list; an aggregate's inputs (all its aggregates together)
 		CseCounts counts;
+		counts.context = &context;
 		for (auto &expr : op.expressions) {
 			if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 				ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &child) { CseCount(child, counts); });

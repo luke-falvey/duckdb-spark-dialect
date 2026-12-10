@@ -11,6 +11,12 @@ CREATE TABLE ddx_t (id INT, k INT, d DECIMAL(10, 2), dl0 DECIMAL(38, 0), i INT) 
 INSERT INTO ddx_t VALUES (1, NULL, 0.00, 5, 0), (2, 5, 1.00, 7, 1), (3, 1, 2.00, NULL, 2);
 
 -- @setup
+CREATE TABLE ddx_n (id INT, k INT) USING parquet;
+
+-- @setup
+INSERT INTO ddx_n VALUES (1, NULL), (2, NULL);
+
+-- @setup
 CREATE TABLE ddx_big (id INT, k INT, big DECIMAL(38, 0), small DECIMAL(38, 10)) USING parquet;
 
 -- @setup
@@ -40,3 +46,7 @@ SELECT id, k <= big / small FROM ddx_big ORDER BY id;
 SELECT id, k <= big / (small - 0.0) FROM ddx_big ORDER BY id;
 
 SELECT id, try_divide(big, small) FROM ddx_big ORDER BY id;
+
+-- a foldable subtree that fails stays unfolded (ConstantFolding keeps it under a conditional): once per branch, Spark's
+-- codegen does not hoist it
+SELECT id, CASE WHEN k IS NULL THEN NULL ELSE CAST('x' AS INT) - CAST('x' AS INT) END FROM ddx_n ORDER BY id;
