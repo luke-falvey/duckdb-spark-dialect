@@ -588,11 +588,12 @@ struct Builder {
 				ExpressionIterator::EnumerateChildren(*e, restore);
 			};
 			restore(result);
-			if (!restored && result->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+			if (!restored && name == "list_extract" && result->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 			    result->Cast<BoundConstantExpression>().GetValue().IsNull()) {
 				// the binder folded the call to NULL over another constant argument that is NULL (a NULL index:
 				// transform(array(1), f)[NULL], nightly seed 9164): the constant higher-order argument is dropped as
-				// Spark's NullPropagation drops it (a NULL literal child of a NULL-intolerant expression)
+				// Spark's NullPropagation drops it (a NULL literal child of a NULL-intolerant expression). Only
+				// list_extract: a NULL fold over another function is still an internal error
 				return result;
 			}
 			if (!restored) {
@@ -11272,7 +11273,8 @@ void NullItemKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
-//! spark_out_of_range_item(array): NULL, after its array argument is evaluated
+//! spark_out_of_range_item(array): NULL, after its array argument is evaluated. Deliberately no statistics callback:
+//! "always NULL" statistics would let the optimizer fold IS NULL over it to TRUE and skip a raise in the array
 void OutOfRangeItemKernel(DataChunk &, ExpressionState &, Vector &result) {
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	ConstantVector::SetNull(result, true);
