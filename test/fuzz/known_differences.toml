@@ -224,17 +224,6 @@ entry above applies."""
 example = "WITH c AS (SELECT id, g, lpad(vc, 5, NULL) AS y FROM VALUES (1, 'a', 'x'), (7, CAST(NULL AS STRING), CAST(NULL AS STRING)) AS v(id, g, vc)) SELECT id FROM c WHERE map_contains_key(map(g, 1), y) OR id > 6"
 
 [[difference]]
-signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?i)count\s*\(\s*(CASE|map|named_struct|struct|array|map_\w+)\b'
-reason = """count(x) never evaluates an x that Spark 3.5.10 proves not nullable (NullPropagation rewrites it to count(1),
-Count.updateExpressions skips it), and Spark's nullability reaches through CASE / IF / coalesce branches, map_filter and
-friends, and columns of a VALUES table that holds no NULL (LocalRelation's attributes are nullable only if a value is).
-A map with a NULL key inside such an x is never built. The dialect applies the rule to a map / struct / array
-constructor argument (count_non_nullable.sql) but does not infer Spark's nullability of other expressions, so it
-evaluates them and raises NULL_MAP_KEY (differential seed 9102; Spark expert)."""
-example = "SELECT count(CASE WHEN b THEN map(s, 1) ELSE m END) FROM VALUES (true, CAST(NULL AS STRING), map('a', 1)) AS v(b, s, m)"
-
-[[difference]]
 signature = "mismatch|*"
 sql = '(?i)\b(var_pop|var_samp|variance|stddev_pop|stddev_samp|stddev|std|skewness|kurtosis|covar_pop|covar_samp|corr|regr_slope|regr_intercept|regr_r2|regr_sxx|regr_syy|regr_sxy)\s*\('
 rel_tol = 1e-7
@@ -360,16 +349,6 @@ derived column y = format_string(<literal format>, ...): Spark inlines y (Collap
 non-nullable FormatString (its nullable is its format's) folds to false, so ast[-1] is never evaluated. Written inline
 the dialect folds it too (SparkNonNullable); through the column it computes the projection (Spark expert, live 3.5.10)."""
 example = "WITH c AS (SELECT id, format_string('%s', a[-1]) AS y FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS a FROM range(2))) SELECT id FROM c WHERE y IS NULL OR id > 0"
-
-[[difference]]
-signature = "duck_error|*"
-sql = '''(?i)\belement_at\s*\(\s*array\s*\(\s*\)'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9123): element_at(array(), 1) has type VOID,
-and the analyzer's ImplicitTypeCasts replaces a VOID argument of an ExpectsInputTypes function that is not
-ImplicitCastInputTypes (timestamp_millis) by a NULL literal, so it is never evaluated; abs(element_at(array(), 1)) and
-the bare call raise in Spark too (Spark expert, live 3.5.10)."""
-example = "SELECT timestamp_millis(element_at(array(), 1)) FROM range(2)"
 
 [[difference]]
 signature = "*|Binder Error: *Ambiguous reference to column name*"

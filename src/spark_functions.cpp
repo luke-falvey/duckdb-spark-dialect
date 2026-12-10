@@ -7989,6 +7989,37 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		            ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
 		            : 0;
 	}
+	{
+		// ImplicitTypeCasts (TypeCoercion.scala:716): an ExpectsInputTypes call that does no general implicit casting
+		// takes a NullType argument its input type does not accept as a NULL literal of the type's default, so the
+		// argument is never evaluated (timestamp_seconds(array()[-1]) is NULL under ANSI, date_add(d, raise_error(..))
+		// NULL: conf-fuzz 9159-4, live 3.5.10). ImplicitCastInputTypes calls (abs, add_months, make_date, ...) cast it
+		// instead and evaluate it. A NULL literal is left as written (its own checks read it)
+		static const unordered_map<string, LogicalTypeId> VOID_AS_NULL = {
+		    {"timestamp_seconds:0", LogicalTypeId::DOUBLE},  {"timestamp_millis:0", LogicalTypeId::INTEGER},
+		    {"timestamp_micros:0", LogicalTypeId::INTEGER},  {"date_add:0", LogicalTypeId::DATE},
+		    {"date_add:1", LogicalTypeId::INTEGER},          {"dateadd:0", LogicalTypeId::DATE},
+		    {"dateadd:1", LogicalTypeId::INTEGER},           {"date_sub:0", LogicalTypeId::DATE},
+		    {"date_sub:1", LogicalTypeId::INTEGER},          {"unix_date:0", LogicalTypeId::DATE},
+		    {"unix_seconds:0", LogicalTypeId::TIMESTAMP},    {"unix_millis:0", LogicalTypeId::TIMESTAMP},
+		    {"unix_micros:0", LogicalTypeId::TIMESTAMP},     {"unix_timestamp:0", LogicalTypeId::VARCHAR},
+		    {"to_unix_timestamp:0", LogicalTypeId::VARCHAR}, {"bit_count:0", LogicalTypeId::INTEGER},
+		    {"unix_timestamp:1", LogicalTypeId::VARCHAR},   {"to_unix_timestamp:1", LogicalTypeId::VARCHAR},
+		    {"soundex:0", LogicalTypeId::VARCHAR},           {"size:0", LogicalTypeId::LIST},
+		    {"cardinality:0", LogicalTypeId::LIST}};
+		auto &arg = *input.children[0];
+		if (arg.GetReturnType().id() == LogicalTypeId::SQLNULL &&
+		    arg.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+			auto entry = VOID_AS_NULL.find(function + ":" + to_string(position));
+			if (entry != VOID_AS_NULL.end()) {
+				auto type = entry->second == LogicalTypeId::LIST ? LogicalType::LIST(LogicalType::INTEGER)
+				                                                 : LogicalType(entry->second);
+				auto alias = arg.GetAlias();
+				input.children[0] = make_uniq<BoundConstantExpression>(Value(type));
+				input.children[0]->SetAlias(alias);
+			}
+		}
+	}
 	if (function == "lag_offset" || function == "lead_offset") {
 		// Lag / Lead build their frame from the offset as written; ResolveWindowFrame compares it with the window's
 		// frame after ImplicitTypeCasts made the offset an INT, so an offset that is not an INT fails
@@ -11990,9 +12021,41 @@ Value NonNullValueOf(const LogicalType &type) {
 //! one_row: the aggregate's input has at most one row, where OptimizeOneRowPlan drops DISTINCT before the count is
 //! planned (count(DISTINCT map(s, 1)) over a one-row VALUES with a NULL s is 1; over more rows Spark fails to plan a
 //! DISTINCT map, see PlanningErrors)
-void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row) {
-	ExpressionIterator::EnumerateChildren(*expr,
-	                                      [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row); });
+using NonNullColumns = std::set<std::pair<idx_t, idx_t>>;
+
+//! `expr` is not nullable once the columns in `nonnull` (VALUES columns with no NULL, see CollectNonNullColumns) are
+//! read as not nullable: each becomes a reference to a non-nullable source for SparkNullable
+static bool NonNullableOverColumns(const Expression &expr, const NonNullColumns &nonnull) {
+	if (nonnull.empty()) {
+		return false;
+	}
+	bool replaced = false;
+	auto copy = expr.Copy();
+	std::function<void(ExprP &)> replace = [&](ExprP &e) {
+		if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &ref = e->Cast<BoundColumnRefExpression>();
+			if (ref.Depth() == 0 &&
+			    nonnull.count({ref.Binding().table_index.index, ref.Binding().column_index.GetIndex()})) {
+				e = make_uniq<BoundReferenceExpression>(e->GetReturnType(), 0);
+				replaced = true;
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*e, [&](ExprP &child) { replace(child); });
+	};
+	replace(copy);
+	if (!replaced) {
+		return false;
+	}
+	BoundConstantExpression source(Value::INTEGER(0));
+	vector<const Expression *> sources {&source};
+	return !SparkNullable(*copy, &sources);
+}
+
+void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
+                                  const NonNullColumns *nonnull = nullptr) {
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row, nonnull); });
 	vector<ExprP> *children = nullptr;
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
@@ -12018,7 +12081,8 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		// any other value Spark declares not nullable (SparkNonNullable: hash(...), CAST(map(...) AS STRING)) is
 		// counted without being evaluated too
 		auto &child = (*children)[0];
-		if (child->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT && NonNullableExpression(*child)) {
+		if (child->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
+		    (NonNullableExpression(*child) || (nonnull && NonNullableOverColumns(*child, *nonnull)))) {
 			auto value = NonNullStandIn(child->GetReturnType());
 			if (!value.IsNull()) {
 				auto type = child->GetReturnType();
@@ -12252,13 +12316,124 @@ void FoldCountNullTestsPlan(LogicalOperator &plan) {
 	}
 }
 
-void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
+//! A VALUES row's value Spark declares not nullable: ResolveInlineTables' attribute is nullable where a row's analyzed
+//! expression is (rows.exists(_(i).nullable)); array(1) is a constructor call here, not a constant
+static bool NonNullConstant(const Expression &expr) {
+	// (at analysis, before SimplifyConditionals: an If / CaseWhen with a NULL branch is nullable whatever its condition,
+	// so only a non-NULL literal or a constructor, under casts)
+	const Expression *e = &expr;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return !e->Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	return IsSparkConstructor(*e) && !ContainsSubquery(*e) && !e->IsVolatile();
+}
+
+//! The columns Spark declares not nullable from the plan's shape: a VALUES column whose every row is a non-nullable
+//! foldable value (a LocalRelation's attribute is nullable only where a row is), carried through projections that are
+//! plain column references and through CTE references; the null-supplying side of an outer join is not
+static void CollectNonNullColumns(LogicalOperator &op, NonNullColumns &nonnull,
+                                  unordered_map<idx_t, vector<bool>> &ctes) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		auto &cte = op.Cast<LogicalMaterializedCTE>();
+		CollectNonNullColumns(*op.children[0], nonnull, ctes);
+		auto bindings = op.children[0]->GetColumnBindings();
+		auto &columns = ctes[cte.table_index.index];
+		for (auto &binding : bindings) {
+			columns.push_back(nonnull.count({binding.table_index.index, binding.column_index.GetIndex()}) > 0);
+		}
+		CollectNonNullColumns(*op.children[1], nonnull, ctes);
+		return;
+	}
 	for (auto &child : op.children) {
-		CountOfConstructorPlan(context, *child);
+		CollectNonNullColumns(*child, nonnull, ctes);
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET: {
+		auto &get = op.Cast<LogicalExpressionGet>();
+		for (idx_t i = 0; i < get.expr_types.size(); i++) {
+			bool all = !get.expressions.empty();
+			for (auto &row : get.expressions) {
+				all = all && i < row.size() && NonNullConstant(*row[i]);
+			}
+			if (all) {
+				nonnull.emplace(get.table_index.index, i);
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			auto &e = *op.expressions[i];
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = e.Cast<BoundColumnRefExpression>();
+				if (ref.Depth() == 0 &&
+				    nonnull.count({ref.Binding().table_index.index, ref.Binding().column_index.GetIndex()})) {
+					nonnull.emplace(projection.table_index.index, i);
+				}
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_CTE_REF: {
+		auto &ref = op.Cast<LogicalCTERef>();
+		auto entry = ctes.find(ref.cte_index.index);
+		if (entry != ctes.end()) {
+			for (idx_t i = 0; i < entry->second.size(); i++) {
+				if (entry->second[i]) {
+					nonnull.emplace(ref.table_index.index, i);
+				}
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN: {
+		auto join_type = op.Cast<LogicalJoin>().join_type;
+		auto drop = [&](LogicalOperator &side) {
+			for (auto &binding : side.GetColumnBindings()) {
+				nonnull.erase({binding.table_index.index, binding.column_index.GetIndex()});
+			}
+		};
+		if (join_type == JoinType::LEFT || join_type == JoinType::OUTER || join_type == JoinType::SINGLE ||
+		    join_type == JoinType::MARK) {
+			drop(*op.children[1]);
+		}
+		if (join_type == JoinType::RIGHT || join_type == JoinType::OUTER) {
+			drop(*op.children[0]);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static void CountOfConstructorPlanImpl(ClientContext &context, LogicalOperator &op, const NonNullColumns &nonnull) {
+	for (auto &child : op.children) {
+		CountOfConstructorPlanImpl(context, *child, nonnull);
 	}
 	bool one_row = OneRowDropsDistinct(op);
 	LogicalOperatorVisitor::EnumerateExpressions(
-	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row); });
+	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row, &nonnull); });
+}
+
+//! The VALUES columns Spark declares not nullable, read before NullPropagation and SimplifyConditionals rewrite the
+//! rows (ResolveInlineTables reads the analyzed rows: if(true, array(1), NULL) is nullable)
+NonNullColumns ValuesNonNullColumns(LogicalOperator &op) {
+	NonNullColumns nonnull;
+	unordered_map<idx_t, vector<bool>> ctes;
+	CollectNonNullColumns(op, nonnull, ctes);
+	return nonnull;
+}
+
+void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op, const NonNullColumns &nonnull) {
+	CountOfConstructorPlanImpl(context, op, nonnull);
 }
 
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
@@ -12869,8 +13044,9 @@ bool SparkIsNondeterministic(const Expression &expr) {
 		// time zone is one value for the whole query, and date_format(...) over it is deterministic in Spark (seed 9132:
 		// CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin))
 		auto &own_name = func.Function().GetName().GetIdentifierName();
-		own = func.Function().GetStability() == FunctionStability::VOLATILE && own_name != "error" &&
-		      own_name != "spark_session_timezone" && !IsMapKeyCheckKernel(func);
+		own = (func.Function().GetStability() == FunctionStability::VOLATILE && own_name != "error" &&
+		       own_name != "spark_session_timezone" && !IsMapKeyCheckKernel(func)) ||
+		      own_name == "spark_nondeterministic_value" || own_name == "spark_nondeterministic_nullable";
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
 	} else if (expr.IsVolatile()) {
@@ -13777,6 +13953,9 @@ bool IsSparkNondeterministic(const Expression &e) {
 		if (name == "spark_kernel" && func.BindInfo()) {
 			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
 			name = StringUtil::Lower(key.substr(0, key.find('(')));
+		}
+		if (name == "spark_nondeterministic_value" || name == "spark_nondeterministic_nullable") {
+			return true;
 		}
 		if (func.Function().GetStability() == FunctionStability::VOLATILE &&
 		    (name.find("rand") != string::npos || name.find("uuid") != string::npos ||
@@ -16442,6 +16621,8 @@ static bool IsFoldFailure(std::exception &ex) {
 
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
 const char *SparkConditionalAlias();
+const char *SparkIfAlias();
+bool SparkIsConditionalMark(const Expression &expr);
 static string SparkDisplayName(const Expression &expr);
 
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does
@@ -17029,6 +17210,59 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			kept.push_back(std::move(check));
 		}
 		checks = std::move(kept);
+		// BooleanSimplification on the values first: x AND false is false and x OR true is true whatever x is (also a
+		// nondeterministic or failing x, never evaluated), an AND's true and an OR's false operand are dropped; so
+		// CASE WHEN c THEN false ELSE (b AND false) END has equal values and c is never evaluated (conf-fuzz 9159-1)
+		std::function<void(unique_ptr<Expression> &)> simplify_boolean = [&](unique_ptr<Expression> &value) {
+			auto type = value->GetExpressionType();
+			if (type != ExpressionType::CONJUNCTION_AND && type != ExpressionType::CONJUNCTION_OR) {
+				return;
+			}
+			bool is_and = type == ExpressionType::CONJUNCTION_AND;
+			auto &children = value->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+			vector<unique_ptr<Expression>> rest;
+			for (auto &child : children) {
+				simplify_boolean(child);
+				Value literal;
+				// (not what Spark never folds: a Nondeterministic call such as spark_partition_id(), input_file_name())
+				bool folds = child->IsFoldable() && !child->IsVolatile() && !SparkIsNondeterministic(*child) &&
+				             !ContainsSubquery(*child) &&
+				             !ContainsHigherOrderFunction(*child) && !ContainsEltIndexError(*child) &&
+				             ExpressionExecutor::TryEvaluateScalar(context, *child, literal) && !literal.IsNull();
+				if (folds) {
+					bool truth = BooleanValue::Get(literal.DefaultCastAs(LogicalType::BOOLEAN));
+					if (truth != is_and) {
+						// false in an AND, true in an OR: the conjunction's value
+						auto alias = value->GetAlias();
+						value = make_uniq<BoundConstantExpression>(Value::BOOLEAN(truth));
+						value->SetAlias(alias);
+						return;
+					}
+					// true in an AND, false in an OR: dropped
+					continue;
+				}
+				rest.push_back(std::move(child));
+			}
+			if (rest.empty()) {
+				auto alias = value->GetAlias();
+				value = make_uniq<BoundConstantExpression>(Value::BOOLEAN(is_and));
+				value->SetAlias(alias);
+			} else if (rest.size() == 1) {
+				auto alias = value->GetAlias();
+				value = std::move(rest[0]);
+				if (!alias.empty()) {
+					value->SetAlias(alias);
+				}
+			} else {
+				children = std::move(rest);
+			}
+		};
+		for (auto &check : checks) {
+			simplify_boolean(check.then_expr);
+		}
+		if (case_expr.ElseExpression()) {
+			simplify_boolean(case_expr.ElseMutable());
+		}
 		auto &else_expr = case_expr.ElseExpression();
 		bool same = checks.empty() || (else_expr && !SparkIsNondeterministic(*else_expr) && !ContainsSubquery(*else_expr));
 		// (two values that fold to NULL are the same value: CAST(NULL AS ARRAY<INT>) and the ELSE NULL of a CASE
@@ -17049,8 +17283,8 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		// STRING)), false) is if(c, false, false): seed 9142, the condition never evaluated)
 		// (not what Spark never folds: an elt, a higher-order function)
 		auto fold = [&](const Expression &value, Value &result) {
-			return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
-			       !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
+			return value.IsFoldable() && !value.IsVolatile() && !SparkIsNondeterministic(value) &&
+			       !ContainsSubquery(value) && !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
 			       ExpressionExecutor::TryEvaluateScalar(context, value, result);
 		};
 		Value else_value;
@@ -18990,6 +19224,454 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 	}
 }
 
+//! Spark's PushFoldableIntoBranches, then SimplifyConditionals: a call over a CASE / If whose conditions are
+//! deterministic and whose values are all foldable (its other arguments foldable) is the CASE of the call's values,
+//! and a CASE whose values are all equal is that value; so `if(ch IS NULL, NULL, '') / x` is NULL / x, NullPropagation
+//! makes it NULL and x is never evaluated (right(s, -1) is If(IsNull(s), NULL, ''): seed 9158, live 3.5.10). A call
+//! that fails on a value is left as written.
+bool SparkEqualFoldedValues(ClientContext &context, const Expression &left, const Expression &right);
+
+//! The calls Spark 3.5.10's PushFoldableIntoBranches pushes into (supportedUnaryExpression / SupportedBinaryExpr,
+//! optimizer/expressions.scala:625), as the dialect binds them: keyed as SparkNullabilityKey. Substring, Lpad, Repeat,
+//! ElementAt, Concat, UnaryMinus, Not, Size, InitCap, Reverse and the others are not pushed into.
+static bool SparkPushableCall(const BoundFunctionExpression &func) {
+	static const unordered_set<string> UNARY = {
+	    // UnaryMathExpression, Abs, Bin, Factorial, Hex
+	    "sin", "cos", "tan", "asin", "acos", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "expm1",
+	    "degrees", "radians", "rint", "sqrt", "java_ln", "java_log10", "java_log2", "java_log1p", "kernel:spark_atan",
+	    "kernel:spark_cbrt", "kernel:spark_signum", "kernel:spark_abs", "kernel:spark_abs_exact", "hex", "bin",
+	    "factorial", "log1p_impl", "kernel:spark_ceil_to_long", "kernel:spark_floor_to_long",
+	    // Cast
+	    "__cast", "kernel:spark_string_to_integral", "kernel:spark_string_to_date", "kernel:spark_string_to_timestamp",
+	    "kernel:spark_string_to_boolean", "kernel:spark_double_to_integral", "kernel:spark_double_to_float",
+	    "kernel:spark_double_decimal@@", "kernel:spark_java_float_text", "kernel:spark_java_decimal_text",
+	    "kernel:spark_to_string@@", "kernel:spark_string_to_binary", "kernel:spark_integral_to_binary",
+	    // String2StringExpression (Upper, Lower), Ascii, Chr, Length
+	    "upper", "lower", "ucase", "lcase", "ascii", "char_impl", "length",
+	    // GetDateField, LastDay
+	    "year", "quarter", "month", "day", "dayofmonth", "dayofweek", "isodow", "dayofyear", "weekofyear",
+	    "last_day_impl",
+	    // (ExtractValue's GetStructField is struct_extract(s, 'name'), with BINARY)
+	};
+	static const unordered_set<string> BINARY = {
+	    // BinaryArithmetic
+	    "+", "-", "*", "/", "%", "&", "|", "xor", "kernel:spark_integral_op", "kernel:spark_integral_try_op",
+	    "kernel:spark_divide", "kernel:spark_div", "kernel:spark_div_decimal", "kernel:spark_remainder",
+	    "kernel:spark_decimal_divide@@", "kernel:spark_decimal_multiply@@", "kernel:spark_decimal_multiply_exact@@",
+	    "kernel:spark_decimal_remainder@@", "kernel:spark_decimal_add_exact@@", "kernel:spark_decimal_subtract_exact@@",
+	    "kernel:spark_decimal_add_wide@@", "kernel:spark_decimal_subtract_wide@@",
+	    // BinaryMathExpression
+	    "kernel:spark_atan2", "pow", "power", "hypot",
+	    // Cast under ANSI: the dialect's check of a cast's NULL result (its second argument the input's IS NOT NULL)
+	    "kernel:spark_ansi_null_check",
+	    // RoundBase
+	    "kernel:spark_round", "kernel:spark_bround",
+	    // StringPredicate, StringRegexExpression
+	    "contains", "starts_with", "ends_with", "regexp_matches", "~~", "!~~", "~~*", "like_escape",
+	    // AddMonths, DateAdd, DateSub, DateAddInterval, TimeAdd
+	    "date_add_days", "date_sub_days", "date_plus_interval", "kernel:spark_utc_add_day_time",
+	    // ExtractValue (GetStructField): the field name is the second argument
+	    "struct_extract"};
+	auto key = SparkNullabilityKey(func);
+	auto arity = func.GetChildren().size();
+	if (key == "+" || key == "-" || key == "*" || key == "/" || key == "%") {
+		// Spark's arithmetic on numbers; a DuckDB + / - over a DATE comes from a macro (unix_date's d - DATE'1970-01-01',
+		// date_from_unix_date's DATE'1970-01-01' + n), not from Spark's date arithmetic (date_add_days, ...)
+		for (auto &child : func.GetChildren()) {
+			if (!child->GetReturnType().IsNumeric()) {
+				return false;
+			}
+		}
+	}
+	// (Like's escape character is not a child in Spark: like_escape / ilike_escape(s, p, escape))
+	if (arity == 3 && (key == "like_escape" || key == "ilike_escape")) {
+		return true;
+	}
+	return (arity == 1 && UNARY.count(key)) || (arity == 2 && BINARY.count(key));
+}
+
+//! Whether `e` is a CASE with the conditions of `mark` (the same conditions, in order, and an ELSE): in a row both take
+//! the same branch (the conditions are deterministic)
+static bool SameConditions(const Expression &e, const BoundCaseExpression &mark) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &other = e.Cast<BoundCaseExpression>();
+	if (!other.ElseExpression() || other.CaseChecks().size() != mark.CaseChecks().size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < mark.CaseChecks().size(); i++) {
+		if (!other.CaseChecks()[i].when_expr->Equals(*mark.CaseChecks()[i].when_expr)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! `e` in the rows where `mark` takes its branch `branch` (its ELSE past the last check): every CASE with mark's
+//! conditions is that branch's value (the dialect's ANSI checks read the CASE again: x % 2 checks (x IS NOT NULL))
+static void SubstituteBranch(unique_ptr<Expression> &e, const BoundCaseExpression &mark, idx_t branch) {
+	if (SameConditions(*e, mark)) {
+		auto &other = e->Cast<BoundCaseExpression>();
+		auto type = e->GetReturnType();
+		auto value = branch < other.CaseChecks().size() ? other.CaseChecks()[branch].then_expr->Copy()
+		                                                : other.ElseExpression()->Copy();
+		e = Expression::PreserveReturnType(type, std::move(value));
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*e, [&](unique_ptr<Expression> &child) { SubstituteBranch(child, mark, branch); });
+}
+
+//! (<CASE> IS NOT NULL), or an AND of them, over CASEs with mark's conditions: the operand's NULL test the dialect's
+//! ANSI checks take
+static bool OperandNullTest(const Expression &e, const BoundCaseExpression &mark) {
+	if (e.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+		auto &children = e.Cast<BoundOperatorExpression>().GetChildren();
+		return children.size() == 1 && SameConditions(*children[0], mark);
+	}
+	if (e.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : e.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (!OperandNullTest(*child, mark)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
+//! Whether argument `i` of `func` is the dialect's own re-read of the pushed operand, which Spark's expression does not
+//! have: argument 1 of an ANSI cast's NULL check (spark_ansi_null_check(cast, <CASE> IS NOT NULL)) or the ANSI divisor
+//! check of div / % / pmod (spark_ansi_nonzero(<CASE> IS NOT NULL, divisor)). Nothing else reading the CASE is (a
+//! conditional the user wrote again, under a call Spark does not push into: if(c, 1, 2) - coalesce(if(c, 1, 2), 7))
+static bool DialectOperandReread(const BoundFunctionExpression &func, idx_t i, const Expression &arg,
+                                 const BoundCaseExpression &mark) {
+	if (i == 1 && SparkNullabilityKey(func) == "kernel:spark_ansi_null_check") {
+		return OperandNullTest(arg, mark);
+	}
+	const Expression *e = &arg;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &check = e->Cast<BoundFunctionExpression>();
+	return SparkNullabilityKey(check) == "kernel:spark_ansi_nonzero" && check.GetChildren().size() == 2 &&
+	       OperandNullTest(*check.GetChildren()[0], mark);
+}
+
+static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		PushFoldableIntoBranches(context, child);
+	});
+	// (Spark's If / CaseWhen only: the CASEs the user wrote, marked at bind; a condition folds where Spark folds it)
+	auto spark_conditional = [](const Expression &e) {
+		// (the mark itself: a select item's root carries its column name, and has no call above it to push)
+		return e.GetExpressionClass() == ExpressionClass::BOUND_CASE && SparkIsConditionalMark(e);
+	};
+	auto spark_foldable = [](const Expression &e) {
+		return e.IsFoldable() && !e.IsVolatile() && !SparkIsNondeterministic(e) && !ContainsHigherOrderFunction(e) &&
+		       !ContainsSubquery(e) && !ContainsEltIndexError(e);
+	};
+	if (spark_foldable(*expr)) {
+		// ConstantFolding runs first and evaluates the whole expression (if(1/0 > 0, 1, 2) * 0 raises under ANSI): the
+		// fold model's (FoldErrorsPlan), not a push
+		return;
+	}
+	if (spark_conditional(*expr)) {
+		// SimplifyConditionals: a branch whose condition folds to false / NULL is dropped, one that folds to true ends
+		// the CASE (its value); the conditions before it must have been dropped
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		if (!case_expr.ElseExpression()) {
+			return;
+		}
+		auto &checks = case_expr.CaseChecksMutable();
+		idx_t i = 0;
+		while (i < checks.size()) {
+			auto &when = *checks[i].when_expr;
+			if (!spark_foldable(when)) {
+				break;
+			}
+			Value condition;
+			if (!ExpressionExecutor::TryEvaluateScalar(context, when, condition)) {
+				break;
+			}
+			if (!condition.IsNull() && condition.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>()) {
+				if (checks[i].then_expr->GetReturnType() != expr->GetReturnType()) {
+					return;
+				}
+				auto alias = expr->GetAlias();
+				bool marked = SparkIsConditionalMark(*expr);
+				auto value = std::move(checks[i].then_expr);
+				expr = std::move(value);
+				if (!alias.empty() && !marked) {
+					expr->SetAlias(alias);
+				}
+				return;
+			}
+			checks.erase(checks.begin() + i);
+		}
+		if (checks.empty()) {
+			if (case_expr.ElseExpression()->GetReturnType() != expr->GetReturnType()) {
+				return;
+			}
+			auto alias = expr->GetAlias();
+			bool marked = SparkIsConditionalMark(*expr);
+			auto value = std::move(case_expr.ElseMutable());
+			expr = std::move(value);
+			if (!alias.empty() && !marked) {
+				expr->SetAlias(alias);
+			}
+		}
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// a CASE the dialect builds around a call (div's / pmod's divisor guard, CASE WHEN (1 IS NULL OR 1 = 0) THEN
+		// NULL ELSE ... END): a NULL branch whose condition folds to false or NULL is never taken (only those are
+		// dropped: one that folds to true may be the guard's error), and with none left the CASE is its ELSE, the call
+		// Spark has, which a call above can push into
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		if (!case_expr.ElseExpression()) {
+			return;
+		}
+		auto &checks = case_expr.CaseChecksMutable();
+		vector<BoundCaseCheck> kept;
+		for (auto &check : checks) {
+			Value condition;
+			// (only a NULL value: a branch whose value Spark's ConstantFolding evaluates, elt's, stays for the fold
+			// model, which raises what fails in it)
+			const Expression *then_value = check.then_expr.get();
+			while (BoundCastExpression::IsCast(*then_value)) {
+				then_value = &BoundCastExpression::Child(then_value->Cast<BoundFunctionExpression>());
+			}
+			if (IsNullConstant(*then_value) && spark_foldable(*check.when_expr) &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *check.when_expr, condition) &&
+			    (condition.IsNull() || !condition.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>())) {
+				continue;
+			}
+			kept.push_back(std::move(check));
+		}
+		checks = std::move(kept);
+		if (checks.empty() && case_expr.ElseExpression()->GetReturnType() == expr->GetReturnType()) {
+			auto alias = expr->GetAlias();
+			auto value = std::move(case_expr.ElseMutable());
+			expr = std::move(value);
+			if (!alias.empty()) {
+				expr->SetAlias(alias);
+			}
+			// the ELSE (a call over a pushed CASE) may push now
+			PushFoldableIntoBranches(context, expr);
+		}
+		return;
+	}
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &func = expr->Cast<BoundFunctionExpression>();
+	if (func.Function().GetStability() == FunctionStability::VOLATILE || func.Function().HasBindLambdaCallback() ||
+	    ContainsHigherOrderFunction(*expr)) {
+		return;
+	}
+	auto &children = func.GetChildrenMutable();
+	{
+		bool over_conditional = false;
+		for (auto &child : children) {
+			over_conditional = over_conditional || spark_conditional(*child);
+		}
+		if (!over_conditional || !SparkPushableCall(func)) {
+			return;
+		}
+	}
+	idx_t case_index = DConstants::INVALID_INDEX;
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (spark_conditional(*children[i])) {
+			case_index = i;
+			break;
+		}
+	}
+	if (case_index == DConstants::INVALID_INDEX) {
+		return;
+	}
+	auto &case_expr = children[case_index]->Cast<BoundCaseExpression>();
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (i == case_index || spark_foldable(*children[i])) {
+			continue;
+		}
+		// the dialect's ANSI check that reads the operand again is foldable in each branch (every branch, so that no
+		// column or volatile value is evaluated while planning); anything else is not foldable, as in Spark
+		if (!DialectOperandReread(func, i, *children[i], case_expr)) {
+			return;
+		}
+		for (idx_t branch = 0; branch <= case_expr.CaseChecks().size(); branch++) {
+			auto substituted = children[i]->Copy();
+			SubstituteBranch(substituted, case_expr, branch);
+			if (!spark_foldable(*substituted)) {
+				return;
+			}
+		}
+	}
+	if (!case_expr.ElseExpression()) {
+		return;
+	}
+	vector<const Expression *> values;
+	for (auto &check : case_expr.CaseChecks()) {
+		if (SparkIsNondeterministic(*check.when_expr) || ContainsSubquery(*check.when_expr)) {
+			return;
+		}
+		values.push_back(check.then_expr.get());
+	}
+	values.push_back(case_expr.ElseExpression().get());
+	for (auto value : values) {
+		if (!spark_foldable(*value)) {
+			return;
+		}
+	}
+	// (SimplifyConditionals runs first: a CASE whose values are already equal is the existing equal-branch fold's)
+	// SimplifyConditionals' semanticEquals of the pushed values: Literal equality (-0.0 is 0.0, NaN is NaN, NULL is
+	// NULL, 1 month is not 30 days)
+	auto same = [&](const Value &a, const Value &b) {
+		if (a.IsNull() || b.IsNull()) {
+			return a.IsNull() && b.IsNull();
+		}
+		if (a.type() != b.type()) {
+			return false;
+		}
+		return SparkEqualFoldedValues(context, BoundConstantExpression(a), BoundConstantExpression(b));
+	};
+	{
+		// (Spark's Literal equality: -0.0 is 0.0, 1 month is not 30 days)
+		bool originals_equal = true;
+		for (auto value : values) {
+			originals_equal = originals_equal && SparkEqualFoldedValues(context, *value, *values[0]);
+		}
+		if (originals_equal) {
+			return;
+		}
+	}
+	vector<Value> results;
+	for (idx_t branch = 0; branch < values.size(); branch++) {
+		auto call = expr->Copy();
+		SubstituteBranch(call, case_expr, branch);
+		try {
+			results.push_back(ExpressionExecutor::EvaluateScalar(context, *call));
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
+			    error.Type() == ExceptionType::FATAL) {
+				throw;
+			}
+			return;
+		}
+	}
+	auto type = expr->GetReturnType();
+	auto alias = expr->GetAlias();
+	bool all_equal = true;
+	for (auto &result : results) {
+		all_equal = all_equal && same(result, results[0]);
+	}
+	if (!all_equal) {
+		// the call pushed into the branches: a CASE of its values, which a call above may push further
+		auto pushed = make_uniq<BoundCaseExpression>(type);
+		idx_t i = 0;
+		for (auto &check : case_expr.CaseChecks()) {
+			BoundCaseCheck pushed_check;
+			pushed_check.when_expr = check.when_expr->Copy();
+			pushed_check.then_expr = make_uniq<BoundConstantExpression>(results[i++]);
+			pushed->CaseChecksMutable().push_back(std::move(pushed_check));
+		}
+		pushed->ElseMutable() = make_uniq<BoundConstantExpression>(results[i]);
+		pushed->SetAlias(case_expr.GetAlias());
+		expr = std::move(pushed);
+		return;
+	}
+	// (an If keeps its true value, a CaseWhen its else value)
+	bool is_if = case_expr.GetAlias() == SparkIfAlias();
+	expr = make_uniq<BoundConstantExpression>(is_if ? results[0] : results.back());
+	if (!alias.empty()) {
+		expr->SetAlias(alias);
+	}
+}
+
+//! The CTEs whose definition is local data (Spark's InlineCTE inlines them, also when referenced twice: each reference
+//! is then a Project over VALUES)
+static thread_local const unordered_set<idx_t> *push_local_ctes = nullptr;
+
+//! The operator is VALUES data, or reads only it through Projects / Filters / Limits and once-referenced CTEs (Spark's
+//! ConvertToLocalRelation shapes), or a SELECT without FROM: Spark evaluates these before PushFoldableIntoBranches
+static bool PushOverLocalData(LogicalOperator &op) {
+	if (OverLocalRelation(op)) {
+		return true;
+	}
+	auto current = &op;
+	while (true) {
+		switch (current->type) {
+		case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		case LogicalOperatorType::LOGICAL_CHUNK_GET:
+		case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+			return true;
+		case LogicalOperatorType::LOGICAL_CTE_REF:
+			return push_local_ctes &&
+			       push_local_ctes->count(current->Cast<LogicalCTERef>().cte_index.index) > 0;
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			// (a WITH inside a derived table: its query reads the CTE)
+			if (current->children.size() != 2) {
+				return false;
+			}
+			current = current->children[1].get();
+			break;
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+			if (current->children.size() != 1) {
+				return false;
+			}
+			current = current->children[0].get();
+			break;
+		default:
+			return false;
+		}
+	}
+}
+
+static void CountCteRefs(LogicalOperator &op, unordered_map<idx_t, idx_t> &refs,
+                         unordered_map<idx_t, LogicalOperator *> &definitions) {
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		refs[op.Cast<LogicalCTERef>().cte_index.index]++;
+	} else if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && !op.children.empty()) {
+		definitions[op.Cast<LogicalMaterializedCTE>().table_index.index] = op.children[0].get();
+	}
+	for (auto &child : op.children) {
+		CountCteRefs(*child, refs, definitions);
+	}
+}
+
+//! The CTEs over local data, a definition over an earlier such CTE included
+static unordered_set<idx_t> LocalOnceCtes(LogicalOperator &plan) {
+	unordered_map<idx_t, idx_t> refs;
+	unordered_map<idx_t, LogicalOperator *> definitions;
+	CountCteRefs(plan, refs, definitions);
+	unordered_set<idx_t> local;
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (auto &entry : definitions) {
+			if (local.count(entry.first) || refs[entry.first] == 0) {
+				continue;
+			}
+			auto saved = push_local_ctes;
+			push_local_ctes = &local;
+			bool over = PushOverLocalData(*entry.second);
+			push_local_ctes = saved;
+			if (over) {
+				local.insert(entry.first);
+				changed = true;
+			}
+		}
+	}
+	return local;
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
@@ -19009,6 +19691,20 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 				}
 			}
 		}
+	}
+	// not over VALUES data: Spark evaluates the rows at analysis (SparkStoreAssign also reads the CASEs the dialect builds
+	// in an INSERT's VALUES cells), and ConvertToLocalRelation evaluates a Project / Filter / Limit over them before
+	// the push; a SELECT without FROM likewise. Over VALUES data an Aggregate's grouping keys and a Window's keys and
+	// arguments are a Project there (PullOutGroupingExpressions, ExtractWindowExpressions); its aggregates are pushed
+	bool child_local = op.children.size() == 1 && PushOverLocalData(*op.children[0]);
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && child_local) {
+		for (auto &expr : op.expressions) {
+			PushFoldableIntoBranches(context, expr);
+		}
+	} else if (!(op.type == LogicalOperatorType::LOGICAL_WINDOW && child_local) && !PushOverLocalData(op)) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			PushFoldableIntoBranches(context, *expr);
+		});
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		SelfComparisonExpression(context, *expr);
@@ -19908,7 +20604,7 @@ static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 
 //! The marks of BindMarkedConditional, after the passes that read them
 static void StripConditionalMarksExpression(Expression &expr) {
-	if (expr.GetAlias() == SparkConditionalAlias()) {
+	if (SparkIsConditionalMark(expr)) {
 		expr.SetAlias(Identifier(""));
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
@@ -20097,6 +20793,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CollectProbeCTEs(*plan, up_casts.probe.ctes);
 	FloatUpCastPlan(up_casts, *plan);
 	TypeOfThroughUnionPlan(*plan);
+	auto values_nonnull = ValuesNonNullColumns(*plan);
 	// NullPropagation and SimplifyConditionals' equal branches, before ConstantFolding raises what they remove; before
 	// FilteredAggregateInputsPlan, whose CASE WHEN filter THEN arg END would hide a non-nullable argument from it
 	{
@@ -20105,7 +20802,13 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		NullColumnsPlan(input.context, *plan, nulls, cte_nulls);
 	}
 	LazyColumnsPlan(input.context, *plan);
-	NullPropagationPlan(input.context, *plan);
+	{
+		auto local_ctes = LocalOnceCtes(*plan);
+		auto saved = push_local_ctes;
+		push_local_ctes = &local_ctes;
+		NullPropagationPlan(input.context, *plan);
+		push_local_ctes = saved;
+	}
 	FilteredAggregateInputsPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
@@ -20136,7 +20839,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StrictInSubqueryOverAggregate(probe_state, *plan);
 	}
 	ScalarSubqueryErrorPlan(*plan);
-	CountOfConstructorPlan(input.context, *plan);
+	CountOfConstructorPlan(input.context, *plan, values_nonnull);
 	FoldCountNullTestsPlan(*plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
@@ -25508,20 +26211,32 @@ const char *SparkConditionalAlias() {
 	return "__spark_conditional";
 }
 
+//! The mark of a CASE bound from Spark's If (SimplifyConditionals keeps an If's true value where a CaseWhen keeps its
+//! else value)
+const char *SparkIfAlias() {
+	return "__spark_conditional_if";
+}
+
+bool SparkIsConditionalMark(const Expression &expr) {
+	auto &alias = expr.GetAlias();
+	return alias == SparkConditionalAlias() || alias == SparkIfAlias();
+}
+
 //! An expression's name in a message: its alias, unless that is the conditional mark (or none), else its text
 static string SparkDisplayName(const Expression &expr) {
 	auto &alias = expr.GetAlias();
-	if (alias.empty() || alias == SparkConditionalAlias()) {
+	if (alias.empty() || SparkIsConditionalMark(expr)) {
 		return expr.ToString();
 	}
 	return alias.GetIdentifierName();
 }
 
-static void MarkConditional(Expression &expr) {
+static void MarkConditional(Expression &expr, bool is_if) {
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
 	    expr.GetAlias().empty()) {
-		expr.SetAlias(Identifier(SparkConditionalAlias()));
+		expr.SetAlias(Identifier(is_if && expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ? SparkIfAlias()
+		                                                                                        : SparkConditionalAlias()));
 		return;
 	}
 	// nanvl: struct_extract(COALESCE(...), 'v')
@@ -25534,11 +26249,11 @@ static void MarkConditional(Expression &expr) {
 	}
 }
 
-template <ExprP (*BIND)(FunctionBindExpressionInput &)>
+template <ExprP (*BIND)(FunctionBindExpressionInput &), bool IS_IF = false>
 ExprP BindMarkedConditional(FunctionBindExpressionInput &input) {
 	auto result = BIND(input);
 	if (result) {
-		MarkConditional(*result);
+		MarkConditional(*result, IS_IF);
 	}
 	return result;
 }
@@ -28630,8 +29345,9 @@ bool SparkEqualFoldedValues(ClientContext &context, const Expression &left, cons
 		return false;
 	}
 	auto fold = [&](const Expression &value, Value &result) {
-		return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
-		       !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
+		// (never a Nondeterministic value: spark_partition_id(), input_file_name(), reflect)
+		return value.IsFoldable() && !value.IsVolatile() && !SparkIsNondeterministic(value) &&
+		       !ContainsSubquery(value) && !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
 		       ExpressionExecutor::TryEvaluateScalar(context, value, result);
 	};
 	Value a, b;
@@ -31683,8 +32399,25 @@ void TruncDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 void RegisterSparkTestHooks(ExtensionLoader &loader);
 
+void NondeterministicValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterSparkTestHooks(loader);
+	{
+		// the value of a call Spark keeps Nondeterministic and never folds (spark_partition_id(), input_file_name(),
+		// reflect): an identity the dialect's fold rules read as nondeterministic (SparkIsNondeterministic); not
+		// VOLATILE (DuckDB rejects that in a window's PARTITION BY / ORDER BY and under TRY), so DuckDB may fold it
+		// (spark_nondeterministic_nullable: the same for a value Spark declares nullable, reflect's)
+		for (auto name : {"spark_nondeterministic_value", "spark_nondeterministic_nullable"}) {
+			ScalarFunctionSet set {Identifier(string(name))};
+			for (auto &type : {LogicalType::INTEGER, LogicalType::BIGINT, LogicalType::VARCHAR}) {
+				set.AddFunction(ScalarFunction({type}, type, NondeterministicValueKernel));
+			}
+			loader.RegisterFunction(set);
+		}
+	}
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
 	auto lag = LagFun::GetFunction(), lead = LeadFun::GetFunction();
@@ -31881,7 +32614,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"concat_ws_arg", BindConcatWsArg},
 	    {"sequence", BindSequence},
 	    {"case_when", BindMarkedConditional<BindCaseWhen<false>>},
-	    {"if_value", BindMarkedConditional<BindCaseWhen<true>>},
+	    {"if_value", BindMarkedConditional<BindCaseWhen<true>, true>},
 	    {"join_condition", BindJoinCondition},
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},
@@ -31956,6 +32689,14 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"inline_outer_as_rows", BindInlineAsRows<true>},
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
+	{
+		// spark_push_barrier(x): x, of its own type; a call the dialect's macros put between their own test and the
+		// argument so that PushFoldableIntoBranches stops there (it is not a call Spark pushes into)
+		ScalarFunction barrier(Identifier("spark_push_barrier"), {LogicalType::ANY}, LogicalType::ANY,
+		                       OneRowValueFunction, BindOneRowValue);
+		barrier.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		loader.RegisterFunction(barrier);
+	}
 	{
 		ScalarFunction one_row(Identifier("one_row_value"), {LogicalType::ANY}, LogicalType::ANY, OneRowValueFunction,
 		                       BindOneRowValue);
