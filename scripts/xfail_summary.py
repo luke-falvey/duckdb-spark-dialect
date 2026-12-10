@@ -244,6 +244,16 @@ def main():
               "- `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a "
               "NullPointerException (over `range()` or a table), its interpreted path (VALUES) and a folded literal give "
               "NULL; codegen-dependent (D7), the dialect answers NULL. Fuzzer known difference.",
+              "- An ANSI `sum` of BIGINT values whose exact total fits but a partial sum does not (D7, row order and "
+              "partition layout; tables fixture conf seed 9167, live 3.5.10): Spark adds with `Math.addExact` row by "
+              "row within a partition and then merges the partition buffers, so whether ARITHMETIC_OVERFLOW is raised "
+              "depends on the order rows arrive in. The same three rows succeed as a parquet table and overflow after "
+              "`REPARTITION(3)`; over local[2], `VALUES (1L), (MIN), (-1L)` overflows and `VALUES (MIN), (-1L), (1L)` "
+              "does not. With DISTINCT the order is also the hash-distinct order: `sum(DISTINCT least(bi, k))` over "
+              "the fuzz views raises in Spark grouped by g but not over the parquet tables. The dialect checks every "
+              "addition the same way, in its own order, so either engine can raise where the other does not; a "
+              "final-only range check would diverge from Spark's per-row semantics. Fuzzer known difference "
+              "(`duck_error` ARITHMETIC_OVERFLOW long overflow with `sum(` under ANSI).",
               "- TIMESTAMP values in a daylight-saving fall-back hour (owner decision: documented, not emulated). The "
               "dialect represents a Spark TIMESTAMP as the session wall clock (a naive DuckDB TIMESTAMP), so under a "
               "session zone with DST the two instants of the repeated hour share one value. Inside one expression the "

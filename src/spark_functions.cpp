@@ -605,10 +605,12 @@ struct Builder {
 				// (concat(filter(NULL, f), CAST(NULL AS ARRAY<INT>)), tables fixture seed 9168): Spark's result is
 				// NULL too, but its Concat evaluates every child row by row, so the higher-order argument stays
 				// evaluated (an error it raises still surfaces): spark_eval_discard(NULL::T, <it>), which no rewrite
-				// drops. Any further held argument of the call is dropped with the fold
+				// drops; so is every further held argument (none of them was restored either)
 				vector<ExprP> discard;
 				discard.push_back(std::move(result));
-				discard.push_back(std::move(held[i].second));
+				for (idx_t j = i; j < held.size(); j++) {
+					discard.push_back(std::move(held[j].second));
+				}
 				return Spark("spark_eval_discard", std::move(discard));
 			}
 			if (!restored) {

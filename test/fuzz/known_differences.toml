@@ -498,3 +498,18 @@ FROM VALUES (2147483647) AS v(i) EXCEPT SELECT 0D is 2147483648.0), and the dial
 that rule in Spark alone (table semantics) and gets the exact value. Over tables the dialect collapses like Spark
 (test/cases/simplify_casts_collapse.sql, simplify_casts.sql)."""
 example = "SELECT CAST(~k + i AS FLOAT) FROM VALUES (2147483583, -1) AS v(i, k) EXCEPT SELECT 0D"
+
+[[difference]]
+signature = "duck_error|*ARITHMETIC_OVERFLOW] long overflow*"
+sql = '(?i)\bsum\s*\('
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Row-order / partition-layout dependent in Spark itself (D7; coordinator ruling, tables fixture conf seed
+9167; live 3.5.10): an ANSI sum of BIGINT adds with Math.addExact row by row within a partition, then merges the
+partition buffers, so a sum whose exact total fits but whose partial sum does not raises ARITHMETIC_OVERFLOW or not
+depending on the order rows arrive in: the same three rows succeed as a parquet table and overflow after
+REPARTITION(3); over local[2] VALUES (1L), (MIN), (-1L) overflows and VALUES (MIN), (-1L), (1L) does not. With
+DISTINCT the order is also the hash-distinct order (sum(DISTINCT least(bi, k)) over the fuzz views raises in Spark
+grouped by g, not over the parquet tables). The dialect checks every addition the same way in its own order; Spark
+succeeding means the exact total fits, so the dialect's overflow there is an order artefact. Covers only the dialect
+raising where Spark succeeds."""
+example = "SELECT sum(v) FROM VALUES (9223372036854775807L), (1L), (-1L) AS t(v)"
