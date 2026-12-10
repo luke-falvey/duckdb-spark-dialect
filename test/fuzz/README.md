@@ -54,6 +54,11 @@ the dialect, the seed, both engines' results, and a `signature` that groups find
 
 Everything is reproducible from the seed: the same seed and budget generate the same inputs.
 
+The fuzz tables `t` and `u` are views of VALUES, and the Spark oracle keeps its default `ConvertToLocalRelation`
+over them, as the dialect models it (`--table-semantics` excludes the rule, as the oracle did before round 42).
+`tables_fixture.py` runs the same differential with `t` and `u` as parquet tables in both engines (same arguments;
+not part of the gate yet).
+
 ## Outcomes
 
 `compare.py` classifies a query's results in Spark, `spark` and `spark_strict`:
@@ -112,7 +117,7 @@ nesting it grows as k^depth: give such functions a kernel or a body that uses ea
 An entry matches findings by a `signature` glob, an optional `sql` regular expression and an optional `conf` table of
 settings (`conf = { "spark.sql.ansi.enabled" = "true" }`: only findings drawn under those settings by `--conf-fuzz`
 match, and `replay.py --known` runs the example under them; an optional `spark_conf` table is set in Spark alone
-while the example replays, e.g. to exclude ConvertToLocalRelation as the fuzzers do, and never takes part in matching); matched findings are reported as `known` and do not fail
+while the example replays, e.g. to exclude ConvertToLocalRelation as the fuzzers did before round 42, and never takes part in matching); matched findings are reported as `known` and do not fail
 a run. A numeric tolerance narrows an entry to mismatches in numbers alone: `rel_tol` bounds the relative difference
 of the results, `input_abs_tol` bounds the absolute difference by that fraction of the query's largest numeric literal
 (for cancellation noise whose exact result can be 0); `replay.py --known` also fails an example outside its tolerance. Add an entry only when a fix would need a disproportionate amount of
