@@ -43,14 +43,16 @@ def is_ordered(sql):
 # The fuzz tables t and u are views of VALUES. Over them Spark's ConvertToLocalRelation (the "LocalRelation early"
 # batch) evaluates projections and filters while optimizing, with the interpreted path and before ConstantFolding: a
 # failing constant under a WHERE no row passes raises nothing, size(map(...)) and map(...)['x'] are not simplified the
-# way they are over a table, and per-row NULL short-circuits follow interpreted rather than generated code. A user's
-# table gets the latter, so the oracle excludes the rule (checked live in 3.5.10: the exclusion takes effect).
+# way they are over a table, and per-row NULL short-circuits follow interpreted rather than generated code. The
+# dialect models that default Spark plan over VALUES (OverLocalRelation), so the oracle keeps the rule too: with it
+# excluded (--table-semantics, the default from round 7 to round 41) the two disagreed by construction (conf-fuzz
+# seed 9164 #7, differential seed 9165). Real tables are test/fuzz/tables_fixture.py's job.
 EXCLUDE_LOCAL_RELATION = ("spark.sql.optimizer.excludedRules",
                           "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation")
 
 
 class Differential:
-    def __init__(self, timeout=20.0, strict=True, setup=None, table_semantics=True):
+    def __init__(self, timeout=20.0, strict=True, setup=None, table_semantics=False):
         self.spark = SparkOracle()
         if table_semantics:
             self.spark.set_conf(*EXCLUDE_LOCAL_RELATION)
@@ -172,9 +174,11 @@ def main():
     ap.add_argument("--reduce-limit", type=int, default=40, help="reduce at most this many new signatures")
     ap.add_argument("--sql-file", help="statements (one per blank-line separated block) to run instead")
     ap.add_argument("--timeout", type=float, default=20.0)
+    ap.add_argument("--table-semantics", action="store_true",
+                    help="exclude Spark's ConvertToLocalRelation in the oracle, so it plans the VALUES fixture as a "
+                         "table (the dialect does not: it follows default Spark over VALUES)")
     ap.add_argument("--local-relation", action="store_true",
-                    help="keep Spark's ConvertToLocalRelation over the VALUES fixture (by default it is excluded, so "
-                         "Spark plans the fuzz tables as it would a table)")
+                    help="no effect: Spark's default ConvertToLocalRelation is kept (the default since round 42)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--conf-fuzz", action="store_true",
                     help="each batch of 100 queries runs under a random assignment of the emulated semantic settings")
@@ -198,7 +202,7 @@ def main():
         shapes = set(args.shapes.split(",")) if args.shapes else None
         queries = list(gen.generate(args.seed, args.budget, args.depth, shapes))
 
-    diff = Differential(args.timeout, strict=not args.no_strict, table_semantics=not args.local_relation)
+    diff = Differential(args.timeout, strict=not args.no_strict, table_semantics=args.table_semantics)
     conf_space = emulated_settings() if args.conf_fuzz else {}
     conf_rng = random.Random(args.seed + 1)
     if args.conf:

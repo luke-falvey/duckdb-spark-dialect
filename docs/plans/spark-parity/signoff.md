@@ -423,6 +423,16 @@ a literal fold error under an emptying WHERE now raises in Spark as in the diale
 `CASE ti WHEN element_at(ai, 0) THEN bin ELSE bin END` now shows the table behaviour (SimplifyConditionals), handled in
 round 4.
 
+**Reverted in round 42.** The dialect models default Spark over a VALUES table (`OverLocalRelation`: the early,
+interpreted evaluation and its SimplifyCasts / InferFiltersFromConstraints ordering), so with the rule excluded in the
+oracle alone the two modelled different plans by construction, and the nightly seeds kept hitting that class (conf-fuzz
+seed 9164 #7 `NULL_MAP_KEY`, differential seed 9165 FLOAT up-casts; known_differences entries with a `spark_conf`).
+An experiment on the round-41 build (seeds 9164 / 9165, differential and conf-fuzz, budget 3,000) gave the same gate
+failures with the rule kept as with it excluded (0 / 0 / 0 / 1 both ways) and removed the oracle-setting mismatches, so
+the oracle now keeps Spark's default (`--table-semantics` restores the exclusion). Table semantics are measured with
+real tables instead: `test/fuzz/tables_fixture.py` runs the differential over parquet tables in both engines (not
+gating yet; its first runs found a CHAR / VARCHAR column class the views cannot reach).
+
 ### Every fuzz-table column is nullable
 
 A second fixture artefact (phase 3b, seed 9017): Spark's `ResolveInlineTables` marks a `VALUES` column that holds no
