@@ -10,6 +10,12 @@ CREATE TABLE ocg_t (id INT, s STRING) USING parquet;
 -- @setup
 INSERT INTO ocg_t VALUES (1, '1'), (2, 'x'), (3, NULL), (4, '20'), (5, '-3');
 
+-- @setup
+CREATE TABLE ocg_d (id INT, x INT, y INT, z INT) USING parquet;
+
+-- @setup
+INSERT INTO ocg_d VALUES (1, 0, 0, 0), (2, 0, 1, 9), (3, 1, 0, NULL), (4, NULL, NULL, 2);
+
 SELECT id FROM ocg_t WHERE s = 'x' OR CAST(s AS INT) > 5 OR CAST(s AS INT) < 0 ORDER BY id;
 
 SELECT id FROM ocg_t WHERE s = 'x' OR (s <> 'x' AND CAST(s AS INT) > 5) OR CAST(s AS INT) < 0 ORDER BY id;
@@ -40,3 +46,16 @@ SELECT id FROM ocg_t WHERE NOT (s = 'x' OR s IS NULL OR CAST(s AS INT) > 5) ORDE
 SELECT id FROM ocg_t WHERE s = 'x' OR NOT (s IS NULL OR CAST(s AS INT) < 5) OR CAST(s AS INT) = -3 ORDER BY id;
 
 SELECT id FROM ocg_t WHERE ((((s = 'x' OR CAST(s AS INT) > 15) AND s IS NOT NULL) OR CAST(s AS INT) = 1) AND id > 0) OR CAST(s AS INT) = -3 ORDER BY id;
+
+-- divisions guarded by the operands before them, at several nesting levels (3b's probe)
+SELECT id, (x <> 0 AND 1/x > 0) OR (y <> 0 AND 1/y > 0) FROM ocg_d ORDER BY id;
+
+SELECT id, id > 0 AND (z > 5 OR ((x <> 0 AND 1/x > 0) OR (y <> 0 AND 1/y > 0))) AS r FROM ocg_d ORDER BY id;
+
+SELECT id, (x = 0 OR 1/x > 0) AND (y = 0 OR 1/y > 0) AND (z > 1 OR (x <> 0 AND 1/x > 1)) FROM ocg_d ORDER BY id;
+
+SELECT id FROM ocg_d WHERE id > 0 AND (z > 5 OR ((x <> 0 AND 1/x > 0) OR (y <> 0 AND 1/y > 0))) ORDER BY id;
+
+SELECT id, NOT ((x = 0 OR 1/x > 0) AND (y = 0 OR 1/y > 0)) OR (z IS NULL AND 1/z > 0) FROM ocg_d ORDER BY id;
+
+SELECT id, coalesce((x <> 0 AND 1/x > 0) OR (y <> 0 AND 1/y > 0), false) FROM ocg_d ORDER BY id;

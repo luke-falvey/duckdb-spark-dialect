@@ -20066,6 +20066,20 @@ static unique_ptr<Expression> UndecidedTest(const Expression &expr, bool not_tru
 		for (auto &child : e->Cast<BoundConjunctionExpression>().GetChildren()) {
 			tests.push_back(UndecidedTest(*child, not_true));
 		}
+		if (result_type == ExpressionType::CONJUNCTION_OR) {
+			// an Or of tests as CASE WHEN t1 THEN true WHEN t2 THEN true ... ELSE false END (the tests are never NULL):
+			// DuckDB's DistributivityRule factors a term common to an Or's operands in front of it, evaluating it on
+			// every row, where the CASE selects each test in order
+			auto result = make_uniq<BoundCaseExpression>(LogicalType::BOOLEAN);
+			for (auto &test : tests) {
+				BoundCaseCheck check;
+				check.when_expr = std::move(test);
+				check.then_expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+				result->CaseChecksMutable().push_back(std::move(check));
+			}
+			result->ElseMutable() = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+			return std::move(result);
+		}
 		unique_ptr<Expression> result = std::move(tests[0]);
 		for (idx_t i = 1; i < tests.size(); i++) {
 			result = make_uniq<BoundConjunctionExpression>(result_type, std::move(result), std::move(tests[i]));
