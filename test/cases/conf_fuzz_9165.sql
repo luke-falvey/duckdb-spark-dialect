@@ -67,3 +67,10 @@ SELECT g FROM cf65_t WHERE g < 0 AND timestamp_millis(9223372036854776) IS NOT N
 SELECT g, timestamp_millis(9223372036854776) IS NULL FROM cf65_t ORDER BY g, k;
 
 SELECT g FROM cf65_t WHERE g < 0 AND timestamp_seconds(9223372036854776) IS NOT NULL ORDER BY g;
+
+-- map_from_arrays is nullable only as its arrays are: over collect_list / array(...) its IS [NOT] NULL folds
+SELECT g FROM cf65_t GROUP BY g HAVING map_from_arrays(collect_list(k), collect_list(s)) IS NOT NULL ORDER BY g;
+
+SELECT g, map_from_arrays(collect_list(k), collect_list(s)) IS NULL FROM cf65_t GROUP BY g ORDER BY g;
+
+SELECT g FROM cf65_t GROUP BY g HAVING map_from_arrays(array(max(k)), array(max(CAST(s AS INT)))) IS NOT NULL ORDER BY g;

@@ -12288,6 +12288,30 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 			// map_from_arrays, which DuckDB's map(...) also binds and which is nullable
 			return true;
 		}
+		if (name == "map" && func.GetChildren().size() == 2) {
+			// map_from_arrays (MapFromArrays: nullable as its arrays are, left.nullable || right.nullable; py4j 3.5.10):
+			// map_from_arrays(collect_list(x), collect_list(s)) IS NOT NULL is true without evaluating either
+			auto unwrap = [](const Expression *list) -> const Expression * {
+				// the key checks (map_duplicate_check_keys, map_length_check(keys, values), which returns its keys) and
+				// LAST_WIN's list_select, as IsSparkMapConstructor reads them
+				while (list->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+					auto &call = list->Cast<BoundFunctionExpression>();
+					auto &call_name = call.Function().GetName().GetIdentifierName();
+					auto kernel = call.BindInfo() ? dynamic_cast<const SparkKernelData *>(call.BindInfo().get()) : nullptr;
+					bool length_check = kernel && StringUtil::StartsWith(kernel->key, "map_length_check") &&
+					                    call.GetChildren().size() == 2;
+					if (call_name == "list_value" ||
+					    !(call.GetChildren().size() == 1 || length_check ||
+					      (call_name == "list_select" && call.GetChildren().size() == 2))) {
+						break;
+					}
+					list = call.GetChildren()[0].get();
+				}
+				return list;
+			};
+			return IsNonNullableAggregateValue(*unwrap(func.GetChildren()[0].get()), aggregates) &&
+			       IsNonNullableAggregateValue(*unwrap(func.GetChildren()[1].get()), aggregates);
+		}
 		if (name == "spark_kernel" && !func.GetChildren().empty() && func.BindInfo()) {
 			// array_sort's result wrapper (a HigherOrderFunction: nullable as its arguments are, array_sort(
 			// collect_set(x)) IS NULL is false, conf-fuzz seed 9165), and size (Size: nullable as its child is)
