@@ -85,10 +85,10 @@ const SparkMacro SPARK_MACROS[] = {
             "bypass this error.') ELSE list_extract(choices, 0) END, " S "elt_index(n), l)"},
     // a part number 0 is INVALID_INDEX_OF_ZERO when the query runs (also without ANSI), checked first; an empty
     // delimiter does not split (Spark's splitSQL): the string is part 1 and part -1
-    {"split_part", "(s, d, i) AS CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "
+    {"split_part", "(s, d, i) AS " S "spark_call_mark(CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "
                    "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).') "
                    "WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) "
-                   "ELSE " S "spark_nullable_value(split_part(" S "as_string(s), d, i)) END"},
+                   "ELSE " S "spark_nullable_value(split_part(" S "as_string(s), d, i)) END)"},
     {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
     {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(" S "internal_double(x)) ELSE CAST(x AS VARCHAR) END, d, typeof(x) IN ('FLOAT', 'DOUBLE'))"},
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
@@ -318,7 +318,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
-    {"array_contains", "(a, v) AS CASE WHEN " S "null_type_check(a, 'array_contains') IS NULL OR " S "null_type_check(v, 'array_contains') IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
+    {"array_contains", "(a, v) AS " S "spark_call_mark(CASE WHEN " S "null_type_check(a, 'array_contains') IS NULL OR " S "null_type_check(v, 'array_contains') IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END)"},
     {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(" S "elem_array(a, v), " S "elem_value(" S "elem_interval_check(v, a), a)) END"},
     {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(" S "elem_value(" S "elem_interval_check(v, a), a), " S "elem_array(a, v)) END"},
     // (ArrayCompact is RuntimeReplaceable by ArrayFilter, and ArraySort's default comparator a lambda: Spark higher-order
@@ -341,7 +341,7 @@ const SparkMacro SPARK_MACROS[] = {
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
     {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
     {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
-    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR " S "null_type_check(v, 'array_position', a) IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(" S "elem_array(a, v)), " S "binary_collated(" S "elem_value(v, a))) AS BIGINT), 0) END"},
+    {"array_position", "(a, v) AS " S "spark_call_mark(CASE WHEN a IS NULL OR " S "null_type_check(v, 'array_position', a) IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(" S "elem_array(a, v)), " S "binary_collated(" S "elem_value(v, a))) AS BIGINT), 0) END)"},
     {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(" S "elem_array(a, v), lambda __l_x: __l_x IS NULL OR __l_x != " S "elem_value(v, a)) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda __l_i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
@@ -398,7 +398,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
     // ---- json ----
-    {"get_json_object", "(j, p) AS CASE WHEN NOT starts_with(" S "spark_push_barrier(p), '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END"},
+    {"get_json_object", "(j, p) AS " S "spark_call_mark(CASE WHEN NOT starts_with(" S "spark_push_barrier(p), '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END)"},
     {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(" S "spark_json_controls(j) AS JSON))) AS INTEGER) END"},
     {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(" S "spark_json_controls(j) AS JSON))) END"},
 

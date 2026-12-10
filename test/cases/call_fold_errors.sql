@@ -1,0 +1,59 @@
+-- ConstantFolding raises an argument of array_contains, array_position, split_part, get_json_object, element_at or
+-- try_element_at that fails when folded: none of them is a conditional in Spark, so the CASEs the dialect binds for
+-- them are not either, and their children are folded over no rows too. Except where NullPropagation makes the call
+-- NULL first (a NULL literal input of a null-intolerant call), and under a conditional the user wrote (If, CaseWhen,
+-- Coalesce, Nvl2), whose children are folded as conditional branches. Live Spark 3.5.10.
+
+-- @setup
+CREATE TABLE cfe (id INT, i INT, s STRING, ai ARRAY<INT>, m MAP<STRING, INT>) USING parquet;
+
+-- @setup
+INSERT INTO cfe VALUES (1, 1, 'a,b', array(1, 2), map('a', 1)), (2, NULL, NULL, NULL, NULL);
+
+SELECT array_contains(ai, length(regexp_extract('0', '', 3))) FROM cfe WHERE false;
+
+SELECT array_contains(ai, length(regexp_extract('0', '', 3))) AS x FROM cfe WHERE false;
+
+SELECT upper(CAST(array_contains(ai, length(regexp_extract('0', '', 3))) AS STRING)) FROM cfe WHERE false;
+
+SELECT id FROM cfe WHERE array_contains(ai, length(regexp_extract('0', '', 3)));
+
+SELECT id FROM cfe WHERE i > 5 AND array_contains(ai, length(regexp_extract('0', '', 3)));
+
+SELECT array_position(ai, length(regexp_extract('0', '', 3))) FROM cfe WHERE false;
+
+SELECT id FROM cfe WHERE array_position(ai, length(regexp_extract('0', '', 3))) > 0 AND i > 5;
+
+SELECT split_part(s, regexp_extract('0', '', 3), 1) FROM cfe WHERE false;
+
+SELECT get_json_object(s, regexp_extract('0', '', 3)) FROM cfe WHERE false;
+
+SELECT element_at(m, regexp_extract('0', '', 3)) FROM cfe WHERE false;
+
+SELECT try_element_at(m, regexp_extract('0', '', 3)) FROM cfe WHERE false;
+
+SELECT element_at(m, regexp_extract('0', '', 3)) FROM cfe WHERE i > 5;
+
+SELECT array_contains(ai, CAST('a' AS INT)) FROM cfe WHERE false;
+
+SELECT array_contains(CAST(NULL AS ARRAY<INT>), length(regexp_extract('0', '', 3))) FROM cfe WHERE false;
+
+SELECT array_position(CAST(NULL AS ARRAY<INT>), length(regexp_extract('0', '', 3))) FROM cfe WHERE false;
+
+SELECT split_part(CAST(NULL AS STRING), regexp_extract('0', '', 3), 1) FROM cfe WHERE false;
+
+SELECT element_at(CAST(NULL AS MAP<STRING, INT>), regexp_extract('0', '', 3)) FROM cfe WHERE false;
+
+SELECT if(i > 0, array_contains(ai, length(regexp_extract('0', '', 3))), false) FROM cfe WHERE false;
+
+SELECT nvl2(s, array_contains(ai, length(regexp_extract('0', '', 3))), false) FROM cfe WHERE false;
+
+SELECT coalesce(s, get_json_object(s, regexp_extract('0', '', 3))) FROM cfe WHERE false;
+
+SELECT CASE WHEN i > 0 THEN split_part(s, regexp_extract('0', '', 3), 1) END FROM cfe WHERE false;
+
+SELECT CASE WHEN i > 0 THEN element_at(m, regexp_extract('0', '', 3)) END AS v FROM cfe WHERE false;
+
+SELECT id, array_contains(ai, i), array_position(ai, 2), split_part(s, ',', 2), element_at(m, 'a'), try_element_at(ai, 5) FROM cfe ORDER BY id;
+
+SELECT id, get_json_object('{"a": 1}', '$.a'), split_part(s, ',', -1) FROM cfe ORDER BY id;

@@ -16685,6 +16685,7 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 }
 
 static bool SparkUserConditional(ClientContext &context, const Expression &expr);
+static bool SparkCallCase(ClientContext &context, const Expression &expr);
 static bool IsNullConstant(const Expression &expr);
 //! OrderedIn's CASE: WHEN v IS NULL THEN NULL, WHEN v = item THEN true ..., ELSE v IN (..)
 static bool OrderedInCase(const Expression &expr) {
@@ -16861,8 +16862,8 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	}
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	    !OrderedInCase(expr)) {
-		// (only In's ordered evaluation is entered below: the dialect's other CASEs stand for Spark conditionals
+	    !OrderedInCase(expr) && !SparkCallCase(context, expr)) {
+		// (only In's ordered evaluation and a marked call's CASE (SparkCallCase) are entered below: the dialect's other CASEs stand for Spark conditionals
 		// (decode, count_if's NullIf, ...) or for null guards NullPropagation removes first, which a CASE alone does
 		// not tell apart)
 		// a conditional that is not foldable itself: ConstantFolding folds its children with isConditionalBranch =
@@ -16872,7 +16873,8 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	}
 	// (In's ordered evaluation, WHEN v IS NULL THEN NULL WHEN v = item THEN true ... ELSE v IN (..), is In, no
 	// conditional: ConstantFolding folds its items and raises: i NOT IN (s, CAST('a' AS INT)) over no rows raises
-	// CAST_INVALID_INPUT under ANSI, live 3.5.10)
+	// CAST_INVALID_INPUT under ANSI, live 3.5.10; so does a marked call's CASE: array_contains(ai,
+	// length(regexp_extract('0', '', 3))) over no rows raises REGEX_GROUP_INDEX, live 3.5.10)
 	if (NullPropagatedFirst(context, expr)) {
 		// NullPropagation runs before ConstantFolding: In of a NULL literal, or a null-intolerant call guarded on a
 		// NULL literal input, is NULL, its other children never folded (CAST(NULL AS INT) NOT IN (s, CAST('a' AS
@@ -16926,6 +16928,7 @@ static bool IsFoldFailure(std::exception &ex) {
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
 const char *SparkConditionalAlias();
 const char *SparkIfAlias();
+const char *SparkCallAlias();
 bool SparkIsConditionalMark(const Expression &expr);
 static string SparkDisplayName(const Expression &expr);
 
@@ -16941,8 +16944,9 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 	if (SparkIsConditionalMark(expr)) {
 		return true;
 	}
-	if (alias.empty() || StringUtil::StartsWith(alias.GetIdentifierName(), "__spark_null_guard")) {
-		// (the dialect's guards: a call's and an And / Or operand's)
+	if (alias.empty() || StringUtil::StartsWith(alias.GetIdentifierName(), "__spark_null_guard") ||
+	    alias == SparkCallAlias()) {
+		// (the dialect's guards: a call's and an And / Or operand's; a call's CASE, SparkCallCase)
 		return false;
 	}
 	// a named root: the statement's own select item at its location and of its name decides (the dialect's guard CASE
@@ -16953,10 +16957,30 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 	}
 	auto &roots = SparkUserConditionalState::Get(context).roots;
 	auto found = roots.find(expr.GetQueryLocation().offset);
-	if (found == roots.end() || found->second.first != alias.GetIdentifierName()) {
+	if (found == roots.end() || found->second.name != alias.GetIdentifierName()) {
 		return true;
 	}
-	return found->second.second;
+	return found->second.conditional;
+}
+
+//! A CASE the dialect binds for a call that is no conditional in Spark and whose children ConstantFolding folds
+//! (array_contains, array_position, split_part, get_json_object, element_at, try_element_at): the mark SparkCallAlias,
+//! or (a select item's root, which carries its column name instead) the location and name of a select item that is
+//! such a call
+static bool SparkCallCase(ClientContext &context, const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &alias = expr.GetAlias();
+	if (alias == SparkCallAlias()) {
+		return true;
+	}
+	if (alias.empty() || !expr.GetQueryLocation().IsValid()) {
+		return false;
+	}
+	auto &roots = SparkUserConditionalState::Get(context).roots;
+	auto found = roots.find(expr.GetQueryLocation().offset);
+	return found != roots.end() && found->second.name == alias.GetIdentifierName() && found->second.call;
 }
 
 //! The children of a node Spark does not fold whole: each folded on its own; FAILS if one does
@@ -17725,8 +17749,8 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child, in_values);
 	});
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable() && OrderedInCase(*expr) &&
-	    FoldFails(context, *expr)) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable() &&
+	    (OrderedInCase(*expr) || SparkCallCase(context, *expr)) && FoldFails(context, *expr)) {
 		// a CASE the dialect builds for a call that is no conditional in Spark (In's ordered evaluation: WHEN v IS NULL
 		// THEN NULL ... ELSE v IN (..)): ConstantFolding raises a part of it that fails first, so no branch is dropped
 		// before it (live 3.5.10, ANSI: CAST(<void value> AS INT) NOT IN (CAST(s AS INT), NULL, CAST('a' AS INT))
@@ -21303,7 +21327,7 @@ static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 
 //! The marks of BindMarkedConditional, after the passes that read them
 static void StripConditionalMarksExpression(Expression &expr) {
-	if (SparkIsConditionalMark(expr)) {
+	if (SparkIsConditionalMark(expr) || expr.GetAlias() == SparkCallAlias()) {
 		expr.SetAlias(Identifier(""));
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
@@ -27026,10 +27050,16 @@ bool SparkIsConditionalMark(const Expression &expr) {
 	return alias == SparkConditionalAlias() || alias == SparkIfAlias();
 }
 
+//! The mark of a CASE the dialect binds for a call that is no conditional in Spark (spark_call_mark, element_at's
+//! guard): ConstantFolding folds its children and raises what fails (SparkCallCase). Stripped with the conditional marks.
+const char *SparkCallAlias() {
+	return "__spark_call";
+}
+
 //! An expression's name in a message: its alias, unless that is the conditional mark (or none), else its text
 static string SparkDisplayName(const Expression &expr) {
 	auto &alias = expr.GetAlias();
-	if (alias.empty() || SparkIsConditionalMark(expr)) {
+	if (alias.empty() || SparkIsConditionalMark(expr) || alias == SparkCallAlias()) {
 		return expr.ToString();
 	}
 	return alias.GetIdentifierName();
@@ -29681,6 +29711,8 @@ ExprP BindElementAtImpl(FunctionBindExpressionInput &input) {
 	auto guarded = [&](ExprP value) -> ExprP {
 		auto null_value = b.NullOf(value->GetReturnType());
 		auto body = b.Case(std::move(guard), std::move(null_value), std::move(value));
+		// (ElementAt is no conditional: ConstantFolding folds its children, SparkCallCase)
+		body->SetAlias(Identifier(SparkCallAlias()));
 		return InvokeBoundValues(b, std::move(body), std::move(sources));
 	};
 	if (type.id() == LogicalTypeId::MAP) {
@@ -33546,6 +33578,16 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"check_arg", BindCheckArg},
 	    {"elem_interval_check", BindElemIntervalCheck},
 	    {"null_type_check", BindNullTypeCheck},
+	    {"spark_call_mark",
+	     [](FunctionBindExpressionInput &input) {
+		     // spark_call_mark(<the CASE of a call that is no conditional in Spark>): marked, SparkCallCase
+		     CheckArgs(input, "spark_call_mark", 1, 1);
+		     auto result = Arg(input, 0);
+		     if (result->GetExpressionClass() == ExpressionClass::BOUND_CASE && result->GetAlias().empty()) {
+			     result->SetAlias(Identifier(SparkCallAlias()));
+		     }
+		     return result;
+	     }},
 	    {"strict_no_interval", BindStrictNoInterval},
 	    {"unname_struct", BindUnnameStruct},
 	    {"array_widen", BindArrayWiden},

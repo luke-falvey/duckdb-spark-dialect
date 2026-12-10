@@ -144,9 +144,18 @@ public:
 //! (SparkUserConditional)
 class SparkUserConditionalState final : public ClientContextState {
 public:
-	//! a named select item's location -> (its name, whether it is a conditional the user wrote); a view's items index
-	//! the view's own text, so only a location and name that both match decide
-	unordered_map<idx_t, std::pair<string, bool>> roots;
+	struct Root {
+		//! the select item's name
+		string name;
+		//! a conditional the user wrote
+		bool conditional;
+		//! a call of a function that is no conditional in Spark and that the dialect binds to a CASE whose
+		//! children ConstantFolding folds as Spark's (SparkCallCase: array_contains, element_at, ...)
+		bool call;
+	};
+	//! a named select item's location -> what it is; a view's items index the view's own text, so only a location and
+	//! name that both match decide
+	unordered_map<idx_t, Root> roots;
 	static SparkUserConditionalState &Get(ClientContext &context) {
 		return *context.registered_state->GetOrCreate<SparkUserConditionalState>("spark_user_conditionals");
 	}
