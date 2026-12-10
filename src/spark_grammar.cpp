@@ -3015,7 +3015,13 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		} else {
 			throw BinderException("%s: unsupported method %s.%s", name, cls, method);
 		}
-		return SparkCall("as_string", std::move(result));
+		// CallMethodViaReflection is Nondeterministic: never folded (spark_nondeterministic_value)
+		auto text = SparkCall("as_string", std::move(result));
+		if (func.HasQueryLocation()) {
+			// (named as written, WrittenReflectName; the marker is a naming wrapper too)
+			text->SetQueryLocation(func.GetQueryLocation());
+		}
+		return SparkCall("spark_nondeterministic_nullable", std::move(text));
 	}
 	if (name == "count" && func.GetArguments().size() > 1 && !func.ExportState()) {
 		// count(a, b, ...) counts the rows where all of the expressions are not NULL; with DISTINCT, distinct tuples
@@ -6073,7 +6079,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
 			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "null_test_operand",
-			                                               "json_tuple_arg"};
+			                                               "json_tuple_arg", "spark_nondeterministic_value",
+			                                               "spark_nondeterministic_nullable"};
 			if (name == "as_string" && WrittenReflectName(func, out)) {
 				return true;
 			}
@@ -9764,7 +9771,8 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 		static const unordered_set<string> WRAPPERS = {
 		    "as_sum_operand",   "check_arg",      "as_string",     "as_text_or_binary",   "as_int",
 		    "as_double_param",  "as_binary",      "narrow_int",    "binary_collated",     "concat_ws_arg",
-		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg", "null_test_operand"};
+		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg", "null_test_operand",
+		    "spark_nondeterministic_value", "spark_nondeterministic_nullable"};
 		// the operators the parser writes as functions of the spark schema (BinaryOperator, comparisons, unary minus),
 		// by Spark's pretty names: Spark's arithmetic and comparisons are no function calls
 		static const unordered_map<string, string> OPERATORS = {

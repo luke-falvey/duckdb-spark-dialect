@@ -437,11 +437,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"current_user", "() AS current_user"},
     {"user", "() AS current_user"},
     {"session_user", "() AS current_user"},
-    // (Nondeterministic in Spark, never folded: one value, read through random() so that nothing folds it either)
-    {"input_file_name", "() AS left(CAST(random() AS VARCHAR), 0)"},
-    {"input_file_block_start", "() AS CAST(0 * random() - 1 AS BIGINT)"},
-    {"input_file_block_length", "() AS CAST(0 * random() - 1 AS BIGINT)"},
-    {"spark_partition_id", "() AS CAST(0 * random() AS INTEGER)"},
+    // (Nondeterministic in Spark, never folded: one value, marked so that the dialect's rules do not fold it either;
+    // not volatile, which DuckDB rejects in a window's PARTITION BY / ORDER BY and under TRY)
+    {"input_file_name", "() AS " S "spark_nondeterministic_value('')"},
+    {"input_file_block_start", "() AS " S "spark_nondeterministic_value(CAST(-1 AS BIGINT))"},
+    {"input_file_block_length", "() AS " S "spark_nondeterministic_value(CAST(-1 AS BIGINT))"},
+    {"spark_partition_id", "() AS " S "spark_nondeterministic_value(0)"},
     {"bitmap_construct_agg", "(p) AS " S "bitmap_from_positions(list(p))"},
     {"bitmap_or_agg", "(b) AS " S "bitmap_or_list(list(b))"},
     {"bitmap_count", "(b) AS " S "bitmap_count_impl(b)"},

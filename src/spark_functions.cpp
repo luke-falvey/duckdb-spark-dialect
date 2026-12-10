@@ -12936,8 +12936,9 @@ bool SparkIsNondeterministic(const Expression &expr) {
 		// time zone is one value for the whole query, and date_format(...) over it is deterministic in Spark (seed 9132:
 		// CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin))
 		auto &own_name = func.Function().GetName().GetIdentifierName();
-		own = func.Function().GetStability() == FunctionStability::VOLATILE && own_name != "error" &&
-		      own_name != "spark_session_timezone" && !IsMapKeyCheckKernel(func);
+		own = (func.Function().GetStability() == FunctionStability::VOLATILE && own_name != "error" &&
+		       own_name != "spark_session_timezone" && !IsMapKeyCheckKernel(func)) ||
+		      own_name == "spark_nondeterministic_value" || own_name == "spark_nondeterministic_nullable";
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
 	} else if (expr.IsVolatile()) {
@@ -13844,6 +13845,9 @@ bool IsSparkNondeterministic(const Expression &e) {
 		if (name == "spark_kernel" && func.BindInfo()) {
 			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
 			name = StringUtil::Lower(key.substr(0, key.find('(')));
+		}
+		if (name == "spark_nondeterministic_value" || name == "spark_nondeterministic_nullable") {
+			return true;
 		}
 		if (func.Function().GetStability() == FunctionStability::VOLATILE &&
 		    (name.find("rand") != string::npos || name.find("uuid") != string::npos ||
@@ -17027,8 +17031,8 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		// STRING)), false) is if(c, false, false): seed 9142, the condition never evaluated)
 		// (not what Spark never folds: an elt, a higher-order function)
 		auto fold = [&](const Expression &value, Value &result) {
-			return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
-			       !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
+			return value.IsFoldable() && !value.IsVolatile() && !SparkIsNondeterministic(value) &&
+			       !ContainsSubquery(value) && !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
 			       ExpressionExecutor::TryEvaluateScalar(context, value, result);
 		};
 		Value else_value;
@@ -19042,8 +19046,8 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 		return e.GetExpressionClass() == ExpressionClass::BOUND_CASE && SparkIsConditionalMark(e);
 	};
 	auto spark_foldable = [](const Expression &e) {
-		return e.IsFoldable() && !e.IsVolatile() && !ContainsHigherOrderFunction(e) && !ContainsSubquery(e) &&
-		       !ContainsEltIndexError(e);
+		return e.IsFoldable() && !e.IsVolatile() && !SparkIsNondeterministic(e) && !ContainsHigherOrderFunction(e) &&
+		       !ContainsSubquery(e) && !ContainsEltIndexError(e);
 	};
 	if (spark_conditional(*expr)) {
 		// SimplifyConditionals: a branch whose condition folds to false / NULL is dropped, one that folds to true ends
@@ -31732,8 +31736,25 @@ void TruncDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 void RegisterSparkTestHooks(ExtensionLoader &loader);
 
+void NondeterministicValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterSparkTestHooks(loader);
+	{
+		// the value of a call Spark keeps Nondeterministic and never folds (spark_partition_id(), input_file_name(),
+		// reflect): an identity the dialect's fold rules read as nondeterministic (SparkIsNondeterministic); not
+		// VOLATILE (DuckDB rejects that in a window's PARTITION BY / ORDER BY and under TRY), so DuckDB may fold it
+		// (spark_nondeterministic_nullable: the same for a value Spark declares nullable, reflect's)
+		for (auto name : {"spark_nondeterministic_value", "spark_nondeterministic_nullable"}) {
+			ScalarFunctionSet set {Identifier(string(name))};
+			for (auto &type : {LogicalType::INTEGER, LogicalType::BIGINT, LogicalType::VARCHAR}) {
+				set.AddFunction(ScalarFunction({type}, type, NondeterministicValueKernel));
+			}
+			loader.RegisterFunction(set);
+		}
+	}
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
 	auto lag = LagFun::GetFunction(), lead = LeadFun::GetFunction();

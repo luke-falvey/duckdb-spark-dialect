@@ -133,3 +133,13 @@ SELECT if(regexp_extract(s, '(a)', 5) = '', 'a', 'b') LIKE 'z' FROM s59b_t;
 SELECT unix_timestamp(s, raise_error('boom')) AS v FROM s59b_t;
 
 SELECT to_unix_timestamp(s, raise_error('boom')) AS v FROM s59b_t;
+
+SELECT if(regexp_extract(s, '(a)', 5) = '', false, b AND reflect('java.lang.String', 'valueOf', 1) = 'x') FROM s59b_t;
+
+SELECT sum(1) OVER (PARTITION BY spark_partition_id()) AS v FROM s59b_t;
+
+SELECT rank() OVER (ORDER BY spark_partition_id(), s) AS v FROM s59b_t;
+
+SELECT get_json_object(input_file_name(), '$.a') AS v FROM s59b_t;
+
+SELECT spark_partition_id() AS p, count(*) AS c FROM s59b_t GROUP BY spark_partition_id();
