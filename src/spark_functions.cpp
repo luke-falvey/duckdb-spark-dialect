@@ -30959,7 +30959,9 @@ void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
 //! Spark evaluates an IN list left to right and stops at the first match: under ANSI mode 1 IN ('abc', 1) raises
 //! CAST_INVALID_INPUT and 1 IN (1, 'abc') is true, and a NULL value is NULL without evaluating the list. DuckDB
 //! rewrites a short IN into an OR and, since v2.0.1, folds a constant OR to TRUE past a branch that cannot be
-//! evaluated, so a list with an item that can raise is a CASE, whose conditions keep their order.
+//! evaluated, so a list with an item that can raise for a row is a CASE, whose conditions keep their order: an item
+//! that is not foldable, or whose folding fails, or any such item of a foldable value (an item that folds on its own is
+//! a constant when the IN runs).
 ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in, ClientContext &context) {
 	auto &children = in->GetChildrenMutable();
 	bool can_throw = false;
