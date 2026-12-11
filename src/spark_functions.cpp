@@ -20036,8 +20036,21 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 				}
 				return is_early;
 			}
+			// a concatenation with a foldable argument that fails: Spark inlines the NULL and evaluates the whole
+			// foldable Concat (every argument: CAST_INVALID_INPUT under ANSI, live 3.5.10, conf-fuzz residual); a NULL
+			// constant here would let DuckDB drop the failing argument, the column keeps it evaluated and folded
+			bool keep_columns = false;
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    expr->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "||") {
+				for (auto &child : expr->Cast<BoundFunctionExpression>().GetChildren()) {
+					keep_columns = keep_columns || (child->IsFoldable() && FoldFails(context, *child));
+				}
+			}
 			bool early_child = false;
 			ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+				if (keep_columns && child->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					return;
+				}
 				early_child = replace(child) || early_child;
 			});
 			if (early_child && inline_early) {
@@ -29239,6 +29252,16 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 		if (auto lookup = MapConstructorLookup(b, *base, *index, MapType::ValueType(type))) {
 			return lookup;
 		}
+		if (index->IsFoldable() && FoldFails(context, *index)) {
+			// DuckDB's binder of map_extract_value evaluates a constant key: a key that fails (m[CAST('a' AS INT)]
+			// under ANSI) would raise while binding, where Spark's ConstantFolding raises it when the plan is
+			// optimized (FoldErrorsPlan raises it there); the key is hidden from the binder
+			auto key_type = index->GetReturnType();
+			ScalarFunction hidden(Identifier("spark_fold_barrier"), {key_type}, key_type, IdentityKernel);
+			hidden.SetStability(FunctionStability::VOLATILE);
+			hidden.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			index = b.Kernel(hidden, std::move(index));
+		}
 		return b.Call("map_extract_value", std::move(base), std::move(index));
 	}
 	if (type.id() == LogicalTypeId::STRUCT) {
@@ -31715,9 +31738,13 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 		} else {
 			fn = JavaRoundKernel<float, HALF_EVEN>;
 		}
-		return b.Kernel(ScalarFunction(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"),
-		                               {type, LogicalType::INTEGER}, type, fn),
-		                b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
+		// (SPECIAL_HANDLING, the executors still make a NULL input NULL: Round / BRound are not NullIntolerant, so
+		// DuckDB's binder must not fold a call with a NULL argument and drop its scale; round(CAST(NULL AS DOUBLE),
+		// CAST('a' AS INT)) raises under ANSI, live 3.5.10)
+		ScalarFunction java_round(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER},
+		                          type, fn);
+		java_round.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		return b.Kernel(java_round, b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
 	}
 	scalar_function_t integral;
 	bool ansi = AnsiEnabled(input.context);
@@ -31753,6 +31780,7 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 	}
 	ScalarFunction function(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER}, type,
 	                        integral);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	if (ansi) {
 		function.SetFallible();
 	}

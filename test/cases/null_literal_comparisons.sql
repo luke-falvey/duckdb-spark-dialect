@@ -75,3 +75,19 @@ SELECT id FROM (SELECT id, z FROM (SELECT id, CAST(NULL AS INT) z FROM nlc) c0) 
 WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nlc) SELECT id FROM c WHERE make_date(z, CAST('a' AS INT), 1) IS NULL AND id > 6 ORDER BY id;
 
 WITH l AS (SELECT * FROM VALUES (1), (2) AS v(id)), c AS (SELECT l.id, CAST(NULL AS INT) z FROM l) SELECT id FROM c WHERE 'a' = z OR id > 6 ORDER BY id;
+
+SELECT round(CAST(NULL AS INT), CAST('a' AS INT)) FROM nlc;
+
+SELECT round(NULL, CAST('a' AS INT)), id FROM nlc ORDER BY id;
+
+SELECT bround(CAST(NULL AS DOUBLE), CAST('a' AS INT)) FROM nlc;
+
+SELECT id FROM nlc WHERE round(CAST(NULL AS INT), CAST('a' AS INT)) IS NULL ORDER BY id;
+
+SELECT id, round(CAST(NULL AS INT), 1), bround(CAST(NULL AS DOUBLE), 0), round(CAST(id AS DOUBLE), NULL) FROM nlc ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS STRING) w FROM nlc) SELECT id, concat(w, CAST(CAST('a' AS INT) AS STRING)) FROM c ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS STRING) w FROM nlc) SELECT id FROM c WHERE concat(w, CAST(CAST('a' AS INT) AS STRING)) = 'x' OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS STRING) w FROM nlc) SELECT id, concat(w, 'x'), w || y FROM c, (SELECT 'q' y) ORDER BY id;
