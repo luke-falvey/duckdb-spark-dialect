@@ -78,3 +78,25 @@ SELECT id FROM (SELECT id, CAST(NULL AS INT) z FROM nar EXCEPT SELECT id, CAST(N
 SELECT id FROM (SELECT id, 1 z FROM nar INTERSECT SELECT id, CAST(NULL AS INT) z FROM nar) c WHERE 'a' = z OR id > 6 ORDER BY id;
 
 WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT id, z FROM c INTERSECT ALL SELECT id, z FROM c) d WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT id, z FROM c EXCEPT SELECT id, length(s) FROM nar) d WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT id, z FROM c EXCEPT SELECT id, length(s) FROM nar WHERE id > 7) d WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT id, z FROM c EXCEPT SELECT id, z FROM c WHERE id > 7) d WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT id, z FROM c EXCEPT SELECT id, CAST(NULL AS INT) FROM nar WHERE id > 7) d WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT id, z FROM c EXCEPT SELECT id, CAST(NULL AS INT) FROM nar) d WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT z, id FROM c EXCEPT SELECT CAST(NULL AS INT), length(s) FROM nar) d WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT id, z FROM c EXCEPT ALL SELECT id, length(s) FROM nar) d WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM c WHERE c.id IN (SELECT id FROM nar WHERE 'a' = c.z OR id > 6) ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM c WHERE EXISTS (SELECT 1 FROM nar WHERE nar.id = c.id AND ('a' = c.z OR nar.id > 6)) ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM c WHERE NOT EXISTS (SELECT 1 FROM nar WHERE nar.id = c.id AND ('a' = c.z OR nar.id < 7)) ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id, (SELECT max(id) FROM nar WHERE 'a' = c.z OR nar.id > 6) m FROM c ORDER BY id;
