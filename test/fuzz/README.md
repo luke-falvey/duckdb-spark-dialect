@@ -135,8 +135,12 @@ new code, and keep the list short.
 
 Any extension registers objects, so with it loaded a catalog listing shows its own rows: the schema `spark`
 (`information_schema.schemata`, `duckdb_schemas()`), its settings (`spark_ansi_enabled`), its functions and types.
-`isolation.py` enumerates that footprint from the loaded connection itself (the schemas and settings it lists and plain
-DuckDB does not) and drops the rows holding one of those names from both results of a statement that reads a listing
+`isolation.py` enumerates that footprint from the loaded connection itself (what `duckdb_schemas()`, `duckdb_settings()`,
+`duckdb_functions()` and `duckdb_types()` list there and plain DuckDB does not) and checks it against the expected one:
+the schema `spark`, settings named `spark_*`, the 9 aggregates that stay in `main` (`spark_avg`, `spark_avg_exact`,
+`spark_mean`, `spark_sum`, `spark_sum_exact`, `spark_try_avg`, `spark_try_avg_exact`, `spark_try_sum`,
+`spark_try_sum_exact`: DuckDB 2.0.1 rebinds an exported aggregate state by bare name in `system.main` only), listed by
+name, and no type in `main`. Anything else is a `catalog-footprint` finding. It drops the rows holding one of those names from both results of a statement that reads a listing
 (`information_schema`, `SHOW`, `DESCRIBE`, `SUMMARIZE`); the rest of the listing is still compared. A count or other
 aggregate over a listing cannot be filtered and is skipped (`skipped_catalog_count`). `duckdb_*` table functions and the
 `pg_catalog` views stay skipped as a whole: their OIDs shift with every entry an extension registers (round 44; nightly

@@ -489,12 +489,22 @@ def test_isolation_drops_the_extension_catalog_footprint():
         def run(self, sql, timeout=None, want_rows=True):
             return Result("ok", rows=[[("str", n)] for n in self.listings[sql]])
 
-    plain = Fake({"SELECT schema_name FROM duckdb_schemas()": ["main", "pg_catalog"],
-                  "SELECT name FROM duckdb_settings()": ["threads"]})
-    loaded = Fake({"SELECT schema_name FROM duckdb_schemas()": ["main", "pg_catalog", "spark"],
-                   "SELECT name FROM duckdb_settings()": ["threads", "spark_ansi_enabled"]})
-    footprint = extension_footprint(plain, loaded)
-    assert footprint == {"spark", "spark_ansi_enabled"}
+    import isolation
+    q = isolation.FOOTPRINT_QUERIES
+    plain = Fake({q["schemas"]: ["main", "pg_catalog"], q["settings"]: ["threads"], q["main functions"]: ["sum"],
+                  q["main types"]: ["INTEGER"]})
+    loaded = Fake({q["schemas"]: ["main", "pg_catalog", "spark"], q["settings"]: ["threads", "spark_ansi_enabled"],
+                   q["main functions"]: ["sum"] + sorted(isolation.MAIN_SCHEMA_FUNCTIONS), q["main types"]: ["INTEGER"]})
+    footprint, unexpected = extension_footprint(plain, loaded)
+    assert footprint == {"spark", "spark_ansi_enabled"} | isolation.MAIN_SCHEMA_FUNCTIONS and unexpected == []
+    # a function leaked into main, a setting without the prefix, a type in main, another schema: each is a finding
+    leaky = Fake({q["schemas"]: ["main", "pg_catalog", "spark", "spark2"],
+                  q["settings"]: ["threads", "spark_ansi_enabled", "ansi_mode"],
+                  q["main functions"]: ["sum", "spark_avg", "spark_new_helper"], q["main types"]: ["INTEGER", "x"]})
+    names, unexpected = extension_footprint(plain, leaky)
+    assert sorted(unexpected) == ["main functions: spark_new_helper", "main types: x", "schemas: spark2",
+                                  "settings: ansi_mode"]
+    assert "spark_new_helper" not in names
     sql = "SELECT * FROM information_schema.schemata"
     assert CATALOG.search(sql) and not CATALOG_COUNT.search(sql)
     a = Result("ok", rows=[[("str", "memory"), ("str", "main")]])

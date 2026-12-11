@@ -10,7 +10,9 @@ Results must be identical (status ok/error and rows). Nondeterministic statement
 Expected catalog footprint (round 44): any extension registers objects, so a catalog listing shows the extension's own
 rows: its schema `spark` (information_schema.schemata, duckdb_schemas()), its settings (spark_ansi_enabled, ...), its
 functions and types. The footprint is enumerated from the loaded connection itself (what duckdb_schemas(),
-duckdb_settings() list there and not in plain DuckDB), and in a statement that
+duckdb_settings(), duckdb_functions() and duckdb_types() list there and not in plain DuckDB) and checked against the
+expected one (EXTENSION_SCHEMAS, settings named spark_*, the 9 MAIN_SCHEMA_FUNCTIONS, no type in main): anything else
+is a finding. In a statement that
 reads a catalog listing (CATALOG) a row holding one of those names is dropped from both results before they are
 compared; everything else in the listing is still compared. A count over a listing (CATALOG_COUNT) cannot be filtered
 and is skipped (counted as skipped_catalog_count). duckdb_* functions and the pg_catalog views stay skipped as a whole
@@ -61,10 +63,18 @@ CATALOG = re.compile(r"\binformation_schema\b|^\s*(SHOW|DESCRIBE|SUMMARIZE)\b", 
 # ... and those that count or aggregate a listing: no row to drop (documented skip list)
 CATALOG_COUNT = re.compile(r"(?is)\b(count|sum|max|min|string_agg|list|array_agg)\s*\(.*\binformation_schema\b")
 
-# the extension's schemas and settings are what a compared listing can show (information_schema.schemata, SHOW ...);
-# its functions and types appear only in duckdb_functions() / duckdb_types(), which are skipped (NONDETERMINISTIC),
-# and their names (size, nvl, ...) would drop unrelated rows (a column named size)
-FOOTPRINT_QUERIES = ["SELECT schema_name FROM duckdb_schemas()", "SELECT name FROM duckdb_settings()"]
+# The extension's expected catalog footprint. Anything else it adds to DuckDB's catalog is a finding
+# (catalog-footprint), so a function leaked into main fails isolation even though the duckdb_* listings are skipped.
+EXTENSION_SCHEMAS = {"spark"}
+# the 9 aggregates that stay in main: DuckDB 2.0.1 rebinds an exported aggregate state by its bare name in system.main
+# only (ROLLUP cascades, partial aggregate pushdown, aggregate reuse); listed by name, not by a spark_ prefix
+MAIN_SCHEMA_FUNCTIONS = {"spark_avg", "spark_avg_exact", "spark_mean", "spark_sum", "spark_sum_exact", "spark_try_avg",
+                         "spark_try_avg_exact", "spark_try_sum", "spark_try_sum_exact"}
+SETTING_PREFIX = "spark_"
+FOOTPRINT_QUERIES = {"schemas": "SELECT schema_name FROM duckdb_schemas()",
+                     "settings": "SELECT name FROM duckdb_settings()",
+                     "main functions": "SELECT DISTINCT function_name FROM duckdb_functions() WHERE schema_name = 'main'",
+                     "main types": "SELECT DISTINCT type_name FROM duckdb_types() WHERE schema_name = 'main'"}
 
 
 def cell(value):
@@ -75,14 +85,22 @@ def cell(value):
 
 
 def extension_footprint(plain, loaded):
-    """The catalog names the loaded extension adds: schemas, settings, functions and types listed in `loaded` and
-    not in `plain` (two fresh connections)."""
-    names = set()
-    for sql in FOOTPRINT_QUERIES:
+    """(names, unexpected): what the loaded extension adds to the catalog, listed in `loaded` and not in `plain` (two
+    fresh connections). `names` is the expected part, whose rows are dropped from catalog listings; `unexpected` lists
+    what lies outside the expected footprint (a finding)."""
+    names, unexpected = set(), []
+    for what, sql in FOOTPRINT_QUERIES.items():
         a, b = plain.run(sql, timeout=30), loaded.run(sql, timeout=30)
-        if a.ok and b.ok:
-            names |= {cell(r[0]) for r in b.rows} - {cell(r[0]) for r in a.rows}
-    return {n for n in names if isinstance(n, str)}
+        if not (a.ok and b.ok):
+            unexpected.append(f"{what}: cannot list ({a.error or b.error})")
+            continue
+        added = {cell(r[0]) for r in b.rows} - {cell(r[0]) for r in a.rows}
+        expected = {"schemas": EXTENSION_SCHEMAS, "main functions": MAIN_SCHEMA_FUNCTIONS, "main types": set()}.get(what)
+        if expected is None:  # settings
+            expected = {n for n in added if isinstance(n, str) and n.startswith(SETTING_PREFIX)}
+        names |= added & expected
+        unexpected += [f"{what}: {n}" for n in sorted(map(str, added - expected))]
+    return names, unexpected
 
 
 def drop_footprint(result, footprint):
@@ -198,8 +216,17 @@ def main():
         return plain, loaded
 
     plain, loaded = connections()
-    footprint |= extension_footprint(plain, loaded)
+    names, unexpected = extension_footprint(plain, loaded)
+    footprint |= names
     counts["footprint_names"] = len(footprint)
+    if unexpected:
+        rec = {"kind": "isolation", "dialect": "duckdb", "sql": "; ".join(FOOTPRINT_QUERIES.values()),
+               "file": "catalog-footprint", "seed": args.seed, "plain": {"status": "ok"},
+               "duck": {"status": "ok", "rows": repr(unexpected)[:300]},
+               "signature": "isolation|catalog-footprint|" + ", ".join(unexpected)[:80]}
+        findings.append(rec)
+        with open(out_dir / "findings.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
     for sql in SHADOW_CHECKS:
         check(plain, loaded, sql, "shadow-checks")
     plain.close()
