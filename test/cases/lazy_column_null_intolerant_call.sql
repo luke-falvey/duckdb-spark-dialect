@@ -25,3 +25,11 @@ WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc) SELECT id, contains(CAST
 WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc) SELECT id, contains(CAST(CAST(s AS INT) AS STRING), y) FROM c WHERE id = 8 ORDER BY id;
 
 WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc WHERE s IS NULL) SELECT id, contains(CAST(CAST(s AS INT) AS STRING), y) FROM c ORDER BY id;
+
+-- inlined where it is no conditional branch, the column's foldable parts are folded and a failure raises while
+-- optimizing, over no rows too (the column is not deferred then)
+WITH c AS (SELECT s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT contains(format_number(x, -1), y) FROM c;
+
+WITH c AS (SELECT s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT contains(format_number(x, -1), y) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT if(id > 100, y, 'z') FROM c WHERE false;

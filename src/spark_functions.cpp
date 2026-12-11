@@ -21614,6 +21614,19 @@ static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state
 	}
 }
 
+//! A foldable part of `expr` (Spark's sense: no higher-order function) whose folding fails
+static bool ContainsFailingFold(ClientContext &context, const Expression &expr) {
+	if (expr.IsFoldable() && !expr.IsVolatile() && !ContainsSubquery(expr) && !ContainsHigherOrderFunction(expr)) {
+		Value value;
+		return expr.CanThrow() && !ExpressionExecutor::TryEvaluateScalar(context, expr, value);
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsFailingFold(context, child);
+	});
+	return found;
+}
+
 static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 	LazyColumnsState state;
 	LazyCollect(plan, state);
@@ -21652,6 +21665,7 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 				}
 			}
 			vector<ExprP> guards;
+			bool plain_use = false;
 			for (idx_t i = 0; lazy && i < found->second.size(); i++) {
 				auto &use = found->second[i];
 
@@ -21690,6 +21704,7 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 					lazy = false;
 					break;
 				}
+				plain_use = plain_use || !conditional;
 				ExprP guard;
 				for (auto &condition : conditions) {
 					auto over = LazyOverProducer(state, *condition, producer, routes[0]);
@@ -21714,7 +21729,11 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 					guards.push_back(std::move(guard));
 				}
 			}
-			if (!lazy || guards.empty()) {
+			// (inlined where it is no conditional branch, ConstantFolding folds the column's foldable parts and raises a
+			// failure while optimizing, over no rows too: WITH c AS (SELECT s || CAST('a' AS INT) y, ...) SELECT
+			// contains(format_number(x, -1), y) FROM c raises CAST_INVALID_INPUT under ANSI, live 3.5.10; the column
+			// stays as it is for FoldErrorsPlan)
+			if (!lazy || guards.empty() || (plain_use && ContainsFailingFold(context, *expr))) {
 				continue;
 			}
 			auto when = std::move(guards[0]);
