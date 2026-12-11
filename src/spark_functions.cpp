@@ -18671,6 +18671,19 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			}
 			return false;
 		};
+		// a CASE whose values are all foldable to Spark and whose conditions fold (once decided) is evaluated whole by
+		// ConstantFolding as soon as it is foldable, before SimplifyConditionals would leave a tagged branch:
+		// if(assert_true(1 = 1) IS NULL, map(NULL, 1), map(NULL, 2)) over no rows raises NULL_MAP_KEY, where CASE WHEN
+		// false THEN tn ELSE CAST('' AS TIMESTAMP) END (a column value) does not (live 3.5.10)
+		auto spark_foldable_value = [&](const Expression &value) {
+			return ((value.IsFoldable() && !value.IsVolatile()) || FoldsOnlyForSpark(value)) && !ContainsSubquery(value);
+		};
+		bool spark_foldable = !case_expr.ElseExpression() || spark_foldable_value(*case_expr.ElseExpression());
+		for (auto &check : checks) {
+			spark_foldable = spark_foldable && spark_foldable_value(*check.then_expr) &&
+			                 (never_true(*check.when_expr) || always_true(*check.when_expr) ||
+			                  spark_foldable_value(*check.when_expr));
+		}
 		for (auto &check : checks) {
 			auto &when = *check.when_expr;
 			Value value;
@@ -18792,7 +18805,9 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 				expr->SetAlias(alias);
 			}
 			// (the CASE was not foldable: its branches were conditional to ConstantFolding)
-			MarkFailedBranchFolds(context, *expr);
+			if (!spark_foldable) {
+				MarkFailedBranchFolds(context, *expr);
+			}
 		}
 		return;
 	}
