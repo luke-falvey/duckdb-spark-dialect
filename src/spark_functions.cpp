@@ -21577,6 +21577,8 @@ struct InferSources {
 	unordered_set<idx_t> tables;                 // table scans, aggregates' and windows' outputs
 	unordered_set<idx_t> correlated;             // DuckDB's delim CTE references, DelimGet
 	column_binding_set_t inferable;              // projection / group / CTE columns that are
+	//! the filters of a NOT EXISTS / NOT IN subquery read as a plain NOT(mark) filter conjunct: KeyedSubqueryFilters
+	unordered_set<const LogicalOperator *> keyed_filters;
 };
 
 static void CollectInferSources(LogicalOperator &op, InferSources &sources, column_binding_map_t<const Expression *> &defs,
@@ -21786,6 +21788,117 @@ static bool InferableColumn(const ColumnBinding &binding, const InferSources &so
 	return result;
 }
 
+//! Spark's RewritePredicateSubquery makes NOT EXISTS / NOT IN a LeftAnti join, and EXISTS / IN under an OR or in a
+//! projection an ExistenceJoin; PushPredicateThroughJoin keeps their outer-only conjuncts in the join condition, after the
+//! equi keys (ExtractEquiJoinKeys), so such a conjunct runs only for pairs whose keys match: a NULL key evaluates
+//! nothing (live 3.5.10: NOT EXISTS (SELECT 1 FROM i WHERE 10 / coalesce(o.x, 0) > 1 AND i.y = o.x) returns the row
+//! whose x is NULL). A plain EXISTS / IN conjunct is a LeftSemi join, whose outer-only conjuncts are pushed to the outer
+//! side and run for every row. DuckDB 2.0.1 plans each as a MARK join (PlanCorrelatedSubquery, DelimJoinCTERewriter).
+//! Only the plain anti shape is taken: the mark read once, as a filter conjunct NOT(mark) (through projections that
+//! pass it on). Any other read (a bare EXISTS conjunct, NOT NOT, `= true`, under an OR, in a projection, a group key,
+//! through a CTE) leaves the subquery as it was: Spark simplifies some of those back to a LeftSemi join first, and the
+//! ExistenceJoin forms are left for later (they over-raise, as before). Collected here: the filters on the right-hand
+//! chain (projections and filters) of such a MARK join.
+static void ClassifyMarks(LogicalOperator &op, column_binding_map_t<idx_t> &marks, unordered_set<idx_t> &anti,
+                          unordered_set<idx_t> &other) {
+	for (auto &child : op.children) {
+		ClassifyMarks(*child, marks, anti, other);
+	}
+	auto mark_of = [&](const Expression &e, idx_t &mark) {
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		auto entry = marks.find(e.Cast<BoundColumnRefExpression>().Binding());
+		if (entry == marks.end()) {
+			return false;
+		}
+		mark = entry->second;
+		return true;
+	};
+	std::function<void(const Expression &)> reads = [&](const Expression &e) {
+		idx_t mark;
+		if (mark_of(e, mark)) {
+			other.insert(mark);
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { reads(child); });
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	    op.Cast<LogicalComparisonJoin>().join_type == JoinType::MARK) {
+		auto index = op.Cast<LogicalComparisonJoin>().mark_index;
+		marks[ColumnBinding(index, ProjectionIndex(0))] = index.index;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			idx_t mark;
+			if (mark_of(*projection.expressions[i], mark)) {
+				// (passed on: read where the projection's column is)
+				marks[ColumnBinding(projection.table_index, ProjectionIndex(i))] = mark;
+			} else {
+				reads(*projection.expressions[i]);
+			}
+		}
+		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		std::function<void(const Expression &)> conjunct = [&](const Expression &e) {
+			idx_t mark;
+			if (e.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				ExpressionIterator::EnumerateChildren(e, conjunct);
+			} else if (e.GetExpressionType() == ExpressionType::OPERATOR_NOT &&
+			           e.Cast<BoundOperatorExpression>().GetChildren().size() == 1 &&
+			           mark_of(*e.Cast<BoundOperatorExpression>().GetChildren()[0], mark)) {
+				anti.insert(mark);
+			} else {
+				reads(e);
+			}
+		};
+		for (auto &expr : op.expressions) {
+			conjunct(*expr);
+		}
+		return;
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *e) { reads(**e); });
+}
+
+static void CollectKeyedFilters(LogicalOperator &op, const unordered_set<idx_t> &keyed,
+                                unordered_set<const LogicalOperator *> &filters) {
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.children.size() == 2) {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.join_type == JoinType::MARK && keyed.count(join.mark_index.index)) {
+			LogicalOperator *current = op.children[1].get();
+			while (current && (current->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+			                   current->type == LogicalOperatorType::LOGICAL_FILTER) &&
+			       current->children.size() == 1) {
+				if (current->type == LogicalOperatorType::LOGICAL_FILTER) {
+					filters.insert(current);
+				}
+				current = current->children[0].get();
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CollectKeyedFilters(*child, keyed, filters);
+	}
+}
+
+static void KeyedSubqueryFilters(LogicalOperator &plan, unordered_set<const LogicalOperator *> &filters) {
+	column_binding_map_t<idx_t> marks;
+	unordered_set<idx_t> anti;
+	unordered_set<idx_t> other;
+	ClassifyMarks(plan, marks, anti, other);
+	unordered_set<idx_t> keyed;
+	for (auto mark : anti) {
+		if (!other.count(mark)) {
+			keyed.insert(mark);
+		}
+	}
+	if (!keyed.empty()) {
+		CollectKeyedFilters(plan, keyed, filters);
+	}
+}
+
 static InferSources CollectInferSources(LogicalOperator &plan) {
 	InferSources sources;
 	column_binding_map_t<const Expression *> defs;
@@ -21794,6 +21907,7 @@ static InferSources CollectInferSources(LogicalOperator &plan) {
 	unordered_set<idx_t> delim_ctes;
 	CollectInferSources(plan, sources, defs, aliases, ctes, delim_ctes);
 	CollectCteRefs(plan, sources, aliases, ctes, delim_ctes);
+	KeyedSubqueryFilters(plan, sources.keyed_filters);
 	// (resolved now: the expressions change as the guards are added)
 	column_binding_map_t<bool> memo;
 	for (auto &entry : defs) {
@@ -22225,6 +22339,61 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 				merged[target] = b.Case(std::move(merged[target]), std::move(conjunct), b.Constant(Value::BOOLEAN(false)));
 			}
 			conjuncts = std::move(merged);
+		}
+		if (sources.keyed_filters.count(&op)) {
+			// a keyed subquery's filter (KeyedSubqueryFilters): an outer-only conjunct that can raise runs only where the
+			// equi keys (= or <=>, between outer and inner columns) hold, as in Spark's join condition after its keys
+			auto side = [&](const Expression &e, int &out) {
+				unordered_set<idx_t> tables;
+				if (!CollectTables(e, tables, unsafe) || tables.empty()) {
+					return false;
+				}
+				idx_t outer = 0;
+				for (auto table : tables) {
+					outer += sources.correlated.count(table);
+				}
+				out = outer == tables.size() ? 1 : outer == 0 ? 0 : -1;
+				return out >= 0;
+			};
+			// (Plan cost: a guarded conjunct is no longer pushed below the join onto the deduplicated outer side; it
+			// becomes the join's residual, evaluated per matched pair. Only under ANSI, only for an outer-only conjunct
+			// that can raise.)
+			unique_ptr<Expression> keys;
+			bool mixed = false;
+			for (auto &conjunct : conjuncts) {
+				auto type = conjunct->GetExpressionType();
+				int which = 0;
+				bool is_key = false;
+				// an equi key that can raise is still one of Spark's join keys, evaluated first; it only guards nothing
+				if (conjunct->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				    BoundComparisonExpression::IsComparison(*conjunct) && !conjunct->IsVolatile() &&
+				    (type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
+					auto &sides = conjunct->Cast<BoundFunctionExpression>().GetChildren();
+					int l = 0;
+					int r = 0;
+					is_key = sides.size() == 2 && side(*sides[0], l) && side(*sides[1], r) && l != r;
+				}
+				if (is_key) {
+					if (!SubtreeCanThrow(*conjunct)) {
+						keys = keys ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+						                                                    std::move(keys), conjunct->Copy())
+						            : conjunct->Copy();
+					}
+				} else if (unordered_set<idx_t> tables; !CollectTables(*conjunct, tables, unsafe) ||
+				           (!tables.empty() && !side(*conjunct, which))) {
+					// a condition between the sides that is no key, or one whose tables are unknown: Spark evaluates
+					// the outer-only conjuncts before it, DuckDB's join after it (as a hash join's condition) -- the
+					// filter is left as it was
+					mixed = true;
+				}
+			}
+			for (auto &conjunct : conjuncts) {
+				int which = 0;
+				if (keys && !mixed && SubtreeCanThrow(*conjunct) && !conjunct->IsVolatile() && !ContainsSubquery(*conjunct) &&
+				    side(*conjunct, which) && which == 1) {
+					conjunct = b.Case(keys->Copy(), std::move(conjunct), b.NullOf(LogicalType::BOOLEAN));
+				}
+			}
 		}
 		op.expressions = std::move(conjuncts);
 	}
