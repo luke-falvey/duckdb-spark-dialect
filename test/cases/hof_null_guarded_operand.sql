@@ -23,3 +23,15 @@ SELECT count(DISTINCT si * transform(array(), x -> 0)[2]) FROM hng WHERE id > 10
 SELECT count(DISTINCT si * array(1)[2]) FROM hng WHERE id = 2;
 
 SELECT id, si * transform(array(), x -> 0)[2] FROM hng ORDER BY id;
+
+-- over a column: the ANSI subscript's bounds check reads the array a second time for its length, no repeated
+-- subexpression for Spark (GetArrayItem evaluates its array once), so the higher-order function stays behind the guard
+SELECT id, si * transform(ai, x -> 0)[20] FROM hng WHERE id = 2;
+
+SELECT id, si * size(transform(ai, x -> x div 0)) FROM hng WHERE id = 2;
+
+SELECT id, si * element_at(transform(ai, x -> 0), 20) FROM hng WHERE id = 2;
+
+SELECT id, si * filter(ai, x -> x > 0)[5] FROM hng WHERE id = 2;
+
+SELECT id, si * transform(ai, x -> x)[20] FROM hng ORDER BY id;
