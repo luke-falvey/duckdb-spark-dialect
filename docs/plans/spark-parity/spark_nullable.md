@@ -40,11 +40,11 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_decimal_seconds_to_instant@@` | CHILDREN | SecondsToTimestamp of a decimal (longValueExact raises) | SecondsToTimestamp datetimeExpressions.scala:596 |
 | `map` | CHILDREN | MapFromArrays (left.nullable or right.nullable; CreateMap is IsSparkConstructor, never NULL) | MapFromArrays collectionOperations.scala |
 | `kernel:map_duplicate_check_keys` | CHILDREN | map_from_arrays' duplicate-key check (raises) | MapFromArrays collectionOperations.scala |
+| `instr` | CHILDREN | StringInstr (BinaryExpression: nullable as its arguments) | stringExpressions.scala |
+| `locate_impl` | CHILDREN | StringLocate of two arguments (nullable as its arguments) | stringExpressions.scala |
+| `locate_from` | CHILDREN | StringLocate with a start (more nullable than Spark's: its start too) | stringExpressions.scala |
 | `kernel:map_length_check` | CHILDREN | map_from_arrays' length check (raises; returns the keys) | MapFromArrays collectionOperations.scala |
 | `list_select` | CHILDREN | LAST_WIN's selection of the kept keys / values / entries (NULL list -> NULL) | ArrayBasedMapBuilder (mapKeyDedupPolicy=LAST_WIN) |
-| `kernel:map_dedup_first` | CHILDREN | LAST_WIN: positions of the kept keys (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
-| `kernel:map_dedup_last` | CHILDREN | LAST_WIN: positions of the kept values (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
-| `kernel:map_dedup_entries` | CHILDREN | LAST_WIN: positions of the kept entries (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
 | `kernel:map_last_win_build` | CHILDREN | LAST_WIN map of nondeterministic keys / values, read once | CreateMap / ArrayBasedMapBuilder |
 | `kernel:map_last_win_build_lengths` | CHILDREN | LAST_WIN map_from_arrays of nondeterministic arrays, read once | MapFromArrays |
 | `kernel:map_last_win_entries` | CHILDREN | LAST_WIN kept entries of nondeterministic entries, read once | MapFromEntries |

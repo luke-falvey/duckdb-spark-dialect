@@ -12527,9 +12527,9 @@ bool SparkIsNondeterministic(const Expression &expr);
 bool IsSparkNondeterministic(const Expression &e);
 
 void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
-                                  const NonNullColumns *nonnull = nullptr) {
+                                  const NonNullColumns *nonnull = nullptr, bool window_local = true) {
 	ExpressionIterator::EnumerateChildren(
-	    *expr, [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row, nonnull); });
+	    *expr, [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row, nonnull, window_local); });
 	vector<ExprP> *children = nullptr;
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
@@ -12539,11 +12539,14 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 		// a foldable argument stays in the window function (ExtractWindowExpressions does not move a foldable
-		// expression into the Project below), so NullPropagation's count(1) applies there too
+		// expression into the Project below), so NullPropagation's count(1) applies there too; any other argument
+		// moves to that Project as a non-nullable attribute when it is not nullable, count(1) all the same, and the
+		// Project's column is pruned (count(map(s, 1)) / count(hash(slice(ai, 2, -1))) OVER (...) count over a table;
+		// live 3.5.10). Not over local data: ConvertToLocalRelation evaluates that Project first
 		auto &window = expr->Cast<BoundWindowExpression>();
 		if (window.GetExpressionType() == ExpressionType::WINDOW_AGGREGATE && window.AggregateFunction() &&
 		    window.AggregateFunction()->GetName().GetIdentifierName() == "count" && !window.Distinct() &&
-		    window.GetChildren().size() == 1 && window.GetChildren()[0]->IsFoldable()) {
+		    window.GetChildren().size() == 1 && (window.GetChildren()[0]->IsFoldable() || !window_local)) {
 			children = &window.GetChildrenMutable();
 		}
 	}
@@ -12976,13 +12979,17 @@ static void CollectNonNullColumns(LogicalOperator &op, NonNullColumns &nonnull,
 	}
 }
 
+static bool PushOverLocalData(LogicalOperator &op);
+
 static void CountOfConstructorPlanImpl(ClientContext &context, LogicalOperator &op, const NonNullColumns &nonnull) {
 	for (auto &child : op.children) {
 		CountOfConstructorPlanImpl(context, *child, nonnull);
 	}
 	bool one_row = OneRowDropsDistinct(op);
+	bool window_local = op.type != LogicalOperatorType::LOGICAL_WINDOW || op.children.size() != 1 ||
+	                    PushOverLocalData(*op.children[0]);
 	LogicalOperatorVisitor::EnumerateExpressions(
-	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row, &nonnull); });
+	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row, &nonnull, window_local); });
 }
 
 //! The VALUES columns Spark declares not nullable, read before NullPropagation and SimplifyConditionals rewrite the
@@ -13660,7 +13667,7 @@ void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope, bool ha
 //! The operator produces at most one row, for NON_DETERMINISTIC_LATERAL_SUBQUERIES (Spark's maxRows <= 1)
 bool AtMostOneRow(LogicalOperator &op);
 
-//! The NULL_MAP_KEY / DUPLICATED_MAP_KEY check of a map's keys, or the LAST_WIN dedup kernels (BindMapFromArraysImpl):
+//! The NULL_MAP_KEY / DUPLICATED_MAP_KEY check of a map's keys:
 //! VOLATILE only so that a key list that is not wholly constant is not checked when the plan is optimized (Spark
 //! builds the map, and raises, per row)
 bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
@@ -13669,7 +13676,6 @@ bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
 	}
 	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
 	return kernel && (StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys") ||
-	                  StringUtil::StartsWith(kernel->key, "map_dedup_") ||
 	                  StringUtil::StartsWith(kernel->key, "map_null_key_raise"));
 }
 
@@ -22174,6 +22180,9 @@ static bool GuardableArgument(const Expression &expr) {
 //! look through it (UndecidedTest)
 static constexpr const char *NULL_GUARD_ALIAS = "__spark_null_guard";
 static constexpr const char *NULL_GUARD_OPERAND_ALIAS = "__spark_null_guard_operand";
+//! An And / Or the dialect evaluates as CASE WHEN x THEN rest ELSE false END (And) / CASE WHEN x THEN true ELSE rest
+//! END (Or), x an operand that is never NULL (GuardConjunction): a test of its value reads x and rest (UndecidedTest)
+static constexpr const char *NULL_GUARD_DECISION_ALIAS = "__spark_null_guard_decision";
 
 static bool IsNullGuard(const Expression &expr) {
 	return expr.GetExpressionClass() == ExpressionClass::BOUND_CASE &&
@@ -22204,6 +22213,29 @@ static unique_ptr<Expression> UndecidedTest(const Expression &expr, bool not_tru
 	while (e->GetExpressionClass() == ExpressionClass::BOUND_CASE && e->GetAlias() == NULL_GUARD_OPERAND_ALIAS) {
 		// (reached only where the operands before it do not decide, as its guard says)
 		e = e->Cast<BoundCaseExpression>().CaseChecks()[0].then_expr.get();
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_CASE && e->GetAlias() == NULL_GUARD_DECISION_ALIAS &&
+	    e->Cast<BoundCaseExpression>().CaseChecks().size() == 1 && e->Cast<BoundCaseExpression>().ElseExpression()) {
+		// x OR rest as CASE WHEN x THEN true ELSE rest END (x never NULL): not true where x is false and rest not true,
+		// not false where x is true or rest not false; x AND rest as CASE WHEN x THEN rest ELSE false END: not true
+		// where x is false or rest not true, not false where x is true and rest not false. rest is tested, not copied
+		auto &decision = e->Cast<BoundCaseExpression>();
+		auto &x = *decision.CaseChecks()[0].when_expr;
+		auto &then_expr = *decision.CaseChecks()[0].then_expr;
+		bool is_or = then_expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		             then_expr.GetReturnType() == LogicalType::BOOLEAN &&
+		             !then_expr.Cast<BoundConstantExpression>().GetValue().IsNull() &&
+		             then_expr.Cast<BoundConstantExpression>().GetValue().GetValue<bool>();
+		auto &rest = is_or ? *decision.ElseExpression() : then_expr;
+		auto x_copy = SubtreeCanThrow(x) ? x.Copy() : CopyUnguarded(x);
+		auto rest_test = UndecidedTest(rest, not_true);
+		if (is_or) {
+			return make_uniq<BoundCaseExpression>(std::move(x_copy),
+			                                      make_uniq<BoundConstantExpression>(Value::BOOLEAN(!not_true)),
+			                                      std::move(rest_test));
+		}
+		return make_uniq<BoundCaseExpression>(std::move(x_copy), std::move(rest_test),
+		                                      make_uniq<BoundConstantExpression>(Value::BOOLEAN(not_true)));
 	}
 	auto type = e->GetExpressionType();
 	if (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) {
@@ -22294,6 +22326,125 @@ static void AddNotNullTerms(const Expression &expr, const std::function<void(uni
 static bool NeedsEagerArgument(const Expression &child, const vector<unique_ptr<Expression>> &earlier, idx_t count,
                                const unordered_set<const Expression *> &eager);
 
+//! A guard or a guarded decision inside `expr` (GuardConjunction)
+static bool ContainsNullGuard(const Expression &expr) {
+	if (IsNullGuard(expr) || expr.GetAlias() == NULL_GUARD_DECISION_ALIAS) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsNullGuard(child);
+	});
+	return found;
+}
+
+//! NullGuardExpression of an And / Or whose operands are guarded already
+static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<const Expression *> &eager) {
+	bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
+	auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+	// And / Or evaluate their right side where the left side does not decide (false for AND, true for OR); a
+	// projection's conjunction (DuckDB evaluates every operand on every row there; a filter selects) evaluates
+	// a later operand that can raise only where the ones before it do not decide
+	// an operand that is never NULL decides alone: `x OR rest` is CASE WHEN x THEN true ELSE rest END, `x AND rest`
+	// CASE WHEN x THEN rest ELSE false END, x evaluated once and rest only where x does not decide. The guard below
+	// would test x again in each later operand's condition, a copy of x with the guards inside it (`(a OR (...)) IS
+	// NULL OR b` nested doubled per level: 5.2s at depth 12). Taken at the first such operand that holds a guard (one
+	// without is copied as cheaply as tested, and DuckDB's statistics can still drop `col IS NULL` from an Or), where
+	// some later operand needs the guard and none must stay eager; the operands before it keep the guard below
+	for (idx_t j = 0; j + 1 < operands.size(); j++) {
+		if (!NonNullableExpression(*operands[j]) || operands[j]->IsVolatile() || ContainsSubquery(*operands[j]) ||
+		    !ContainsNullGuard(*operands[j])) {
+			continue;
+		}
+		bool guard_needed = false;
+		bool eager_needed = false;
+		for (idx_t i = j + 1; i < operands.size(); i++) {
+			guard_needed = guard_needed || GuardableArgument(*operands[i]);
+			eager_needed = eager_needed || NeedsEagerArgument(*operands[i], operands, i, eager);
+		}
+		if (!guard_needed || eager_needed) {
+			break;
+		}
+		auto first = std::move(operands[j]);
+		unique_ptr<Expression> rest;
+		if (operands.size() == j + 2) {
+			rest = std::move(operands[j + 1]);
+		} else {
+			auto rest_conjunction = make_uniq<BoundConjunctionExpression>(expr->GetExpressionType());
+			for (idx_t i = j + 1; i < operands.size(); i++) {
+				rest_conjunction->GetChildrenMutable().push_back(std::move(operands[i]));
+			}
+			rest = std::move(rest_conjunction);
+			// (its operands are guarded already inside: only the conjunction itself)
+			GuardConjunction(rest, eager);
+		}
+		auto decided = make_uniq<BoundConstantExpression>(Value::BOOLEAN(!is_and));
+		unique_ptr<Expression> decision;
+		if (is_and) {
+			decision = make_uniq<BoundCaseExpression>(std::move(first), std::move(rest), std::move(decided));
+		} else {
+			decision = make_uniq<BoundCaseExpression>(std::move(first), std::move(decided), std::move(rest));
+		}
+		if (j == 0) {
+			// (a root keeps its column name; a test of it then reads it whole)
+			auto alias = expr->GetAlias();
+			expr = std::move(decision);
+			if (alias.empty()) {
+				expr->SetAlias(NULL_GUARD_DECISION_ALIAS);
+			} else {
+				expr->SetAlias(alias);
+			}
+			return;
+		}
+		decision->SetAlias(NULL_GUARD_DECISION_ALIAS);
+		operands.resize(j + 1);
+		operands[j] = std::move(decision);
+		break;
+	}
+	// each operand as it was before this loop guarded it: a later guard tests it unguarded, as the guard's own And
+	// reaches it only where the operands before it do not decide (copying the guarded operand would copy its
+	// guard too, doubling per operand: an OR of 12 ANDs that can raise planned 2.3s). Safe because the guard's
+	// WHEN is one condition DuckDB selects in order: a term that can throw keeps AdaptiveFilter and
+	// ExpressionHeuristics from reordering it; never split a guard's WHEN into separate filter conjuncts
+	// (FilterCombiner and pushdown would reorder them)
+	vector<const Expression *> plain;
+	for (auto &operand : operands) {
+		plain.push_back(operand.get());
+	}
+	for (idx_t i = 1; i < operands.size(); i++) {
+		auto &operand = operands[i];
+		if (!GuardableArgument(*operand) || NeedsEagerArgument(*operand, operands, i, eager)) {
+			continue;
+		}
+		bool repeatable = true;
+		for (idx_t j = 0; j < i; j++) {
+			repeatable = repeatable && !operands[j]->IsVolatile() && !ContainsSubquery(*operands[j]);
+		}
+		if (!repeatable) {
+			break;
+		}
+		unique_ptr<Expression> condition;
+		for (idx_t j = 0; j < i; j++) {
+			if (operands[j]->IsFoldable()) {
+				continue;
+			}
+			// AND: operand j is not false; OR: operand j is not true
+			auto term = UndecidedTest(*plain[j], !is_and);
+			condition = condition ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+			                                                              std::move(condition), std::move(term))
+			                      : std::move(term);
+		}
+		if (!condition) {
+			continue;
+		}
+		auto guarded = make_uniq<BoundCaseExpression>(std::move(condition), std::move(operand),
+		                                              make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
+		plain[i] = guarded->CaseChecks()[0].then_expr.get();
+		operand = std::move(guarded);
+		operand->SetAlias(NULL_GUARD_OPERAND_ALIAS);
+	}
+}
+
 static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, const unordered_set<idx_t> &unsafe,
                                 const unordered_set<const Expression *> &eager, bool in_filter = false) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
@@ -22304,53 +22455,7 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 	// build the map of a NULL key Spark's Or never reaches (seed 9140); not a join's, whose conjuncts may become keys)
 	if ((!restricted || in_filter) && (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
 	                                   expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR)) {
-		// And / Or evaluate their right side where the left side does not decide (false for AND, true for OR); a
-		// projection's conjunction (DuckDB evaluates every operand on every row there; a filter selects) evaluates
-		// a later operand that can raise only where the ones before it do not decide
-		bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
-		auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
-		// each operand as it was before this loop guarded it: a later guard tests it unguarded, as the guard's own And
-		// reaches it only where the operands before it do not decide (copying the guarded operand would copy its
-		// guard too, doubling per operand: an OR of 12 ANDs that can raise planned 2.3s). Safe because the guard's
-		// WHEN is one condition DuckDB selects in order: a term that can throw keeps AdaptiveFilter and
-		// ExpressionHeuristics from reordering it; never split a guard's WHEN into separate filter conjuncts
-		// (FilterCombiner and pushdown would reorder them)
-		vector<const Expression *> plain;
-		for (auto &operand : operands) {
-			plain.push_back(operand.get());
-		}
-		for (idx_t i = 1; i < operands.size(); i++) {
-			auto &operand = operands[i];
-			if (!GuardableArgument(*operand) || NeedsEagerArgument(*operand, operands, i, eager)) {
-				continue;
-			}
-			bool repeatable = true;
-			for (idx_t j = 0; j < i; j++) {
-				repeatable = repeatable && !operands[j]->IsVolatile() && !ContainsSubquery(*operands[j]);
-			}
-			if (!repeatable) {
-				break;
-			}
-			unique_ptr<Expression> condition;
-			for (idx_t j = 0; j < i; j++) {
-				if (operands[j]->IsFoldable()) {
-					continue;
-				}
-				// AND: operand j is not false; OR: operand j is not true
-				auto term = UndecidedTest(*plain[j], !is_and);
-				condition = condition ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-				                                                              std::move(condition), std::move(term))
-				                      : std::move(term);
-			}
-			if (!condition) {
-				continue;
-			}
-			auto guarded = make_uniq<BoundCaseExpression>(std::move(condition), std::move(operand),
-			                                              make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
-			plain[i] = guarded->CaseChecks()[0].then_expr.get();
-			operand = std::move(guarded);
-			operand->SetAlias(NULL_GUARD_OPERAND_ALIAS);
-		}
+		GuardConjunction(expr, eager);
 		return;
 	}
 	vector<unique_ptr<Expression>> *children = nullptr;
@@ -24560,7 +24665,14 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StrictInSubqueryOverAggregate(probe_state, *plan);
 	}
 	ScalarSubqueryErrorPlan(*plan);
-	CountOfConstructorPlan(input.context, *plan, values_nonnull);
+	{
+		// a window over a CTE of local data is local too (InlineCTE, then ConvertToLocalRelation)
+		auto local_ctes = LocalOnceCtes(*plan);
+		auto saved = push_local_ctes;
+		push_local_ctes = &local_ctes;
+		CountOfConstructorPlan(input.context, *plan, values_nonnull);
+		push_local_ctes = saved;
+	}
 	FoldCountNullTestsPlan(input.context, *plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
@@ -30929,57 +31041,11 @@ ExprP BindArray(FunctionBindExpressionInput &input) {
 	return b.Call("list_value", std::move(args));
 }
 
-// spark.sql.mapKeyDedupPolicy=LAST_WIN: the 1-based positions of the entries a map keeps, in the order of the first
-// occurrence of every key (LAST = false: the position of the first entry of the key, LAST = true: of its last one)
 //! Spark's error for a NULL key of a map being built (DuckDB's map says "Map keys can not be NULL")
 [[noreturn]] void ThrowNullMapKey() {
 	throw InvalidInputException("[NULL_MAP_KEY] Cannot use null as map key.");
 }
 
-template <bool LAST, bool ENTRIES = false>
-void MapDedupIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	idx_t count = args.size();
-	vector<vector<Value>> out(count);
-	vector<bool> nulls(count, false);
-	for (idx_t row = 0; row < count; row++) {
-		auto list = args.data[0].GetValue(row);
-		if (list.IsNull()) {
-			nulls[row] = true;
-			continue;
-		}
-		auto &items = ListValue::GetChildren(list);
-		vector<Value> keys;
-		for (auto &item : items) {
-			keys.push_back(ENTRIES ? (item.IsNull() ? item : StructValue::GetChildren(item)[0]) : item);
-		}
-		vector<idx_t> first, last;
-		for (idx_t i = 0; i < keys.size(); i++) {
-			if (keys[i].IsNull() && (!ENTRIES || !items[i].IsNull())) {
-				ThrowNullMapKey();
-			}
-			idx_t found = first.size();
-			for (idx_t j = 0; j < first.size(); j++) {
-				if (ValueOperations::NotDistinctFrom(keys[first[j]], keys[i])) {
-					found = j;
-					break;
-				}
-			}
-			if (found == first.size()) {
-				first.push_back(i);
-				last.push_back(i);
-			} else {
-				last[found] = i;
-			}
-		}
-		for (idx_t j = 0; j < first.size(); j++) {
-			out[row].push_back(Value::BIGINT(int64_t((LAST ? last[j] : first[j]) + 1)));
-		}
-	}
-	for (idx_t row = 0; row < count; row++) {
-		result.SetValue(row, nulls[row] ? Value(LogicalType::LIST(LogicalType::BIGINT))
-		                               : Value::LIST(LogicalType::BIGINT, out[row]));
-	}
-}
 
 //! The positions LAST_WIN keeps of a map's keys: per distinct key, its first and its last position (NULL_MAP_KEY for a
 //! NULL key; `skip_null` for a NULL entry of map_from_entries, which makes the map NULL elsewhere)
@@ -31293,19 +31359,11 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
 	    entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	    ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
-		if (SparkIsNondeterministic(*entries)) {
-			// entries that are not deterministic are read once (the position kernel over a copy would read others)
-			ScalarFunction select_fn(Identifier("map_last_win_entries"), {entries->GetReturnType()},
-			                         entries->GetReturnType(), MapLastWinEntriesKernel);
-			select_fn.SetFallible();
-			entries = b.Kernel(select_fn, std::move(entries));
-		} else {
-			ScalarFunction last_fn(Identifier("map_dedup_entries"), {entries->GetReturnType()},
-			                       LogicalType::LIST(LogicalType::BIGINT), MapDedupIndexKernel<true, true>);
-			last_fn.SetFallible();
-			auto last = b.Kernel(last_fn, entries->Copy());
-			entries = b.Call("list_select", std::move(entries), std::move(last));
-		}
+		// the entries read once (see BindMapFromArraysImpl's LAST_WIN kernel)
+		ScalarFunction select_fn(Identifier("map_last_win_entries"), {entries->GetReturnType()}, entries->GetReturnType(),
+		                         MapLastWinEntriesKernel);
+		select_fn.SetFallible();
+		entries = b.Kernel(select_fn, std::move(entries));
 	} else if (entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	           ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
 		ScalarFunction check_fn(Identifier("map_duplicate_check_entries"), {entries->GetReturnType()},
@@ -31690,10 +31748,13 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		                                      make_uniq<BoundConstantExpression>(Value(map_type)), std::move(result));
 	}
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
-	    keys->GetReturnType().id() == LogicalTypeId::LIST && values->GetReturnType().id() == LogicalTypeId::LIST &&
-	    (SparkIsNondeterministic(*keys) || SparkIsNondeterministic(*values))) {
-		// keys or values that are not deterministic are read once (the length check and the position kernels below
-		// would each read a copy: map(rand() > 0.5, 1, rand() > 0.5, 2) selected positions of other keys)
+	    keys->GetReturnType().id() == LogicalTypeId::LIST && values->GetReturnType().id() == LogicalTypeId::LIST) {
+		// LAST_WIN: one kernel reads the keys and values once (length check, NULL_MAP_KEY, dedup). Positions computed
+		// over copies of the keys read them again: other draws of nondeterministic keys (map(rand() > 0.5, 1, ...)
+		// selected positions of other keys), and repeated subexpressions the Spark CSE emulation then evaluates for
+		// every row, past a null-safe parent (endswith(ch, CAST(map(hex(vc), si) AS STRING)) built the map of a NULL
+		// key where ch is NULL: seed 9169). IsSparkMapConstructor reads map_last_win_build(<keys>, <values>) as
+		// CreateMap
 		auto map_type = LogicalType::MAP(ListType::GetChildType(keys->GetReturnType()),
 		                                 ListType::GetChildType(values->GetReturnType()));
 		ScalarFunction build_fn(Identifier(check_lengths ? "map_last_win_build_lengths" : "map_last_win_build"),
@@ -31709,28 +31770,6 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		                         keys->GetReturnType(), MapLengthCheckKernel);
 		length_fn.SetFallible();
 		keys = b.Kernel(length_fn, std::move(keys), values->Copy());
-	}
-	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
-	    keys->GetReturnType().id() == LogicalTypeId::LIST) {
-		auto list_type = LogicalType::LIST(LogicalType::BIGINT);
-		ScalarFunction first_fn(Identifier("map_dedup_first"), {keys->GetReturnType()}, list_type,
-		                        MapDedupIndexKernel<false>);
-		ScalarFunction last_fn(Identifier("map_dedup_last"), {keys->GetReturnType()}, list_type,
-		                       MapDedupIndexKernel<true>);
-		first_fn.SetFallible();
-		last_fn.SetFallible();
-		// as the key check below: not folded unless the whole map is constant (map(NULL || id, bi) over no rows builds
-		// no map and raises nothing; conf-fuzz 9162-2). The NULL key check is ArrayBasedMapBuilder.put's whatever the
-		// policy (Spark expert)
-		if (!keys->IsFoldable() || !values->IsFoldable()) {
-			first_fn.SetVolatile();
-			last_fn.SetVolatile();
-		}
-		auto first = b.Kernel(first_fn, keys->Copy());
-		auto last = b.Kernel(last_fn, keys->Copy());
-		auto new_keys = b.Call("list_select", std::move(keys), std::move(first));
-		auto new_values = b.Call("list_select", std::move(values), std::move(last));
-		return b.Call("map", std::move(new_keys), std::move(new_values));
 	}
 	if (keys->GetReturnType().id() == LogicalTypeId::LIST) {
 		ScalarFunction check_fn(Identifier("map_duplicate_check_keys"), {keys->GetReturnType()}, keys->GetReturnType(),
