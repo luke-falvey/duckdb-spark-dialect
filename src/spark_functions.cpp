@@ -19810,7 +19810,9 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		// ReplaceIntersectWithSemiJoin: the left side's columns, pushed into as for a semi join (live 3.5.10, also with
 		// a right side that is not NULL); EXCEPT's anti join keeps the filter above (it raises)
 		auto &setop = op.Cast<LogicalSetOperation>();
-		if (!op.children.empty()) {
+		// (not INTERSECT ALL: RewriteIntersectAll builds a Union, an Aggregate and a Generate; the filter stays above
+		// and raises, live 3.5.10)
+		if (!op.children.empty() && !setop.setop_all) {
 			auto bindings = op.children[0]->GetColumnBindings();
 			for (idx_t i = 0; i < setop.column_count && i < bindings.size(); i++) {
 				if (early.columns.count(std::make_pair(idx_t(bindings[i].table_index.index),

@@ -89,3 +89,11 @@ SELECT id, map(1, id)['1'], map('1', id)[1], map(CAST(1 AS BIGINT), id)[1], map(
 SELECT id, size(nvl(map(s, 1), map('x', 2))), cardinality(coalesce(map(s, id), map('x', 2))) FROM mcl ORDER BY id;
 
 SELECT id, size(coalesce(map(CAST(NULL AS STRING), day(dt)), map('x', 2))) FROM mcl ORDER BY id;
+
+SELECT id, size(nvl(map(CAST(NULL AS STRING), 1), map('x', 2))) FROM mcl ORDER BY id;
+
+SELECT id, size(map(CAST(NULL AS STRING), 1)) FROM mcl ORDER BY id;
+
+SELECT id, size(map('a', 1, 'a', 2)) FROM mcl ORDER BY id;
+
+SELECT id, size(nvl(map('a', 1, 'a', 2), map('x', 2))) FROM mcl ORDER BY id;
