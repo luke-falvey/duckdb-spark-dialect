@@ -347,8 +347,9 @@ error is enough; D8).
 - A map with a NULL or repeated key that Spark never builds, or builds only in some plans. A lookup in a map written in
   place, `map(k1, v1, ...)[key]`, is `CASE key WHEN k1 THEN v1 ... END` in the dialect, as in Spark over a table
   (SimplifyExtractValueOps); a projection read directly from a `VALUES` table builds the map in Spark
-  (ConvertToLocalRelation) and raises `NULL_MAP_KEY`. `size(map(...))` and `count(x)` of an `x` Spark proves not
-  nullable never build the map in Spark; the dialect builds it, except for a constructor directly under `count`.
+  (ConvertToLocalRelation) and raises `NULL_MAP_KEY`. `size(map(...))` of columns and literals is its number of pairs,
+  as in Spark, and so is `count` of a constructor; `size(nvl(map(...), m))` and `count(x)` of another `x` Spark proves
+  not nullable still build the map in the dialect, which Spark does not.
 - `%s` of a binary in `format_string` / `printf` / `to_csv`, which Spark prints as the JVM's `[B@<hash>`.
 
 **Spark 3.5.10 bugs.** Where Spark 3.5.10 fails deterministically with an unclassified exception or `INTERNAL_ERROR`,

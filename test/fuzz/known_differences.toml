@@ -184,8 +184,10 @@ VALUES inline table or a view of one, reached only through Project / Filter, eve
 raised. A subquery predicate, join, UNION, aggregate or a Sort in a subquery blocks that and the fold wins. Deterministic
 for a given plan (codegen, AQE and partitions do not matter). The dialect always builds the map, as Spark does over a
 VALUES table (Spark expert, live 3.5.10). Through nvl / coalesce too: NullPropagation
-first ends the Coalesce at the non-nullable map, so size(nvl(map(g, i), m)) is 1 (conf-fuzz seed 9132)."""
-example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) WHERE k IN (SELECT 1 UNION ALL SELECT 2)"
+first ends the Coalesce at the non-nullable map, so size(nvl(map(g, i), m)) is 1 (conf-fuzz seed 9132). Since round 45
+the dialect folds the direct size(map(<columns and literals>)) outside local data (MapConstructorPairCount); the
+nvl / coalesce form still builds the map."""
+example = "SELECT k, size(nvl(map(s, 1), map('x', 2))) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) WHERE k IN (SELECT 1 UNION ALL SELECT 2)"
 
 [[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"

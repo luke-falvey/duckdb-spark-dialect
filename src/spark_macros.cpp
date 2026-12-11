@@ -157,7 +157,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"sha1", "(b) AS sha1(" S "as_binary(b))"},
     // SHA-256 (also bit length 0) is DuckDB's; the other lengths use the dialect's implementation. Both hash the
     // bytes (binary input need not be valid UTF-8)
-    {"sha2", "(b, n) AS CASE WHEN CAST(n AS INTEGER) IN (0, 256) THEN sha256(" S "as_binary(b)) ELSE " S "sha2_impl(" S "as_binary(b), CAST(n AS INTEGER)) END"},
+    {"sha2", "(b, n) AS " S "sha2_impl(" S "as_binary(b), CAST(n AS INTEGER))"},
     {"md5", "(b) AS md5(" S "as_binary(b))"},
     {"url_decode", "(s) AS " S "url_decode_value(s)"},
     {"string", "(x) AS " S "as_string(x)"},
