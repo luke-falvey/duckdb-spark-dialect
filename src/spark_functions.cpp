@@ -12665,13 +12665,40 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 	return false;
 }
 
+bool SparkIsNondeterministic(const Expression &expr);
+
 //! (aggregate index, expression index) of the count aggregates whose IS [NOT] NULL tests were folded
 using FoldedCounts = vector<std::pair<idx_t, idx_t>>;
 
-void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates, FoldedCounts &folded) {
-	ExpressionIterator::EnumerateChildren(*expr,
-	                                      [&](ExprP &child) { FoldCountNullTests(child, aggregates, folded); });
+void FoldCountNullTests(ClientContext &context, ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates,
+                        FoldedCounts &folded) {
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](ExprP &child) { FoldCountNullTests(context, child, aggregates, folded); });
 	auto type = expr->GetExpressionType();
+	if ((type == ExpressionType::COMPARE_NOT_DISTINCT_FROM || type == ExpressionType::COMPARE_DISTINCT_FROM) &&
+	    expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr->Cast<BoundFunctionExpression>().GetChildren().size() == 2) {
+		// NullPropagation: EqualNullSafe(agg, NULL) is IsNull(agg), of a non-nullable aggregate false, the aggregate
+		// never computed (count(1 div i) <=> NULL raises no DIVIDE_BY_ZERO)
+		auto &sides = expr->Cast<BoundFunctionExpression>().GetChildren();
+		// (a NULL literal, or what ConstantFolding makes one: CAST(NULL AS BIGINT) is the dialect's cast kernel)
+		auto null_literal = [&](const Expression &e) {
+			Value constant;
+			return e.IsFoldable() && !e.IsVolatile() && !SparkIsNondeterministic(e) && !ContainsSubquery(e) &&
+			       ExpressionExecutor::TryEvaluateScalar(context, e, constant) && constant.IsNull();
+		};
+		const Expression *other = null_literal(*sides[1]) ? sides[0].get()
+		                          : null_literal(*sides[0]) ? sides[1].get()
+		                                                    : nullptr;
+		if (!other || !IsNonNullableAggregateValue(*other, aggregates)) {
+			return;
+		}
+		CollectAggregateReferences(*other, aggregates, folded);
+		auto alias = expr->GetAlias();
+		expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(type == ExpressionType::COMPARE_DISTINCT_FROM));
+		expr->SetAlias(alias);
+		return;
+	}
 	if ((type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL) ||
 	    expr->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
 		return;
@@ -12699,14 +12726,14 @@ void CountColumnReferencesPlan(LogicalOperator &op, unordered_map<string, idx_t>
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountColumnReferences(**expr, counts); });
 }
 
-void FoldCountNullTestsPlan(LogicalOperator &op, FoldedCounts &folded,
+void FoldCountNullTestsPlan(ClientContext &context, LogicalOperator &op, FoldedCounts &folded,
                             unordered_map<idx_t, LogicalAggregate *> &all_aggregates) {
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		all_aggregates[aggregate.aggregate_index.index] = &aggregate;
 	}
 	for (auto &child : op.children) {
-		FoldCountNullTestsPlan(*child, folded, all_aggregates);
+		FoldCountNullTestsPlan(context, *child, folded, all_aggregates);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_FILTER && op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
 		return;
@@ -12717,16 +12744,16 @@ void FoldCountNullTestsPlan(LogicalOperator &op, FoldedCounts &folded,
 		return;
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op,
-	                                             [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates, folded); });
+	                                             [&](ExprP *expr) { FoldCountNullTests(context, *expr, aggregates, folded); });
 }
 
 //! A folded count that nothing else reads is not computed by Spark (the aggregate is dropped): its argument becomes a
 //! NULL constant, so that a DISTINCT count's grouping (DuckDB plans it before dropping unused aggregates) does not
 //! evaluate it either (HAVING count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL, differential seed 9012)
-void FoldCountNullTestsPlan(LogicalOperator &plan) {
+void FoldCountNullTestsPlan(ClientContext &context, LogicalOperator &plan) {
 	FoldedCounts folded;
 	unordered_map<idx_t, LogicalAggregate *> aggregates;
-	FoldCountNullTestsPlan(plan, folded, aggregates);
+	FoldCountNullTestsPlan(context, plan, folded, aggregates);
 	if (folded.empty()) {
 		return;
 	}
@@ -18517,6 +18544,28 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		FoldNonNullTest(expr);
 		return;
 	}
+	if ((expr->GetExpressionType() == ExpressionType::COMPARE_IN ||
+	     expr->GetExpressionType() == ExpressionType::COMPARE_NOT_IN) &&
+	    expr->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		// OptimizeIn: a list of one distinct value is EqualTo (every NULL literal is the same one, after
+		// ConstantFolding), and NullPropagation folds EqualTo(v, NULL) to NULL, v never evaluated:
+		// (1 div i) IN (NULL, CAST(NULL AS INT)) is NULL; IN (NULL, 1) stays an In
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
+		bool all_null = children.size() >= 2;
+		for (idx_t i = 1; i < children.size() && all_null; i++) {
+			auto &item = *children[i];
+			Value constant;
+			all_null = item.IsFoldable() && !item.IsVolatile() && !SparkIsNondeterministic(item) &&
+			           !ContainsSubquery(item) && ExpressionExecutor::TryEvaluateScalar(context, item, constant) &&
+			           constant.IsNull();
+		}
+		if (all_null) {
+			auto alias = expr->GetAlias();
+			expr = make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN));
+			expr->SetAlias(alias);
+		}
+		return;
+	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE && !in_values) {
 		// (not in a VALUES row: its cells are cast to the INSERT target by SparkStoreAssign, which reads the value's
 		// bound form; there is no column to prune)
@@ -23344,7 +23393,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	ScalarSubqueryErrorPlan(*plan);
 	CountOfConstructorPlan(input.context, *plan, values_nonnull);
-	FoldCountNullTestsPlan(*plan);
+	FoldCountNullTestsPlan(input.context, *plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
