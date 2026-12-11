@@ -4578,9 +4578,12 @@ AggregateFunctionSet CollectSetAggregate() {
 } // namespace
 
 
-//! DuckDB re-binds an exported aggregate state (ROLLUP / CUBE cascades, aggregate pushdown below joins) by looking the
-//! aggregate up by name in system.main, so the Spark aggregates are also registered there. The names are internal
-//! (`spark_sum` / `spark_avg`); the default dialect has no use for them.
+//! DuckDB re-binds an exported aggregate state by looking the aggregate up by name in system.main only
+//! (BindExportedAggregate, src/function/scalar/system/aggregate_export.cpp:239; the state type records the bare name),
+//! and three optimizers export the state of any aggregate with a get_state_type callback: the grouping sets cascade
+//! (ROLLUP / CUBE), partial aggregate pushdown below joins and aggregate reuse. So the Spark sum / avg family is also
+//! registered there: visible in main to the default dialect (internal names; README limitations, upstream U27).
+//! Dropping the state export instead would cost those optimizations (about 28% on a three-column ROLLUP).
 static void RegisterInMain(ExtensionLoader &loader, const AggregateFunctionSet &set) {
 	loader.UseDefaultSchema(Identifier(DEFAULT_SCHEMA));
 	loader.RegisterFunction(set);
