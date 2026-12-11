@@ -106,7 +106,10 @@ def extension_footprint(plain, loaded):
 def drop_footprint(result, footprint):
     """`result` without the rows that hold a name of the extension's footprint."""
     if result.status == "ok" and result.rows:
-        result.rows = [row for row in result.rows if not any(cell(v) in footprint for v in row)]
+        def named(v):
+            v = cell(v)
+            return isinstance(v, str) and v in footprint
+        result.rows = [row for row in result.rows if not any(named(v) for v in row)]
     return result
 
 

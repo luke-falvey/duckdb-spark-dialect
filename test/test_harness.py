@@ -514,6 +514,9 @@ def test_isolation_drops_the_extension_catalog_footprint():
     # a row of another schema still differs
     c = Result("ok", rows=[[("str", "memory"), ("str", "main")], [("str", "memory"), ("str", "other")]])
     assert not same(drop_footprint(a, footprint), drop_footprint(c, footprint), sql)
+    # a list or struct value in a listing row (constraint_column_names) is not a name
+    d = Result("ok", rows=[[("list", [("str", "a")]), ("str", "spark")], [["x"], ("str", "main")]])
+    assert drop_footprint(d, footprint).rows == [[["x"], ("str", "main")]]
     assert CATALOG.search("SHOW TABLES") and CATALOG.search("DESCRIBE t")
     assert not CATALOG.search("SELECT 'describe' AS x")
     assert CATALOG_COUNT.search("SELECT COUNT(*) FROM information_schema.schemata")
