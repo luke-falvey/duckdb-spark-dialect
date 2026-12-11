@@ -3240,8 +3240,24 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		replacements.push_back(ColRef("__spark_right"));
 		auto result = InlineLambda(args, 1, "array_sort", std::move(replacements));
 		auto comparison = SparkCall("comparator_result", std::move(result));
-		auto row = DuckCall("list_transform", args[0]->Copy(), MakeLambda({"__spark_right"}, std::move(comparison)));
-		auto results = DuckCall("list_transform", args[0]->Copy(), MakeLambda({"__spark_left"}, std::move(row)));
+		// (TimSort never compares an element with itself: the diagonal is not evaluated, so a comparator whose equal
+		// branch fails sorts distinct elements like Spark (array_sort(ai, (a, b) -> if(a < b, -1, if(a > b, 1,
+		// <failing>))) over rows, live 3.5.10). spark_call_mark: no conditional of Spark's, the lambda body's
+		// foldable parts are still folded (RaiseFoldErrorsInLambdaBody)
+		auto diagonal = make_uniq<CaseExpression>();
+		{
+			CaseCheck check;
+			check.when_expr = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL, ColRef("__spark_left_index"),
+			                                                  ColRef("__spark_right_index"));
+			check.then_expr = ConstantExpression::Integer(0);
+			diagonal->CaseChecksMutable().push_back(std::move(check));
+		}
+		diagonal->ElseMutable() = std::move(comparison);
+		auto pair_result = SparkCall("spark_call_mark", std::move(diagonal));
+		auto row = DuckCall("list_transform", args[0]->Copy(),
+		                    MakeLambda({"__spark_right", "__spark_right_index"}, std::move(pair_result)));
+		auto results = DuckCall("list_transform", args[0]->Copy(),
+		                        MakeLambda({"__spark_left", "__spark_left_index"}, std::move(row)));
 		ExprPtr slow = SparkCall("comparator_sort", args[0]->Copy(), std::move(results));
 		if (!recognized) {
 			return slow;
@@ -5160,7 +5176,11 @@ bool InternalLambda(const ParsedExpression &expr, string &param, const ParsedExp
 	auto &lambda = expr.Cast<LambdaExpression>();
 	string error;
 	auto params = lambda.ExtractColumnRefExpressions(error);
-	if (!error.empty() || params.size() != 1) {
+	// (array_sort's comparator matrix takes the element's index too, as a second variable of the dialect's own)
+	if (!error.empty() || params.empty() || params.size() > 2 ||
+	    (params.size() == 2 &&
+	     !StringUtil::EndsWith(params[1].get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+	                           "_index"))) {
 		return false;
 	}
 	param = params[0].get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
@@ -5280,6 +5300,13 @@ bool HigherOrderRewriteName(const FunctionExpression &func, const string &name, 
 		auto inner = NamedCall(*outer_body, "list_transform", 2);
 		if (!inner || !InternalLambda(inner->GetArguments()[1].GetExpression(), right, inner_body)) {
 			return false;
+		}
+		// (spark_call_mark(CASE WHEN <same index> THEN 0 ELSE comparator_result(f) END): the diagonal is skipped)
+		if (auto mark = NamedCall(*inner_body, "spark_call_mark", 1)) {
+			auto &marked = mark->GetArguments()[0].GetExpression();
+			if (marked.GetExpressionClass() == ExpressionClass::CASE) {
+				inner_body = &marked.Cast<CaseExpression>().Else();
+			}
 		}
 		auto result = NamedCall(*inner_body, "comparator_result", 1);
 		if (!result || !SparkNameText(args[0].GetExpression(), array) ||
