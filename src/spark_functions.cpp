@@ -12951,12 +12951,14 @@ static void CollectCharComputedColumns(LogicalOperator &op, column_binding_set_t
 	for (auto &child : op.children) {
 		CollectCharComputedColumns(*child, computed);
 	}
-	auto passes_column = [](const Expression &e) {
+	// (children first: a column passed on from a computed column is computed too, `m` of SELECT max(ch) AS m)
+	auto passes_column = [&computed](const Expression &e) {
 		const Expression *inner = &e;
 		while (BoundCastExpression::IsCast(*inner)) {
 			inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
 		}
-		return inner->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+		return inner->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+		       !computed.count(inner->Cast<BoundColumnRefExpression>().Binding());
 	};
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		auto &projection = op.Cast<LogicalProjection>();

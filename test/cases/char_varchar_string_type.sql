@@ -124,3 +124,7 @@ SELECT id, ch = c7, CASE WHEN true THEN ch END = c7, ch = CASE WHEN true THEN c7
 SELECT id, CASE WHEN CASE 'ab' WHEN CASE s2 WHEN vc THEN ch ELSE ch END THEN NULL ELSE b END THEN 1 ELSE 2 END AS c0 FROM cvs ORDER BY c0 NULLS FIRST, id;
 
 SELECT x = 'ab', length(x) FROM (SELECT CASE WHEN b THEN ch ELSE ch END AS x FROM cvs) ORDER BY 1, 2;
+
+SELECT m = 'abcde', m = 'ab', length(m) FROM (SELECT max(ch) AS m FROM cvs);
+
+SELECT x = 'ab' FROM (SELECT y AS x FROM (SELECT CASE WHEN b THEN ch END AS y FROM cvs WHERE id = 1));
