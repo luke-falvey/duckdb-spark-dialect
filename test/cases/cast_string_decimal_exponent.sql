@@ -56,3 +56,10 @@ SELECT try_cast('2.33272954785290853953E-18' AS DECIMAL(38, 38)) AS a, try_cast(
 SELECT s, CAST(s AS DECIMAL(38, 38)) AS d38, CAST(s AS DECIMAL(10, 4)) AS d10 FROM VALUES ('2.33272954785290853953E-18'), ('-7.5E-5'), ('1.00005e-4'), ('3E-2'), (NULL) AS t(s);
 
 SELECT s, try_cast(s AS DECIMAL(6, 2)) AS d FROM VALUES ('1.235e2'), ('-1.235E2'), ('9.99999e3'), ('1e4'), ('x'), (' 2e1 ') AS t(s);
+
+-- the out-of-range value as Spark prints it (ANSI): the BigDecimal of the text, its scale as written
+SELECT CAST('1.50e1' AS DECIMAL(2, 1)) AS d;
+
+SELECT CAST('1.2300E3' AS DECIMAL(3, 0)) AS d;
+
+SELECT CAST('-1.0e1' AS DECIMAL(1, 0)) AS d;

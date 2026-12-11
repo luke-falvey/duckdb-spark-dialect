@@ -5136,13 +5136,10 @@ string SparkCastErrorMessage(SparkCastError kind, const Value &value, const Logi
 					auto exact = value.DefaultTryCastAs(LogicalType::DECIMAL(38, uint8_t(scale)), &error, false);
 					text = exact ? SparkDecimalString(*exact, false) : text;
 				}
-			} else if (text.find('.') != string::npos) {
-				while (text.back() == '0') {
-					text.pop_back();
-				}
-				if (text.back() == '.') {
-					text.pop_back();
-				}
+			} else if (wide_text) {
+				// Spark's Decimal of BigDecimal(text): the digits as written with the exponent applied, a negative scale
+				// made 0 ('1.50e1' is 15.0, '1.2300E3' 1230.0, '1e5' 100000; live 3.5.10)
+				text = wide;
 			}
 			return StringUtil::Format("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). If "
 			                          "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and "
