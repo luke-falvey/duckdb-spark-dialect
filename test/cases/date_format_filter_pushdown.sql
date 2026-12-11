@@ -38,3 +38,12 @@ SELECT from_unixtime(CAST(NULL AS BIGINT), regexp_extract('0', '', 3)) FROM dfp_
 SELECT id, date_format(ts, CASE WHEN id > 100 THEN regexp_extract('0', '', 3) ELSE 'y' END) FROM dfp_t ORDER BY id;
 
 SELECT id, date_format(ts, 'yyyy-MM-dd HH:mm z'), current_timezone(), date_format(CAST(NULL AS TIMESTAMP), g) FROM dfp_t ORDER BY id;
+
+-- an And whose left operand reads date_format is guarded as any other (the session zone is no nondeterminism): its
+-- right operand is evaluated only where the left does not decide (CI seed 9174: the NULL-key map of a row whose
+-- left operand is false is never built)
+SELECT some(startswith('0', date_format(ts, 'y')) AND map_contains_key(map(g, bi), 'x')) FROM dfp_t GROUP BY GROUPING SETS (id, ()) ORDER BY 1;
+
+SELECT some(startswith('0', date_format(ts, 'y')) AND map_contains_key(map(g, bi), 'x')) FROM dfp_t;
+
+SELECT id, startswith('0', date_format(ts, 'y')) AND map_contains_key(map(g, bi), 'x') FROM dfp_t ORDER BY id;
