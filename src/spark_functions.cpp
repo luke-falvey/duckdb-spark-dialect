@@ -12367,10 +12367,7 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		if (!children.empty()) {
 			scan(*children[0]);
 		}
-		// (a constant array's len(a) is folded into the message: a non-NULL constant, the macro's NULL test not taken;
-		// count(slice(array(0, 2), 2, -1)) is count(1) GROUP BY, WITH ROLLUP and OVER () too, CI seed 9175)
-		bool folded = !array && !children.empty() && children[0]->IsFoldable();
-		return !(index_zero && (folded || (array && !SparkNullable(*array, sources))));
+		return !(index_zero && array && !SparkNullable(*array, sources));
 	}
 	return true;
 }
