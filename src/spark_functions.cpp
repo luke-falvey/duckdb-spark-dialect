@@ -6493,6 +6493,20 @@ void DateToTimestampCheckedKernel(DataChunk &args, ExpressionState &, Vector &re
 	});
 }
 
+//! TRY_CAST(date AS TIMESTAMP) where Spark's generated code returns the long's default for an overflow
+//! (BindTryCastValue): the day's midnight, or the second argument when its microseconds pass a LONG
+void DateToTimestampOrKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, timestamp_t, timestamp_t>(
+	    args.data[0], args.data[1], result, args.size(), [](date_t date, timestamp_t fallback) {
+		    int64_t micros;
+		    if (!date.IsFinite() || __builtin_mul_overflow(int64_t(date.days), Interval::MICROS_PER_DAY, &micros) ||
+		        !timestamp_t(micros).IsFinite()) {
+			    return fallback;
+		    }
+		    return timestamp_t(micros);
+	    });
+}
+
 void IntegralSecondsToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto convert = [](int64_t seconds) -> optional<timestamp_t> {
 		if (seconds < NumericLimits<int64_t>::Minimum() / Interval::MICROS_PER_SEC) {
@@ -36567,6 +36581,36 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	bool keeps_nullability = (SparkKindOf(source) == SparkTypeKind::STRING &&
 	                          SparkKindOf(target) == SparkTypeKind::BINARY) ||
 	                         SparkModelCanUpCast(e->GetReturnType(), input.children.size() > 2 ? NtzType() : target);
+	// Spark's nullability lie: TRY_CAST of a DATE to TIMESTAMP / TIMESTAMP_NTZ is an up-cast, so it is not nullable when
+	// the date is not, and the generated code drops the NULL that TryCast catches daysToMicros' "long overflow" into:
+	// the value is the long's default, -1 (1969-12-31 23:59:59.999999 UTC). try_cast(date_from_unix_date(hash(k)) AS
+	// TIMESTAMP) - INTERVAL 0 MINUTE is that instant over a table (conf-fuzz seed 209175, live 3.5.10); a constant
+	// folds through the interpreted TryCast to NULL, and a nullable date is NULL. (Over a local relation Spark's
+	// interpreted projection writes 0 instead: the dialect follows the generated code.)
+	bool overflow_is_default = source.id() == LogicalTypeId::DATE && target.id() == LogicalTypeId::TIMESTAMP &&
+	                           keeps_nullability && !e->IsFoldable() && !SparkNullable(*e, nullptr);
+	if (overflow_is_default) {
+		// (a kernel, not coalesce(try_cast, -1): the TRY_CAST is not nullable, so NullPropagation would keep only it)
+		ExprP fallback;
+		if (input.children.size() > 2) {
+			fallback = b.Constant(Value::TIMESTAMP(timestamp_t(-1))); // (a wall clock: no zone)
+		} else {
+			// the instant -1 as the session's wall clock (timestamp_micros(-1))
+			vector<ExprP> at_utc;
+			at_utc.push_back(b.Constant(Value("UTC")));
+			at_utc.push_back(b.Constant(Value::TIMESTAMP(timestamp_t(-1))));
+			fallback = b.Cast(b.Spark("instant_wall", b.Call("timezone", std::move(at_utc))), LogicalType::TIMESTAMP);
+		}
+		ScalarFunction function(Identifier("spark_date_to_timestamp_or"), {LogicalType::DATE, LogicalType::TIMESTAMP},
+		                        LogicalType::TIMESTAMP, DateToTimestampOrKernel);
+		vector<ExprP> args;
+		args.push_back(b.Cast(std::move(e), LogicalType::DATE));
+		args.push_back(std::move(fallback));
+		auto result = b.Kernel(function, std::move(args));
+		return input.children.size() > 2
+		           ? MarkNtz(b, std::move(result), input.children[2]->GetReturnType().id() == LogicalTypeId::VARCHAR)
+		           : std::move(result);
+	}
 	auto result = SparkTryCast(b, std::move(e), target, input.children.size() > 2);
 	if (!keeps_nullability) {
 		result = NullableValue(b, std::move(result));
