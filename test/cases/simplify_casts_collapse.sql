@@ -118,3 +118,37 @@ SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(i AS FLOAT) AS f, k FROM scc) WHERE k
 SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(i AS FLOAT) AS f FROM scc LIMIT 5) WHERE f > 0;
 
 SELECT CAST(f AS DOUBLE) FROM (SELECT * FROM (SELECT CAST(i AS FLOAT) AS f FROM scc) WHERE f > 0 LIMIT 5);
+
+-- ===== a conditional that SimplifyConditionals / NullPropagation reduces to its BIGINT / INT -> FLOAT branch, under a
+-- cast to DOUBLE: SimplifyCasts runs in the same fixed-point batch, so it collapses too (local tables fuzz seed 9171) =====
+-- @setup
+CREATE TABLE scf (bi BIGINT, i INT, f FLOAT, b BOOLEAN) USING parquet;
+
+-- @setup
+INSERT INTO scf VALUES (123456789012, 2147483583, 1.5, true), (-123456789012, -2147483583, 2.5, false);
+
+SELECT sqrt(abs(if(false, f, bi))) AS a, sqrt(abs(if(CAST(NULL AS BOOLEAN), f, bi))) AS b, sqrt(abs(nvl(NULL, CAST(bi AS FLOAT)))) AS c FROM scf ORDER BY bi;
+
+SELECT if(CAST(NULL AS BOOLEAN), f, bi) + 0D AS a, if(false, f, bi) + 0D AS b, nvl(NULL, CAST(bi AS FLOAT)) + 0D AS c, CAST(if(false, f, bi) AS DOUBLE) AS d FROM scf ORDER BY bi;
+
+SELECT CASE WHEN true THEN CAST(i AS FLOAT) ELSE f END + 0D AS a, coalesce(CAST(i AS FLOAT), f) + 0D AS b, if(true, i, f) + 0D AS c FROM scf ORDER BY i;
+
+SELECT if(b, f, bi) + 0D AS kept, CASE WHEN b THEN CAST(bi AS FLOAT) END + 0D AS kept_too FROM scf ORDER BY bi;
+
+SELECT if(false, f, bi) + 0D AS v FROM VALUES (123456789012L, 1.5F) AS t(bi, f);
+
+-- PushFoldableIntoBranches pushes the Cast into an If / CaseWhen with at most one unfoldable value, then SimplifyCasts
+-- collapses that branch; two unfoldable values (or a coalesce) keep the FLOAT rounding
+SELECT bi, CASE WHEN b THEN CAST(bi AS FLOAT) END + 0D AS a, if(b, CAST(bi AS FLOAT), NULL) + 0D AS b2, CASE WHEN b THEN CAST(bi AS FLOAT) ELSE 2.5F END + 0D AS c, CASE WHEN b THEN CAST(bi AS FLOAT) ELSE CAST(bi AS FLOAT) END + 0D AS d FROM scf ORDER BY bi;
+
+SELECT bi, CASE WHEN b THEN CAST(bi AS FLOAT) ELSE f END + 0D AS a, coalesce(CAST(bi AS FLOAT), f) + 0D AS b2, CASE WHEN b THEN CAST(bi AS FLOAT) WHEN NOT b THEN CAST(bi AS FLOAT) END + 0D AS c FROM scf ORDER BY bi;
+
+-- ... also once CollapseProject has merged the conditional's projection into the cast's (a subquery, a CTE); not where
+-- the conditional is read twice (CollapseProject keeps a non-cheap expression apart)
+SELECT x + 0D AS v FROM (SELECT bi, if(b, CAST(bi AS FLOAT), NULL) AS x FROM scf) ORDER BY bi;
+
+WITH c AS (SELECT bi, CASE WHEN b THEN CAST(bi AS FLOAT) END AS x FROM scf) SELECT x + 0D AS v FROM c ORDER BY bi;
+
+SELECT x + 0D AS v, x FROM (SELECT bi, if(b, CAST(bi AS FLOAT), NULL) AS x FROM scf) ORDER BY bi;
+
+SELECT x + 0D AS v FROM (SELECT bi, if(b, f, bi) AS x FROM scf) ORDER BY bi;
