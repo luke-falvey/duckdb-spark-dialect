@@ -35855,7 +35855,21 @@ ExprP BindMapZipKeys(FunctionBindExpressionInput &input) {
 	return b.Call("list_concat", Arg(input, 0), Arg(input, 1));
 }
 
+static ExprP BindArrayWidenValue(FunctionBindExpressionInput &input);
+
+//! (ArrayUnion / ArrayIntersect / ArrayExcept / ArraysOverlap are NullIntolerant: NullPropagation makes the call NULL
+//! when either input is a NULL literal, before the other is evaluated. The widened NULL literal is a NULL constant, so
+//! the macros' guard, <pair> IS NULL OR <b> IS NULL, folds without reading the other input: arrays_overlap(
+//! array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>)) is NULL, live 3.5.10; conf-fuzz seed 9171)
 ExprP BindArrayWiden(FunctionBindExpressionInput &input) {
+	auto result = BindArrayWidenValue(input);
+	if (!IsNullConstant(*result) && NullLiteralThroughCasts(input.context, *result)) {
+		return make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
+	}
+	return result;
+}
+
+static ExprP BindArrayWidenValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "array_widen", 3, 3);
 	auto x = Arg(input, 0);
 	auto xt = x->GetReturnType(), ot = ArgType(input, 1);
