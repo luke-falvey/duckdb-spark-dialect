@@ -62,7 +62,7 @@ empty LocalRelation, so a failing constant above it is never folded, seed 9167).
 dialect the finding is `local_relation_only` (reported with its count, never gating). A finding gates only when the
 dialect disagrees with both of Spark's plans.
 `tables_fixture.py` runs the same differential with `t` and `u` as parquet tables in both engines (same arguments);
-there Spark has only the table plan, and the nightly `tables` part gates on it (diff and conf-fuzz, budget 8,000 each,
+there Spark has only the table plan, and the nightly `tables` part gates on it (diff and conf-fuzz, budget 16,000 each,
 since round 43).
 
 ## Outcomes

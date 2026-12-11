@@ -164,18 +164,18 @@ jobs:
         continue-on-error: true
         run: python test/fuzz/differential.py --seed "$SEED" --budget 20000 --depth 4 --conf-fuzz --out test/fuzz/out/conf-fuzz
 
-      # about 2 hours for both on a hosted runner (2 x 8000 statements, measured locally at round 43)
+      # 2 x 16000 statements: about 1 hour on a hosted runner (2 x 8000 took 31 min in nightly 48688679950, round 44)
       - name: Differential fuzzing over parquet tables
         id: tables_differential
         if: ${{ !cancelled() && matrix.part == 'tables' }}
         continue-on-error: true
-        run: python test/fuzz/tables_fixture.py --seed "$SEED" --budget 8000 --depth 4 --out test/fuzz/out/tables-differential
+        run: python test/fuzz/tables_fixture.py --seed "$SEED" --budget 16000 --depth 4 --out test/fuzz/out/tables-differential
 
       - name: Differential fuzzing over parquet tables under random settings
         id: tables_conf_fuzz
         if: ${{ !cancelled() && matrix.part == 'tables' }}
         continue-on-error: true
-        run: python test/fuzz/tables_fixture.py --seed "$SEED" --budget 8000 --depth 4 --conf-fuzz --out test/fuzz/out/tables-conf-fuzz
+        run: python test/fuzz/tables_fixture.py --seed "$SEED" --budget 16000 --depth 4 --conf-fuzz --out test/fuzz/out/tables-conf-fuzz
 
       - name: Dialect isolation
         id: isolation
