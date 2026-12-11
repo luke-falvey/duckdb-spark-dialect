@@ -32492,6 +32492,37 @@ ExprP BindAsType(FunctionBindExpressionInput &input) {
 	return SparkArgumentCast(b, std::move(e), LogicalType(TARGET));
 }
 
+//! null_type_literal(x), the grammar's mark on an argument of an expression that is ExpectsInputTypes but not
+//! ImplicitCastInputTypes (bit_and / bit_or / bit_xor, format_number, from_json, get_json_object, map_keys, parse_url,
+//! xpath_*, ...): TypeCoercion's ImplicitTypeCasts replaces a NullType input whose expected type does not accept NullType
+//! by Literal(null, expected.defaultConcreteType), so the input is never evaluated: bit_xor(array()[2]) is NULL under
+//! ANSI where max(array()[2]) raises INVALID_ARRAY_INDEX (local tables fuzz seed 9172, live 3.5.10). A NULL-typed
+//! argument that is not a constant becomes a NULL constant; any other argument is returned as it is
+ExprP BindNullTypeLiteral(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "null_type_literal", 1, 2);
+	auto e = Arg(input, 0);
+	if (input.children.size() == 2) {
+		// around the argument itself, naming expected.defaultConcreteType where the call's argument check and DuckDB's
+		// overloads would pick another (bit_*: IntegralType's IntegerType, not BIGINT); a NULL literal included
+		if (e->GetReturnType().id() != LogicalTypeId::SQLNULL) {
+			return e;
+		}
+		auto name = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+		return make_uniq<BoundConstantExpression>(Value(TransformStringToLogicalType(name, input.context)));
+	}
+	// around the argument check, which has cast the input to the expected type already (its default concrete type):
+	// a NULL of that type in place of a NULL-typed input that is not a constant
+	const Expression *inner = e.get();
+	while (BoundCastExpression::IsCast(*inner)) {
+		inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
+	}
+	if (inner->GetReturnType().id() == LogicalTypeId::SQLNULL &&
+	    inner->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return make_uniq<BoundConstantExpression>(Value(e->GetReturnType()));
+	}
+	return e;
+}
+
 //! A DOUBLE parameter of a math or statistics function: numbers and strings are cast (Spark's implicit cast, NULL when
 //! a string is malformed), any other type is Spark's analysis error
 ExprP BindAsDoubleParam(FunctionBindExpressionInput &input) {
@@ -37833,6 +37864,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"window_filter_error", BindWindowFilterError},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
+	    {"null_type_literal", BindNullTypeLiteral},
 	    {"as_sum_operand", BindAsSumOperand},
 	    {"parse_with_format", BindParseWithFormat<>},
 	    {"parse_ltz_with_format", BindParseWithFormat<true>},
