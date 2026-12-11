@@ -32367,7 +32367,15 @@ ExprP BindSize(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::ARRAY) {
 		e = b.Cast(std::move(e), LogicalType::LIST(ArrayType::GetChildType(type)));
 	}
-	auto pairs = type.id() == LogicalTypeId::MAP ? MapConstructorPairCount(*e) : -1;
+	const Expression *constructor = e.get();
+	while (constructor->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+	       !constructor->Cast<BoundOperatorExpression>().GetChildren().empty() &&
+	       IsSparkMapConstructor(*constructor->Cast<BoundOperatorExpression>().GetChildren()[0])) {
+		// NullPropagation ends a Coalesce at its first argument that is not nullable, a map constructor
+		// (size(nvl(map(s, 1), m)) is 1 over a NULL s, live 3.5.10; conf-fuzz seed 9132)
+		constructor = constructor->Cast<BoundOperatorExpression>().GetChildren()[0].get();
+	}
+	auto pairs = type.id() == LogicalTypeId::MAP ? MapConstructorPairCount(*constructor) : -1;
 	auto function = ScalarFunction(Identifier(ansi ? "spark_size_ansi" : "spark_size"), {e->GetReturnType()},
 	                               LogicalType::INTEGER, ansi ? SizeKernel<false> : SizeKernel<true>);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);

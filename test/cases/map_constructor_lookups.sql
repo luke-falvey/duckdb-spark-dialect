@@ -85,3 +85,7 @@ SELECT size(map(x, 1)) FROM VALUES (CAST(NULL AS STRING)), ('a') AS v(x);
 SELECT id, map(1, id)['a'] FROM mcl ORDER BY id;
 
 SELECT id, map(1, id)['1'], map('1', id)[1], map(CAST(1 AS BIGINT), id)[1], map(1.5, id)['1.5'] FROM mcl ORDER BY id;
+
+SELECT id, size(nvl(map(s, 1), map('x', 2))), cardinality(coalesce(map(s, id), map('x', 2))) FROM mcl ORDER BY id;
+
+SELECT id, size(coalesce(map(CAST(NULL AS STRING), day(dt)), map('x', 2))) FROM mcl ORDER BY id;
