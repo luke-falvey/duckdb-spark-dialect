@@ -29201,8 +29201,10 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 		};
 		if (is_char_type(k->GetReturnType())) {
 			k = CharValueAsText(b.context, std::move(k));
-		} else if (BoundCastExpression::IsCast(*k) &&
+		} else if (BoundCastExpression::IsCast(*k) && k->GetReturnType() == LogicalType::VARCHAR &&
+		           !k->GetReturnType().HasAlias() &&
 		           is_char_type(BoundCastExpression::Child(k->Cast<BoundFunctionExpression>()).GetReturnType())) {
+			// (only the constructor's relabelling to STRING: a cast to another CHAR(m) would pad)
 			k = CharValueAsText(b.context,
 			                    std::move(BoundCastExpression::ChildMutable(k->Cast<BoundFunctionExpression>())));
 		}
@@ -29213,7 +29215,17 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 		if (v->GetReturnType() != value_type) {
 			v = BoundCastExpression::AddCastToType(b.context, std::move(v), value_type);
 		}
-		result = b.Case(b.Compare(ExpressionType::COMPARE_EQUAL, key.Copy(), std::move(k)), std::move(v),
+		// (likewise a CHAR column as the lookup key: map('ab', 0)[ch] misses ch = 'ab', read 'ab   ')
+		auto lookup = key.Copy();
+		if (is_char_type(lookup->GetReturnType())) {
+			lookup = CharValueAsText(b.context, std::move(lookup));
+		} else if (BoundCastExpression::IsCast(*lookup) && lookup->GetReturnType() == LogicalType::VARCHAR &&
+		           !lookup->GetReturnType().HasAlias() &&
+		           is_char_type(BoundCastExpression::Child(lookup->Cast<BoundFunctionExpression>()).GetReturnType())) {
+			lookup = CharValueAsText(
+			    b.context, std::move(BoundCastExpression::ChildMutable(lookup->Cast<BoundFunctionExpression>())));
+		}
+		result = b.Case(b.Compare(ExpressionType::COMPARE_EQUAL, std::move(lookup), std::move(k)), std::move(v),
 		                std::move(result));
 	}
 	if (base_fails) {

@@ -137,3 +137,5 @@ SELECT id, map(ch, 0)['ab'], map(ch, 0)['ab   '], map(ch, 0)['abcde'], map(ch, 0
 SELECT min(map(ch, 0)['ab']), min(map(ch, 0)['ab   ']), count(map(ch, 1)['ab']) FROM cvs;
 
 SELECT ch, map(ch, 0)['ab'] FROM cvs GROUP BY ch ORDER BY ch;
+
+SELECT id, map('ab', 0)[ch], map('ab   ', 0)[ch], map('abcde', 1)[ch] FROM cvs ORDER BY id;
