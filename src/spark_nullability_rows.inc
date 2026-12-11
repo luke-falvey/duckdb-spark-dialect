@@ -133,14 +133,14 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"map", SparkNullRule::CHILDREN, "MapFromArrays (left.nullable || right.nullable; CreateMap is IsSparkConstructor, never NULL)"},
     {"kernel:map_duplicate_check_keys", SparkNullRule::CHILDREN, "map_from_arrays' duplicate-key check (raises)"},
     {"kernel:map_length_check", SparkNullRule::CHILDREN, "map_from_arrays' length check (raises; returns the keys)"},
-    // spark.sql.mapKeyDedupPolicy=LAST_WIN: the dialect keeps the entries a map keeps by their positions
+    // spark.sql.mapKeyDedupPolicy=LAST_WIN: the maps and kept entries, each input read once
     {"list_select", SparkNullRule::CHILDREN, "LAST_WIN's selection of the kept keys / values / entries (NULL list -> NULL)"},
-    {"kernel:map_dedup_first", SparkNullRule::CHILDREN, "LAST_WIN: positions of the kept keys (raises NULL_MAP_KEY)"},
-    {"kernel:map_dedup_last", SparkNullRule::CHILDREN, "LAST_WIN: positions of the kept values (raises NULL_MAP_KEY)"},
-    {"kernel:map_dedup_entries", SparkNullRule::CHILDREN, "LAST_WIN: positions of the kept entries (raises NULL_MAP_KEY)"},
     {"kernel:map_last_win_build", SparkNullRule::CHILDREN, "LAST_WIN map of nondeterministic keys / values, read once"},
     {"kernel:map_last_win_build_lengths", SparkNullRule::CHILDREN, "LAST_WIN map_from_arrays of nondeterministic arrays, read once"},
     {"kernel:map_last_win_entries", SparkNullRule::CHILDREN, "LAST_WIN kept entries of nondeterministic entries, read once"},
+    {"instr", SparkNullRule::CHILDREN, "StringInstr (BinaryExpression: nullable as its arguments)"},
+    {"locate_impl", SparkNullRule::CHILDREN, "StringLocate of two arguments (nullable as its arguments)"},
+    {"locate_from", SparkNullRule::CHILDREN, "StringLocate with a start (more nullable than Spark's: its start too)"},
     {"list_sort", SparkNullRule::CHILDREN, "SortArray / ArraySort (nullable as the array; the order arguments are constants)"},
     {"list_reverse_sort", SparkNullRule::CHILDREN, "SortArray descending (nullable as the array)"},
     {"kernel:map_null_for_null_entry", SparkNullRule::CUSTOM, "MapFromEntries (a NULL entry makes the map NULL)"},

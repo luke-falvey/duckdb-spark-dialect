@@ -175,20 +175,6 @@ example = "SELECT i FROM VALUES (1), (2) AS t(i) WHERE map_filter(map(IF(i > 0, 
 
 [[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?i)(size|cardinality|array_size)\s*\(\s*((nvl|coalesce|ifnull)\s*\(\s*)?map\s*\('
-reason = """Plan-dependent in Spark 3.5.10: size(map(k, v, ...)) of columns and literals is folded to the number of pairs
-by ConstantFolding's Size(CreateMap) case (expressions.scala:73; CreateMap is NoThrow) without building the map (the
-same mechanism as SimplifyExtractValueOps for map(...)['x'], which the dialect emulates), so a NULL or duplicate key
-never raises, unless ConvertToLocalRelation ('LocalRelation early' batch) has already evaluated the projection: over a
-VALUES inline table or a view of one, reached only through Project / Filter, every row's map is built and NULL_MAP_KEY is
-raised. A subquery predicate, join, UNION, aggregate or a Sort in a subquery blocks that and the fold wins. Deterministic
-for a given plan (codegen, AQE and partitions do not matter). The dialect always builds the map, as Spark does over a
-VALUES table (Spark expert, live 3.5.10). Through nvl / coalesce too: NullPropagation
-first ends the Coalesce at the non-nullable map, so size(nvl(map(g, i), m)) is 1 (conf-fuzz seed 9132)."""
-example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) WHERE k IN (SELECT 1 UNION ALL SELECT 2)"
-
-[[difference]]
-signature = "duck_error|*NULL_MAP_KEY*"
 sql = '(?is)\bWHERE\b(?:\s+false\s+OR\b)?(?:(?!\bOR\b).)*?\b(?:map_contains_key|array_contains)\s*\(.*\bmap\s*\((?!.*\)\s+OR\b(?!\s+false\s*(?:$|\)|\b(?:GROUP|ORDER|LIMIT|HAVING|UNION|EXCEPT|INTERSECT)\b)))'
 spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
 reason = """Oracle setting, not a dialect defect (coordinator ruling, conf-fuzz seed 9164 #7): over a VALUES inline table

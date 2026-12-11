@@ -71,3 +71,41 @@ SELECT id, transform(array(1), x -> map(CAST(NULL AS STRING), x + id)['b']) FROM
 SELECT id, transform(array(1), x -> map('a', x, 'a', id)['a']) FROM mcl ORDER BY id;
 
 SELECT transform(array(1), x -> map(CAST(NULL AS STRING), x + y)['b']) FROM VALUES (1), (2) AS v(y);
+
+SELECT id, size(map(s, 1)) FROM mcl ORDER BY id;
+
+SELECT id, size(map(s, 1, 'x', 2)), cardinality(map(s, id)) FROM mcl ORDER BY id;
+
+SELECT id, size(map('x', 1, 'x', id)) FROM mcl ORDER BY id;
+
+SELECT id, size(map(CAST(NULL AS STRING), day(dt))) FROM mcl ORDER BY id;
+
+SELECT size(map(x, 1)) FROM VALUES (CAST(NULL AS STRING)), ('a') AS v(x);
+
+SELECT id, map(1, id)['a'] FROM mcl ORDER BY id;
+
+SELECT id, map(1, id)['1'], map('1', id)[1], map(CAST(1 AS BIGINT), id)[1], map(1.5, id)['1.5'] FROM mcl ORDER BY id;
+
+SELECT id, size(nvl(map(s, 1), map('x', 2))), cardinality(coalesce(map(s, id), map('x', 2))) FROM mcl ORDER BY id;
+
+SELECT id, size(coalesce(map(CAST(NULL AS STRING), day(dt)), map('x', 2))) FROM mcl ORDER BY id;
+
+SELECT id, size(nvl(map(CAST(NULL AS STRING), 1), map('x', 2))) FROM mcl ORDER BY id;
+
+SELECT id, size(map(CAST(NULL AS STRING), 1)) FROM mcl ORDER BY id;
+
+SELECT id, size(map('a', 1, 'a', 2)) FROM mcl ORDER BY id;
+
+SELECT id, size(nvl(map('a', 1, 'a', 2), map('x', 2))) FROM mcl ORDER BY id;
+
+-- @setup
+CREATE TABLE mcm (id INT, m MAP<INT, INT>) USING parquet;
+
+-- @setup
+INSERT INTO mcm VALUES (1, map(1, 10, 2, 20)), (2, NULL);
+
+SELECT id, m[CAST('a' AS INT)] FROM mcm ORDER BY id;
+
+SELECT id, m[1], m[3], m['2'] FROM mcm ORDER BY id;
+
+SELECT count(*) FROM mcm WHERE m[CAST('a' AS INT)] IS NULL AND false;
