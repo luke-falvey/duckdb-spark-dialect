@@ -17559,7 +17559,12 @@ static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededCo
 				auto &group = *aggregate.groups[i];
 				if (aggregate.grouping_sets.size() <= 1 && !needed.count({aggregate.group_index.index, i}) &&
 				    SparkFoldableInput(group) && !SparkIsNondeterministic(group)) {
-					if (!ContainsSubquery(group) && FoldFails(context, group)) {
+					// (not under GROUPING SETS / ROLLUP / CUBE, which Spark plans through Expand, evaluating the key
+					// also for one set; DuckDB's aggregate of one explicit set looks like a plain GROUP BY's)
+					auto lowered = StringUtil::Lower(SparkStatementTextState::Get(context).text);
+					bool grouping_clause = lowered.find("grouping") != string::npos ||
+					                       lowered.find("rollup") != string::npos || lowered.find("cube") != string::npos;
+					if (!grouping_clause && !ContainsSubquery(group) && FoldFails(context, group)) {
 						// never evaluated in Spark (PullOutGroupingExpressions puts it in a Project that ColumnPruning
 						// drops): one group, as a constant makes it (count(*) ... GROUP BY element_at(array(1, 2),
 						// if(CAST('a' AS INT) > 0, 1, 2)) is 2 under ANSI, live 3.5.10)

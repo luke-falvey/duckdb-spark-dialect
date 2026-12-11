@@ -30,3 +30,5 @@ SELECT element_at(array(1, 2), length(regexp_extract('0', '', 3))) FROM gfe GROU
 SELECT count(*) FROM gfe GROUP BY element_at(ai, length(regexp_extract('0', '', 3)));
 
 SELECT count(*), max(i) FROM gfe GROUP BY 1 + 1;
+
+SELECT count(*) FROM gfe GROUP BY GROUPING SETS ((length(regexp_extract('0', '', 3))));
