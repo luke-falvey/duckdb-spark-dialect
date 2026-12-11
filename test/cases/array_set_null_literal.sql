@@ -52,3 +52,18 @@ SELECT id, arrays_overlap(array_insert(ai, 1, 9), array(9)) FROM asn ORDER BY id
 SELECT id, array_position(array_insert(ai, 0, 0), CAST(NULL AS INT)) FROM asn ORDER BY id;
 
 SELECT id, slice(array_insert(ai, 0, 0), CAST(NULL AS INT), 1) FROM asn ORDER BY id;
+
+SELECT arrays_overlap(array_insert(a, 0, 0), CAST(NULL AS ARRAY<INT>)) FROM VALUES (array(1)) AS v(a);
+
+SELECT arrays_overlap(CAST(NULL AS ARRAY<INT>), array_insert(a, 0, 0)) FROM VALUES (array(1)) AS v(a);
+
+SELECT array_union(array_insert(a, 0, 0), CAST(NULL AS ARRAY<INT>)) FROM VALUES (array(1)) AS v(a);
+
+SELECT array_except(CAST(NULL AS ARRAY<INT>), array_insert(a, 0, 0)) FROM VALUES (array(1)) AS v(a);
+
+SELECT array_intersect(array_insert(a, 0, 0), CAST(NULL AS ARRAY<BIGINT>)) FROM VALUES (array(1)) AS v(a);
+
+SELECT arrays_overlap(a, CAST(NULL AS ARRAY<INT>)) FROM VALUES (array(1)) AS v(a);
+
+SELECT array_union(a, CAST(NULL AS ARRAY<INT>)), arrays_overlap(a, array(1)) FROM VALUES (array(1)) AS v(a);
+
