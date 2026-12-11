@@ -33,3 +33,16 @@ WITH c AS (SELECT s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT contains(for
 WITH c AS (SELECT s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT contains(format_number(x, -1), y) FROM c WHERE false;
 
 WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT if(id > 100, y, 'z') FROM c WHERE false;
+
+-- (in a CASE or COALESCE, its first condition or argument too, the column is a conditional branch: no fold raises)
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT CASE WHEN contains(format_number(x, -1), y) THEN 1 END FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT coalesce(contains(format_number(x, -1), y), true) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT if(contains(format_number(x, -1), y), 1, 2) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT CASE WHEN contains(format_number(x, -1), y) THEN 1 END FROM c;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT nvl(contains(format_number(x, -1), y), true) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT coalesce(contains(format_number(x, -1), y), true) FROM c;

@@ -12575,22 +12575,28 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		// an ANSI out-of-range item of the array constructor (spark_null_item) is declared not nullable
 		// (computeNullabilityFromArray), and so is a call over it that is not nullable over a non-nullable argument:
 		// count(array(1, k)[-1]), count(array(1, k)[2] + 1) and count(CAST(array(1, k)[5] AS STRING)) count every row,
-		// in a window too (4b conf-fuzz 109176, live 3.5.10). Read with each item as a non-NULL value of its type
+		// in a window too (4b conf-fuzz 109176, live 3.5.10). Read with each item under the type-free not-nullable tag
+		// (no constant: a constant condition would read as always true, CASE WHEN array(true, b)[5] THEN 1 END being
+		// nullable). Not count(DISTINCT ...) over one row: NullPropagation's count rewrite is for a plain count only
+		bool distinct = expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+		                expr->Cast<BoundAggregateExpression>().IsDistinct();
 		bool has_item = false;
 		auto read = (*children)[0]->Copy();
 		std::function<void(ExprP &)> stand_in_items = [&](ExprP &e) {
 			if (IsSparkNullItem(*e)) {
-				auto value = NonNullStandIn(e->GetReturnType());
-				if (!value.IsNull() && value.type() == e->GetReturnType()) {
-					e = make_uniq<BoundConstantExpression>(value);
-					has_item = true;
-				}
+				auto type = e->GetReturnType();
+				ScalarFunction tag(Identifier("spark_not_null_item"), {type}, type, NullItemKernel);
+				tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+				tag.SetFallible();
+				Builder b(context);
+				e = b.Kernel(tag, std::move(e));
+				has_item = true;
 				return;
 			}
 			ExpressionIterator::EnumerateChildren(*e, [&](ExprP &child) { stand_in_items(child); });
 		};
 		stand_in_items(read);
-		if (has_item && NonNullableExpression(*read)) {
+		if (!distinct && has_item && NonNullableExpression(*read)) {
 			auto type = (*children)[0]->GetReturnType();
 			auto value = NonNullStandIn(type);
 			if (!value.IsNull()) {
@@ -21696,6 +21702,32 @@ static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state
 }
 
 //! A foldable part of `expr` (Spark's sense: no higher-order function) whose folding fails
+//! Whether `node` is under a CASE or COALESCE in `root` (any of its children, the first condition too): Spark's
+//! ConstantFolding tags a failing fold in a child of a non-foldable ConditionalExpression (If, CaseWhen, Coalesce)
+//! instead of raising it (expressions.scala:60-92). Not the CASE that binds Spark's IN, which is no conditional
+static bool UnderConditional(const Expression &root, const Expression *node) {
+	bool found = false;
+	std::function<bool(const Expression &, bool)> walk = [&](const Expression &e, bool conditional) {
+		if (&e == node) {
+			found = conditional;
+			return true;
+		}
+		bool here = conditional ||
+		            (e.GetExpressionClass() == ExpressionClass::BOUND_CASE &&
+		             e.Cast<BoundCaseExpression>().ElseExpression()->GetExpressionType() != ExpressionType::COMPARE_IN) ||
+		            e.GetExpressionType() == ExpressionType::OPERATOR_COALESCE;
+		bool done = false;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+			if (!done) {
+				done = walk(child, here);
+			}
+		});
+		return done;
+	};
+	walk(root, false);
+	return found;
+}
+
 static bool ContainsFailingFold(ClientContext &context, const Expression &expr) {
 	if (expr.IsFoldable() && !expr.IsVolatile() && !ContainsSubquery(expr) && !ContainsHigherOrderFunction(expr)) {
 		Value value;
@@ -21785,7 +21817,9 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 					lazy = false;
 					break;
 				}
-				plain_use = plain_use || !conditional;
+				// (a use in a CASE or COALESCE, its first condition or argument too, is a conditional branch for
+				// ConstantFolding: CASE WHEN contains(format_number(x, -1), y) THEN 1 END over no rows raises nothing)
+				plain_use = plain_use || (!conditional && !UnderConditional(*use.root, use.node));
 				ExprP guard;
 				for (auto &condition : conditions) {
 					auto over = LazyOverProducer(state, *condition, producer, routes[0]);
