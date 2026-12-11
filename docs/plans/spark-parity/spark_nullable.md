@@ -40,6 +40,9 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_decimal_seconds_to_instant@@` | CHILDREN | SecondsToTimestamp of a decimal (longValueExact raises) | SecondsToTimestamp datetimeExpressions.scala:596 |
 | `map` | CHILDREN | MapFromArrays (left.nullable or right.nullable; CreateMap is IsSparkConstructor, never NULL) | MapFromArrays collectionOperations.scala |
 | `kernel:map_duplicate_check_keys` | CHILDREN | map_from_arrays' duplicate-key check (raises) | MapFromArrays collectionOperations.scala |
+| `instr` | CHILDREN | StringInstr (BinaryExpression: nullable as its arguments) | stringExpressions.scala |
+| `locate_impl` | CHILDREN | StringLocate of two arguments (nullable as its arguments) | stringExpressions.scala |
+| `locate_from` | CHILDREN | StringLocate with a start (more nullable than Spark's: its start too) | stringExpressions.scala |
 | `kernel:map_length_check` | CHILDREN | map_from_arrays' length check (raises; returns the keys) | MapFromArrays collectionOperations.scala |
 | `list_select` | CHILDREN | LAST_WIN's selection of the kept keys / values / entries (NULL list -> NULL) | ArrayBasedMapBuilder (mapKeyDedupPolicy=LAST_WIN) |
 | `kernel:map_last_win_build` | CHILDREN | LAST_WIN map of nondeterministic keys / values, read once | CreateMap / ArrayBasedMapBuilder |
