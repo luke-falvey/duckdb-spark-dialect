@@ -4406,7 +4406,9 @@ void IntWrapKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! so a filter on datediff keeps the pruning the plain cast had
 static unique_ptr<BaseStatistics> IntWrapStatistics(ClientContext &, FunctionStatisticsInput &input) {
 	auto &child = input.child_stats[0];
-	auto result = NumericStats::CreateEmpty(LogicalType::INTEGER);
+	// (Unknown, never Empty, where the result is not bounded: an Empty range (min > max) let compressed materialization
+	// narrow a UNION column to TINYINT and wrap datediff(DATE '2024-02-29', last_day(dt)); conf-fuzz seed 109178)
+	auto result = NumericStats::CreateUnknown(LogicalType::INTEGER);
 	result.CopyValidity(child);
 	if (!NumericStats::HasMinMax(child)) {
 		return result.ToUnique();
