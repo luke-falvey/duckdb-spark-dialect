@@ -34,7 +34,7 @@ python test/fuzz/args_sweep.py --types --emit                  # write test/case
 python test/make_golden.py test/cases/types/c6_function_args.sql   # every slot of every documented example x every type,
 python test/fuzz/args_sweep.py --types --record                # summarized in test/golden/signatures.json.gz
 python scripts/check_int_parameters.py                         # compare the INT_PARAMETERS table with Spark's answers
-python test/fuzz/isolation.py --duckdb-src /path/to/duckdb --budget 300
+python test/fuzz/isolation.py --duckdb-src /path/to/duckdb --budget 300   # or --files test/sql/... to pick files
 python test/fuzz/parse_budget.py                               # nested-input timing check, ~1 minute (below)
 python test/fuzz/spark_corpus.py fetch && python test/fuzz/spark_corpus.py run
 ```
@@ -130,3 +130,14 @@ a run. A numeric tolerance narrows an entry to mismatches in numbers alone: `rel
 of the results, `input_abs_tol` bounds the absolute difference by that fraction of the query's largest numeric literal
 (for cancellation noise whose exact result can be 0); `replay.py --known` also fails an example outside its tolerance. Add an entry only when a fix would need a disproportionate amount of
 new code, and keep the list short.
+
+## Isolation: the expected catalog footprint
+
+Any extension registers objects, so with it loaded a catalog listing shows its own rows: the schema `spark`
+(`information_schema.schemata`, `duckdb_schemas()`), its settings (`spark_ansi_enabled`), its functions and types.
+`isolation.py` enumerates that footprint from the loaded connection itself (the schemas and settings it lists and plain
+DuckDB does not) and drops the rows holding one of those names from both results of a statement that reads a listing
+(`information_schema`, `SHOW`, `DESCRIBE`, `SUMMARIZE`); the rest of the listing is still compared. A count or other
+aggregate over a listing cannot be filtered and is skipped (`skipped_catalog_count`). `duckdb_*` table functions and the
+`pg_catalog` views stay skipped as a whole: their OIDs shift with every entry an extension registers (round 44; nightly
+seed 9168, `test/sql/table_function/information_schema.test`).
