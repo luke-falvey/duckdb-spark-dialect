@@ -12535,6 +12535,8 @@ static bool NonNullableOverColumns(const Expression &expr, const NonNullColumns 
 bool SparkIsNondeterministic(const Expression &expr);
 bool IsSparkNondeterministic(const Expression &e);
 
+static bool IsSparkNullItem(const Expression &e);
+
 void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
                                   const NonNullColumns *nonnull = nullptr, bool window_local = true) {
 	ExpressionIterator::EnumerateChildren(
@@ -12569,6 +12571,36 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		if (auto stand_in = NotNullableStandIn(*(*children)[0])) {
 			(*children)[0] = stand_in->Copy();
 			return;
+		}
+		// an ANSI out-of-range item of the array constructor (spark_null_item) is declared not nullable
+		// (computeNullabilityFromArray), and so is a call over it that is not nullable over a non-nullable argument:
+		// count(array(1, k)[-1]), count(array(1, k)[2] + 1) and count(CAST(array(1, k)[5] AS STRING)) count every row,
+		// in a window too (4b conf-fuzz 109176, live 3.5.10). Read with each item as a non-NULL value of its type
+		bool has_item = false;
+		auto read = (*children)[0]->Copy();
+		std::function<void(ExprP &)> stand_in_items = [&](ExprP &e) {
+			if (IsSparkNullItem(*e)) {
+				auto value = NonNullStandIn(e->GetReturnType());
+				if (!value.IsNull() && value.type() == e->GetReturnType()) {
+					e = make_uniq<BoundConstantExpression>(value);
+					has_item = true;
+				}
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(*e, [&](ExprP &child) { stand_in_items(child); });
+		};
+		stand_in_items(read);
+		if (has_item && NonNullableExpression(*read)) {
+			auto type = (*children)[0]->GetReturnType();
+			auto value = NonNullStandIn(type);
+			if (!value.IsNull()) {
+				ExprP constant = make_uniq<BoundConstantExpression>(value);
+				if (constant->GetReturnType() != type) {
+					constant = BoundCastExpression::AddCastToType(context, std::move(constant), type);
+				}
+				(*children)[0] = std::move(constant);
+				return;
+			}
 		}
 		// any other value Spark declares not nullable (SparkNonNullable: hash(...), CAST(map(...) AS STRING)) is
 		// counted without being evaluated too
@@ -21459,10 +21491,24 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 		}
 		// a use outside a projection's list or a filter's conjuncts is strict: no root to search a lazy position in
 		const Expression *root = projection || filter ? expr.get() : nullptr;
+		// the columns read in this root, and those read only by a skipped second read (see below)
+		set<pair<idx_t, idx_t>> read;
+		vector<ColumnBinding> skipped;
+		std::function<void(const Expression &)> skip = [&](const Expression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = e.Cast<BoundColumnRefExpression>();
+				if (ref.Depth() == 0) {
+					skipped.push_back(ref.Binding());
+				}
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(e, skip);
+		};
 		std::function<void(const Expression &)> visit = [&](const Expression &e) {
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				auto &ref = e.Cast<BoundColumnRefExpression>();
 				if (ref.Depth() == 0) {
+					read.insert(LazyKey(ref.Binding()));
 					set<pair<idx_t, idx_t>> origins;
 					LazyOrigins(state, LazyKey(ref.Binding()), origins);
 					for (auto &origin : origins) {
@@ -21479,13 +21525,17 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 				auto &func = e.Cast<BoundFunctionExpression>();
 				auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
 				if (kernel && !func.GetChildren().empty() &&
-				    (StringUtil::StartsWith(kernel->key, "spark_cast_error") ||
-				     StringUtil::StartsWith(kernel->key, "spark_ansi_null_check") ||
+				    (StringUtil::StartsWith(kernel->key, "spark_cast_error@@") ||
+				     StringUtil::StartsWith(kernel->key, "spark_ansi_null_check(") ||
 				     StringUtil::StartsWith(kernel->key, "spark_ansi_index("))) {
 					visit(*func.GetChildren()[0]);
+					for (idx_t i = 1; i < func.GetChildren().size(); i++) {
+						skip(*func.GetChildren()[i]);
+					}
 					return;
 				}
 				if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_nonzero(") && func.GetChildren().size() == 2) {
+					skip(*func.GetChildren()[0]);
 					visit(*func.GetChildren()[1]);
 					return;
 				}
@@ -21493,6 +21543,18 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 			ExpressionIterator::EnumerateChildren(e, visit);
 		};
 		visit(*expr);
+		// a skipped read is one use only where the column is read elsewhere in the root too (the cast's value, the
+		// subscript's list_extract, the division's operand); otherwise it is a use of its own, strict
+		for (auto &binding : skipped) {
+			if (read.count(LazyKey(binding))) {
+				continue;
+			}
+			set<pair<idx_t, idx_t>> origins;
+			LazyOrigins(state, LazyKey(binding), origins);
+			for (auto &origin : origins) {
+				uses[origin].push_back(LazyUse {nullptr, nullptr, nullptr});
+			}
+		}
 	});
 }
 

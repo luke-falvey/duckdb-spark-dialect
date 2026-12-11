@@ -5,10 +5,10 @@
 -- @matrix spark.sql.ansi.enabled=false,true
 
 -- @setup
-CREATE TABLE lac (id INT, g STRING, i INT, bi BIGINT) USING parquet;
+CREATE TABLE lac (id INT, g STRING, i INT, bi BIGINT, s STRING) USING parquet;
 
 -- @setup
-INSERT INTO lac SELECT * FROM VALUES (1, 'x', 0, 0), (2, 'y', 2147483647, 9223372036854775807), (3, 'x', -1, -9223372036854775808), (5, NULL, -2147483648, 1), (6, 'F', 15, NULL), (7, 'z', NULL, -1) AS v(id, g, i, bi);
+INSERT INTO lac SELECT * FROM VALUES (1, 'x', 0, 0, '1'), (2, 'y', 2147483647, 9223372036854775807, 'true'), (3, 'x', -1, -9223372036854775808, '2024-01-01'), (5, NULL, -2147483648, 1, 'zz'), (6, 'F', 15, NULL, NULL), (7, 'z', NULL, -1, '0') AS v(id, g, i, bi, s);
 
 WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, hex(y)) FROM c ORDER BY id;
 
@@ -25,3 +25,21 @@ WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, hex(y)) FR
 WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, CAST(y AS STRING) || CAST(CAST(y AS BIGINT) AS STRING)) FROM c ORDER BY id;
 
 WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id FROM c WHERE endswith(g, hex(y)) OR id = 5 ORDER BY id;
+
+-- the other second reads: the divisor check's dividend, the subscript's bounds check, the ANSI null check of a cast
+WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, CAST(y div 2 AS STRING)) FROM c ORDER BY id;
+
+WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, CAST(10 div y AS STRING)) FROM c ORDER BY id;
+
+WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, CAST(array(1, 2)[y] AS STRING)) FROM c ORDER BY id;
+
+WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, CAST(y % 3 AS STRING)) FROM c ORDER BY id;
+
+WITH c AS (SELECT id, g, CAST(s AS INT) AS y FROM lac) SELECT id, endswith(g, CAST(y + 1 AS STRING)) FROM c ORDER BY id;
+
+WITH c AS (SELECT id, g, upper(s) AS y FROM lac) SELECT id, endswith(g, CAST(date_add(DATE'2024-01-01', CAST(y AS INT)) AS STRING)) FROM c ORDER BY id;
+
+-- a second, strict use keeps the column eager
+WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, hex(y)), y FROM c ORDER BY id;
+
+WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, hex(y)) AND y > 0 FROM c ORDER BY id;
