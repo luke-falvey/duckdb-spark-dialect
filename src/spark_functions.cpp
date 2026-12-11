@@ -78,6 +78,7 @@
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
+#include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_delim_get.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
@@ -19916,6 +19917,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 					read_sides.insert(read_sides.end(), found->second.begin(), found->second.end());
 				}
 			}
+			bool unfiltered_mark = false;
 			if (op.children.size() > 1) {
 				unordered_map<idx_t, idx_t> cte_of_reference;
 				std::function<void(LogicalOperator &)> references = [&](LogicalOperator &node) {
@@ -19968,6 +19970,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 				// from the plan's root to a mark or a CTE reference
 				if (!marks.empty() && early.root) {
 					unordered_map<idx_t, LogicalOperator *> producers;
+					set<idx_t> filtered;
 					std::function<void(LogicalOperator &)> index_producers = [&](LogicalOperator &node) {
 						if (node.type == LogicalOperatorType::LOGICAL_PROJECTION) {
 							producers[node.Cast<LogicalProjection>().table_index.index] = &node;
@@ -19986,6 +19989,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 					    trace = [&](const std::pair<idx_t, idx_t> &key, vector<std::pair<idx_t, idx_t>> &outer,
 					                idx_t depth) {
 						    if (marks.count(key.first)) {
+							    filtered.insert(key.first);
 							    return true;
 						    }
 						    auto producer = producers.find(key.first);
@@ -20039,10 +20043,23 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 						}
 					};
 					mark_conjuncts(*early.root);
+					// an IN no filter conjunct holds (in the select list) is no semi join: over a join it is not pushed
+					// into a side (live 3.5.10: SELECT c.id IN (SELECT ... 'a' = c.z ...) FROM c JOIN t x raises; FROM
+					// c alone returns rows)
+					bool over_join = false;
+					for (auto &join_side : read_sides) {
+						over_join = over_join ||
+						            join_side.first->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+					}
+					for (auto mark : marks) {
+						if (!filtered.count(mark) && over_join) {
+							unfiltered_mark = true;
+						}
+					}
 				}
 			}
 			map<const LogicalOperator *, idx_t> side_of_join;
-			bool one_side = true;
+			bool one_side = !unfiltered_mark;
 			for (auto &join_side : read_sides) {
 				if (join_side.first->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 					continue; // (the dedup aggregate itself: its groups are one "side")
@@ -29390,7 +29407,30 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 //! The number of key / value pairs of a map constructor written in place that is not foldable, or -1: Spark's
 //! optimizer makes size(map(k1, v1, ...)) that count, the map never built (size(map(s, 1)) is 1 over a NULL s,
 //! size(map('x', 1, 'x', id)) is 2; live 3.5.10, both modes, parquet tables)
-int64_t MapConstructorPairCount(const Expression &base) {
+//! A struct field extraction (GetStructField, struct_extract(s, 'name')) of a column, through nested structs: the
+//! column, or nullptr
+static const BoundColumnRefExpression *StructFieldColumn(const Expression &expr) {
+	const Expression *e = &expr;
+	bool extracted = false;
+	while (e->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	       e->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "struct_extract" &&
+	       e->Cast<BoundFunctionExpression>().GetChildren().size() == 2 &&
+	       e->Cast<BoundFunctionExpression>().GetChildren()[1]->GetExpressionClass() ==
+	           ExpressionClass::BOUND_CONSTANT) {
+		e = e->Cast<BoundFunctionExpression>().GetChildren()[0].get();
+		extracted = true;
+	}
+	if (!extracted || e->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+	    e->Cast<BoundColumnRefExpression>().Depth() != 0) {
+		return nullptr;
+	}
+	return &e->Cast<BoundColumnRefExpression>();
+}
+
+//! `nested_fields`: a struct field of a column counts as a column (Spark's NestedColumnAliasing makes it one in some
+//! plans, ResolveMapLookupMarkersPlan decides)
+int64_t MapConstructorPairCount(const Expression &base, bool nested_fields = false,
+                                optional_ptr<ClientContext> context = nullptr) {
 	if (!IsSparkMapConstructor(base) || base.IsFoldable()) {
 		return -1;
 	}
@@ -29404,7 +29444,7 @@ int64_t MapConstructorPairCount(const Expression &base) {
 	}
 	// ConstantFolding's Size(CreateMap) needs operands with no side effect: columns and literals (a computed value,
 	// day(dt), is evaluated: the map is built)
-	auto plain = [](const Expression &list_expr) {
+	auto plain = [&](const Expression &list_expr) {
 		if (list_expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 			return true;
 		}
@@ -29420,7 +29460,11 @@ int64_t MapConstructorPairCount(const Expression &base) {
 			}
 			if (e->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
 			    !(e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-			      e->Cast<BoundColumnRefExpression>().Depth() == 0)) {
+			      e->Cast<BoundColumnRefExpression>().Depth() == 0) &&
+			    !(nested_fields && StructFieldColumn(*e)) &&
+			    !(context && e->IsFoldable() && !e->IsVolatile() && !FoldFails(*context, *e))) {
+				// (a foldable operand that evaluates is a literal to ConstantFolding: map(g, CAST('a' AS INT)) without
+				// ANSI, live 3.5.10)
 				return false;
 			}
 		}
@@ -29454,6 +29498,257 @@ static bool IsMapLookupMarker(const Expression &expr) {
 	auto &func = expr.Cast<BoundFunctionExpression>();
 	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
 	return kernel && StringUtil::StartsWith(kernel->key, "spark_map_lookup_case(") && func.GetChildren().size() == 2;
+}
+
+static bool IsNestedAliasMarker(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_nested_alias_size(") && func.GetChildren().size() == 2;
+}
+
+static bool ContainsNestedAliasMarker(const Expression &expr) {
+	bool found = IsNestedAliasMarker(expr);
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsNestedAliasMarker(child);
+	});
+	return found;
+}
+
+//! The struct columns whose fields may become attributes (NestedColumnAliasing.getAttributeToExtractValues): read
+//! only through field extractions, fewer leaf fields than the struct has
+static set<pair<idx_t, idx_t>> AliasableStructColumns(const vector<const Expression *> &expressions) {
+	std::function<idx_t(const LogicalType &)> leaves = [&](const LogicalType &type) -> idx_t {
+		if (type.id() != LogicalTypeId::STRUCT) {
+			return 1;
+		}
+		idx_t total = 0;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			total += leaves(child.second);
+		}
+		return total;
+	};
+	map<pair<idx_t, idx_t>, map<string, idx_t>> fields;
+	map<pair<idx_t, idx_t>, LogicalType> types;
+	set<pair<idx_t, idx_t>> whole;
+	std::function<void(const Expression &)> walk = [&](const Expression &expr) {
+		if (auto column = StructFieldColumn(expr)) {
+			auto key = std::make_pair(idx_t(column->Binding().table_index.index), column->Binding().column_index.GetIndex());
+			fields[key][expr.ToString()] = leaves(expr.GetReturnType());
+			types[key] = column->GetReturnType();
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+			whole.insert(std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex()));
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(expr, walk);
+	};
+	for (auto expr : expressions) {
+		walk(*expr);
+	}
+	set<pair<idx_t, idx_t>> result;
+	for (auto &entry : fields) {
+		idx_t accessed = 0;
+		for (auto &field : entry.second) {
+			accessed += field.second;
+		}
+		if (!whole.count(entry.first) && accessed < leaves(types[entry.first])) {
+			result.insert(entry.first);
+		}
+	}
+	return result;
+}
+
+static bool ContainsUnnest(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_UNNEST) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (ContainsUnnest(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Spark's NestedColumnAliasing / GeneratorNestedColumnAliasing: a Project directly over a Join, or over a Generate
+//! whose output it reads, replaces a struct field of a child column with an attribute aliased below, and then
+//! ConstantFolding's Size(CreateMap) counts it as a column (live 3.5.10: SELECT id, x, size(map(st.b, 0)) FROM t LATERAL
+//! VIEW explode(ai) e x and SELECT t.id, size(map(t.st.b, 0)) FROM t JOIN u ON ... are 1 over a NULL st.b; without x,
+//! with a filter on x between, over a plain scan or a filter, or reading every field of st, the map is built and
+//! raises NULL_MAP_KEY). The columns whose fields are aliased, empty where the rule does not apply
+static set<pair<idx_t, idx_t>> NestedAliasColumns(LogicalOperator &projection) {
+	set<pair<idx_t, idx_t>> none;
+	if (projection.children.size() != 1) {
+		return none;
+	}
+	// the operator below, through DuckDB's decorrelation CTEs, column-only projections and filters (pushed below the
+	// Join or the Generate unless they read the generator's output)
+	LogicalOperator *node = projection.children[0].get();
+	vector<LogicalOperator *> filters;
+	while (true) {
+		if (node->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && !node->children.empty()) {
+			node = node->children.back().get();
+			continue;
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_FILTER && node->children.size() == 1) {
+			filters.push_back(node);
+			node = node->children[0].get();
+			continue;
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_PROJECTION && node->children.size() == 1) {
+			bool columns = true;
+			for (auto &expr : node->expressions) {
+				columns = columns && expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+			}
+			if (columns) {
+				node = node->children[0].get();
+				continue;
+			}
+		}
+		break;
+	}
+	if ((node->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	     node->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) ||
+	    node->children.size() != 2) {
+		return none;
+	}
+	auto join_type =
+	    node->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ? JoinType::INNER : node->Cast<LogicalJoin>().join_type;
+	bool generate = ContainsUnnest(*node->children[1]) && (join_type == JoinType::INNER || join_type == JoinType::LEFT);
+	bool join = !generate && join_type == JoinType::INNER && !ContainsUnnest(*node->children[0]) &&
+	            !ContainsUnnest(*node->children[1]);
+	if (!generate && !join) {
+		return none;
+	}
+	vector<const Expression *> read;
+	for (auto &expr : projection.expressions) {
+		read.push_back(expr.get());
+	}
+	if (generate) {
+		// the projection reads the generator's output, and no filter between does
+		unordered_map<idx_t, LogicalOperator *> producers;
+		unordered_map<idx_t, LogicalOperator *> definitions;
+		std::function<void(LogicalOperator &)> index = [&](LogicalOperator &op) {
+			switch (op.type) {
+			case LogicalOperatorType::LOGICAL_PROJECTION:
+				producers[op.Cast<LogicalProjection>().table_index.index] = &op;
+				break;
+			case LogicalOperatorType::LOGICAL_CTE_REF:
+				producers[op.Cast<LogicalCTERef>().table_index.index] = &op;
+				break;
+			case LogicalOperatorType::LOGICAL_UNNEST:
+				producers[op.Cast<LogicalUnnest>().unnest_index.index] = &op;
+				break;
+			case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+				if (!op.children.empty()) {
+					definitions[op.Cast<LogicalMaterializedCTE>().table_index.index] = op.children[0].get();
+				}
+				break;
+			default:
+				break;
+			}
+			for (auto &child : op.children) {
+				index(*child);
+			}
+		};
+		index(projection);
+		std::function<bool(const ColumnBinding &, idx_t)> generated = [&](const ColumnBinding &binding, idx_t depth) {
+			auto found = producers.find(binding.table_index.index);
+			if (found == producers.end() || depth > 64) {
+				return false;
+			}
+			auto &op = *found->second;
+			if (op.type == LogicalOperatorType::LOGICAL_UNNEST) {
+				return true;
+			}
+			if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+				auto definition = definitions.find(op.Cast<LogicalCTERef>().cte_index.index);
+				if (definition == definitions.end()) {
+					return false;
+				}
+				auto bindings = definition->second->GetColumnBindings();
+				auto column = binding.column_index.GetIndex();
+				return column < bindings.size() && generated(bindings[column], depth + 1);
+			}
+			auto column = binding.column_index.GetIndex();
+			if (column >= op.expressions.size()) {
+				return false;
+			}
+			bool result = false;
+			ExpressionIterator::VisitExpressionClass(*op.expressions[column], ExpressionClass::BOUND_COLUMN_REF,
+			                                         [&](const Expression &ref) {
+				                                         result = result ||
+				                                                  generated(ref.Cast<BoundColumnRefExpression>().Binding(),
+				                                                            depth + 1);
+			                                         });
+			return result;
+		};
+		auto reads_generated = [&](const Expression &expr) {
+			bool result = false;
+			ExpressionIterator::VisitExpressionClass(expr, ExpressionClass::BOUND_COLUMN_REF, [&](const Expression &ref) {
+				result = result || generated(ref.Cast<BoundColumnRefExpression>().Binding(), 0);
+			});
+			return result;
+		};
+		bool reads = false;
+		for (auto &expr : projection.expressions) {
+			reads = reads || reads_generated(*expr);
+		}
+		for (auto filter : filters) {
+			for (auto &expr : filter->expressions) {
+				if (reads_generated(*expr)) {
+					return none;
+				}
+			}
+		}
+		if (!reads) {
+			return none;
+		}
+	} else {
+		for (auto &expr : node->expressions) {
+			read.push_back(expr.get());
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			for (auto &condition : node->Cast<LogicalComparisonJoin>().conditions) {
+				read.push_back(&condition.GetLHS());
+				read.push_back(&condition.GetRHS());
+			}
+		}
+	}
+	return AliasableStructColumns(read);
+}
+
+//! spark_nested_alias_size(<pair count>, <size>): the count where every struct field in the map is of an aliased column
+static void ResolveNestedAliasMarkers(unique_ptr<Expression> &expr, const set<pair<idx_t, idx_t>> &aliased,
+                                      bool local) {
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { ResolveNestedAliasMarkers(child, aliased, local); });
+	if (!IsNestedAliasMarker(*expr)) {
+		return;
+	}
+	bool count = !local && !aliased.empty();
+	if (count) {
+		std::function<void(const Expression &)> check = [&](const Expression &e) {
+			if (auto column = StructFieldColumn(e)) {
+				count = count && aliased.count(std::make_pair(idx_t(column->Binding().table_index.index),
+				                                              column->Binding().column_index.GetIndex()));
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(e, check);
+		};
+		check(*expr->Cast<BoundFunctionExpression>().GetChildren()[1]);
+	}
+	auto alias = expr->GetAlias();
+	ExprP chosen = std::move(expr->Cast<BoundFunctionExpression>().GetChildrenMutable()[count ? 0 : 1]);
+	expr = std::move(chosen);
+	if (!alias.empty()) {
+		expr->SetAlias(alias);
+	}
 }
 
 static void ResolveMapLookupMarkersExpression(unique_ptr<Expression> &expr, bool local) {
@@ -29493,6 +29788,17 @@ static void ResolveMapLookupMarkersPlan(LogicalOperator &op, LogicalOperator *pa
                                         const std::set<std::pair<idx_t, idx_t>> *sort_only) {
 	bool local = (op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER) &&
 	             PushOverLocalData(op);
+	{
+		bool nested_markers = false;
+		LogicalOperatorVisitor::EnumerateExpressions(
+		    op, [&](unique_ptr<Expression> *expr) { nested_markers = nested_markers || ContainsNestedAliasMarker(**expr); });
+		if (nested_markers) {
+			auto aliased = op.type == LogicalOperatorType::LOGICAL_PROJECTION ? NestedAliasColumns(op)
+			                                                                   : set<pair<idx_t, idx_t>>();
+			LogicalOperatorVisitor::EnumerateExpressions(
+			    op, [&](unique_ptr<Expression> *expr) { ResolveNestedAliasMarkers(*expr, aliased, local); });
+		}
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && sort_only) {
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < op.expressions.size(); i++) {
@@ -32928,13 +33234,26 @@ ExprP BindSize(FunctionBindExpressionInput &input) {
 		// (size(nvl(map(s, 1), m)) is 1 over a NULL s, live 3.5.10; conf-fuzz seed 9132)
 		constructor = constructor->Cast<BoundOperatorExpression>().GetChildren()[0].get();
 	}
-	auto pairs = type.id() == LogicalTypeId::MAP ? MapConstructorPairCount(*constructor) : -1;
+	auto pairs = type.id() == LogicalTypeId::MAP ? MapConstructorPairCount(*constructor, false, &input.context) : -1;
+	auto nested_pairs =
+	    type.id() == LogicalTypeId::MAP && pairs < 0 ? MapConstructorPairCount(*constructor, true, &input.context) : -1;
 	auto function = ScalarFunction(Identifier(ansi ? "spark_size_ansi" : "spark_size"), {e->GetReturnType()},
 	                               LogicalType::INTEGER, ansi ? SizeKernel<false> : SizeKernel<true>);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	auto size = b.Kernel(function, std::move(e));
 	if (pairs >= 0) {
 		return SparkLocalDataChoice(b, b.Constant(Value::INTEGER(int32_t(pairs))), std::move(size));
+	}
+	if (nested_pairs >= 0) {
+		// a key or value that is a struct field of a column: the count where NestedColumnAliasing makes the field an
+		// attribute first (spark_nested_alias_size, ResolveMapLookupMarkersPlan)
+		ScalarFunction marker(Identifier("spark_nested_alias_size"), {LogicalType::INTEGER, LogicalType::INTEGER},
+		                      LogicalType::INTEGER, IdentityKernel);
+		marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		vector<ExprP> arguments;
+		arguments.push_back(b.Constant(Value::INTEGER(int32_t(nested_pairs))));
+		arguments.push_back(std::move(size));
+		return b.Kernel(marker, std::move(arguments));
 	}
 	return size;
 }
