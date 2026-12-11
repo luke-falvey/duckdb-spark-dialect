@@ -430,9 +430,42 @@ bool CombineNtzWithOther(LogicalTypeResolver &resolver, const LogicalType &left,
 	return ok;
 }
 
+//! a CHAR(n) / VARCHAR(n) column's type (spark_char_n / spark_varchar_n, a VARCHAR with that alias)
+bool IsCharVarcharColumnType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
+	       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+	        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+}
+
+//! Spark reads a CHAR(n) / VARCHAR(n) column as a StringType (the length is the attribute's metadata, for the
+//! write-side length check and the read-side CHAR padding only), so the common type of such a column with another,
+//! different string type is STRING: coalesce(vc, s), CASE WHEN b THEN s ELSE ch END, array(s2, ch), vc UNION ALL s
+//! and the comparison vc = '2024-02-29' neither length-check nor pad the other operand. DuckDB's equal-type
+//! fallthrough kept the left operand's type, so s was cast to VARCHAR(5) and raised EXCEED_LIMIT_LENGTH, or was
+//! padded to CHAR(5) (the fuzz tables as parquet tables, seeds 9164 / 9165). A CHAR column compared with a literal is
+//! padded by ApplyCharTypePadding's emulation (CharComparisonPadding) instead of through this type
+bool MatchesCharVarcharWithString(const LogicalType &left, const LogicalType &right) {
+	auto string = [](const LogicalType &type) {
+		return type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::STRING_LITERAL;
+	};
+	return string(left) && string(right) && (IsCharVarcharColumnType(left) || IsCharVarcharColumnType(right)) &&
+	       left != right;
+}
+
+bool CombineCharVarcharWithString(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                                  LogicalType &result) {
+	if (!InSparkDialect(resolver.context)) {
+		return resolver.Operation(IsCharVarcharColumnType(left) ? LogicalType::VARCHAR : left,
+		                          IsCharVarcharColumnType(right) ? LogicalType::VARCHAR : right, result);
+	}
+	result = LogicalType::VARCHAR;
+	return true;
+}
+
 } // namespace
 
 void RegisterSparkTypeRules(ExtensionLoader &loader) {
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesCharVarcharWithString, CombineCharVarcharWithString});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNoSparkCommonType, CombineNoSparkCommonType});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNtzWithTimestamp, CombineNtzWithTimestamp});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesIntervalRanges, CombineIntervalRanges});
