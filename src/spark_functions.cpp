@@ -13694,12 +13694,11 @@ bool SparkIsNondeterministic(const Expression &expr) {
 	bool own = false;
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
-		// (spark_session_timezone() is VOLATILE only so that it reads the setting when the query runs: the session's
-		// time zone is one value for the whole query, and date_format(...) over it is deterministic in Spark (seed 9132:
-		// CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin))
+		// (spark_session_timezone() is CONSISTENT_WITHIN_QUERY: date_format(...) over it is deterministic in Spark,
+		// seed 9132: CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin)
 		auto &own_name = func.Function().GetName().GetIdentifierName();
 		own = (func.Function().GetStability() == FunctionStability::VOLATILE && own_name != "error" &&
-		       own_name != "spark_session_timezone" && !IsMapKeyCheckKernel(func)) ||
+		       !IsMapKeyCheckKernel(func)) ||
 		      own_name == "spark_nondeterministic_value" || own_name == "spark_nondeterministic_nullable";
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
@@ -19164,7 +19163,7 @@ static bool InWithNullLiteral(ClientContext &context, const Expression &expr, bo
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
 		// a list item that is NULL once ConstantFolding has run (the same batch as ReplaceNullWithFalseInPredicate):
 		// a NULL literal, or an item Spark folds to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI, conf-fuzz seed
-		// 9153; date_format(NULL, 'y'), whose session zone is foldable in Spark but VOLATILE in DuckDB, seed 9163)
+		// 9153; date_format(NULL, 'y'), whose session zone is foldable: CONSISTENT_WITHIN_QUERY, seed 9163)
 		// ConstantFolding runs first: an operand (value or item, before or after the NULL one) that raises when
 		// folded raises in Spark too, so the IN is not rewritten (WHERE s NOT IN ('x', date_format(NULL, 'y'),
 		// CAST(CAST('a' AS INT) AS STRING)) raises CAST_INVALID_INPUT under ANSI; live 3.5.10), except under a
@@ -30960,15 +30959,29 @@ void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
 //! Spark evaluates an IN list left to right and stops at the first match: under ANSI mode 1 IN ('abc', 1) raises
 //! CAST_INVALID_INPUT and 1 IN (1, 'abc') is true, and a NULL value is NULL without evaluating the list. DuckDB
 //! rewrites a short IN into an OR and, since v2.0.1, folds a constant OR to TRUE past a branch that cannot be
-//! evaluated, so a list with an item that can raise is a CASE, whose conditions keep their order.
-ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in) {
+//! evaluated, so a list with an item that can raise for a row is a CASE, whose conditions keep their order: an item
+//! that is not foldable, or whose folding fails, or any such item of a foldable value (an item that folds on its own is
+//! a constant when the IN runs).
+ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in, ClientContext &context) {
 	auto &children = in->GetChildrenMutable();
 	bool can_throw = false;
 	for (idx_t i = 0; i < children.size(); i++) {
 		if (children[i]->IsVolatile()) {
 			return std::move(in);
 		}
-		can_throw = can_throw || (i > 0 && children[i]->CanThrow());
+		// (an item foldable on its own, the value not: ConstantFolding folds the item (In is no conditional), and raises
+		// while optimizing if that fails (RaiseFoldErrors), so it is a constant when the IN runs and its order does not
+		// matter: if(isnan(f), NULL, array(NULL))[2] NOT IN ('', CAST(1 div 1 AS STRING)) evaluates the value and
+		// raises INVALID_ARRAY_INDEX under ANSI, live 3.5.10, conf-fuzz 9163; an ordered CASE over that always-NULL
+		// VOID value let DuckDB's statistics drop it. A foldable value folds the whole In, short-circuiting)
+		// (one whose folding fails stays ordered: below a conditional the user wrote it is a tagged branch, kept for
+		// a row (NOT if(true, i IN (i, CAST('a' AS INT)), false) over no rows is empty, DemoteCallMarks))
+		if (i == 0 || !children[i]->CanThrow()) {
+			continue;
+		}
+		Value folded;
+		can_throw = can_throw || !children[i]->IsFoldable() || children[0]->IsFoldable() ||
+		            !ExpressionExecutor::TryEvaluateScalar(context, *children[i], folded);
 	}
 	if (!can_throw) {
 		return std::move(in);
@@ -31195,7 +31208,7 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 	for (auto &arg : args) {
 		result->GetChildrenMutable().push_back(std::move(arg));
 	}
-	return OrderedIn(std::move(result));
+	return OrderedIn(std::move(result), input.context);
 }
 
 void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types, const char *function);
