@@ -1156,8 +1156,12 @@ void RegisterSparkConf(ExtensionLoader &loader) {
 	                                 ViewSettingsEndBind);
 	view_settings_end.SetBindExpressionCallback(TrueBindExpression);
 	loader.RegisterFunction(view_settings_end);
+	// CONSISTENT_WITHIN_QUERY (as DuckDB's current_setting): one value per query, read when the query is planned (a
+	// prepared statement is bound again at every execution) and not VOLATILE, so that a filter over a column computed
+	// from it (date_format(ts, 'yyyy')) is pushed below the projection as Spark pushes it (a fallible column beside it
+	// is evaluated only for the rows that pass, fuzz seed 9172)
 	ScalarFunction zone(Identifier("spark_session_timezone"), {}, varchar, SessionTimeZoneKernel);
-	zone.SetVolatile();
+	zone.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	loader.RegisterFunction(zone);
 	child_list_t<LogicalType> fields;
 	fields.emplace_back(Identifier("key"), varchar);
