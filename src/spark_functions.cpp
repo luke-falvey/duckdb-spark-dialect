@@ -18323,8 +18323,8 @@ static void FoldNonNullTests(unique_ptr<Expression> &expr) {
 static bool SparkNullIntolerantNode(const Expression &expr);
 
 //! What Spark's NullPropagation / ConstantFolding make a NULL literal: a NULL constant, or a NullIntolerant node (a
-//! Cast, arithmetic, a comparison...) over foldable arguments one of which is such a NULL. Not a call Spark keeps
-//! (transform(CAST(NULL AS ARRAY<INT>), f), map_concat(NULL, m): live 3.5.10), even where it evaluates to NULL
+//! Cast, arithmetic, a comparison...) over foldable arguments one of which is such a NULL (NullPropagation folds it
+//! before ConstantFolding would evaluate a raising sibling: NULL + (1 DIV 0))
 static bool SparkNullLiteral(const Expression &e) {
 	if (IsNullConstant(e)) {
 		return true;
@@ -18576,7 +18576,15 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
 		bool all_null = !local && children.size() >= 2 && !children[0]->IsFoldable();
 		for (idx_t i = 1; i < children.size() && all_null; i++) {
-			all_null = SparkNullLiteral(*children[i]);
+			// a NULL literal after NullPropagation (NULL + (1 DIV 0) included), or after ConstantFolding: any foldable
+			// item that evaluates to NULL (round(NULL), size(CAST(NULL AS ARRAY<INT>))); not a higher-order function,
+			// which Spark does not fold (transform(CAST(NULL AS ARRAY<INT>), f): the In stays; live 3.5.10)
+			auto &item = *children[i];
+			Value constant;
+			all_null = SparkNullLiteral(item) ||
+			           (item.IsFoldable() && !item.IsVolatile() && !SparkIsNondeterministic(item) &&
+			            !ContainsSubquery(item) && !ContainsHigherOrderFunction(item) &&
+			            ExpressionExecutor::TryEvaluateScalar(context, item, constant) && constant.IsNull());
 		}
 		if (all_null) {
 			auto alias = expr->GetAlias();
@@ -19396,6 +19404,8 @@ static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &
 //! whose expression NullPropagation folds to a NULL literal (lpad(vc, 5, NULL), a CTE or derived table's column) is
 //! that literal where it is read: map_contains_key(map(g, 1), y) is NULL without building the map (seed 9123 /
 //! 9140). The dialect's projections stay, so such a column read is replaced by the NULL literal here
+static bool PushOverLocalData(LogicalOperator &op);
+
 static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pair<idx_t, idx_t>> &nulls,
                             unordered_map<idx_t, vector<idx_t>> &cte_nulls) {
 	for (auto &child : op.children) {
@@ -19475,7 +19485,8 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 				continue;
 			}
 			auto copy = expr.Copy();
-			NullPropagationExpression(context, copy);
+			// (as NullPropagationPlan folds it: over local data the IN fold waits, push_local_ctes set by the caller)
+			NullPropagationExpression(context, copy, false, PushOverLocalData(op));
 			if (IsNullConstant(*copy)) {
 				nulls.insert(std::make_pair(idx_t(projection.table_index.index), i));
 			}
@@ -21018,9 +21029,21 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 			NullConditionalConstantItems(context, *expr, false);
 		});
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		NullPropagationExpression(context, *expr, in_values, local);
-	});
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		// over local data only the grouping keys are a Project ConvertToLocalRelation evaluates
+		// (PullOutGroupingExpressions); the aggregates' arguments stay in the Aggregate: count((1 DIV x) IN (NULL)) is 0
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		for (auto &group : aggregate.groups) {
+			NullPropagationExpression(context, group, in_values, local);
+		}
+		for (auto &expr : aggregate.expressions) {
+			NullPropagationExpression(context, expr, in_values, false);
+		}
+	} else {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			NullPropagationExpression(context, *expr, in_values, local);
+		});
+	}
 	for (auto &child : op.children) {
 		NullPropagationPlan(context, *child);
 	}
@@ -23365,7 +23388,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	{
 		set<pair<idx_t, idx_t>> nulls;
 		unordered_map<idx_t, vector<idx_t>> cte_nulls;
+		auto local_ctes = LocalOnceCtes(*plan);
+		auto saved = push_local_ctes;
+		push_local_ctes = &local_ctes;
 		NullColumnsPlan(input.context, *plan, nulls, cte_nulls);
+		push_local_ctes = saved;
 	}
 	LazyColumnsPlan(input.context, *plan);
 	{
