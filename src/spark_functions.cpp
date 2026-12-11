@@ -17594,6 +17594,7 @@ const char *SparkConditionalAlias();
 const char *SparkIfAlias();
 const char *SparkCallAlias();
 const char *SparkCallWhenAlias();
+const char *SparkConditionalWhenAlias();
 bool SparkIsConditionalMark(const Expression &expr);
 static string SparkDisplayName(const Expression &expr);
 
@@ -17619,16 +17620,40 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 		// dialect's, also where the statement does not spell the item (a view's)
 		return false;
 	}
+	bool case_expr = expr.GetExpressionClass() == ExpressionClass::BOUND_CASE;
+	if (case_expr) {
+		for (auto &check : expr.Cast<BoundCaseExpression>().CaseChecks()) {
+			if (check.when_expr->GetAlias() == SparkConditionalWhenAlias()) {
+				// a user conditional's CASE at a select item's root (its conditions marked)
+				return true;
+			}
+		}
+	}
+	// a CASE the statement does not spell (a view's) whose conditions carry no mark is the dialect's (a function's
+	// guard: regexp_extract, array_max, ...), except decode's (the grammar spells it as a CASE of null-safe equalities,
+	// Spark's CaseWhen); a COALESCE carries no condition to mark: the user's, as before
+	auto unspelled = [&]() {
+		if (!case_expr) {
+			return true;
+		}
+		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+		for (auto &check : checks) {
+			if (check.when_expr->GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+				return false;
+			}
+		}
+		return !checks.empty();
+	};
 	// a named root: the statement's own select item at its location and of its name decides (the dialect's guard CASE
 	// at sqrt(...)'s root is none); one the statement does not spell, as a view's (its offsets index the view's text),
 	// is the user's, the dialect's own CASEs carrying no name below a root
 	if (!expr.GetQueryLocation().IsValid()) {
-		return true;
+		return unspelled();
 	}
 	auto &roots = SparkUserConditionalState::Get(context).roots;
 	auto found = roots.find(expr.GetQueryLocation().offset);
 	if (found == roots.end() || found->second.first != alias.GetIdentifierName()) {
-		return true;
+		return unspelled();
 	}
 	return found->second.second;
 }
@@ -23395,7 +23420,7 @@ static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 //! The marks of BindMarkedConditional, after the passes that read them
 static void StripConditionalMarksExpression(Expression &expr) {
 	if (SparkIsConditionalMark(expr) || expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias() ||
-	    expr.GetAlias() == SparkBranchFoldedAlias()) {
+	    expr.GetAlias() == SparkBranchFoldedAlias() || expr.GetAlias() == SparkConditionalWhenAlias()) {
 		expr.SetAlias(Identifier(""));
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
@@ -29812,6 +29837,13 @@ bool SparkIsConditionalMark(const Expression &expr) {
 	return alias == SparkConditionalAlias() || alias == SparkIfAlias();
 }
 
+//! The mark of a user conditional's conditions (MarkConditional): a select item's root carries its column name instead
+//! of the conditional mark, its conditions keep theirs, also in a view (whose text offsets the statement's select items
+//! cannot tell). Stripped with the conditional marks.
+const char *SparkConditionalWhenAlias() {
+	return "__spark_conditional_when";
+}
+
 //! The mark of a CASE the dialect binds for a call that is no conditional in Spark (spark_call_mark, element_at's
 //! guard): ConstantFolding folds its children and raises what fails (SparkCallCase). Stripped with the conditional marks.
 const char *SparkCallAlias() {
@@ -29857,7 +29889,7 @@ void MarkSparkCall(Expression &expr) {
 static string SparkDisplayName(const Expression &expr) {
 	auto &alias = expr.GetAlias();
 	if (alias.empty() || SparkIsConditionalMark(expr) || alias == SparkCallAlias() || alias == SparkCallWhenAlias() ||
-	    alias == SparkBranchFoldedAlias()) {
+	    alias == SparkBranchFoldedAlias() || alias == SparkConditionalWhenAlias()) {
 		return expr.ToString();
 	}
 	return alias.GetIdentifierName();
@@ -29869,6 +29901,13 @@ static void MarkConditional(Expression &expr, bool is_if) {
 	    expr.GetAlias().empty()) {
 		expr.SetAlias(Identifier(is_if && expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ? SparkIfAlias()
 		                                                                                        : SparkConditionalAlias()));
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+			for (auto &check : expr.Cast<BoundCaseExpression>().CaseChecksMutable()) {
+				if (check.when_expr->GetAlias().empty()) {
+					check.when_expr->SetAlias(Identifier(SparkConditionalWhenAlias()));
+				}
+			}
+		}
 		return;
 	}
 	// nanvl: struct_extract(COALESCE(...), 'v')
