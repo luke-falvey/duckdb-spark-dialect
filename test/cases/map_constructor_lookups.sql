@@ -1,0 +1,51 @@
+-- SimplifyExtractValueOps: map(k1, v1, ...)[key] over a map that is not foldable becomes CaseKeyWhen(key, k1, v1, ...):
+-- the first equal key wins and the map is never built, so a NULL or repeated key raises nothing. A foldable map is
+-- built by ConstantFolding first (NULL_MAP_KEY / DUPLICATED_MAP_KEY), as is a key or value that folds and fails, and
+-- so is every map over a VALUES view (ConvertToLocalRelation). element_at, map_from_arrays and map_from_entries are not
+-- rewritten. Live 3.5.10, parquet tables; conf-fuzz seed 9168.
+
+-- @setup
+CREATE TABLE mcl (id INT, ti TINYINT, i INT, dt DATE, s STRING) USING parquet;
+
+-- @setup
+INSERT INTO mcl VALUES (1, 1, 5, DATE'2024-01-02', 'a'), (2, 2, 9, NULL, NULL);
+
+SELECT id, map(CAST(to_timestamp(NULL) AS STRING), day(dt))['b'] AS c0 FROM mcl ORDER BY id;
+
+SELECT a.id, map(CAST(to_timestamp(NULL) AS STRING), day(a.dt))['b'] AS c0 FROM mcl a WHERE a.i > (SELECT avg(i) - 10 FROM mcl) ORDER BY a.id;
+
+SELECT id, map(CAST(NULL AS STRING), id)['b'] FROM mcl ORDER BY id;
+
+SELECT id, map(CAST(NULL AS STRING), id, 'b', 2)['b'] FROM mcl ORDER BY id;
+
+SELECT id, map('a', id, 'a', 2)['a'] FROM mcl ORDER BY id;
+
+SELECT id, map('a', 2, 'a', id)['a'] FROM mcl ORDER BY id;
+
+SELECT id, map('a', id, 'a', 2)['z'] FROM mcl ORDER BY id;
+
+SELECT id, map(CAST(NULL AS STRING), 1)['b'] FROM mcl ORDER BY id;
+
+SELECT id, map('a', 1, 'a', 2)['a'] FROM mcl ORDER BY id;
+
+SELECT id, map(s, 1)['b'] FROM mcl ORDER BY id;
+
+SELECT id, map('a', 1, s, 2)['a'] FROM mcl ORDER BY id;
+
+SELECT id, map(s, 1)[s] FROM mcl ORDER BY id;
+
+SELECT id, map(1, id, 2, 3)[CAST('2' AS STRING)] FROM mcl ORDER BY id;
+
+SELECT id, map('a', regexp_extract('a', '', 3), 'b', s)['b'] FROM mcl ORDER BY id;
+
+SELECT id, element_at(map(CAST(NULL AS STRING), id), 'b') FROM mcl ORDER BY id;
+
+SELECT id, element_at(map('a', 1), 'b') FROM mcl ORDER BY id;
+
+SELECT id, element_at(map(s, 1), 'b') FROM mcl ORDER BY id;
+
+SELECT id, map_from_arrays(array(s), array(1))['b'] FROM mcl ORDER BY id;
+
+SELECT id, map_from_entries(array(struct(s, 1)))['b'] FROM mcl ORDER BY id;
+
+SELECT id, map(CAST(NULL AS STRING), id)['b'] IS NULL FROM mcl WHERE id > 0 ORDER BY id;

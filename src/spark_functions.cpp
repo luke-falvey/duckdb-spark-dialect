@@ -19562,6 +19562,14 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			if (SparkNullLiteral(expr)) {
 				// a NULL literal to NullPropagation, also when foldable: CAST(NULL AS INT), CAST(NULL AS INT) + 1
 				early.columns.insert(std::make_pair(idx_t(projection.table_index.index), i));
+			} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			           expr.Cast<BoundColumnRefExpression>().Depth() == 0) {
+				// a projection that re-reads an early column (CollapseProject inlines it too)
+				auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+				if (early.columns.count(
+				        std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex()))) {
+					early.columns.insert(std::make_pair(idx_t(projection.table_index.index), i));
+				}
 			}
 			if (IsNullConstant(expr)) {
 				// (folded already when bound: lpad(vc, 5, NULL))
@@ -28256,11 +28264,6 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 	    (base.IsFoldable() && key.IsFoldable())) {
 		return nullptr;
 	}
-	if (FoldFails(b.context, base)) {
-		// ConstantFolding, earlier in the batch, folds a key or value that is foldable and raises its failure first
-		// (map('a', regexp_extract('a', '', 3), 'b', s)['b'] raises; live 3.5.10, both modes)
-		return nullptr;
-	}
 	auto &map = base.Cast<BoundFunctionExpression>();
 	auto elements = [](const Expression &list_p) {
 		const Expression *list = &list_p;
@@ -28289,6 +28292,18 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 	auto values = elements(*map.GetChildren()[1]);
 	if (keys.size() != values.size()) {
 		return nullptr;
+	}
+	for (auto *items : {&keys, &values}) {
+		for (auto &item : *items) {
+			if (FoldFails(b.context, *item)) {
+				// ConstantFolding, earlier in the batch, folds a key or value that is foldable and raises its failure
+				// first (map('a', regexp_extract('a', '', 3), 'b', s)['b'] raises; live 3.5.10, both modes). The map's
+				// own key check is not one of them: CaseKeyWhen never builds the map, so a NULL or repeated key whose
+				// map is not foldable raises nothing (map(CAST(to_timestamp(NULL) AS STRING), day(dt))['b'] and
+				// map('a', id, 'a', 2)['a'] return rows, live 3.5.10, both modes; conf-fuzz seed 9168)
+				return nullptr;
+			}
+		}
 	}
 	ExprP result = b.NullOf(value_type);
 	for (idx_t i = keys.size(); i-- > 0;) {
