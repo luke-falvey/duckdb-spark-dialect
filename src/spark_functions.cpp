@@ -19567,9 +19567,23 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 				return false;
 			}
 			if (SparkCastLike(*expr)) {
-				// a cast passes the NULL literal on but is not replaced itself: only an operator over it is (an
-				// INSERT's CAST(<VOID column> AS INT) keeps its source type for the store assignment check:
-				// INSERT INTO t SELECT NULL is CANNOT_SAFELY_CAST in spark_strict)
+				// a cast passes the NULL literal on but is not replaced itself (an INSERT's CAST(<VOID column> AS INT)
+				// keeps its source type for the store assignment check: INSERT INTO t SELECT NULL is CANNOT_SAFELY_CAST
+				// in spark_strict); its column operand becomes a NULL constant of the column's type, a NULL literal
+				// through the cast for NullPropagation (make_date(z, CAST('a' AS INT), 1) over a NULL z is NULL)
+				ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+					if (child->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+						return;
+					}
+					auto &ref = child->Cast<BoundColumnRefExpression>();
+					auto key =
+					    std::make_pair(idx_t(ref.Binding().table_index.index), ref.Binding().column_index.GetIndex());
+					if (ref.Depth() == 0 && early.columns.count(key)) {
+						auto alias = child->GetAlias();
+						child = make_uniq<BoundConstantExpression>(Value(child->GetReturnType()));
+						child->SetAlias(alias);
+					}
+				});
 				return true;
 			}
 			auto alias = expr->GetAlias();
