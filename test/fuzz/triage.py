@@ -56,6 +56,10 @@ def signature(rec):
     if kind == "slow_parse":
         sql = rec.get("reduced_sql") or rec["sql"]
         return f"{kind}|{rec.get('stage', '?')}|{','.join(functions_in(sql)[:6])}"
+    if kind == "local_relation_only":
+        sql = rec.get("reduced_sql") or rec["sql"]
+        return f"{kind}|{rec.get('dialect')}|{mask_message(err)[:60] or rec.get('difference', '?')}|" \
+               f"{','.join(functions_in(sql)[:6])}"
     if kind in ("lenient", "strict_lenient", "lenient_runtime"):
         spark = rec.get("spark") or {}
         return f"{kind}|{mask_message(spark.get('error'))[:80]}"

@@ -43,17 +43,26 @@ def is_ordered(sql):
 # The fuzz tables t and u are views of VALUES. Over them Spark's ConvertToLocalRelation (the "LocalRelation early"
 # batch) evaluates projections and filters while optimizing, with the interpreted path and before ConstantFolding: a
 # failing constant under a WHERE no row passes raises nothing, size(map(...)) and map(...)['x'] are not simplified the
-# way they are over a table, and per-row NULL short-circuits follow interpreted rather than generated code. The
-# dialect models that default Spark plan over VALUES (OverLocalRelation), so the oracle keeps the rule too: with it
-# excluded (--table-semantics, the default from round 7 to round 41) the two disagreed by construction (conf-fuzz
-# seed 9164 #7, differential seed 9165). Real tables are test/fuzz/tables_fixture.py's job.
+# way they are over a table, and per-row NULL short-circuits follow interpreted rather than generated code. The oracle
+# excludes the rule (table semantics; the default from round 7 to 41, and again from round 43). Round 42 kept it, as
+# the dialect models it over VALUES (OverLocalRelation), but that opened the broader opposite class (Spark evaluating
+# less: 9 would-gate findings in nightly seed 9167 alone, against 4 VALUES-view classes over ~15 seeds with the rule
+# excluded), so round 43 restored the exclusion; --local-relation keeps the rule.
 EXCLUDE_LOCAL_RELATION = ("spark.sql.optimizer.excludedRules",
                           "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation")
+# Both plans are Spark's: over VALUES (the fuzz views, an inline table) Spark runs ConvertToLocalRelation, over a table
+# it cannot. The rule cuts both ways: it evaluates more (a projection's error under a filter Spark would otherwise
+# simplify) and less (a filter no row passes leaves an empty LocalRelation, so ConstantFolding never sees the failing
+# constant above it: differential seed 9167). A finding of these kinds is re-run in Spark under the other plan; where
+# the dialect agrees with that result it is `local_relation_only`, reported and counted, never gating (round 43).
+# Real tables, where only the table plan exists, are test/fuzz/tables_fixture.py's job.
+RECHECK_OTHER_PLAN = {"mismatch", "duck_error", "strict_reject"}
 
 
 class Differential:
-    def __init__(self, timeout=20.0, strict=True, setup=None, table_semantics=False):
+    def __init__(self, timeout=20.0, strict=True, setup=None, table_semantics=True):
         self.spark = SparkOracle()
+        self.table_semantics = table_semantics
         if table_semantics:
             self.spark.set_conf(*EXCLUDE_LOCAL_RELATION)
         self.lenient = DuckRunner(dialect="spark", timeout=timeout)
@@ -75,7 +84,32 @@ class Differential:
             for r in (d, t):
                 if r is not None and r.ok:
                     r.rows = instants(r.rows, (s.extra or {}).get("types"), zone)
-        return s, d, t, compare.classify(s, d, t, is_ordered(sql))
+        found = compare.classify(s, d, t, is_ordered(sql))
+        return s, d, t, self.other_plan(sql, d, t, found)
+
+    def other_plan(self, sql, d, t, found):
+        """`found` with each finding of RECHECK_OTHER_PLAN that the other ConvertToLocalRelation setting's Spark result
+        does not reproduce for its dialect made `local_relation_only`."""
+        if not any(kind in RECHECK_OTHER_PLAN for kind, _, _ in found):
+            return found
+        key, value = EXCLUDE_LOCAL_RELATION
+        if self.table_semantics:
+            self.spark.unset_conf(key)
+        else:
+            self.spark.set_conf(key, value)
+        try:
+            other = self.spark.run(sql)
+        finally:
+            if self.table_semantics:
+                self.spark.set_conf(key, value)
+            else:
+                self.spark.unset_conf(key)
+        if other.status not in ("ok", "error"):
+            return found  # Spark itself crashed or timed out: no second opinion
+        failing_there = {dialect for kind, dialect, _ in compare.classify(other, d, t, is_ordered(sql))
+                         if kind in compare.FAILING}
+        return [("local_relation_only" if kind in RECHECK_OTHER_PLAN and dialect not in failing_there else kind,
+                 dialect, diff) for kind, dialect, diff in found]
 
     def set_conf(self, assignment):
         """Apply a `{key: value}` assignment of Spark settings in Spark and in both dialects (--conf-fuzz)."""
@@ -175,10 +209,11 @@ def main():
     ap.add_argument("--sql-file", help="statements (one per blank-line separated block) to run instead")
     ap.add_argument("--timeout", type=float, default=20.0)
     ap.add_argument("--table-semantics", action="store_true",
-                    help="exclude Spark's ConvertToLocalRelation in the oracle, so it plans the VALUES fixture as a "
-                         "table (the dialect does not: it follows default Spark over VALUES)")
+                    help="no effect: the oracle excludes Spark's ConvertToLocalRelation, planning the VALUES fixture as "
+                         "a table (the default; again since round 43)")
     ap.add_argument("--local-relation", action="store_true",
-                    help="no effect: Spark's default ConvertToLocalRelation is kept (the default since round 42)")
+                    help="keep Spark's default ConvertToLocalRelation in the oracle (round 42's default); a finding is "
+                         "re-checked under the other plan either way")
     ap.add_argument("--out", default=None)
     ap.add_argument("--conf-fuzz", action="store_true",
                     help="each batch of 100 queries runs under a random assignment of the emulated semantic settings")
@@ -202,7 +237,7 @@ def main():
         shapes = set(args.shapes.split(",")) if args.shapes else None
         queries = list(gen.generate(args.seed, args.budget, args.depth, shapes))
 
-    diff = Differential(args.timeout, strict=not args.no_strict, table_semantics=args.table_semantics)
+    diff = Differential(args.timeout, strict=not args.no_strict, table_semantics=not args.local_relation)
     conf_space = emulated_settings() if args.conf_fuzz else {}
     conf_rng = random.Random(args.seed + 1)
     if args.conf:

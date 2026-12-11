@@ -121,6 +121,7 @@ namespace duckdb {
 bool SparkIsAggregateName(const string &name);
 
 LogicalType SparkCharType(idx_t length);
+bool SparkCharWriteCast(const LogicalType &target, const string &prefix, BoundCastInfo &out);
 
 using spark::ClassifySparkType;
 using spark::CoercionResult;
@@ -597,6 +598,20 @@ struct Builder {
 				// Spark's NullPropagation drops it (a NULL literal child of a NULL-intolerant expression). Only
 				// list_extract: a NULL fold over another function is still an internal error
 				return result;
+			}
+			if (!restored && result->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+			    result->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+				// another function the binder folded to NULL over another NULL constant argument
+				// (concat(filter(NULL, f), CAST(NULL AS ARRAY<INT>)), tables fixture seed 9168): Spark's result is
+				// NULL too, but its Concat evaluates every child row by row, so the higher-order argument stays
+				// evaluated (an error it raises still surfaces): spark_eval_discard(NULL::T, <it>), which no rewrite
+				// drops; so is every further held argument (none of them was restored either)
+				vector<ExprP> discard;
+				discard.push_back(std::move(result));
+				for (idx_t j = i; j < held.size(); j++) {
+					discard.push_back(std::move(held[j].second));
+				}
+				return Spark("spark_eval_discard", std::move(discard));
 			}
 			if (!restored) {
 				throw InternalException("spark dialect: a higher-order argument of %s was not kept", name);
@@ -6698,6 +6713,15 @@ static bool SparkDoubleToUnscaled(double value, int32_t scale, hugeint_t &out) {
 	return true;
 }
 
+ExprP VarcharRelabel(ExprP expr, const LogicalType &type);
+
+//! A CHAR(n) / VARCHAR(n) column's type (spark_char_n / spark_varchar_n): a VARCHAR with that alias
+bool IsCharVarcharAliasType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
+	       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+	        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+}
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -6711,6 +6735,10 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		return CastNullType(b, std::move(e), target);
 	}
 	if (IsString(target)) {
+		if (target.id() == LogicalTypeId::VARCHAR && !target.HasAlias() && IsCharVarcharAliasType(e->GetReturnType())) {
+			// a CHAR(n) / VARCHAR(n) column read as a STRING keeps its value (ToSparkString would keep its type too)
+			return VarcharRelabel(std::move(e), target);
+		}
 		return ToSparkString(b, std::move(e));
 	}
 	if (source.id() == LogicalTypeId::DOUBLE && target.id() == LogicalTypeId::FLOAT) {
@@ -9129,6 +9157,9 @@ ExprP BindInsertStoreCheck(FunctionBindExpressionInput &input) {
 //! `local`: the value is a cell of a VALUES list, which Spark's optimizer evaluates on the driver
 //! (ConvertToLocalRelation); `driver`: the statement reads no relation, so a value outside an array or a map is a
 //! constant Spark folds on the driver. A failure elsewhere runs in the write task.
+//! false under EXPLAIN / PREPARE: a constant's CHAR / VARCHAR length check is not raised while binding
+static thread_local bool store_assign_check_constants = true;
+
 ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const string &table, const string &path,
                        bool void_ok = false, bool checked = false, bool local = false, bool driver = false) {
 	auto source = Normalize(e->GetReturnType());
@@ -9167,6 +9198,25 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	}
 	if (IsNull(source) || source == Normalize(target)) {
 		return nullptr;
+	}
+	if (source.id() == LogicalTypeId::VARCHAR && !SparkConfBool(b.context, "spark.sql.legacy.charVarcharAsString")) {
+		// (charVarcharAsString: no length check at all, CharVarcharAsStringPlan)
+		// a string into a CHAR(n) / VARCHAR(n) column, every policy: the write-side length check
+		// (CharVarcharUtils.processStringForCharVarchar, a StaticInvoke, foldable over foldable input) of a constant is
+		// folded on the driver by ConstantFolding and raises as it is when the statement is planned, even over an empty
+		// table; of a value a write task evaluates (a column) it fails inside FileFormatWriter.executeTask, which wraps
+		// it in TASK_WRITE_FAILED (live 3.5.10)
+		BoundCastInfo write_cast(DefaultCasts::ReinterpretCast);
+		bool constant = e->IsFoldable() && !e->IsVolatile();
+		auto prefix = constant || local || driver ? string()
+		                                : StringUtil::Format("[TASK_WRITE_FAILED] Task failed while writing rows to `%s`. ", table);
+		if (SparkCharWriteCast(target, prefix, write_cast)) {
+			auto cast = BoundCastExpression::Create(std::move(e), target, std::move(write_cast));
+			if (constant && store_assign_check_constants) {
+				ExpressionExecutor::EvaluateScalar(b.context, *cast); // raises a too long constant now
+			}
+			return cast;
+		}
 	}
 	if (legacy) {
 		auto value = SparkCast(b, std::move(e), target);
@@ -9268,6 +9318,84 @@ const Expression *ProjectedExpression(LogicalOperator &op, const Expression &exp
 	return nullptr;
 }
 
+static void FoldedSourceLeaves(LogicalOperator &op, const ColumnBinding &binding, vector<const Expression *> &leaves,
+                               idx_t depth);
+
+//! The expressions column `column` of `node` is computed by where Spark's optimizer moves the INSERT's projection on to
+//! them: through projections and filters, into every branch of a UNION ALL (PushProjectionThroughUnion) and onto the left
+//! side of an INTERSECT / EXCEPT (FoldablePropagation over the semi / anti join); not through a UNION's Distinct
+//! (live 3.5.10)
+static void FoldedSourceLeaves(LogicalOperator &node, idx_t column, vector<const Expression *> &leaves, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	switch (node.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = node.Cast<LogicalProjection>();
+		if (column >= projection.expressions.size()) {
+			return;
+		}
+		auto &expr = *projection.expressions[column];
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			FoldedSourceLeaves(node, expr.Cast<BoundColumnRefExpression>().Binding(), leaves, depth + 1);
+		} else {
+			leaves.push_back(&expr);
+		}
+		return;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER: {
+		auto &filter = node.Cast<LogicalFilter>();
+		if (!filter.projection_map.empty()) {
+			if (column >= filter.projection_map.size()) {
+				return;
+			}
+			column = filter.projection_map[column].GetIndex();
+		}
+		if (!node.children.empty()) {
+			FoldedSourceLeaves(*node.children[0], column, leaves, depth + 1);
+		}
+		return;
+	}
+	case LogicalOperatorType::LOGICAL_UNION:
+		if (node.Cast<LogicalSetOperation>().setop_all) {
+			for (auto &child : node.children) {
+				FoldedSourceLeaves(*child, column, leaves, depth + 1);
+			}
+		}
+		return;
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+		// the Distinct DuckDB puts over an INTERSECT / EXCEPT (Spark's semi / anti join under an Aggregate); a UNION's
+		// Distinct stops the projection
+		if (!node.children.empty() && (node.children[0]->type == LogicalOperatorType::LOGICAL_INTERSECT ||
+		                               node.children[0]->type == LogicalOperatorType::LOGICAL_EXCEPT)) {
+			FoldedSourceLeaves(*node.children[0], column, leaves, depth + 1);
+		}
+		return;
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+		if (!node.Cast<LogicalSetOperation>().setop_all && !node.children.empty()) {
+			FoldedSourceLeaves(*node.children[0], column, leaves, depth + 1);
+		}
+		return;
+	default:
+		return;
+	}
+}
+
+//! FoldedSourceLeaves of the column a reference among `op`'s expressions reads from one of its children
+static void FoldedSourceLeaves(LogicalOperator &op, const ColumnBinding &binding, vector<const Expression *> &leaves,
+                               idx_t depth) {
+	for (auto &child : op.children) {
+		auto bindings = child->GetColumnBindings();
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			if (bindings[i] == binding) {
+				FoldedSourceLeaves(*child, i, leaves, depth);
+				return;
+			}
+		}
+	}
+}
+
 struct StoreAssignRewriter {
 	Builder &b;
 	const string &table;
@@ -9290,6 +9418,34 @@ struct StoreAssignRewriter {
 			}
 			auto target = cast.GetReturnType();
 			int target_start, target_end;
+			// a constant read through the projection: Spark folds its CHAR / VARCHAR write check on the driver
+			// (ConstantFolding over the StaticInvoke), so it raises unwrapped when the statement is planned, even over
+			// an empty table (live 3.5.10)
+			bool projected_constant = false;
+			if (!in_values && target.id() == LogicalTypeId::VARCHAR && target.HasAlias()) {
+				if (auto *projected = ProjectedExpression(op, BoundCastExpression::Child(cast))) {
+					if (projected != &BoundCastExpression::Child(cast) && projected->IsFoldable() && !projected->IsVolatile()) {
+						projected_constant = true;
+						auto copy = projected->Copy();
+						SparkStoreAssign(b, copy, target, table, "`" + column + "`", void_ok, false, false, true);
+					}
+				}
+				auto &child = BoundCastExpression::Child(cast);
+				if (!projected_constant && child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					// a constant branch of a UNION ALL (or a constant under a filter, or the left side of an INTERSECT /
+					// EXCEPT): Spark moves the write check onto it and folds it there, so it raises unwrapped when the
+					// statement is planned, even where the branch reads no row; the other branches still fail in the
+					// write task (live 3.5.10)
+					vector<const Expression *> leaves;
+					FoldedSourceLeaves(op, child.Cast<BoundColumnRefExpression>().Binding(), leaves, 0);
+					for (auto leaf : leaves) {
+						if (leaf->IsFoldable() && !leaf->IsVolatile() && leaf->GetReturnType() == child.GetReturnType()) {
+							auto copy = leaf->Copy();
+							SparkStoreAssign(b, copy, target, table, "`" + column + "`", void_ok, false, false, true);
+						}
+					}
+				}
+			}
 			if (driver && SparkIntervalRange(target, target_start, target_end)) {
 				// INSERT ... SELECT <constant> into an interval range: Spark folds the cast through the projection on
 				// the driver, so a value it cannot convert is an error when the statement is planned
@@ -9301,7 +9457,8 @@ struct StoreAssignRewriter {
 				}
 			}
 			auto replacement = SparkStoreAssign(b, BoundCastExpression::ChildMutable(cast), target, table,
-			                                    "`" + column + "`", void_ok, false, in_values, driver);
+			                                    "`" + column + "`", void_ok, false, in_values,
+			                                    driver || projected_constant);
 			if (replacement) {
 				expr = std::move(replacement);
 			}
@@ -9478,6 +9635,17 @@ bool ReadsRelation(LogicalOperator &op) {
 }
 
 void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_EXPLAIN || op.type == LogicalOperatorType::LOGICAL_PREPARE) {
+		// (no constant is checked while the statement is only explained or prepared: Spark's EXPLAIN reports a
+		// planning error as a row, and a prepared statement raises when it is executed)
+		auto saved = store_assign_check_constants;
+		store_assign_check_constants = false;
+		for (auto &child : op.children) {
+			StoreAssignPlan(context, *child);
+		}
+		store_assign_check_constants = saved;
+		return;
+	}
 	for (auto &child : op.children) {
 		StoreAssignPlan(context, *child);
 	}
@@ -11199,9 +11367,109 @@ Expression *CharColumnOperand(Expression &expr) {
 	return operand;
 }
 
+static unique_ptr<BaseStatistics> VarcharRelabelStatistics(CastStatisticsInput &input) {
+	return input.child_stats.ToUnique();
+}
+
+//! A VARCHAR given another VARCHAR alias (spark_char_n, spark_varchar_n, plain): a reinterpretation that keeps the
+//! value's statistics and cannot fail (a bare ReinterpretCast has no statistics callback, which drops a CASE's
+//! statistics, and an aliased cast counts as fallible for filter pushdown and expression reordering)
+ExprP VarcharRelabel(ExprP expr, const LogicalType &type) {
+	BoundCastInfo info(DefaultCasts::ReinterpretCast);
+	info.SetStatisticsCallback(VarcharRelabelStatistics);
+	auto cast = BoundCastExpression::Create(std::move(expr), type, std::move(info));
+	cast->Cast<BoundFunctionExpression>().FunctionMutable().SetErrorMode(FunctionErrors::CANNOT_ERROR);
+	return cast;
+}
+
+static idx_t Utf8CharCount(const string &text) {
+	idx_t count = 0;
+	for (unsigned char c : text) {
+		count += (c & 0xC0) != 0x80;
+	}
+	return count;
+}
+
+//! ApplyCharTypePadding's padAttrLitCmp and In of literals: a CHAR(n) column (an attribute) compared with a foldable
+//! string, or IN a list of them, pads the shorter side to the longer length: a literal shorter than n is padded to n
+//! (folded here to the padded constant, so a filter or join on the column is unchanged), a longer literal pads the
+//! column to its length (rpad), never an error; a NULL literal leaves a comparison alone. True when the operands
+//! were such a column and literals (handled), false otherwise
+static bool CharLiteralPadding(ClientContext &context, vector<ExprP *> &operands, bool in_list) {
+	idx_t column_index = 0;
+	if (in_list) {
+		if (!CharColumnOperand(**operands[0])) {
+			return false;
+		}
+	} else if (CharColumnOperand(**operands[0]) && (*operands[1])->IsFoldable()) {
+		column_index = 0;
+	} else if (CharColumnOperand(**operands[1]) && (*operands[0])->IsFoldable()) {
+		column_index = 1;
+	} else {
+		return false;
+	}
+	auto n = idx_t(CharLength(CharColumnOperand(**operands[column_index])->GetReturnType()));
+	vector<pair<ExprP *, string>> literals;
+	idx_t target = n;
+	for (idx_t i = 0; i < operands.size(); i++) {
+		if (i == column_index) {
+			continue;
+		}
+		auto &operand = **operands[i];
+		Value value;
+		if (!operand.IsFoldable() || operand.IsVolatile() || operand.GetReturnType().id() != LogicalTypeId::VARCHAR ||
+		    !ExpressionExecutor::TryEvaluateScalar(context, operand, value)) {
+			return false;
+		}
+		if (value.IsNull()) {
+			if (!in_list) {
+				return true; // a NULL literal: no padding
+			}
+			continue;
+		}
+		auto text = StringValue::Get(value);
+		target = MaxValue(target, Utf8CharCount(text));
+		literals.emplace_back(operands[i], text);
+	}
+	for (auto &literal : literals) {
+		auto length = Utf8CharCount(literal.second);
+		if (length >= target) {
+			continue;
+		}
+		auto &operand = *literal.first;
+		auto type = operand->GetReturnType();
+		auto padded = make_uniq<BoundConstantExpression>(Value(literal.second + string(target - length, ' ')));
+		operand = VarcharRelabel(std::move(padded), type);
+	}
+	if (target == n) {
+		// the column compared as it is: the cast to STRING the comparison put on it becomes a relabelling that cannot
+		// fail, so the filter still reaches the scan's zonemaps (an aliased cast counts as fallible)
+		auto &operand = *operands[column_index];
+		if (operand->GetReturnType().id() == LogicalTypeId::VARCHAR && !operand->GetReturnType().HasAlias() &&
+		    BoundCastExpression::IsCast(*operand)) {
+			operand = VarcharRelabel(CharColumnOperand(*operand)->Copy(), operand->GetReturnType());
+		}
+	}
+	if (target > n) {
+		auto &operand = *operands[column_index];
+		auto type = operand->GetReturnType();
+		Builder b(context);
+		auto text = VarcharRelabel(CharColumnOperand(*operand)->Copy(), LogicalType::VARCHAR);
+		vector<ExprP> args;
+		args.push_back(std::move(text));
+		args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(int32_t(target))));
+		args.push_back(make_uniq<BoundConstantExpression>(Value(" ")));
+		auto padded = b.Call("rpad", std::move(args));
+		operand = VarcharRelabel(std::move(padded), type);
+	}
+	return true;
+}
+
 //! ApplyCharTypePadding (readSideCharPadding): a comparison or IN of CHAR columns only (attributes, not expressions)
 //! pads the shorter ones to the longest length with blanks, rpad(c7, 8) = c8. UNION / coalesce / CASE keep the values.
 //! (A CHAR column next to a string literal pads the literal through the CHAR cast; next to another string, nothing.)
+void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_list);
+
 void CharComparisonPadding(ClientContext &context, ExprP &expr) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CharComparisonPadding(context, child); });
 	vector<ExprP *> operands;
@@ -11217,6 +11485,14 @@ void CharComparisonPadding(ClientContext &context, ExprP &expr) {
 		}
 	}
 	if (operands.size() < 2) {
+		return;
+	}
+	PadCharOperands(context, operands, operands.size() > 2 || !BoundComparisonExpression::IsComparison(*expr));
+}
+
+//! The operands of one comparison (also a join condition's two sides) or IN, padded as ApplyCharTypePadding does
+void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_list) {
+	if (CharLiteralPadding(context, operands, in_list)) {
 		return;
 	}
 	// a string that is not a literal is compared as it is (or padded below): DuckDB's cast of it to the other side's
@@ -12619,6 +12895,24 @@ void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
 		CharComparisonPlan(context, *child);
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharComparisonPadding(context, *expr); });
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
+	    op.type == LogicalOperatorType::LOGICAL_ASOF_JOIN) {
+		// a join's equality / comparison conditions are two operands each, not comparison expressions: ON a.ch = b.c7
+		// pads the CHAR(5) side to 7 as in a WHERE (live 3.5.10)
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.join_type == JoinType::MARK) {
+			// an IN / EXISTS subquery's join: Spark's ApplyCharTypePadding pads In and comparisons, not an InSubquery
+			// (RewritePredicateSubquery runs after it): c5 IN (SELECT c7 ...) compares the values as they are
+			return;
+		}
+		for (auto &condition : join.conditions) {
+			if (!condition.IsComparison()) {
+				continue;
+			}
+			vector<ExprP *> operands {&condition.LeftReference(), &condition.RightReference()};
+			PadCharOperands(context, operands, false);
+		}
+	}
 }
 
 bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
@@ -16734,10 +17028,25 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr);
 
 //! A macro Spark implements as a higher-order function (array_compact, array_sort(a)): only the parts outside its
 //! lambda calls are folded (the arguments), never the call
+static void RaiseFoldErrorsInLambdaBody(ClientContext &context, Expression &expr);
+
 static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression &expr) {
 	if (!HasListLambdaCall(expr)) {
 		RaiseFoldErrors(context, expr);
 		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// a lambda call (the macro's own, or a user's higher-order function in its argument): its body's parts that
+		// read no lambda variable are folded as Spark folds them (array_sort(transform(ai, x -> x + <failing>))
+		// raises over no rows, live 3.5.10)
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
 		if (child.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
@@ -16747,6 +17056,56 @@ static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression
 }
 
 static bool IsNullLiteralChain(const Expression &expr);
+
+static bool ContainsBoundRef(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || ContainsBoundRef(child); });
+	return found;
+}
+
+static bool OrderedInCase(const Expression &expr);
+static bool SparkCallCase(ClientContext &context, const Expression &expr);
+
+//! The guard the grammar wraps around zip_with / map_zip_with / arrays_zip (NullIfAnyNull: WHEN hof_null_guard(a IS
+//! NULL OR ...) THEN NULL ELSE <call>): no conditional of Spark's, its children are folded
+static bool HofNullGuardCase(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+	return !checks.empty() && IsHofNullGuard(*checks[0].when_expr);
+}
+
+//! A user's lambda body (a higher-order function's ListLambdaBindData): ConstantFolding folds its foldable parts too,
+//! the parts that read no lambda variable (transform(ai, x -> x + length(regexp_extract('0', '', 3))) raises over no
+//! rows, also over a NULL array; live 3.5.10). Its parameters and captures are bound references: a part without one
+//! is folded as any (RaiseFoldErrors: its conditionals included), a CASE / COALESCE over them is a conditional
+//! (if(x > 0, <failing>, 0) raises nothing), and a nested higher-order function's body is read the same way
+static void RaiseFoldErrorsInLambdaBody(ClientContext &context, Expression &expr) {
+	if (!ContainsBoundRef(expr)) {
+		RaiseFoldErrors(context, expr);
+		return;
+	}
+	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	    !OrderedInCase(expr) && !SparkCallCase(context, expr) && !HofNullGuardCase(expr)) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrorsInLambdaBody(context, child); });
+}
 
 //! The grammar's count(a, b, ...): CASE WHEN a IS NULL OR b IS NULL ... THEN NULL ELSE struct_pack / row(a, b, ...) END
 //! (spark_grammar.cpp), not a user's CASE (count(CASE WHEN c THEN NULL ELSE struct(x) END) keeps x a conditional
@@ -16984,7 +17343,7 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	}
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	    !OrderedInCase(expr) && !SparkCallCase(context, expr)) {
+	    !OrderedInCase(expr) && !SparkCallCase(context, expr) && !HofNullGuardCase(expr)) {
 		// (only In's ordered evaluation and a marked call's CASE (SparkCallCase) are entered below: the dialect's other CASEs stand for Spark conditionals
 		// (decode, count_if's NullIf, ...) or for null guards NullPropagation removes first, which a CASE alone does
 		// not tell apart)
@@ -17002,6 +17361,17 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		// NULL literal input, is NULL, its other children never folded (CAST(NULL AS INT) NOT IN (s, CAST('a' AS
 		// INT)) returns rows, live 3.5.10)
 		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// a user's higher-order function: its lambda body's foldable parts (RaiseFoldErrorsInLambdaBody)
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
 }
@@ -22846,6 +23216,48 @@ static void FloatUpCastPlan(UpCastState &state, LogicalOperator &op) {
 	}
 }
 
+//! A CHAR(n) / VARCHAR(n) column's type (spark_char_n / spark_varchar_n): a VARCHAR with that alias
+static bool IsCharVarcharType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
+	       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+	        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+}
+
+//! A CASE (also Spark's If, coalesce's and nvl's CASE) whose branches are a CHAR(n) / VARCHAR(n) column and another
+//! string: the dialect's CASE binding casts each branch with SparkCast, whose ToSparkString keeps any VARCHAR as it is,
+//! so a branch can keep a type that differs from the CASE's only in its alias. When CaseSimplification (or the
+//! dialect's NullPropagationPlan) keeps a single branch it relabels it with the CASE's type (PreserveReturnType): a
+//! column reference then disagrees with the operator below it, an internal error (CASE WHEN true THEN s ELSE ch END,
+//! IF(true, s, ch), elt(1, vc) over parquet tables; fuzz seeds 9164 / 9165). Each such branch gets the relabelling
+//! the binding left out, so the branch kept already has the CASE's type. Runs before NullPropagationPlan
+static void AlignCharVarcharBranches(ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { AlignCharVarcharBranches(child); });
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return;
+	}
+	auto &case_expr = expr->Cast<BoundCaseExpression>();
+	auto &type = case_expr.GetReturnType();
+	auto align = [&](ExprP &branch) {
+		auto &branch_type = branch->GetReturnType();
+		if (branch_type.id() != LogicalTypeId::VARCHAR || type.id() != LogicalTypeId::VARCHAR || branch_type == type ||
+		    !(IsCharVarcharType(type) || IsCharVarcharType(branch_type))) {
+			return;
+		}
+		branch = VarcharRelabel(std::move(branch), type);
+	};
+	for (auto &check : case_expr.CaseChecksMutable()) {
+		align(check.then_expr);
+	}
+	align(case_expr.ElseMutable());
+}
+
+static void AlignCharVarcharBranchesPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		AlignCharVarcharBranchesPlan(*child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { AlignCharVarcharBranches(*expr); });
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -22866,6 +23278,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	DemoteCallMarksPlan(input.context, *plan);
 	CalendarDistinctPlan(*plan);
+	AlignCharVarcharBranchesPlan(*plan);
 	UpCastState up_casts(input.context);
 	CollectOneRowValueOps(*plan, up_casts.subquery_ops);
 	StripOneRowValuesPlan(*plan);
@@ -28225,6 +28638,15 @@ void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
 		pad_chars = args[i]->IsFoldable();
 	}
 	for (auto &arg : args) {
+		if (common.id() == LogicalTypeId::VARCHAR && !common.HasAlias() && arg->GetReturnType().id() == LogicalTypeId::VARCHAR &&
+		    arg->GetReturnType().HasAlias() &&
+		    (StringUtil::StartsWith(arg->GetReturnType().GetAlias(), "spark_char_") ||
+		     StringUtil::StartsWith(arg->GetReturnType().GetAlias(), "spark_varchar_"))) {
+			// a CHAR(n) / VARCHAR(n) column read as the common STRING (SparkCast keeps a VARCHAR's alias, and coalesce
+			// would take it as the result type and length-check the other arguments)
+			arg = VarcharRelabel(std::move(arg), common);
+			continue;
+		}
 		if (arg->GetReturnType() != common) {
 			if (IsNtzType(arg->GetReturnType()) && common.id() == LogicalTypeId::TIMESTAMP && !common.HasAlias()) {
 				arg = NtzAsTimestamp(b, std::move(arg));
@@ -28745,6 +29167,15 @@ ExprP BindArray(FunctionBindExpressionInput &input) {
 		args.push_back(Arg(input, i));
 	}
 	CastToCommonType(b, args);
+	for (auto &arg : args) {
+		// (Spark's CreateArray of a CHAR(n) / VARCHAR(n) column is an ARRAY<STRING>: array_join(array(ch), '-'))
+		auto &type = arg->GetReturnType();
+		if (type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
+		    (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+		     StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"))) {
+			arg = VarcharRelabel(std::move(arg), LogicalType::VARCHAR);
+		}
+	}
 	if (args.empty()) {
 		// array(): ARRAY<VOID>, ARRAY<STRING> under spark.sql.legacy.createEmptyCollectionUsingStringType (read when
 		// the call is bound; map() is map_from_arrays(array(), array()))
@@ -31480,6 +31911,21 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		return a_p;
 	}
 	{
+		// a CHAR(n) / VARCHAR(n) column is a string in an expression: with another, different string type the wider
+		// type is STRING (coalesce(vc, s), nvl(ch, s); MatchesCharVarcharWithString in spark_types.cpp)
+		auto char_type = [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
+			       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+			        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+		};
+		auto string = [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::STRING_LITERAL;
+		};
+		if (InSparkDialect(context) && string(a_p) && string(b_p) && a_p != b_p && (char_type(a_p) || char_type(b_p))) {
+			return LogicalType::VARCHAR;
+		}
+	}
+	{
 		// Spark's interval ranges: two of one family widen to the range from the first start to the last end; a NULL
 		// takes the range. Different families cannot be widened, even when both inputs are zero.
 		int a_start, a_end, b_start, b_end;
@@ -32697,6 +33143,12 @@ bool SparkTightestType(ClientContext &context, const LogicalType &a_p, const Log
 	auto a = Normalize(a_p), b = Normalize(b_p);
 	if (a_p == b_p || IsNull(b)) {
 		out = a_p;
+		return true;
+	}
+	if ((IsCharVarcharAliasType(a_p) || IsCharVarcharAliasType(b_p)) && a.id() == LogicalTypeId::VARCHAR &&
+	    b.id() == LogicalTypeId::VARCHAR) {
+		// a CHAR(n) / VARCHAR(n) column is a string: array_contains(array('a', 'b'), ch)
+		out = LogicalType::VARCHAR;
 		return true;
 	}
 	if (IsNull(a)) {
