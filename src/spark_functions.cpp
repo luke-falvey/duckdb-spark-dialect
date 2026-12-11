@@ -16897,6 +16897,56 @@ static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression
 
 static bool IsNullLiteralChain(const Expression &expr);
 
+static bool ContainsBoundRef(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || ContainsBoundRef(child); });
+	return found;
+}
+
+static bool OrderedInCase(const Expression &expr);
+static bool SparkCallCase(ClientContext &context, const Expression &expr);
+
+//! The guard the grammar wraps around zip_with / map_zip_with / arrays_zip (NullIfAnyNull: WHEN hof_null_guard(a IS
+//! NULL OR ...) THEN NULL ELSE <call>): no conditional of Spark's, its children are folded
+static bool HofNullGuardCase(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+	return !checks.empty() && IsHofNullGuard(*checks[0].when_expr);
+}
+
+//! A user's lambda body (a higher-order function's ListLambdaBindData): ConstantFolding folds its foldable parts too,
+//! the parts that read no lambda variable (transform(ai, x -> x + length(regexp_extract('0', '', 3))) raises over no
+//! rows, also over a NULL array; live 3.5.10). Its parameters and captures are bound references: a part without one
+//! is folded as any (RaiseFoldErrors: its conditionals included), a CASE / COALESCE over them is a conditional
+//! (if(x > 0, <failing>, 0) raises nothing), and a nested higher-order function's body is read the same way
+static void RaiseFoldErrorsInLambdaBody(ClientContext &context, Expression &expr) {
+	if (!ContainsBoundRef(expr)) {
+		RaiseFoldErrors(context, expr);
+		return;
+	}
+	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	    !OrderedInCase(expr) && !SparkCallCase(context, expr) && !HofNullGuardCase(expr)) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrorsInLambdaBody(context, child); });
+}
+
 //! The grammar's count(a, b, ...): CASE WHEN a IS NULL OR b IS NULL ... THEN NULL ELSE struct_pack / row(a, b, ...) END
 //! (spark_grammar.cpp), not a user's CASE (count(CASE WHEN c THEN NULL ELSE struct(x) END) keeps x a conditional
 //! branch)
@@ -17133,7 +17183,7 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	}
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	    !OrderedInCase(expr) && !SparkCallCase(context, expr)) {
+	    !OrderedInCase(expr) && !SparkCallCase(context, expr) && !HofNullGuardCase(expr)) {
 		// (only In's ordered evaluation and a marked call's CASE (SparkCallCase) are entered below: the dialect's other CASEs stand for Spark conditionals
 		// (decode, count_if's NullIf, ...) or for null guards NullPropagation removes first, which a CASE alone does
 		// not tell apart)
@@ -17151,6 +17201,17 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		// NULL literal input, is NULL, its other children never folded (CAST(NULL AS INT) NOT IN (s, CAST('a' AS
 		// INT)) returns rows, live 3.5.10)
 		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// a user's higher-order function: its lambda body's foldable parts (RaiseFoldErrorsInLambdaBody)
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
 }
