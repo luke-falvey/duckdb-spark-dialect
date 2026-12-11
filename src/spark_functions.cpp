@@ -19404,6 +19404,23 @@ static bool SparkNullIntolerantFold(const Expression &expr) {
 	return NAMES.count(name) > 0;
 }
 
+//! A cast or one of the dialect's implicit-cast / identity helpers (SparkNullIntolerantFold)
+static bool SparkCastLike(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	if (BoundCastExpression::IsCast(expr)) {
+		return true;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto &name = func.Function().GetName().GetIdentifierName();
+	if (name == "spark_kernel") {
+		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+		return kernel && StringUtil::StartsWith(kernel->key, "spark_cast_result(");
+	}
+	return name == "as_string" || name == "as_double" || name == "binary_collated";
+}
+
 static bool SparkNullLiteral(const Expression &expr) {
 	if (IsNullConstant(expr) || IsNullLiteralArgument(expr)) {
 		return true;
@@ -19548,6 +19565,12 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			});
 			if (!early_child || !SparkNullIntolerantFold(*expr)) {
 				return false;
+			}
+			if (SparkCastLike(*expr)) {
+				// a cast passes the NULL literal on but is not replaced itself: only an operator over it is (an
+				// INSERT's CAST(<VOID column> AS INT) keeps its source type for the store assignment check:
+				// INSERT INTO t SELECT NULL is CANNOT_SAFELY_CAST in spark_strict)
+				return true;
 			}
 			auto alias = expr->GetAlias();
 			expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
