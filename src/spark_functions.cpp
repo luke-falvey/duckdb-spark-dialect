@@ -16629,7 +16629,27 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		if (whole_stage) {
 			hoisted = repeated[i];
 		}
-		bool count = aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct();
+		auto &aggregate_name = aggregate.Function().GetName().GetIdentifierName();
+		bool filter_removed = false; // EliminateAggregateFilter: a literal true or false, not a NULL
+		if (filter->IsFoldable()) {
+			Value filter_value;
+			filter_removed = !ExpressionExecutor::TryEvaluateScalar(context, *filter, filter_value) ||
+			                 !filter_value.IsNull();
+		}
+		if (aggregate.IsDistinct() && !filter_removed && aggregate_name != "max" && aggregate_name != "min" &&
+		    aggregate_name != "bit_and" && aggregate_name != "bit_or" && aggregate_name != "collect_set" &&
+		    aggregate_name != "first" && aggregate_name != "last" && aggregate_name != "any_value" &&
+		    aggregate_name != "arbitrary") {
+			// RewriteDistinctAggregates (a FILTERed DISTINCT aggregate always takes it): the Expand projects the
+			// distinct arguments for every row and the FILTER only selects among them, so the arguments are evaluated
+			// where the FILTER is false too: count(DISTINCT CAST(f AS SMALLINT)) FILTER (WHERE id > 1) raises the
+			// overflow of row 1. (EliminateDistinct drops a duplicate-agnostic aggregate's DISTINCT first, whose FILTER
+			// then protects; a FILTER that folds to true or false is gone before, EliminateAggregateFilter, but one that folds
+			// to NULL stays: count(DISTINCT CAST(f AS SMALLINT)) FILTER (WHERE CAST(NULL AS BOOLEAN)) raises too.) DuckDB
+			// evaluates them too
+			continue;
+		}
+		bool count = aggregate_name == "count" && !aggregate.IsDistinct();
 		bool discarded = hoisted.empty();
 		for (auto &arg : aggregate.GetChildrenMutable()) {
 			if (count && !IsSparkNondeterministic(*arg) &&
@@ -22322,6 +22342,13 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 		     StringUtil::StartsWith(kernel->key, "spark_ansi_null_check")) &&
 		    !func.GetChildren().empty()) {
 			CseCount(*func.GetChildren()[0], counts);
+			return;
+		}
+		// (and the ANSI divisor check, spark_ansi_nonzero(dividend IS NOT NULL, divisor), reads the dividend again
+		// to tell whether it is NULL: DivModLike evaluates each operand once, so the dividend is no repeated
+		// subexpression; min(CAST(f AS SMALLINT) div 100) FILTER (WHERE id > 1) casts no excluded row; conf-fuzz 9169)
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_nonzero(") && func.GetChildren().size() == 2) {
+			CseCount(*func.GetChildren()[1], counts);
 			return;
 		}
 	}
