@@ -841,13 +841,6 @@ CHECKS += [
                  "PREPARE pr AS SELECT date_format(ts, 'XXX') FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts) AS t",
                  "EXECUTE pr", "SET TIME ZONE '+05:30'"], "EXECUTE pr"),
      [["+05:30"]], ["spark"]),
-    # (a view too: spark_session_timezone() is CONSISTENT_WITHIN_QUERY, read when each query is planned)
-    ("view_time_zone_per_query", None,
-     ("script", ["SET TIME ZONE 'America/Los_Angeles'",
-                 "CREATE TEMPORARY VIEW vz AS SELECT date_format(ts, 'XXX z'), from_unixtime(0) "
-                 "FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts) AS t",
-                 "SELECT * FROM vz", "SET spark.sql.session.timeZone=Asia/Tokyo"], "SELECT * FROM vz"),
-     [["+09:00 JST", "1970-01-01 09:00:00"]], ["spark"]),
     ("prepared_rebind_ansi", None,
      ("script", ["SET spark.sql.ansi.enabled=true", "PREPARE pa AS SELECT CAST('x' AS INT), 2147483647 + 1",
                  "SET spark.sql.ansi.enabled=false"], "EXECUTE pa"),

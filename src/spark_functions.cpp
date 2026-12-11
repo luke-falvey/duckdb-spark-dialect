@@ -13686,11 +13686,12 @@ bool SparkIsNondeterministic(const Expression &expr) {
 	bool own = false;
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
-		// (spark_session_timezone() is CONSISTENT_WITHIN_QUERY: date_format(...) over it is deterministic in Spark,
-		// seed 9132: CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin)
+		// (spark_session_timezone() is VOLATILE only so that it reads the setting when the query runs: the session's
+		// time zone is one value for the whole query, and date_format(...) over it is deterministic in Spark (seed 9132:
+		// CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin))
 		auto &own_name = func.Function().GetName().GetIdentifierName();
 		own = (func.Function().GetStability() == FunctionStability::VOLATILE && own_name != "error" &&
-		       !IsMapKeyCheckKernel(func)) ||
+		       own_name != "spark_session_timezone" && !IsMapKeyCheckKernel(func)) ||
 		      own_name == "spark_nondeterministic_value" || own_name == "spark_nondeterministic_nullable";
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
