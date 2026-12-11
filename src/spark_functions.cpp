@@ -27716,10 +27716,31 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	// its children (the interpreted eval does not stop at a NULL), so a foldable string / binary argument that fails
 	// raises next to a NULL one too (concat(CAST(NULL AS STRING), regexp_extract('0', '', 3)) over no rows raises, live
 	// 3.5.10); row by row it is never evaluated after the first NULL: kept for RaiseFoldErrors only (spark_fold_only).
-	// An array Concat with a NULL argument raises nothing (live 3.5.10)
+	// An array Concat evaluates its children lazily and stops at the first NULL, also when ConstantFolding evaluates a
+	// foldable Concat: there a failing argument before the first NULL raises and one after it never does
+	// (concat(array(1 div 0), NULL) raises DIVIDE_BY_ZERO, concat(NULL, array(1 div 0)) is NULL; live 3.5.10, ANSI). A
+	// higher-order function is never foldable to Spark, so it is a column here (evaluated row by row before the first
+	// NULL), never fold-only
+	// (a NULL-typed argument that is not constant, if(flag, raise_error(msg), NULL), is still evaluated and raises)
+	auto is_null_argument = [&](const Expression &arg) {
+		Value folded;
+		return IsNullConstant(arg) || (arg.IsFoldable() && !arg.IsVolatile() && !ContainsSubquery(arg) &&
+		                               ExpressionExecutor::TryEvaluateScalar(input.context, arg, folded) &&
+		                               folded.IsNull());
+	};
+	// (Spark-foldable: no column, no higher-order function; a Concat that is not foldable has each foldable child
+	// folded on its own, wherever it stands: concat(array(i), NULL, array(1 div 0)) over no rows raises)
+	bool concat_foldable = true;
+	for (auto &arg : args) {
+		concat_foldable = concat_foldable && arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg) &&
+		                  !ContainsHigherOrderFunction(*arg);
+	}
 	vector<ExprP> fold_only;
-	if (!all_lists) {
-		for (auto &arg : args) {
+	for (auto &arg : args) {
+		if (all_lists && concat_foldable && is_null_argument(*arg)) {
+			break;
+		}
+		if (!ContainsHigherOrderFunction(*arg)) {
 			if (arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg) && FoldFails(input.context, *arg)) {
 				auto type = arg->GetReturnType();
 				ScalarFunction fold_fn(Identifier("spark_fold_only"), {type}, type, FoldOnlyKernel);
@@ -27729,15 +27750,12 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 		}
 	}
 	for (auto &arg : args) {
-		Value folded;
-		// (a NULL-typed argument that is not constant, if(flag, raise_error(msg), NULL), is still evaluated and raises)
-		if (IsNullConstant(*arg) ||
-		    (arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg) &&
-		     ExpressionExecutor::TryEvaluateScalar(input.context, *arg, folded) && folded.IsNull())) {
+		if (is_null_argument(*arg)) {
 			null_argument = true;
 			break;
 		}
-		if (!arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg)) {
+		if ((!arg->IsFoldable() || ContainsHigherOrderFunction(*arg)) && !arg->IsVolatile() &&
+		    !ContainsSubquery(*arg)) {
 			columns.push_back(arg->Copy());
 		}
 	}
