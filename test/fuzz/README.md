@@ -54,10 +54,16 @@ the dialect, the seed, both engines' results, and a `signature` that groups find
 
 Everything is reproducible from the seed: the same seed and budget generate the same inputs.
 
-The fuzz tables `t` and `u` are views of VALUES, and the Spark oracle keeps its default `ConvertToLocalRelation`
-over them, as the dialect models it (`--table-semantics` excludes the rule, as the oracle did before round 42).
-`tables_fixture.py` runs the same differential with `t` and `u` as parquet tables in both engines (same arguments;
-not part of the gate yet).
+The fuzz tables `t` and `u` are views of VALUES. The Spark oracle excludes `ConvertToLocalRelation`, so it plans them
+as tables (the default before round 42 and again from round 43; `--local-relation` keeps the rule, round 42's default).
+Both plans are Spark's, and the rule cuts both ways (it can make Spark evaluate less: a filter no row passes leaves an
+empty LocalRelation, so a failing constant above it is never folded, seed 9167). A `mismatch`, `duck_error` or
+`strict_reject` is therefore run again in Spark under the other setting of the rule; where that result agrees with the
+dialect the finding is `local_relation_only` (reported with its count, never gating). A finding gates only when the
+dialect disagrees with both of Spark's plans.
+`tables_fixture.py` runs the same differential with `t` and `u` as parquet tables in both engines (same arguments);
+there Spark has only the table plan, and the nightly `tables` part gates on it (diff and conf-fuzz, budget 8,000 each,
+since round 43).
 
 ## Outcomes
 
@@ -67,6 +73,8 @@ not part of the gate yet).
 - `strict_reject`: Spark and `spark` succeed, `spark_strict` errors
 - `strict_lenient`: Spark rejects the query at parse / analysis time, `spark_strict` accepts it
 - `lenient` / `lenient_runtime`: `spark` accepts what Spark rejects (allowed for the lenient dialect)
+- `local_relation_only`: a `mismatch` / `duck_error` / `strict_reject` that Spark under the other
+  ConvertToLocalRelation setting does not reproduce (reported, not a failure)
 - `crash`, `timeout`, `internal`: never acceptable
 - `slow_parse`: parsing or planning the query (not running it) took longer than `--parse-budget` seconds
   (default 1, `0` turns it off) in a dialect; the finding records `stage` (`parse` or `plan`) and both times

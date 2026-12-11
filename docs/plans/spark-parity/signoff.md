@@ -433,6 +433,17 @@ the oracle now keeps Spark's default (`--table-semantics` restores the exclusion
 real tables instead: `test/fuzz/tables_fixture.py` runs the differential over parquet tables in both engines (not
 gating yet; its first runs found a CHAR / VARCHAR column class the views cannot reach).
 
+**Round 42's flip reverted in round 43; table semantics are the default again.** Keeping the rule opened the opposite
+class: over a VALUES view the rule also makes Spark evaluate *less* (a filter no row passes leaves an empty
+LocalRelation, so ConstantFolding never meets a failing constant above it, e.g. `map(NULL, 5)`, `CAST('' AS SMALLINT)`,
+`make_date(0, 0, 3)`). Nightly seed 9167 had 9 would-gate findings of that kind (1 differential, 8 conf-fuzz), against 4
+VALUES-view classes over about 15 seeds with the rule excluded (coordinator's decision). Both plans are Spark's, so the
+oracle now excludes the rule again (`--local-relation` keeps it), and a `mismatch` / `duck_error` / `strict_reject` is
+run once more in Spark under the other setting: a finding gates only when the dialect disagrees with both plans;
+otherwise it is `local_relation_only`, reported with its count. The known_differences entries for the VALUES-view
+classes stay. Table semantics proper are gated by the nightly `tables` part (`tables_fixture.py` over parquet tables,
+differential and conf-fuzz), new in round 43.
+
 ### Every fuzz-table column is nullable
 
 A second fixture artefact (phase 3b, seed 9017): Spark's `ResolveInlineTables` marks a `VALUES` column that holds no
