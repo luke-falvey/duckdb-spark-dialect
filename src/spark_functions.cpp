@@ -21702,20 +21702,20 @@ static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state
 }
 
 //! A foldable part of `expr` (Spark's sense: no higher-order function) whose folding fails
-//! Whether `node` is under a CASE or COALESCE in `root` (any of its children, the first condition too): Spark's
+//! Whether `node` is under a Spark conditional in `root` (any of its children, the first condition too): Spark's
 //! ConstantFolding tags a failing fold in a child of a non-foldable ConditionalExpression (If, CaseWhen, Coalesce)
-//! instead of raising it (expressions.scala:60-92). Not the CASE that binds Spark's IN, which is no conditional
-static bool UnderConditional(const Expression &root, const Expression *node) {
+//! instead of raising it (expressions.scala:60-92). Not the dialect's own CASEs (null guards, a call's CASE, IN's)
+static bool SparkConditionalNode(ClientContext &context, const Expression &expr, bool calls);
+static bool UnderConditional(ClientContext &context, const Expression &root, const Expression *node) {
 	bool found = false;
 	std::function<bool(const Expression &, bool)> walk = [&](const Expression &e, bool conditional) {
 		if (&e == node) {
 			found = conditional;
 			return true;
 		}
-		bool here = conditional ||
-		            (e.GetExpressionClass() == ExpressionClass::BOUND_CASE &&
-		             e.Cast<BoundCaseExpression>().ElseExpression()->GetExpressionType() != ExpressionType::COMPARE_IN) ||
-		            e.GetExpressionType() == ExpressionType::OPERATOR_COALESCE;
+		// (not the calls Spark rewrites to one: right(CAST(contains(format_number(x, -1), y) AS STRING), 2) over a column
+		// y with a failing fold raises over no rows, live 3.5.10)
+		bool here = conditional || SparkConditionalNode(context, e, false);
 		bool done = false;
 		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
 			if (!done) {
@@ -21817,9 +21817,10 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 					lazy = false;
 					break;
 				}
-				// (a use in a CASE or COALESCE, its first condition or argument too, is a conditional branch for
-				// ConstantFolding: CASE WHEN contains(format_number(x, -1), y) THEN 1 END over no rows raises nothing)
-				plain_use = plain_use || (!conditional && !UnderConditional(*use.root, use.node));
+				// (a use in a Spark conditional, its first condition or argument too, is a conditional branch for
+				// ConstantFolding: CASE WHEN contains(format_number(x, -1), y) THEN 1 END over no rows raises nothing;
+				// one in a CASE the dialect binds for a call is not: element_at(array(1, 2), length(...)) raises, live)
+				plain_use = plain_use || !UnderConditional(context, *use.root, use.node);
 				ExprP guard;
 				for (auto &condition : conditions) {
 					auto over = LazyOverProducer(state, *condition, producer, routes[0]);
@@ -24320,21 +24321,10 @@ static void StripConditionalMarksExpression(Expression &expr) {
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
 }
 
-//! The call marks (SparkCallCase) below a conditional the user wrote: ConstantFolding folds its children as
-//! conditional branches and keeps what fails unfolded for good (Spark 3.5 tags it), so a call there never raises while
-//! optimizing, also once SimplifyConditionals (NullPropagationPlan here) has replaced the conditional by a branch
-//! (NOT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) over no rows is empty, live 3.5.10)
-static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, bool in_conditional) {
-	if (in_conditional && (expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias())) {
-		expr.SetAlias(Identifier(""));
-	}
-	if (in_conditional && OrderedInCase(expr)) {
-		// (NOT if(true, i IN (i, CAST('a' AS INT)), false) over no rows is empty under ANSI, live 3.5.10)
-		auto &first = *expr.Cast<BoundCaseExpression>().CaseChecksMutable()[0].when_expr;
-		if (first.GetAlias().empty()) {
-			first.SetAlias(Identifier(SparkBranchFoldedAlias()));
-		}
-	}
+//! Whether `expr` is a conditional in Spark (If, CaseWhen, Coalesce, ...), whose children ConstantFolding folds as
+//! conditional branches: a conditional the user wrote (SparkUserConditional; not a call's own CASE, SparkCallCase),
+//! decode's CASE, or (`calls`) a call Spark rewrites to one (right, regr_avgx ...)
+static bool SparkConditionalNode(ClientContext &context, const Expression &expr, bool calls) {
 	// decode(e, s1, r1, ..., d) is CaseWhen in Spark, and the grammar spells it as a CASE with no conditional mark: its
 	// conditions are all `e IS NOT DISTINCT FROM s` (a CASE of that shape the dialect builds otherwise is only demoted,
 	// leaving its calls as they were); a call's own CASE is no conditional (a view's select item, named by it)
@@ -24364,8 +24354,26 @@ static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, 
 		}
 		return false;
 	};
-	bool conditional = in_conditional || decode_case() ||
-	                   (!SparkCallCase(context, expr) && SparkUserConditional(context, expr)) || conditional_call();
+	return decode_case() || (!SparkCallCase(context, expr) && SparkUserConditional(context, expr)) ||
+	       (calls && conditional_call());
+}
+
+//! The call marks (SparkCallCase) below a conditional the user wrote: ConstantFolding folds its children as
+//! conditional branches and keeps what fails unfolded for good (Spark 3.5 tags it), so a call there never raises while
+//! optimizing, also once SimplifyConditionals (NullPropagationPlan here) has replaced the conditional by a branch
+//! (NOT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) over no rows is empty, live 3.5.10)
+static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, bool in_conditional) {
+	if (in_conditional && (expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias())) {
+		expr.SetAlias(Identifier(""));
+	}
+	if (in_conditional && OrderedInCase(expr)) {
+		// (NOT if(true, i IN (i, CAST('a' AS INT)), false) over no rows is empty under ANSI, live 3.5.10)
+		auto &first = *expr.Cast<BoundCaseExpression>().CaseChecksMutable()[0].when_expr;
+		if (first.GetAlias().empty()) {
+			first.SetAlias(Identifier(SparkBranchFoldedAlias()));
+		}
+	}
+	bool conditional = in_conditional || SparkConditionalNode(context, expr, true);
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
 		DemoteCallMarksExpression(context, child, conditional);
 	});

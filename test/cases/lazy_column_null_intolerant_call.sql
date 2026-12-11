@@ -46,3 +46,23 @@ WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT CASE WHE
 WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT nvl(contains(format_number(x, -1), y), true) FROM c WHERE false;
 
 WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT coalesce(contains(format_number(x, -1), y), true) FROM c;
+
+-- (the dialect's own CASEs are no conditional: isnan's, flatten's, element_at's, regexp_extract's, count_if's raise
+-- the fold; right's too; nvl2 is Spark's If)
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT isnan(length(contains(format_number(x, -1), y))) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT flatten(array(array(contains(format_number(x, -1), y)))) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT element_at(array(1, 2), length(contains(format_number(x, -1), y))) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT id FROM c WHERE element_at(array(1, 2), length(contains(format_number(x, -1), y))) > 0;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT regexp_extract(contains(format_number(x, -1), y), 'a', 0) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT count_if(contains(format_number(x, -1), y)) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT right(contains(format_number(x, -1), y), 2) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT array_contains(array(1), length(contains(format_number(x, -1), y))) FROM c WHERE false;
+
+WITH c AS (SELECT id, s || CAST('a' AS INT) AS y, bi x FROM lnc) SELECT nvl2(contains(format_number(x, -1), y), 1, 2) FROM c WHERE false;
