@@ -36005,7 +36005,44 @@ ExprP BindMapZipKeys(FunctionBindExpressionInput &input) {
 	return b.Call("list_concat", Arg(input, 0), Arg(input, 1));
 }
 
+static ExprP BindArrayWidenValue(FunctionBindExpressionInput &input);
+
+//! (ArrayUnion / ArrayIntersect / ArrayExcept / ArraysOverlap are NullIntolerant: NullPropagation makes the call NULL
+//! when either input is a NULL literal, before the other is evaluated. The widened NULL literal is a NULL constant, so
+//! the macros' guard, <pair> IS NULL OR <b> IS NULL, folds without reading the other input: arrays_overlap(
+//! array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>)) is NULL, live 3.5.10; conf-fuzz seed 9171)
+//! Over VALUES data ConvertToLocalRelation evaluates the call interpreted first: left input first, so a NULL literal right
+//! input still has the left one evaluated (arrays_overlap(array_insert(a, 0, 0), CAST(NULL AS ARRAY<INT>)) FROM VALUES
+//! raises, live 3.5.10). array_widen(x, other, 'function', true) is the right input: over local data its NULL literal
+//! evaluates `other` first (SparkLocalDataChoice)
 ExprP BindArrayWiden(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "array_widen", 3, 4);
+	bool right = input.children.size() == 4 &&
+	             ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]).GetValue<bool>();
+	auto other = input.children[1]->Copy();
+	if (input.children.size() == 4) {
+		input.children.pop_back();
+	}
+	auto result = BindArrayWidenValue(input);
+	if (IsNullConstant(*result) || NullLiteralThroughCasts(input.context, *result)) {
+		auto type = result->GetReturnType();
+		ExprP null_value = make_uniq<BoundConstantExpression>(Value(type));
+		if (!right) {
+			return null_value;
+		}
+		vector<ExprP> discard;
+		discard.push_back(make_uniq<BoundConstantExpression>(Value(type)));
+		discard.push_back(std::move(other));
+		FunctionBinder binder(input.context);
+		auto local = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("spark_eval_discard"),
+		                                       std::move(discard));
+		Builder b(input.context);
+		return SparkLocalDataChoice(b, std::move(null_value), std::move(local));
+	}
+	return result;
+}
+
+static ExprP BindArrayWidenValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "array_widen", 3, 3);
 	auto x = Arg(input, 0);
 	auto xt = x->GetReturnType(), ot = ArgType(input, 1);

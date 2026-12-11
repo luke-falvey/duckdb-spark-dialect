@@ -336,9 +336,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_except_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda __l_x: list_position(" S "binary_collated(list_transform(b, lambda __l_y: " S "zero_key(__l_y))), " S "binary_collated(" S "zero_key(__l_x))) IS NULL) END"},
     {"arrays_overlap_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
                        "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
-    {"array_union", "(a, b) AS " S "array_union_typed(" S "array_widen(a, b, 'array_union'), " S "array_widen(b, a, 'array_union'))"},
-    {"array_intersect", "(a, b) AS " S "array_intersect_typed(" S "array_widen(a, b, 'array_intersect'), " S "array_widen(b, a, 'array_intersect'))"},
-    {"array_except", "(a, b) AS " S "array_except_typed(" S "array_widen(a, b, 'array_except'), " S "array_widen(b, a, 'array_except'))"},
+    {"array_union", "(a, b) AS " S "array_union_typed(" S "array_widen(a, b, 'array_union'), " S "array_widen(b, a, 'array_union', true))"},
+    {"array_intersect", "(a, b) AS " S "array_intersect_typed(" S "array_widen(a, b, 'array_intersect'), " S "array_widen(b, a, 'array_intersect', true))"},
+    {"array_except", "(a, b) AS " S "array_except_typed(" S "array_widen(a, b, 'array_except'), " S "array_widen(b, a, 'array_except', true))"},
     // GetJsonObject / ArrayJoin read their json / array first and are NULL without evaluating the rest (a foldable
     // get_json_object(NULL, regexp_extract('0', '', 3)) is NULL, live 3.5.10); neither is NullIntolerant, so the test is
     // spelled NOT (x IS NOT NULL), which NullPropagatedFirst does not take for NullPropagation's: a call that is not
@@ -358,7 +358,7 @@ const SparkMacro SPARK_MACROS[] = {
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
     {"array_sort", "(a) AS " S "hof_result(CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), 'ASC'), lambda __l_e: struct_extract(__l_e, 'v')) END)"},
     {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda __l_e: struct_extract(__l_e, 'v')) END"},
-    {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap'))"},
+    {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap', true))"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(" S "elem_array(a, v), CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, " S "elem_value(v, a))"},
     // array_insert nested in another call's array (conf fuzz seed 9153: array_insert(array_insert(ai, 3, bi), 0, 5S)
     // under array_intersect / arrays_overlap planned 10^depth copies, 3.9s) is bound by the semantic pass as
