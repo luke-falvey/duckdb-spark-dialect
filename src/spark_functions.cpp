@@ -12526,9 +12526,9 @@ bool SparkIsNondeterministic(const Expression &expr);
 bool IsSparkNondeterministic(const Expression &e);
 
 void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
-                                  const NonNullColumns *nonnull = nullptr) {
+                                  const NonNullColumns *nonnull = nullptr, bool window_local = true) {
 	ExpressionIterator::EnumerateChildren(
-	    *expr, [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row, nonnull); });
+	    *expr, [&](ExprP &child) { CountOfConstructorExpression(context, child, one_row, nonnull, window_local); });
 	vector<ExprP> *children = nullptr;
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
@@ -12538,11 +12538,14 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 		// a foldable argument stays in the window function (ExtractWindowExpressions does not move a foldable
-		// expression into the Project below), so NullPropagation's count(1) applies there too
+		// expression into the Project below), so NullPropagation's count(1) applies there too; any other argument
+		// moves to that Project as a non-nullable attribute when it is not nullable, count(1) all the same, and the
+		// Project's column is pruned (count(map(s, 1)) / count(hash(slice(ai, 2, -1))) OVER (...) count over a table;
+		// live 3.5.10). Not over local data: ConvertToLocalRelation evaluates that Project first
 		auto &window = expr->Cast<BoundWindowExpression>();
 		if (window.GetExpressionType() == ExpressionType::WINDOW_AGGREGATE && window.AggregateFunction() &&
 		    window.AggregateFunction()->GetName().GetIdentifierName() == "count" && !window.Distinct() &&
-		    window.GetChildren().size() == 1 && window.GetChildren()[0]->IsFoldable()) {
+		    window.GetChildren().size() == 1 && (window.GetChildren()[0]->IsFoldable() || !window_local)) {
 			children = &window.GetChildrenMutable();
 		}
 	}
@@ -12975,13 +12978,17 @@ static void CollectNonNullColumns(LogicalOperator &op, NonNullColumns &nonnull,
 	}
 }
 
+static bool PushOverLocalData(LogicalOperator &op);
+
 static void CountOfConstructorPlanImpl(ClientContext &context, LogicalOperator &op, const NonNullColumns &nonnull) {
 	for (auto &child : op.children) {
 		CountOfConstructorPlanImpl(context, *child, nonnull);
 	}
 	bool one_row = OneRowDropsDistinct(op);
+	bool window_local = op.type != LogicalOperatorType::LOGICAL_WINDOW || op.children.size() != 1 ||
+	                    PushOverLocalData(*op.children[0]);
 	LogicalOperatorVisitor::EnumerateExpressions(
-	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row, &nonnull); });
+	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row, &nonnull, window_local); });
 }
 
 //! The VALUES columns Spark declares not nullable, read before NullPropagation and SimplifyConditionals rewrite the
@@ -16623,6 +16630,21 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
 		auto &filter = aggregate.GetFilterMutable();
 		if (!filter || filter->IsVolatile()) {
+			continue;
+		}
+		Value filter_value;
+		if (filter->IsFoldable() && !ContainsSubquery(*filter) &&
+		    ExpressionExecutor::TryEvaluateScalar(context, *filter, filter_value) &&
+		    (filter_value.IsNull() || !filter_value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>())) {
+			// EliminateAggregateFilter: FILTER (WHERE false / NULL) is the aggregate of no rows, its argument never
+			// evaluated (min(CAST(f AS SMALLINT) div 0) FILTER (WHERE CAST(NULL AS BOOLEAN)) is NULL under ANSI; live
+			// 3.5.10). A constant argument is ConstantFolding's (count(1 div 0) FILTER (WHERE false) raises); the FILTER
+			// stays, so no row reaches the aggregate
+			for (auto &arg : aggregate.GetChildrenMutable()) {
+				if (!arg->IsFoldable()) {
+					arg = make_uniq<BoundConstantExpression>(Value(arg->GetReturnType()));
+				}
+			}
 			continue;
 		}
 		vector<const Expression *> hoisted;
