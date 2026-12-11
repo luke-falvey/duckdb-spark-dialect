@@ -16378,9 +16378,19 @@ static ExprP CseConjunction(ExpressionType type, ExprP a, ExprP b) {
 //! a buffer of a type UnsafeRow cannot update in place, DISTINCT), or one this table does not know; the operator then
 //! keeps every FILTER protective. Spark expert, verified at v3.5.10 (Sum.scala, Average.scala, Count.scala, First /
 //! Last, CentralMomentAgg, Corr / Covariance, linearRegression.scala, MaxByAndMinBy.scala, bitwiseAggregates.scala).
+//! isDuplicateAgnostic (Max, Min, BitAndAgg, BitOrAgg, CollectSet, First, Last; any_value is First): Spark's
+//! EliminateDistinct drops such an aggregate's DISTINCT before planning
+static bool SparkDuplicateAgnostic(const string &name) {
+	return name == "max" || name == "min" || name == "bit_and" || name == "bit_or" || name == "collect_set" ||
+	       name == "first" || name == "last" || name == "any_value" || name == "arbitrary";
+}
+
 static bool SparkUpdateFragments(const BoundAggregateExpression &aggregate, vector<ExprP> &out) {
-	if (aggregate.IsDistinct()) {
-		return false; // RewriteDistinctAggregates: an Expand and separate aggregates
+	if (aggregate.IsDistinct() && !SparkDuplicateAgnostic(aggregate.Function().GetName().GetIdentifierName())) {
+		// RewriteDistinctAggregates: an Expand and separate aggregates. (A duplicate-agnostic one is a plain aggregate
+		// after EliminateDistinct: min(DISTINCT x) FILTER (...), bit_or(DISTINCT x) FILTER (...) evaluate x for every
+		// row, live 3.5.10)
+		return false;
 	}
 	auto name = aggregate.Function().GetName().GetIdentifierName();
 	auto &args = aggregate.GetChildren();
@@ -16637,10 +16647,7 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 			filter_removed = !ExpressionExecutor::TryEvaluateScalar(context, *filter, filter_value) ||
 			                 !filter_value.IsNull();
 		}
-		if (aggregate.IsDistinct() && !filter_removed && aggregate_name != "max" && aggregate_name != "min" &&
-		    aggregate_name != "bit_and" && aggregate_name != "bit_or" && aggregate_name != "collect_set" &&
-		    aggregate_name != "first" && aggregate_name != "last" && aggregate_name != "any_value" &&
-		    aggregate_name != "arbitrary") {
+		if (aggregate.IsDistinct() && !filter_removed && !SparkDuplicateAgnostic(aggregate_name)) {
 			// RewriteDistinctAggregates (a FILTERed DISTINCT aggregate always takes it): the Expand projects the
 			// distinct arguments for every row and the FILTER only selects among them, so the arguments are evaluated
 			// where the FILTER is false too: count(DISTINCT CAST(f AS SMALLINT)) FILTER (WHERE id > 1) raises the
@@ -19722,8 +19729,155 @@ struct EarlyNullColumns {
 	unordered_map<idx_t, vector<idx_t>> dedup_ctes;
 	//! those outer columns: early, and no side of the subquery's cross product
 	set<pair<idx_t, idx_t>> outer_columns;
+	//! a deterministic CTE's definition: Spark inlines every reference (InlineCTE)
+	unordered_map<idx_t, const LogicalOperator *> cte_definitions;
+	//! a CTE's positions that are joined early columns, and the join sides of every position
+	unordered_map<idx_t, vector<idx_t>> cte_joined;
+	unordered_map<idx_t, vector<vector<pair<const LogicalOperator *, idx_t>>>> cte_sides;
 };
 static bool PushOverLocalData(LogicalOperator &op);
+
+//! A set operation's columns read the left side's (a semi / anti join's): its early columns, its joined early columns
+//! and their join sides
+static void PassSetOperationLeft(LogicalOperator &op, LogicalSetOperation &setop, EarlyNullColumns &early) {
+	auto bindings = op.children[0]->GetColumnBindings();
+	for (idx_t i = 0; i < setop.column_count && i < bindings.size(); i++) {
+		auto source = std::make_pair(idx_t(bindings[i].table_index.index), bindings[i].column_index.GetIndex());
+		auto key = std::make_pair(idx_t(setop.table_index.index), i);
+		if (early.columns.count(source)) {
+			early.columns.insert(key);
+		}
+		if (early.joined.count(source)) {
+			early.joined.insert(key);
+		}
+		auto found = early.sides.find(source);
+		if (found != early.sides.end()) {
+			auto inherited = found->second;
+			early.sides[key] = std::move(inherited);
+		}
+	}
+}
+
+//! Spark's view of an EXCEPT side for ReplaceExceptWithFilter: a CTE reference is its definition (InlineCTE), and a
+//! projection that re-reads all its input's columns in order is gone (RemoveNoopOperators, in the Union batch before
+//! Replace Operators)
+static const LogicalOperator &SparkExceptView(const LogicalOperator &op, const EarlyNullColumns &early) {
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		auto found = early.cte_definitions.find(op.Cast<LogicalCTERef>().cte_index.index);
+		return found == early.cte_definitions.end() ? op : SparkExceptView(*found->second, early);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1) {
+		auto input = op.children[0]->GetColumnBindings();
+		bool noop = op.expressions.size() == input.size();
+		for (idx_t i = 0; i < op.expressions.size() && noop; i++) {
+			auto &expr = *op.expressions[i];
+			noop = expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			       expr.Cast<BoundColumnRefExpression>().Depth() == 0 &&
+			       expr.Cast<BoundColumnRefExpression>().Binding() == input[i];
+		}
+		if (noop) {
+			return SparkExceptView(*op.children[0], early);
+		}
+	}
+	return op;
+}
+
+//! ReplaceExceptWithFilter's test (verifyConditions): the right side is a Filter, or a Project over one, and both
+//! sides are the same projection of the same relation below their filters
+static bool SparkExceptAsFilter(const LogicalOperator &left_op, const LogicalOperator &right_op,
+                                const EarlyNullColumns &early) {
+	auto &left = SparkExceptView(left_op, early);
+	auto &right = SparkExceptView(right_op, early);
+	bool right_filters = right.type == LogicalOperatorType::LOGICAL_FILTER ||
+	                     (right.type == LogicalOperatorType::LOGICAL_PROJECTION && right.children.size() == 1 &&
+	                      SparkExceptView(*right.children[0], early).type == LogicalOperatorType::LOGICAL_FILTER);
+	if (!right_filters) {
+		return false;
+	}
+	// projectList over nonFilterChild(skipProject(side)), its columns by position
+	auto shape = [&](const LogicalOperator &side, vector<unique_ptr<Expression>> &list,
+	                 const LogicalOperator *&base) {
+		const LogicalOperator *below = &side;
+		if (side.type == LogicalOperatorType::LOGICAL_PROJECTION && side.children.size() == 1) {
+			auto input = side.children[0]->GetColumnBindings();
+			for (auto &expr : side.expressions) {
+				if (ContainsSubquery(*expr)) {
+					return false;
+				}
+				auto copy = expr->Copy();
+				bool ok = true;
+				std::function<void(unique_ptr<Expression> &)> positional = [&](unique_ptr<Expression> &e) {
+					if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+						auto &binding = e->Cast<BoundColumnRefExpression>().Binding();
+						idx_t position = input.size();
+						for (idx_t i = 0; i < input.size(); i++) {
+							if (input[i] == binding) {
+								position = i;
+							}
+						}
+						if (position == input.size() || e->Cast<BoundColumnRefExpression>().Depth() != 0) {
+							ok = false;
+							return;
+						}
+						e = make_uniq<BoundReferenceExpression>(e->GetReturnType(), position);
+						return;
+					}
+					ExpressionIterator::EnumerateChildren(*e, positional);
+				};
+				positional(copy);
+				if (!ok) {
+					return false;
+				}
+				list.push_back(std::move(copy));
+			}
+			below = &SparkExceptView(*side.children[0], early);
+		} else {
+			auto count = const_cast<LogicalOperator &>(side).GetColumnBindings().size();
+			if (side.types.size() != count) {
+				return false;
+			}
+			for (idx_t i = 0; i < count; i++) {
+				list.push_back(make_uniq<BoundReferenceExpression>(side.types[i], i));
+			}
+		}
+		while (below->type == LogicalOperatorType::LOGICAL_FILTER && below->children.size() == 1) {
+			for (auto &expr : below->expressions) {
+				if (ContainsSubquery(*expr)) {
+					return false;
+				}
+			}
+			below = &SparkExceptView(*below->children[0], early);
+		}
+		base = below;
+		return true;
+	};
+	vector<unique_ptr<Expression>> left_list, right_list;
+	const LogicalOperator *left_base = nullptr;
+	const LogicalOperator *right_base = nullptr;
+	if (!shape(left, left_list, left_base) || !shape(right, right_list, right_base) ||
+	    left_list.size() != right_list.size()) {
+		return false;
+	}
+	// (two scans of one table; not two references to a CTE: the inlined copies are no same result, live 3.5.10: c
+	// EXCEPT SELECT id, z FROM c WHERE id > 5 is an anti join)
+	bool same_base = false;
+	if (left_base->type == LogicalOperatorType::LOGICAL_GET &&
+	    right_base->type == LogicalOperatorType::LOGICAL_GET) {
+		auto &left_get = left_base->Cast<LogicalGet>();
+		auto &right_get = right_base->Cast<LogicalGet>();
+		same_base = left_get.GetTable() && left_get.GetTable() == right_get.GetTable() &&
+		            left_get.GetColumnIds() == right_get.GetColumnIds();
+	}
+	if (!same_base) {
+		return false;
+	}
+	for (idx_t i = 0; i < left_list.size(); i++) {
+		if (!left_list[i]->Equals(*right_list[i])) {
+			return false;
+		}
+	}
+	return true;
+}
 
 static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pair<idx_t, idx_t>> &nulls,
                             unordered_map<idx_t, vector<idx_t>> &cte_nulls, EarlyNullColumns &early) {
@@ -19755,20 +19909,34 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			}
 		}
 		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && child.get() == op.children[0].get() &&
-		    child->type == LogicalOperatorType::LOGICAL_PROJECTION && !PlanIsNondeterministic(*child)) {
+		    !PlanIsNondeterministic(*child) &&
+		    !StringUtil::StartsWith(op.Cast<LogicalMaterializedCTE>().ctename.GetIdentifierName(),
+		                            "__duckdb_delim_dedup")) {
 			// (a nondeterministic CTE referenced twice is not inlined by Spark)
-			// a CTE's definition (its first child): the columns a reference reads, by position
-			auto &definition = child->Cast<LogicalProjection>();
-			auto &positions = cte_nulls[op.Cast<LogicalMaterializedCTE>().table_index.index];
-			auto &early_positions = early.ctes[op.Cast<LogicalMaterializedCTE>().table_index.index];
-			for (idx_t i = 0; i < definition.expressions.size(); i++) {
-				auto key = std::make_pair(idx_t(definition.table_index.index), i);
-				if (nulls.count(key)) {
+			// a CTE's definition (its first child): the columns a reference reads, by position. Any definition, not
+			// only a projection: d AS (SELECT id, z FROM c EXCEPT ...), (... UNION ...), (SELECT DISTINCT ...) or
+			// (SELECT c.id, c.z FROM c JOIN t ...) is inlined too, and a filter over d pushed into it (live 3.5.10)
+			auto cte = op.Cast<LogicalMaterializedCTE>().table_index.index;
+			early.cte_definitions[cte] = child.get();
+			auto bindings = child->GetColumnBindings();
+			auto &positions = cte_nulls[cte];
+			auto &early_positions = early.ctes[cte];
+			auto &joined_positions = early.cte_joined[cte];
+			auto &sides = early.cte_sides[cte];
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				auto key = std::make_pair(idx_t(bindings[i].table_index.index), bindings[i].column_index.GetIndex());
+				if (child->type == LogicalOperatorType::LOGICAL_PROJECTION && nulls.count(key)) {
 					positions.push_back(i);
 				}
 				if (early.columns.count(key)) {
 					early_positions.push_back(i);
 				}
+				if (early.joined.count(key)) {
+					joined_positions.push_back(i);
+				}
+				auto found = early.sides.find(key);
+				sides.push_back(found == early.sides.end() ? vector<pair<const LogicalOperator *, idx_t>>()
+				                                           : found->second);
 			}
 		}
 	}
@@ -19784,6 +19952,20 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		if (early_entry != early.ctes.end()) {
 			for (auto i : early_entry->second) {
 				early.columns.insert(std::make_pair(idx_t(reference.table_index.index), i));
+			}
+		}
+		auto joined_entry = early.cte_joined.find(reference.cte_index.index);
+		if (joined_entry != early.cte_joined.end()) {
+			for (auto i : joined_entry->second) {
+				early.joined.insert(std::make_pair(idx_t(reference.table_index.index), i));
+			}
+		}
+		auto sides_entry = early.cte_sides.find(reference.cte_index.index);
+		if (sides_entry != early.cte_sides.end()) {
+			for (idx_t i = 0; i < sides_entry->second.size(); i++) {
+				if (!sides_entry->second[i].empty()) {
+					early.sides[std::make_pair(idx_t(reference.table_index.index), i)] = sides_entry->second[i];
+				}
 			}
 		}
 		auto dedup_entry = early.dedup_ctes.find(reference.cte_index.index);
@@ -19920,13 +20102,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		// (not INTERSECT ALL: RewriteIntersectAll builds a Union, an Aggregate and a Generate; the filter stays above
 		// and raises, live 3.5.10)
 		if (!op.children.empty() && !setop.setop_all) {
-			auto bindings = op.children[0]->GetColumnBindings();
-			for (idx_t i = 0; i < setop.column_count && i < bindings.size(); i++) {
-				if (early.columns.count(std::make_pair(idx_t(bindings[i].table_index.index),
-				                                       bindings[i].column_index.GetIndex()))) {
-					early.columns.insert(std::make_pair(idx_t(setop.table_index.index), i));
-				}
-			}
+			PassSetOperationLeft(op, setop, early);
 		}
 		for (idx_t c = 1; c < op.children.size(); c++) {
 			for (auto &binding : op.children[c]->GetColumnBindings()) {
@@ -19936,26 +20112,14 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_EXCEPT: {
-		// EXCEPT (not ALL) is an anti join, or a filter of the left side (ReplaceExceptWithFilter): a filter above is
-		// pushed into the left side, except where the right side's column is itself a NULL literal (live 3.5.10:
-		// c EXCEPT SELECT id, i FROM t, also with a WHERE, and c EXCEPT SELECT id, z FROM c WHERE .. return rows;
-		// .. EXCEPT SELECT id, CAST(NULL AS INT) FROM t WHERE .. and EXCEPT ALL raise)
+		// EXCEPT (not ALL) is an anti join (ReplaceExceptWithAntiJoin): a filter above is pushed into the left side;
+		// or, where ReplaceExceptWithFilter applies, a filter of the left side, and then the filter above raises (live
+		// 3.5.10: SELECT id, CAST(NULL AS INT) z FROM t EXCEPT SELECT id, CAST(NULL AS INT) FROM t WHERE id > 7
+		// raises, as do EXCEPT ALL and INTERSECT ALL; with another right projection, relation, no filter, or a left
+		// side over a CTE that projects more columns it returns rows)
 		auto &setop = op.Cast<LogicalSetOperation>();
-		if (op.children.size() == 2 && !setop.setop_all) {
-			auto left = op.children[0]->GetColumnBindings();
-			auto &right = *op.children[1];
-			for (idx_t i = 0; i < setop.column_count && i < left.size(); i++) {
-				// (ReplaceExceptWithFilter: a right side that filters; with a NULL literal there Spark raises, live
-				// 3.5.10; without a filter it returns rows)
-				bool right_literal = right.type == LogicalOperatorType::LOGICAL_PROJECTION &&
-				                     i < right.expressions.size() && SparkEarlyNullLiteral(*right.expressions[i]) &&
-				                     !right.children.empty() &&
-				                     right.children[0]->type == LogicalOperatorType::LOGICAL_FILTER;
-				if (!right_literal &&
-				    early.columns.count(std::make_pair(idx_t(left[i].table_index.index), left[i].column_index.GetIndex()))) {
-					early.columns.insert(std::make_pair(idx_t(setop.table_index.index), i));
-				}
-			}
+		if (op.children.size() == 2 && !setop.setop_all && !SparkExceptAsFilter(*op.children[0], *op.children[1], early)) {
+			PassSetOperationLeft(op, setop, early);
 		}
 		for (idx_t c = 1; c < op.children.size(); c++) {
 			for (auto &binding : op.children[c]->GetColumnBindings()) {
@@ -20178,9 +20342,38 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			           expr.Cast<BoundColumnRefExpression>().Depth() == 0) {
 				// a projection that re-reads an early column (CollapseProject inlines it too)
 				auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
-				if (early.columns.count(
-				        std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex()))) {
+				auto source = std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex());
+				if (early.columns.count(source)) {
 					early.columns.insert(std::make_pair(idx_t(projection.table_index.index), i));
+				}
+				// ... or a joined one: a filter above goes through the projection and then into the join's side
+				// (SELECT id FROM (SELECT c.id, c.z FROM c JOIN t ON ...) WHERE 'a' = z OR id > 6 returns rows, live
+				// 3.5.10); not over an aggregate's grouping column (a projection over the aggregate keeps the order)
+				auto found = early.sides.find(source);
+				bool over_aggregate = false;
+				if (found != early.sides.end()) {
+					for (auto &join_side : found->second) {
+						over_aggregate =
+						    over_aggregate || join_side.first->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+					}
+				}
+				if (early.joined.count(source) && !over_aggregate) {
+					early.joined.insert(std::make_pair(idx_t(projection.table_index.index), i));
+				}
+			}
+			if (!local_projection && expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				// the join sides the output reads, for a filter above (one side or several)
+				std::set<std::pair<idx_t, idx_t>> read;
+				AddReferencedColumns(*projection.expressions[i], read);
+				vector<pair<const LogicalOperator *, idx_t>> sides;
+				for (auto &key : read) {
+					auto found = early.sides.find(key);
+					if (found != early.sides.end()) {
+						sides.insert(sides.end(), found->second.begin(), found->second.end());
+					}
+				}
+				if (!sides.empty()) {
+					early.sides[std::make_pair(idx_t(projection.table_index.index), i)] = std::move(sides);
 				}
 			}
 			if (IsNullConstant(expr)) {
