@@ -6,6 +6,9 @@ Outcomes (finding kinds):
   duck_error       Spark succeeds, DuckDB raises an ordinary error
   lenient          Spark rejects at parse / analysis time, `spark` succeeds (recorded, not a failure)
   lenient_runtime  Spark fails at run time, DuckDB returns rows (review: often a missing runtime check)
+  local_relation_only  a mismatch / duck_error / strict_reject that Spark under the other ConvertToLocalRelation
+                   setting does not reproduce: the dialect agrees with one of Spark's two plans (differential.py; not a
+                   failure)
   strict_reject    Spark succeeds, `spark` succeeds, `spark_strict` raises an error
   strict_lenient   Spark rejects at parse / analysis time, `spark_strict` succeeds
   strict_mismatch  `spark` and `spark_strict` both succeed with different rows
