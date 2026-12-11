@@ -23418,6 +23418,47 @@ static void CollapseFloatUpCasts(UpCastState &state, unique_ptr<Expression> &exp
 	}
 	auto &outer = expr->Cast<BoundFunctionExpression>();
 	auto &inner = BoundCastExpression::ChildMutable(outer);
+	if (inner->GetExpressionClass() == ExpressionClass::BOUND_CASE && SparkIsConditionalMark(*inner) &&
+	    inner->GetReturnType().id() == LogicalTypeId::FLOAT) {
+		// PushFoldableIntoBranches pushes a Cast into an If / CaseWhen whose values are all foldable but at most one
+		// (atMostOneUnfoldable), then SimplifyCasts collapses the pushed Cast(Cast(bi AS FLOAT) AS DOUBLE) in that
+		// branch: CASE WHEN b THEN CAST(bi AS FLOAT) END + 0D is exact; with two columns among the values the CASE
+		// keeps the FLOAT rounding (if(b, f, bi) + 0D; local tables fuzz seed 9171, live 3.5.10)
+		auto &case_expr = inner->Cast<BoundCaseExpression>();
+		vector<ExprP *> values;
+		for (auto &check : case_expr.CaseChecksMutable()) {
+			values.push_back(&check.then_expr);
+		}
+		values.push_back(&case_expr.ElseMutable());
+		idx_t unfoldable = 0;
+		bool collapses = false;
+		for (auto value : values) {
+			if (!(*value)->IsFoldable()) {
+				unfoldable++;
+			}
+			auto &v = **value;
+			if (BoundCastExpression::IsCast(v) && v.GetReturnType().id() == LogicalTypeId::FLOAT) {
+				auto source = BoundCastExpression::Child(v.Cast<BoundFunctionExpression>()).GetReturnType().id();
+				collapses = collapses || source == LogicalTypeId::INTEGER || source == LogicalTypeId::BIGINT;
+			}
+		}
+		if (unfoldable > 1 || !collapses) {
+			return;
+		}
+		bool try_cast = BoundCastExpression::IsTryCast(outer);
+		for (auto value : values) {
+			*value = BoundCastExpression::AddCastToType(state.probe.context, std::move(*value), LogicalType::DOUBLE,
+			                                            try_cast);
+			CollapseFloatUpCasts(state, *value, scope);
+		}
+		auto alias = expr->GetAlias();
+		inner->SetReturnType(LogicalType::DOUBLE);
+		expr = std::move(inner);
+		if (!alias.empty()) {
+			expr->SetAlias(alias);
+		}
+		return;
+	}
 	if (!BoundCastExpression::IsCast(*inner) || inner->GetReturnType().id() != LogicalTypeId::FLOAT) {
 		return;
 	}
@@ -23784,6 +23825,19 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		NullPropagationPlan(input.context, *plan);
 		null_propagation_nonnull = saved_nonnull;
 		push_local_ctes = saved;
+	}
+	{
+		// SimplifyCasts runs in the same fixed-point batch as SimplifyConditionals / NullPropagation: a conditional they
+		// reduce to its BIGINT -> FLOAT branch under a cast to DOUBLE (sqrt(if(false, f, bi)), nvl(NULL, CAST(bi AS
+		// FLOAT)) + 0D) collapses to CAST(bi AS DOUBLE) too, no FLOAT rounding (local tables fuzz seed 9171; live 3.5.10)
+		UpCastState again(input.context);
+		again.subquery_ops = up_casts.subquery_ops;
+		CollectProbeCTEs(*plan, again.probe.ctes);
+		CollectUpCastCTEs(again, *plan);
+		FloatUpCastPlan(again, *plan);
+		if (!again.collapsed_columns.empty()) {
+			plan->ResolveOperatorTypes();
+		}
 	}
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
