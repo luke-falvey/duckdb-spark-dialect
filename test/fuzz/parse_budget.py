@@ -251,6 +251,11 @@ FORMS = {
     "and_of_ors_ansi": ("({}) AND (CAST(s AS INT) > 1 OR CAST(s AS INT) < 9)", "CAST(s AS INT) > 0"),
     # alternating nesting: each Or's left operand is the guarded And below it (5.5s at depth 12 before)
     "and_or_nested_ansi": ("CAST(s AS INT) > 1 AND (({}) OR CAST(s AS INT) < 9)", "CAST(s AS INT) > 0"),
+    # nested under a null test: the Or's operand `(...) IS NULL` is never NULL and decides alone (5.2s at depth 12
+    # before, when each later operand's guard copied it)
+    "or_isnull_nested_ansi": ("(CAST(s AS INT) > 1 OR ({})) IS NULL OR CAST(s AS INT) < 9", "CAST(s AS INT) > 0"),
+    "and_isnotnull_nested_ansi": ("(CAST(s AS INT) > 1 AND ({})) IS NOT NULL AND CAST(s AS INT) < 9",
+                                  "CAST(s AS INT) > 0"),
 }
 
 # Forms that need a session of their own: form -> (setup statements, the statement with {} for the expression)
@@ -259,6 +264,10 @@ FORM_SESSIONS = {
     "and_of_ors_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
     "and_or_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
                            "SELECT 1 FROM pb_s WHERE {}"),
+    "or_isnull_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
+                              "SELECT 1 FROM pb_s WHERE {}"),
+    "and_isnotnull_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
+                                  "SELECT 1 FROM pb_s WHERE {}"),
 }
 
 # Forms over budget today: form -> (stage, reason). Remove an entry when its fix lands (it is XPASS otherwise); a

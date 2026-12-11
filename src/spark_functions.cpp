@@ -21218,6 +21218,54 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		// a later operand that can raise only where the ones before it do not decide
 		bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
 		auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+		// an operand that is never NULL decides alone: `x OR rest` is CASE WHEN x THEN true ELSE rest END, `x AND rest`
+		// CASE WHEN x THEN rest ELSE false END, x evaluated once and rest only where x does not decide. The guard below
+		// would test x again in each later operand's condition, a copy of x with the guards inside it (`(a OR (...))
+		// IS NULL OR b` nested doubled per level: 5.2s at 12). Taken at the first such operand (the ones before it keep
+		// the guard below, which tests only them), where some later operand needs the guard and none must stay eager
+		for (idx_t j = 0; j + 1 < operands.size(); j++) {
+			if (!NonNullableExpression(*operands[j]) || operands[j]->IsVolatile() || ContainsSubquery(*operands[j])) {
+				continue;
+			}
+			bool guard_needed = false;
+			bool eager_needed = false;
+			for (idx_t i = j + 1; i < operands.size(); i++) {
+				guard_needed = guard_needed || GuardableArgument(*operands[i]);
+				eager_needed = eager_needed || NeedsEagerArgument(*operands[i], operands, i, eager);
+			}
+			if (!guard_needed || eager_needed) {
+				break;
+			}
+			auto first = std::move(operands[j]);
+			unique_ptr<Expression> rest;
+			if (operands.size() == j + 2) {
+				rest = std::move(operands[j + 1]);
+			} else {
+				auto rest_conjunction = make_uniq<BoundConjunctionExpression>(expr->GetExpressionType());
+				for (idx_t i = j + 1; i < operands.size(); i++) {
+					rest_conjunction->GetChildrenMutable().push_back(std::move(operands[i]));
+				}
+				rest = std::move(rest_conjunction);
+				// the rest guarded the same way (its own operands may be nullable)
+				NullGuardExpression(rest, restricted, unsafe, eager, in_filter);
+			}
+			auto decided = make_uniq<BoundConstantExpression>(Value::BOOLEAN(!is_and));
+			unique_ptr<Expression> decision;
+			if (is_and) {
+				decision = make_uniq<BoundCaseExpression>(std::move(first), std::move(rest), std::move(decided));
+			} else {
+				decision = make_uniq<BoundCaseExpression>(std::move(first), std::move(decided), std::move(rest));
+			}
+			if (j == 0) {
+				auto alias = expr->GetAlias();
+				expr = std::move(decision);
+				expr->SetAlias(alias);
+				return;
+			}
+			operands.resize(j + 1);
+			operands[j] = std::move(decision);
+			break;
+		}
 		// each operand as it was before this loop guarded it: a later guard tests it unguarded, as the guard's own And
 		// reaches it only where the operands before it do not decide (copying the guarded operand would copy its
 		// guard too, doubling per operand: an OR of 12 ANDs that can raise planned 2.3s). Safe because the guard's
