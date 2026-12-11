@@ -113,3 +113,14 @@ INSERT INTO cvs_out SELECT upper(s), 'x' FROM cvs UNION ALL SELECT 'ok', 'x';
 INSERT INTO cvs_out SELECT s2, 'u' FROM cvs WHERE id = 1 UNION ALL SELECT 'abcde', 'u' FROM cvs WHERE false UNION ALL SELECT 'uv', 'u';
 
 SELECT v, c FROM cvs_out WHERE c = 'u' ORDER BY v;
+
+-- ===== only a CHAR attribute is padded: ApplyCharTypePadding runs in the analyzer, before SimplifyConditionals, so a
+-- CASE / if over CHAR columns (even one whose branches are all the column, or WHEN true) is compared as it is (tables
+-- fixture seed 9168) =====
+SELECT id, 'ab' = ch, 'ab' = CASE WHEN true THEN ch ELSE ch END, CASE s2 WHEN vc THEN ch ELSE ch END = 'ab', 'ab' = if(b, ch, ch), CASE 'ab' WHEN CASE s2 WHEN vc THEN ch ELSE ch END THEN 1 ELSE 0 END FROM cvs ORDER BY id;
+
+SELECT id, ch = c7, CASE WHEN true THEN ch END = c7, ch = CASE WHEN true THEN c7 END, 'ab' IN (CASE WHEN true THEN ch END) FROM cvs ORDER BY id;
+
+SELECT id, CASE WHEN CASE 'ab' WHEN CASE s2 WHEN vc THEN ch ELSE ch END THEN NULL ELSE b END THEN 1 ELSE 2 END AS c0 FROM cvs ORDER BY c0 NULLS FIRST, id;
+
+SELECT x = 'ab', length(x) FROM (SELECT CASE WHEN b THEN ch ELSE ch END AS x FROM cvs) ORDER BY 1, 2;

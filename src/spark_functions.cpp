@@ -11362,6 +11362,13 @@ int64_t CharLength(const LogicalType &type) {
 	return std::stoll(type.GetAlias().substr(11));
 }
 
+//! (CharComparisonPlan) the columns of a projection, an aggregate or a window that hold a computed value, not a column
+//! passed on: a CASE over CHAR columns hoisted into its own projection column, max(ch). Spark's attributes carry the
+//! CHAR metadata only for a column or an alias of one, so ApplyCharTypePadding leaves these alone
+static thread_local const column_binding_set_t *char_computed_columns = nullptr;
+
+bool SparkIsConditionalMark(const Expression &expr);
+
 //! A CHAR column under the cast DuckDB put on it for a comparison (CHAR(n) to the other side's CHAR(m) is a
 //! reinterpretation): the column, or nullptr when the operand is something else
 Expression *CharColumnOperand(Expression &expr) {
@@ -11370,6 +11377,15 @@ Expression *CharColumnOperand(Expression &expr) {
 		operand = BoundCastExpression::ChildMutable(operand->Cast<BoundFunctionExpression>()).get();
 	}
 	if (operand->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF || CharLength(operand->GetReturnType()) < 0) {
+		return nullptr;
+	}
+	if (char_computed_columns &&
+	    char_computed_columns->count(operand->Cast<BoundColumnRefExpression>().Binding())) {
+		return nullptr;
+	}
+	// a conditional the binder simplified to one of its branches (CASE g WHEN vc THEN ch ELSE ch END is ch, still
+	// carrying the conditional's mark): Spark pads in the analyzer, before SimplifyConditionals, so it is no attribute
+	if (SparkIsConditionalMark(*operand) || SparkIsConditionalMark(expr)) {
 		return nullptr;
 	}
 	return operand;
@@ -11498,10 +11514,43 @@ void CharComparisonPadding(ClientContext &context, ExprP &expr) {
 	PadCharOperands(context, operands, operands.size() > 2 || !BoundComparisonExpression::IsComparison(*expr));
 }
 
+void NullItemKernel(DataChunk &args, ExpressionState &, Vector &result);
+
+static unique_ptr<BaseStatistics> CharTextStatistics(ClientContext &, FunctionStatisticsInput &input) {
+	return input.child_stats[0].ToUnique();
+}
+
 //! The operands of one comparison (also a join condition's two sides) or IN, padded as ApplyCharTypePadding does
 void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_list) {
 	if (CharLiteralPadding(context, operands, in_list)) {
 		return;
+	}
+	if (!in_list && operands.size() == 2) {
+		// a CHAR value that is no CHAR attribute (CASE g WHEN vc THEN ch ELSE ch END) next to a constant is compared as
+		// it is (tables fixture seed 9168; live 3.5.10). Its relabelling to VARCHAR must not stay a cast: once DuckDB
+		// simplifies the CASE to the column, ComparisonSimplification moves an invertible cast onto the constant, and
+		// the constant's cast to CHAR(5) pads it ('ABC' = 'ABC  '). spark_char_text is an identity that is no cast
+		for (idx_t i = 0; i < 2; i++) {
+			auto &operand = *operands[i];
+			auto &other = **operands[1 - i];
+			if (!other.IsFoldable() || !BoundCastExpression::IsCast(*operand) || operand->GetReturnType() !=
+			    LogicalType::VARCHAR) {
+				continue;
+			}
+			auto &cast = operand->Cast<BoundFunctionExpression>();
+			auto &child = BoundCastExpression::ChildMutable(cast);
+			auto &child_type = child->GetReturnType();
+			if (child_type.id() != LogicalTypeId::VARCHAR || !child_type.HasAlias() || CharColumnOperand(*operand) ||
+			    !(StringUtil::StartsWith(child_type.GetAlias(), "spark_char_") ||
+			      StringUtil::StartsWith(child_type.GetAlias(), "spark_varchar_"))) {
+				continue;
+			}
+			ScalarFunction text(Identifier("spark_char_text"), {child_type}, LogicalType::VARCHAR, NullItemKernel);
+			text.SetStatisticsCallback(CharTextStatistics);
+			text.SetErrorMode(FunctionErrors::CANNOT_ERROR);
+			Builder b(context);
+			operand = b.Kernel(text, std::move(child));
+		}
 	}
 	// a string that is not a literal is compared as it is (or padded below): DuckDB's cast of it to the other side's
 	// CHAR type (which pads or trims) becomes a reinterpretation
@@ -12898,9 +12947,63 @@ void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op, const N
 	CountOfConstructorPlanImpl(context, op, nonnull);
 }
 
-void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
+static void CollectCharComputedColumns(LogicalOperator &op, column_binding_set_t &computed) {
 	for (auto &child : op.children) {
-		CharComparisonPlan(context, *child);
+		CollectCharComputedColumns(*child, computed);
+	}
+	auto passes_column = [](const Expression &e) {
+		const Expression *inner = &e;
+		while (BoundCastExpression::IsCast(*inner)) {
+			inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
+		}
+		return inner->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			if (!passes_column(*projection.expressions[i])) {
+				computed.insert(ColumnBinding(projection.table_index, ProjectionIndex(i)));
+			}
+		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
+			computed.insert(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i)));
+		}
+		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+			if (!passes_column(*aggregate.groups[i])) {
+				computed.insert(ColumnBinding(aggregate.group_index, ProjectionIndex(i)));
+			}
+		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		auto &window = op.Cast<LogicalWindow>();
+		for (idx_t i = 0; i < window.expressions.size(); i++) {
+			computed.insert(ColumnBinding(window.window_index, ProjectionIndex(i)));
+		}
+	}
+}
+
+static void CharComparisonPlanImpl(ClientContext &context, LogicalOperator &op);
+
+void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
+	column_binding_set_t computed;
+	CollectCharComputedColumns(op, computed);
+
+
+	auto saved = char_computed_columns;
+	char_computed_columns = &computed;
+	try {
+		CharComparisonPlanImpl(context, op);
+	} catch (...) {
+		char_computed_columns = saved;
+		throw;
+	}
+	char_computed_columns = saved;
+}
+
+static void CharComparisonPlanImpl(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CharComparisonPlanImpl(context, *child);
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharComparisonPadding(context, *expr); });
 	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
@@ -23282,6 +23385,13 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	DemoteCallMarksPlan(input.context, *plan);
 	CalendarDistinctPlan(*plan);
 	AlignCharVarcharBranchesPlan(*plan);
+	// ApplyCharTypePadding is an analyzer rule: it sees the conditionals before SimplifyConditionals (NullPropagationPlan
+	// below) replaces one by a branch, so CASE WHEN true THEN ch END = 'ABC' compares the CASE, unpadded (tables
+	// fixture seed 9168; live 3.5.10)
+	bool char_as_string = SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
+	if (!char_as_string) {
+		CharComparisonPlan(input.context, *plan);
+	}
 	UpCastState up_casts(input.context);
 	CollectOneRowValueOps(*plan, up_casts.subquery_ops);
 	StripOneRowValuesPlan(*plan);
@@ -23355,10 +23465,6 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	EmptyGroupingSetPlan(input.context, plan);
 	TypedLiteralPlan(b, *plan);
 	IntervalAliasCastPlan(*plan);
-	bool char_as_string = SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
-	if (!char_as_string) {
-		CharComparisonPlan(input.context, *plan);
-	}
 	NtzAliasCastPlan(input.context, *plan, true);
 	{
 		IntervalSources sources;
