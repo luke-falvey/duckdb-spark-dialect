@@ -475,6 +475,53 @@ def test_isolation_skips_unseeded_samples():
     assert not nondeterministic("SELECT 1")
 
 
+def test_isolation_drops_the_extension_catalog_footprint():
+    """Round 44: a catalog listing shows the extension's own schema and settings (expected); those rows are dropped
+    from both results, the rest of the listing is still compared, and a count over a listing is skipped."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "fuzz"))
+    from engines import Result
+    from isolation import CATALOG, CATALOG_COUNT, drop_footprint, extension_footprint, same
+
+    class Fake:
+        def __init__(self, listings):
+            self.listings = listings
+
+        def run(self, sql, timeout=None, want_rows=True):
+            return Result("ok", rows=[[("str", n)] for n in self.listings[sql]])
+
+    import isolation
+    q = isolation.FOOTPRINT_QUERIES
+    plain = Fake({q["schemas"]: ["main", "pg_catalog"], q["settings"]: ["threads"], q["main functions"]: ["sum"],
+                  q["main types"]: ["INTEGER"]})
+    loaded = Fake({q["schemas"]: ["main", "pg_catalog", "spark"], q["settings"]: ["threads", "spark_ansi_enabled"],
+                   q["main functions"]: ["sum"] + sorted(isolation.MAIN_SCHEMA_FUNCTIONS), q["main types"]: ["INTEGER"]})
+    footprint, unexpected = extension_footprint(plain, loaded)
+    assert footprint == {"spark", "spark_ansi_enabled"} | isolation.MAIN_SCHEMA_FUNCTIONS and unexpected == []
+    # a function leaked into main, a setting without the prefix, a type in main, another schema: each is a finding
+    leaky = Fake({q["schemas"]: ["main", "pg_catalog", "spark", "spark2"],
+                  q["settings"]: ["threads", "spark_ansi_enabled", "ansi_mode"],
+                  q["main functions"]: ["sum", "spark_avg", "spark_new_helper"], q["main types"]: ["INTEGER", "x"]})
+    names, unexpected = extension_footprint(plain, leaky)
+    assert sorted(unexpected) == ["main functions: spark_new_helper", "main types: x", "schemas: spark2",
+                                  "settings: ansi_mode"]
+    assert "spark_new_helper" not in names
+    sql = "SELECT * FROM information_schema.schemata"
+    assert CATALOG.search(sql) and not CATALOG_COUNT.search(sql)
+    a = Result("ok", rows=[[("str", "memory"), ("str", "main")]])
+    b = Result("ok", rows=[[("str", "memory"), ("str", "main")], [("str", "system"), ("str", "spark")]])
+    assert not same(a, b, sql)
+    assert same(drop_footprint(a, footprint), drop_footprint(b, footprint), sql)
+    # a row of another schema still differs
+    c = Result("ok", rows=[[("str", "memory"), ("str", "main")], [("str", "memory"), ("str", "other")]])
+    assert not same(drop_footprint(a, footprint), drop_footprint(c, footprint), sql)
+    # a list or struct value in a listing row (constraint_column_names) is not a name
+    d = Result("ok", rows=[[("list", [("str", "a")]), ("str", "spark")], [["x"], ("str", "main")]])
+    assert drop_footprint(d, footprint).rows == [[["x"], ("str", "main")]]
+    assert CATALOG.search("SHOW TABLES") and CATALOG.search("DESCRIBE t")
+    assert not CATALOG.search("SELECT 'describe' AS x")
+    assert CATALOG_COUNT.search("SELECT COUNT(*) FROM information_schema.schemata")
+
+
 def test_gate_section_lists_every_failing_finding(tmp_path):
     """A red nightly is diagnosable from its job log alone: every gate-failing finding is printed and appended to
     summary.md in full (kind, signature, settings, SQL, both outcomes), capped at 50 findings of 2000 chars a field."""
