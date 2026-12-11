@@ -648,8 +648,11 @@ arena_ptr<TransformResultValue> FinalizeSetTimeZoneLocal(PEGTransformer &t, Pars
 	vector<ExprPtr> left_args;
 	left_args.push_back(make_uniq<ColumnRefExpression>("reset"));
 	left_args.push_back(ConstantExpression::Integer(0));
+	// (read after the reset: spark_session_timezone() is folded when the query is planned)
+	vector<ExprPtr> zone_args;
+	zone_args.push_back(make_uniq<ColumnRefExpression>("reset"));
 	vector<ExprPtr> concat_args;
-	concat_args.push_back(ConfCall("spark_session_timezone", vector<ExprPtr>()));
+	concat_args.push_back(ConfCall("spark_session_timezone_after", std::move(zone_args)));
 	concat_args.push_back(make_uniq<FunctionExpression>(Identifier("left"), std::move(left_args)));
 	vector<ExprPtr> columns;
 	columns.push_back(Aliased(ConfString("spark.sql.session.timeZone"), "key"));

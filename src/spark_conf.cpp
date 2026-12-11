@@ -1163,6 +1163,12 @@ void RegisterSparkConf(ExtensionLoader &loader) {
 	ScalarFunction zone(Identifier("spark_session_timezone"), {}, varchar, SessionTimeZoneKernel);
 	zone.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	loader.RegisterFunction(zone);
+	// spark_session_timezone_after(x): the zone read when it runs, after `x` is computed (SET TIME ZONE LOCAL reads the
+	// zone its own FROM subquery has just reset; a plan-time fold would read the zone before the reset)
+	ScalarFunction zone_after(Identifier("spark_session_timezone_after"), {varchar}, varchar, SessionTimeZoneKernel);
+	zone_after.SetVolatile();
+	zone_after.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	loader.RegisterFunction(zone_after);
 	child_list_t<LogicalType> fields;
 	fields.emplace_back(Identifier("key"), varchar);
 	fields.emplace_back(Identifier("value"), varchar);

@@ -23,3 +23,18 @@ WITH c AS (SELECT id, 0 % bi AS x, date_format(ts, 'yyyy-MM-dd HH:mm z') AS y FR
 SELECT id, x FROM (SELECT id, 10 div bi AS x, date_format(ts, 'MM') AS m FROM dfp_t) WHERE m = '02' ORDER BY id;
 
 SELECT id FROM dfp_t WHERE date_format(ts, 'yyyy') = '2024' AND 1 % (id - 1) >= 0 ORDER BY id;
+
+-- date_format / from_unixtime are calls, null-intolerant, foldable over literals (the session zone is one value per
+-- query): ConstantFolding folds their format over no rows too (an error raises while optimizing), NullPropagation
+-- makes a NULL literal value NULL first, and per row a NULL value is NULL before the format is evaluated
+SELECT date_format(ts, regexp_extract('0', '', 3)) FROM dfp_t WHERE false;
+
+SELECT from_unixtime(id, regexp_extract('0', '', 3)) FROM dfp_t WHERE false;
+
+SELECT date_format(CAST(NULL AS DATE), regexp_extract('0', '', 3)) FROM dfp_t WHERE false;
+
+SELECT from_unixtime(CAST(NULL AS BIGINT), regexp_extract('0', '', 3)) FROM dfp_t WHERE false;
+
+SELECT id, date_format(ts, CASE WHEN id > 100 THEN regexp_extract('0', '', 3) ELSE 'y' END) FROM dfp_t ORDER BY id;
+
+SELECT id, date_format(ts, 'yyyy-MM-dd HH:mm z'), current_timezone(), date_format(CAST(NULL AS TIMESTAMP), g) FROM dfp_t ORDER BY id;
