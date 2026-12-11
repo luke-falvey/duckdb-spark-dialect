@@ -648,8 +648,11 @@ arena_ptr<TransformResultValue> FinalizeSetTimeZoneLocal(PEGTransformer &t, Pars
 	vector<ExprPtr> left_args;
 	left_args.push_back(make_uniq<ColumnRefExpression>("reset"));
 	left_args.push_back(ConstantExpression::Integer(0));
+	// (read after the reset: spark_session_timezone() is folded when the query is planned)
+	vector<ExprPtr> zone_args;
+	zone_args.push_back(make_uniq<ColumnRefExpression>("reset"));
 	vector<ExprPtr> concat_args;
-	concat_args.push_back(ConfCall("spark_session_timezone", vector<ExprPtr>()));
+	concat_args.push_back(ConfCall("spark_session_timezone_after", std::move(zone_args)));
 	concat_args.push_back(make_uniq<FunctionExpression>(Identifier("left"), std::move(left_args)));
 	vector<ExprPtr> columns;
 	columns.push_back(Aliased(ConfString("spark.sql.session.timeZone"), "key"));
@@ -1723,6 +1726,74 @@ const ParsedExpression &WithoutArgumentCheck(const ParsedExpression &expr) {
 	return expr;
 }
 
+//! The argument inside the null_type_literal(argument) mark of a NullType-coerced argument (WrapNullTypedArguments)
+const ParsedExpression &WithoutNullTypeMark(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.FunctionName() == Identifier("null_type_literal") && func.GetArguments().size() == 1 &&
+		    StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+			return func.GetArguments()[0].GetExpression();
+		}
+	}
+	return expr;
+}
+
+//! The arguments of an expression that is ExpectsInputTypes but not ImplicitCastInputTypes whose expected type does
+//! not accept NullType: ImplicitTypeCasts makes a NullType input a null literal, never evaluated (BindNullTypeLiteral;
+//! the positions live 3.5.10 with array()[2] under ANSI, local tables fuzz seed 9172). Around the argument check
+//! (before_check false), but inside it for bit_* (before_check true), whose check would give the NULL its default
+//! concrete type first (BIGINT where IntegralType's is IntegerType). A call and a window function alike
+void WrapNullTypedArguments(const string &name, vector<FunctionArgument> &arguments, bool before_check) {
+	static const unordered_map<string, vector<idx_t>> NULL_TYPED_PARAMETERS = {
+	    {"array_distinct", {0}}, {"array_join", {0, 1, 2}}, {"array_repeat", {1}}, {"arrays_zip", {}},
+	    {"bit_and", {0}}, {"bit_or", {0}}, {"bit_xor", {0}}, {"format_number", {0, 1}}, {"from_csv", {0}},
+	    {"from_json", {0}}, {"get_json_object", {0, 1}}, {"map_entries", {0}}, {"map_keys", {0}},
+	    {"map_values", {0}}, {"map_from_arrays", {0, 1}}, {"parse_url", {0, 1, 2}}, {"sort_array", {0}},
+	    {"str_to_map", {0, 1, 2}}, {"to_json", {0}}, {"to_csv", {0}}, {"xpath", {0, 1}}, {"xpath_boolean", {0, 1}},
+	    {"xpath_double", {0, 1}}, {"xpath_float", {0, 1}}, {"xpath_int", {0, 1}}, {"xpath_long", {0, 1}},
+	    {"xpath_number", {0, 1}}, {"xpath_short", {0, 1}}, {"xpath_string", {0, 1}}};
+	bool integral = name == "bit_and" || name == "bit_or" || name == "bit_xor";
+	// (arrays_zip: inside too, where its expansion reads each argument from the check, ArraysZipName)
+	bool inside = integral || name == "arrays_zip";
+	auto null_entry = NULL_TYPED_PARAMETERS.find(name);
+	if (inside != before_check || null_entry == NULL_TYPED_PARAMETERS.end()) {
+		return;
+	}
+	for (auto &existing : arguments) {
+		if (existing.HasName()) {
+			return;
+		}
+	}
+	for (idx_t position = 0; position < arguments.size(); position++) {
+		// (arrays_zip: every argument)
+		auto &positions = null_entry->second;
+		if (!positions.empty() && std::find(positions.begin(), positions.end(), position) == positions.end()) {
+			continue;
+		}
+		auto *argument = &arguments[position].GetExpressionMutable();
+		if (inside && &WithoutArgumentCheck(**argument) != argument->get()) {
+			// (spark_strict's argument check, already around it)
+			argument = &(*argument)->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable();
+		}
+		*argument = integral ? SparkCall("null_type_literal", std::move(*argument), ConstantExpression::String("INTEGER"))
+		                     : SparkCall("null_type_literal", std::move(*argument));
+	}
+}
+
+//! A window function's argument checks (WrapArgTypeChecks) with its NULL-typed arguments (WrapNullTypedArguments)
+void WrapWindowArguments(ParsedExpression &expr, bool strict) {
+	auto &window = expr.Cast<WindowExpression>();
+	auto lower = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	bool unqualified = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty();
+	if (unqualified) {
+		WrapNullTypedArguments(lower, window.GetArgumentsMutable(), true);
+	}
+	WrapArgTypeChecks(expr, strict, nullptr);
+	if (unqualified) {
+		WrapNullTypedArguments(lower, window.GetArgumentsMutable(), false);
+	}
+}
+
 bool IsFoldable(const ParsedExpression &expr);
 ExprPtr RewriteFunction(ExprPtr expr);
 ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
@@ -2707,7 +2778,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	// the call as written, for its name when Spark's cannot be built (a `?` parameter): DuckDB's text of the call
 	auto written_call = macro_aggregate ? expr->ToString() : string();
+	WrapNullTypedArguments(name, func.GetArgumentsMutable(), true);
 	WrapArgTypeChecks(*expr, false, &name);
+	WrapNullTypedArguments(name, func.GetArgumentsMutable(), false);
 	if (macro_aggregate) {
 		// DuckDB rejects DISTINCT and FILTER on a macro: the body, with them on its aggregates, in a marker that keeps
 		// the call's column name (bound to the body)
@@ -3372,7 +3445,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		vector<string> field_names;
 		for (idx_t i = 0; i < args.size(); i++) {
-			auto &arg = WithoutArgumentCheck(*args[i]);
+			auto &arg = WithoutNullTypeMark(WithoutArgumentCheck(*args[i]));
 			field_names.push_back(arg.GetExpressionClass() == ExpressionClass::COLUMN_REF ? DefaultFieldName(arg, i)
 			                                                                               : to_string(i));
 		}
@@ -5406,7 +5479,7 @@ void CollectZipArguments(const ParsedExpression &expr, map<idx_t, const ParsedEx
 			if (parts.size() == 3 && parts[0] == "arrays_zip") {
 				idx_t index = std::stoull(parts[1]);
 				count = std::stoull(parts[2]);
-				found.emplace(index, &check->GetArguments()[0].GetExpression());
+				found.emplace(index, &WithoutNullTypeMark(check->GetArguments()[0].GetExpression()));
 				return;
 			}
 		}
@@ -5444,7 +5517,7 @@ bool ArraysZipName(const CaseExpression &expr, string &out) {
 		}
 		const ParsedExpression *operand = node.Cast<OperatorExpression>().GetChildren()[0].get();
 		if (auto check = NamedCall(*operand, "check_arg", 2)) {
-			operand = &check->GetArguments()[0].GetExpression();
+			operand = &WithoutNullTypeMark(check->GetArguments()[0].GetExpression());
 		}
 		operands.push_back(operand);
 		return true;
@@ -6156,7 +6229,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			                                               "as_binary",      "narrow_int",  "binary_collated",
 			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "null_test_operand", "hof_null_guard",
 			                                               "json_tuple_arg", "spark_nondeterministic_value",
-			                                               "spark_nondeterministic_nullable"};
+			                                               "spark_nondeterministic_nullable", "null_type_literal"};
 			if (name == "as_string" && WrittenReflectName(func, out)) {
 				return true;
 			}
@@ -9857,7 +9930,7 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 		    "as_sum_operand",   "check_arg",      "as_string",     "as_text_or_binary",   "as_int",
 		    "as_double_param",  "as_binary",      "narrow_int",    "binary_collated",     "concat_ws_arg",
 		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg", "null_test_operand",
-		    "hof_null_guard", "spark_nondeterministic_value", "spark_nondeterministic_nullable"};
+		    "hof_null_guard", "spark_nondeterministic_value", "spark_nondeterministic_nullable", "null_type_literal"};
 		// the operators the parser writes as functions of the spark schema (BinaryOperator, comparisons, unary minus),
 		// by Spark's pretty names: Spark's arithmetic and comparisons are no function calls
 		static const unordered_map<string, string> OPERATORS = {
@@ -12612,7 +12685,7 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 		if (window_name == "ntile" || window_name == "nth_value") {
 			CheckFoldableArguments(*expr);
 		}
-		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
+		WrapWindowArguments(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
 	HistogramNumericFilter(*expr);
 	if (!expr->HasQueryLocation() && pr.GetOffset().IsValid()) {
@@ -13182,7 +13255,11 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		CheckNullLiteralArguments(*expr);
 	}
 	HistogramNumericFilter(*expr);
-	WrapArgTypeChecks(*expr, true);
+	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
+		WrapWindowArguments(*expr, true);
+	} else {
+		WrapArgTypeChecks(*expr, true);
+	}
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
 	}

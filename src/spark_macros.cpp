@@ -211,9 +211,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"now", "() AS CAST(now() AS TIMESTAMP)"},
     {"localtimestamp", "() AS CAST(CAST(now() AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     {"current_timezone", "() AS " S "spark_session_timezone()"},
-    {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') OR regexp_matches(" S "spark_session_timezone(), '^(UTC|UT)?[+-]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
+    // (a call, no conditional: spark_call_mark; null-intolerant: a NULL value is NULL before the format is evaluated,
+    // per row as nullSafeEval and by NullPropagation for a NULL literal: date_format(CAST(NULL AS DATE),
+    // regexp_extract('0', '', 3)) over no rows is empty, date_format(ts, regexp_extract('0', '', 3)) raises; live 3.5.10)
+    {"format_zoned", "(w, f) AS " S "spark_call_mark(CASE WHEN w IS NULL THEN NULL WHEN regexp_matches(f, '[zZXxVO]') OR regexp_matches(" S "spark_session_timezone(), '^(UTC|UT)?[+-]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
                      S "session_utc_or(0, CAST(epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w)) AS INTEGER)), "
-                     S "session_exact_utc_or('UTC', strftime(" S "session_wall_instant(w), '%Z'))) ELSE " S "format_datetime(w, f) END"},
+                     S "session_exact_utc_or('UTC', strftime(" S "session_wall_instant(w), '%Z'))) ELSE " S "format_datetime(w, f) END)"},
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
     {"to_date", "(s) AS " S "as_date_text(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},

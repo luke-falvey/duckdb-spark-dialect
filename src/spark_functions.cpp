@@ -1053,7 +1053,7 @@ static ExprP BindSharingSubqueriesInner(FunctionBindExpressionInput &input, cons
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
-	if (name == "element_at" || name == "try_element_at" ||
+	if (name == "element_at" || name == "try_element_at" || name == "null_type_literal" ||
 	    (name == "subtract" && input.children.size() == 2 &&
 	     (ArgType(input, 0).id() == LogicalTypeId::DATE ||
 	      (!input.bind_data && input.children[0]->GetReturnType() == LogicalType::TIMESTAMP)) &&
@@ -13694,12 +13694,11 @@ bool SparkIsNondeterministic(const Expression &expr) {
 	bool own = false;
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
-		// (spark_session_timezone() is VOLATILE only so that it reads the setting when the query runs: the session's
-		// time zone is one value for the whole query, and date_format(...) over it is deterministic in Spark (seed 9132:
-		// CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin))
+		// (spark_session_timezone() is CONSISTENT_WITHIN_QUERY: date_format(...) over it is deterministic in Spark,
+		// seed 9132: CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin)
 		auto &own_name = func.Function().GetName().GetIdentifierName();
 		own = (func.Function().GetStability() == FunctionStability::VOLATILE && own_name != "error" &&
-		       own_name != "spark_session_timezone" && !IsMapKeyCheckKernel(func)) ||
+		       !IsMapKeyCheckKernel(func)) ||
 		      own_name == "spark_nondeterministic_value" || own_name == "spark_nondeterministic_nullable";
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
@@ -19164,7 +19163,7 @@ static bool InWithNullLiteral(ClientContext &context, const Expression &expr, bo
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
 		// a list item that is NULL once ConstantFolding has run (the same batch as ReplaceNullWithFalseInPredicate):
 		// a NULL literal, or an item Spark folds to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI, conf-fuzz seed
-		// 9153; date_format(NULL, 'y'), whose session zone is foldable in Spark but VOLATILE in DuckDB, seed 9163)
+		// 9153; date_format(NULL, 'y'), whose session zone is foldable: CONSISTENT_WITHIN_QUERY, seed 9163)
 		// ConstantFolding runs first: an operand (value or item, before or after the NULL one) that raises when
 		// folded raises in Spark too, so the IN is not rewritten (WHERE s NOT IN ('x', date_format(NULL, 'y'),
 		// CAST(CAST('a' AS INT) AS STRING)) raises CAST_INVALID_INPUT under ANSI; live 3.5.10), except under a
@@ -30960,15 +30959,29 @@ void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
 //! Spark evaluates an IN list left to right and stops at the first match: under ANSI mode 1 IN ('abc', 1) raises
 //! CAST_INVALID_INPUT and 1 IN (1, 'abc') is true, and a NULL value is NULL without evaluating the list. DuckDB
 //! rewrites a short IN into an OR and, since v2.0.1, folds a constant OR to TRUE past a branch that cannot be
-//! evaluated, so a list with an item that can raise is a CASE, whose conditions keep their order.
-ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in) {
+//! evaluated, so a list with an item that can raise for a row is a CASE, whose conditions keep their order: an item
+//! that is not foldable, or whose folding fails, or any such item of a foldable value (an item that folds on its own is
+//! a constant when the IN runs).
+ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in, ClientContext &context) {
 	auto &children = in->GetChildrenMutable();
 	bool can_throw = false;
 	for (idx_t i = 0; i < children.size(); i++) {
 		if (children[i]->IsVolatile()) {
 			return std::move(in);
 		}
-		can_throw = can_throw || (i > 0 && children[i]->CanThrow());
+		// (an item foldable on its own, the value not: ConstantFolding folds the item (In is no conditional), and raises
+		// while optimizing if that fails (RaiseFoldErrors), so it is a constant when the IN runs and its order does not
+		// matter: if(isnan(f), NULL, array(NULL))[2] NOT IN ('', CAST(1 div 1 AS STRING)) evaluates the value and
+		// raises INVALID_ARRAY_INDEX under ANSI, live 3.5.10, conf-fuzz 9163; an ordered CASE over that always-NULL
+		// VOID value let DuckDB's statistics drop it. A foldable value folds the whole In, short-circuiting)
+		// (one whose folding fails stays ordered: below a conditional the user wrote it is a tagged branch, kept for
+		// a row (NOT if(true, i IN (i, CAST('a' AS INT)), false) over no rows is empty, DemoteCallMarks))
+		if (i == 0 || !children[i]->CanThrow()) {
+			continue;
+		}
+		Value folded;
+		can_throw = can_throw || !children[i]->IsFoldable() || children[0]->IsFoldable() ||
+		            !ExpressionExecutor::TryEvaluateScalar(context, *children[i], folded);
 	}
 	if (!can_throw) {
 		return std::move(in);
@@ -31195,7 +31208,7 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 	for (auto &arg : args) {
 		result->GetChildrenMutable().push_back(std::move(arg));
 	}
-	return OrderedIn(std::move(result));
+	return OrderedIn(std::move(result), input.context);
 }
 
 void D11SameTypeInputs(ClientContext &context, const vector<LogicalType> &types, const char *function);
@@ -32590,6 +32603,43 @@ ExprP BindAsType(FunctionBindExpressionInput &input) {
 		return AnsiCastValue(b, std::move(e), LogicalType(TARGET));
 	}
 	return SparkArgumentCast(b, std::move(e), LogicalType(TARGET));
+}
+
+//! null_type_literal(x), the grammar's mark on an argument of an expression that is ExpectsInputTypes but not
+//! ImplicitCastInputTypes (bit_and / bit_or / bit_xor, format_number, from_json, get_json_object, map_keys, parse_url,
+//! xpath_*, ...): TypeCoercion's ImplicitTypeCasts replaces a NullType input whose expected type does not accept NullType
+//! by Literal(null, expected.defaultConcreteType), so the input is never evaluated: bit_xor(array()[2]) is NULL under
+//! ANSI where max(array()[2]) raises INVALID_ARRAY_INDEX (local tables fuzz seed 9172, live 3.5.10). A NULL-typed
+//! argument that is not a constant becomes a NULL constant; any other argument is returned as it is
+ExprP BindNullTypeLiteral(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "null_type_literal", 1, 2);
+	auto e = Arg(input, 0);
+	if (input.children.size() == 2) {
+		// around the argument itself, naming expected.defaultConcreteType where the call's argument check and DuckDB's
+		// overloads would pick another (bit_*: IntegralType's IntegerType, not BIGINT); a NULL literal included
+		if (e->GetReturnType().id() != LogicalTypeId::SQLNULL) {
+			return e;
+		}
+		auto &type_name = *input.children[1];
+		if (type_name.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+		    type_name.GetReturnType().id() != LogicalTypeId::VARCHAR ||
+		    type_name.Cast<BoundConstantExpression>().GetValue().IsNull()) {
+			throw BinderException("null_type_literal: the type must be a string literal");
+		}
+		auto name = type_name.Cast<BoundConstantExpression>().GetValue().ToString();
+		return make_uniq<BoundConstantExpression>(Value(TransformStringToLogicalType(name, input.context)));
+	}
+	// around the argument check, which has cast the input to the expected type already (its default concrete type):
+	// a NULL of that type in place of a NULL-typed input that is not a constant
+	const Expression *inner = e.get();
+	while (BoundCastExpression::IsCast(*inner)) {
+		inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
+	}
+	if (inner->GetReturnType().id() == LogicalTypeId::SQLNULL &&
+	    inner->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return make_uniq<BoundConstantExpression>(Value(e->GetReturnType()));
+	}
+	return e;
 }
 
 //! A DOUBLE parameter of a math or statistics function: numbers and strings are cast (Spark's implicit cast, NULL when
@@ -37970,6 +38020,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"window_filter_error", BindWindowFilterError},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
+	    {"null_type_literal", BindNullTypeLiteral},
 	    {"as_sum_operand", BindAsSumOperand},
 	    {"parse_with_format", BindParseWithFormat<>},
 	    {"parse_ltz_with_format", BindParseWithFormat<true>},
