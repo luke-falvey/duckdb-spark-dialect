@@ -2758,6 +2758,10 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 	}
 	auto value = std::move(input.children[0]);
 	auto type = value->GetReturnType();
+	if (type.id() == LogicalTypeId::SQLNULL) {
+		// to_csv(NULL): StructsToCsv's NullType input is a null literal (ImplicitTypeCasts), the result NULL (live 3.5.10)
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR));
+	}
 	if (type.id() != LogicalTypeId::STRUCT) {
 		throw BinderException("to_csv expects a struct");
 	}
