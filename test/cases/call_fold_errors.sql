@@ -115,3 +115,16 @@ SELECT regr_syy(CAST(array_position(ai, length(regexp_extract('0', '', 3))) AS D
 SELECT regr_avgx(array_position(ai, length(regexp_extract('0', '', 3))), i) OVER () FROM cfe WHERE false;
 
 SELECT regr_slope(CAST(array_position(ai, length(regexp_extract('0', '', 3))) AS DOUBLE), 1.0D) FROM cfe WHERE false;
+
+-- array_position under a conditional over rows: the value is evaluated where a row reaches the call (DuckDB's
+-- list_position would prune a call whose statistics never match without evaluating it)
+
+SELECT id, if(i > 0, array_position(ai, length(regexp_extract('0', '', 3))), 0) FROM cfe ORDER BY id;
+
+SELECT id, CASE WHEN i > 0 THEN array_position(ai, length(regexp_extract('0', '', 3))) END FROM cfe ORDER BY id;
+
+SELECT id, nvl2(s, array_position(ai, length(regexp_extract('0', '', 3))), 0) FROM cfe ORDER BY id;
+
+SELECT id, if(i > 5, array_position(ai, length(regexp_extract('0', '', 3))), 0) FROM cfe ORDER BY id;
+
+SELECT id, array_position(ai, 2), array_position(ai, 7), array_position(ai, length('ab')) FROM cfe ORDER BY id;
