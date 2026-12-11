@@ -11761,7 +11761,9 @@ bool IsSparkMapConstructor(const Expression &expr) {
 	return is_list(*unwrap(map.GetChildren()[0].get())) && is_list(*unwrap(map.GetChildren()[1].get()));
 }
 
-//! A constructor Spark knows is never NULL: map(...) (above), named_struct / struct (struct_pack), array (list_value)
+//! A constructor Spark knows is never NULL: map(...) (above), named_struct / struct (struct_pack), the row constructor
+//! (a, b) where it stays DuckDB's row(...) (a WHERE / HAVING operand: isnotnull((g, 1 div 0)) is true, live 3.5.10,
+//! fuzz seed 9172), array (list_value)
 bool IsSparkConstructor(const Expression &expr) {
 	if (IsSparkMapConstructor(expr)) {
 		return true;
@@ -11770,7 +11772,7 @@ bool IsSparkConstructor(const Expression &expr) {
 		return false;
 	}
 	auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-	return name == "struct_pack" || name == "list_value";
+	return name == "struct_pack" || name == "row" || name == "list_value";
 }
 
 //! Spark's Expression.nullable == false, the one table the dialect's rules read (NullPropagation's IsNull /
@@ -17118,6 +17120,44 @@ static void StripNullMapKeyLookupPlan(LogicalOperator &op) {
 	}
 }
 
+//! The parts of a conditional's branch whose folding fails, once SimplifyConditionals (NullPropagationPlan) has
+//! replaced the conditional by that branch: Spark's ConstantFolding folded them as conditional branches first (the
+//! conditional was not foldable) and tagged them FAILED_TO_EVALUATE, never to be folded again, so they raise for a
+//! row only (CASE WHEN equal_null(0, NULL) THEN tn ELSE '' END over no rows is empty under ANSI, live 3.5.10, CI
+//! seed 9173). Filled by NullPropagationPlan, read by the FoldErrorsPlan right after it. Keyed by address with a copy
+//! of the node: a later NullPropagation rule may free a marked node (a COALESCE's dropped tail) and a new node may take
+//! its address, so a node is skipped only where it is still the marked expression (Equals); cleared by
+//! FailedBranchFoldsScope on every path out
+static thread_local unordered_map<const Expression *, unique_ptr<Expression>> failed_branch_folds;
+
+struct FailedBranchFoldsScope {
+	FailedBranchFoldsScope() {
+		failed_branch_folds.clear();
+	}
+	~FailedBranchFoldsScope() {
+		failed_branch_folds.clear();
+	}
+};
+
+static bool IsFailedBranchFold(const Expression &expr) {
+	auto entry = failed_branch_folds.find(&expr);
+	return entry != failed_branch_folds.end() && entry->second->Equals(expr);
+}
+
+//! The maximal foldable parts of `expr` whose folding fails (ConstantFolding top-down: a foldable node is folded whole;
+//! the test RaiseFoldErrors evaluates a node whole by)
+static void MarkFailedBranchFolds(ClientContext &context, const Expression &expr) {
+	if (((expr.IsFoldable() && !expr.IsVolatile()) || FoldsOnlyForSpark(expr)) && !ContainsSubquery(expr)) {
+		Value value;
+		if (expr.CanThrow() && !ExpressionExecutor::TryEvaluateScalar(context, expr, value)) {
+			failed_branch_folds[&expr] = expr.Copy();
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { MarkFailedBranchFolds(context, child); });
+}
+
 static void RaiseFoldErrors(ClientContext &context, Expression &expr);
 
 //! The operands of an And / Or (or a filter's conditions, DuckDB's split WHERE), left-associative as Spark parses them
@@ -17453,6 +17493,9 @@ static bool NullPropagatedFirst(ClientContext &context, const Expression &expr) 
 }
 
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
+	if (IsFailedBranchFold(expr)) {
+		return;
+	}
 	if (IsNullMapKeyLookup(expr)) {
 		ThrowNullMapKey();
 	}
@@ -18644,6 +18687,19 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			}
 			return false;
 		};
+		// a CASE whose values are all foldable to Spark and whose conditions fold (once decided) is evaluated whole by
+		// ConstantFolding as soon as it is foldable, before SimplifyConditionals would leave a tagged branch:
+		// if(assert_true(1 = 1) IS NULL, map(NULL, 1), map(NULL, 2)) over no rows raises NULL_MAP_KEY, where CASE WHEN
+		// false THEN tn ELSE CAST('' AS TIMESTAMP) END (a column value) does not (live 3.5.10)
+		auto spark_foldable_value = [&](const Expression &value) {
+			return ((value.IsFoldable() && !value.IsVolatile()) || FoldsOnlyForSpark(value)) && !ContainsSubquery(value);
+		};
+		bool spark_foldable = !case_expr.ElseExpression() || spark_foldable_value(*case_expr.ElseExpression());
+		for (auto &check : checks) {
+			spark_foldable = spark_foldable && spark_foldable_value(*check.then_expr) &&
+			                 (never_true(*check.when_expr) || always_true(*check.when_expr) ||
+			                  spark_foldable_value(*check.when_expr));
+		}
 		for (auto &check : checks) {
 			auto &when = *check.when_expr;
 			Value value;
@@ -18763,6 +18819,10 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			expr = Expression::PreserveReturnType(type, std::move(case_expr.ElseMutable()));
 			if (!alias.empty()) {
 				expr->SetAlias(alias);
+			}
+			// (the CASE was not foldable: its branches were conditional to ConstantFolding)
+			if (!spark_foldable) {
+				MarkFailedBranchFolds(context, *expr);
 			}
 		}
 		return;
@@ -22345,8 +22405,38 @@ static bool ContainsNullGuard(const Expression &expr) {
 	return found;
 }
 
-//! NullGuardExpression of an And / Or whose operands are guarded already
-static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<const Expression *> &eager) {
+//! NullGuardExpression of an And / Or whose operands are guarded already. `conditional`: inside an If / CaseWhen /
+//! Coalesce / NaNvl that is not foldable, where Spark's ConstantFolding leaves an operand whose folding fails unfolded
+//! (isConditionalBranch, optimizer/expressions.scala) and the And / Or reaches it only where the operands before it do
+//! not decide: count_if(NOT (isnan(id) AND '')) is 8 (count(if(x, null, NOT ...))), where a projection's
+//! NOT (isnan(id) AND '') raises at planning (live 3.5.10, fuzz seed 9172); a foldable operand that can raise is then
+//! guarded as any other. Only one whose folding fails, as ConstantFolding's: CAST('1' AS INT) folds (no guard,
+//! nothing evaluated twice, ConjunctionSimplification still drops a TRUE)
+static bool GuardableOperand(const Expression &expr, bool conditional, ClientContext *context) {
+	if (!expr.CanThrow() || ContainsSubquery(expr)) {
+		return false;
+	}
+	if (!expr.IsFoldable()) {
+		return true;
+	}
+	if (!conditional || !context) {
+		return false;
+	}
+	Value value;
+	return !ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+}
+
+static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<const Expression *> &eager,
+                             bool conditional = false, ClientContext *context = nullptr) {
+	// (a foldable operand's verdict evaluates it: once per operand)
+	unordered_map<const Expression *, bool> guardable_of;
+	auto guardable = [&](const Expression &operand) {
+		auto entry = guardable_of.find(&operand);
+		if (entry == guardable_of.end()) {
+			entry = guardable_of.emplace(&operand, GuardableOperand(operand, conditional, context)).first;
+		}
+		return entry->second;
+	};
 	bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
 	auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
 	// And / Or evaluate their right side where the left side does not decide (false for AND, true for OR); a
@@ -22366,7 +22456,7 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 		bool guard_needed = false;
 		bool eager_needed = false;
 		for (idx_t i = j + 1; i < operands.size(); i++) {
-			guard_needed = guard_needed || GuardableArgument(*operands[i]);
+			guard_needed = guard_needed || guardable(*operands[i]);
 			eager_needed = eager_needed || NeedsEagerArgument(*operands[i], operands, i, eager);
 		}
 		if (!guard_needed || eager_needed) {
@@ -22383,7 +22473,7 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 			}
 			rest = std::move(rest_conjunction);
 			// (its operands are guarded already inside: only the conjunction itself)
-			GuardConjunction(rest, eager);
+			GuardConjunction(rest, eager, conditional, context);
 		}
 		auto decided = make_uniq<BoundConstantExpression>(Value::BOOLEAN(!is_and));
 		unique_ptr<Expression> decision;
@@ -22420,7 +22510,7 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 	}
 	for (idx_t i = 1; i < operands.size(); i++) {
 		auto &operand = operands[i];
-		if (!GuardableArgument(*operand) || NeedsEagerArgument(*operand, operands, i, eager)) {
+		if (!guardable(*operand) || NeedsEagerArgument(*operand, operands, i, eager)) {
 			continue;
 		}
 		bool repeatable = true;
@@ -22453,16 +22543,22 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 }
 
 static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, const unordered_set<idx_t> &unsafe,
-                                const unordered_set<const Expression *> &eager, bool in_filter = false) {
+                                const unordered_set<const Expression *> &eager, bool in_filter = false,
+                                bool conditional = false, ClientContext *context = nullptr) {
+	// (Spark's ConditionalExpression: If / CaseWhen / Coalesce / NaNvl, and what replaces nvl / nullif / nvl2 /
+	// count_if's NullIf; its every child, the condition too, is a conditional branch to ConstantFolding)
+	bool child_conditional =
+	    conditional || (!expr->IsFoldable() && (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	                                            expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE));
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		NullGuardExpression(child, restricted, unsafe, eager, in_filter);
+		NullGuardExpression(child, restricted, unsafe, eager, in_filter, child_conditional, context);
 	});
 	// (a filter's conjunctions too: a filter whose condition can raise is evaluated whole under the barrier
 	// (BarrierFallibleFilters), every operand on every row, so `vc IS NULL OR map_contains_key(map(vc, 1), 'x')` would
 	// build the map of a NULL key Spark's Or never reaches (seed 9140); not a join's, whose conjuncts may become keys)
 	if ((!restricted || in_filter) && (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
 	                                   expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR)) {
-		GuardConjunction(expr, eager);
+		GuardConjunction(expr, eager, conditional, context);
 		return;
 	}
 	vector<unique_ptr<Expression>> *children = nullptr;
@@ -23870,7 +23966,8 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 		op.expressions = std::move(conjuncts);
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		NullGuardExpression(*expr, restricted, unsafe, eager, op.type == LogicalOperatorType::LOGICAL_FILTER);
+		NullGuardExpression(*expr, restricted, unsafe, eager, op.type == LogicalOperatorType::LOGICAL_FILTER, false,
+		                    &context);
 	});
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		// a filter's conjunct keeps no row that is NULL: `x = CASE WHEN g THEN e END` there is `g AND x = e`, cheaper
@@ -24682,6 +24779,8 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		push_local_ctes = saved;
 	}
 	LazyColumnsPlan(input.context, *plan);
+	// (failed_branch_folds: from NullPropagationPlan to FoldErrorsPlan, cleared also where FoldErrorsPlan raises)
+	FailedBranchFoldsScope failed_branch_folds_scope;
 	{
 		auto local_ctes = LocalOnceCtes(*plan);
 		auto saved = push_local_ctes;
@@ -24722,6 +24821,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 			prepare.prepared->properties.always_require_rebind = true;
 		}
 	}
+	failed_branch_folds.clear();
 	// after FoldErrorsPlan: ConstantFolding folds a FILTER aggregate's argument as any other (max(CAST('x' AS INT))
 	// FILTER (WHERE c) over no rows raises under ANSI, live 3.5.10); the CASE WHEN c THEN arg END built here would
 	// make it a conditional branch
