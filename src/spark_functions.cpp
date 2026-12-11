@@ -13738,7 +13738,8 @@ bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
 	}
 	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
 	return kernel && (StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys") ||
-	                  StringUtil::StartsWith(kernel->key, "map_null_key_raise"));
+	                  StringUtil::StartsWith(kernel->key, "map_null_key_raise") ||
+	                  StringUtil::StartsWith(kernel->key, "map_last_win_build"));
 }
 
 //! Expression::IsVolatile, except DuckDB's error() (VOLATILE so that it is not folded; raise_error and assert_true
@@ -32530,6 +32531,12 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		                        check_lengths ? MapLastWinBuildKernel<true> : MapLastWinBuildKernel<false>);
 		build_fn.SetFallible();
 		build_fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		// (VOLATILE for DuckDB only unless the whole map is constant, as the default policy's key check: a key the
+		// dialect folds to NULL later, elt(5, 0, st.b), built no map over no rows in Spark, whose CreateMap with a
+		// column is not foldable; CI seed 9175)
+		if (!keys->IsFoldable() || !values->IsFoldable()) {
+			build_fn.SetVolatile();
+		}
 		return b.Kernel(build_fn, std::move(keys), std::move(values));
 	}
 	if (check_lengths && keys->GetReturnType().id() == LogicalTypeId::LIST &&
