@@ -848,3 +848,18 @@ kind = "query"
 spark = "SELECT sum(i) OVER (PARTITION BY j ORDER BY i RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM ints"
 native = "SELECT sum(i) OVER (PARTITION BY j ORDER BY i NULLS FIRST RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM ints"
 table = "ints"
+[[pair]]
+name = "translate_short"
+spark = "translate(s, 'abc', 'xy')"
+native = "translate(s, 'abc', 'xy')"
+table = "strs"
+[[pair]]
+name = "translate_long"
+spark = "translate(l, 'aeiou', 'AEIOU')"
+native = "translate(l, 'aeiou', 'AEIOU')"
+table = "strs"
+[[pair]]
+name = "translate_unicode"
+spark = "translate(u, 'é', 'e')"
+native = "translate(u, 'é', 'e')"
+table = "strs"
