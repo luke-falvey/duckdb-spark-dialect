@@ -17108,15 +17108,33 @@ static void StripNullMapKeyLookupPlan(LogicalOperator &op) {
 //! replaced the conditional by that branch: Spark's ConstantFolding folded them as conditional branches first (the
 //! conditional was not foldable) and tagged them FAILED_TO_EVALUATE, never to be folded again, so they raise for a
 //! row only (CASE WHEN equal_null(0, NULL) THEN tn ELSE '' END over no rows is empty under ANSI, live 3.5.10, CI
-//! seed 9173). Filled by NullPropagationPlan, read by the FoldErrorsPlan right after it (the same plan, no copy between)
-static thread_local unordered_set<const Expression *> failed_branch_folds;
+//! seed 9173). Filled by NullPropagationPlan, read by the FoldErrorsPlan right after it. Keyed by address with a copy
+//! of the node: a later NullPropagation rule may free a marked node (a COALESCE's dropped tail) and a new node may take
+//! its address, so a node is skipped only where it is still the marked expression (Equals); cleared by
+//! FailedBranchFoldsScope on every path out
+static thread_local unordered_map<const Expression *, unique_ptr<Expression>> failed_branch_folds;
 
-//! The maximal foldable parts of `expr` whose folding fails (ConstantFolding top-down: a foldable node is folded whole)
+struct FailedBranchFoldsScope {
+	FailedBranchFoldsScope() {
+		failed_branch_folds.clear();
+	}
+	~FailedBranchFoldsScope() {
+		failed_branch_folds.clear();
+	}
+};
+
+static bool IsFailedBranchFold(const Expression &expr) {
+	auto entry = failed_branch_folds.find(&expr);
+	return entry != failed_branch_folds.end() && entry->second->Equals(expr);
+}
+
+//! The maximal foldable parts of `expr` whose folding fails (ConstantFolding top-down: a foldable node is folded whole;
+//! the test RaiseFoldErrors evaluates a node whole by)
 static void MarkFailedBranchFolds(ClientContext &context, const Expression &expr) {
-	if (expr.IsFoldable() && !expr.IsVolatile() && !ContainsSubquery(expr)) {
+	if (((expr.IsFoldable() && !expr.IsVolatile()) || FoldsOnlyForSpark(expr)) && !ContainsSubquery(expr)) {
 		Value value;
 		if (expr.CanThrow() && !ExpressionExecutor::TryEvaluateScalar(context, expr, value)) {
-			failed_branch_folds.insert(&expr);
+			failed_branch_folds[&expr] = expr.Copy();
 		}
 		return;
 	}
@@ -17459,7 +17477,7 @@ static bool NullPropagatedFirst(ClientContext &context, const Expression &expr) 
 }
 
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
-	if (failed_branch_folds.count(&expr)) {
+	if (IsFailedBranchFold(expr)) {
 		return;
 	}
 	if (IsNullMapKeyLookup(expr)) {
@@ -24301,6 +24319,8 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		push_local_ctes = saved;
 	}
 	LazyColumnsPlan(input.context, *plan);
+	// (failed_branch_folds: from NullPropagationPlan to FoldErrorsPlan, cleared also where FoldErrorsPlan raises)
+	FailedBranchFoldsScope failed_branch_folds_scope;
 	{
 		auto local_ctes = LocalOnceCtes(*plan);
 		auto saved = push_local_ctes;
@@ -24308,7 +24328,6 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		auto nonnull = ValuesNonNullColumns(*plan);
 		auto saved_nonnull = null_propagation_nonnull;
 		null_propagation_nonnull = &nonnull;
-		failed_branch_folds.clear();
 		NullPropagationPlan(input.context, *plan);
 		null_propagation_nonnull = saved_nonnull;
 		push_local_ctes = saved;
