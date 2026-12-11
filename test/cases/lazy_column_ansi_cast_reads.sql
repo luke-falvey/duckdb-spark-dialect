@@ -43,3 +43,7 @@ WITH c AS (SELECT id, g, upper(s) AS y FROM lac) SELECT id, endswith(g, CAST(dat
 WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, hex(y)), y FROM c ORDER BY id;
 
 WITH c AS (SELECT id, g, abs(i) AS y FROM lac) SELECT id, endswith(g, hex(y)) AND y > 0 FROM c ORDER BY id;
+
+-- a column read once, in a CASE branch never taken: element_at's index 0 raises in either mode (strictIndex), never
+-- here (CI seed 9175)
+WITH c AS (SELECT id, i AS k, g, ~id AS x, g || element_at(array(id, i), 0) AS y FROM lac) SELECT CASE WHEN equal_null(0 & 0, k) THEN y WHEN isnotnull(x) THEN -1 WHEN CAST(NULL AS BOOLEAN) THEN 5S ELSE if((CAST(x AS BOOLEAN) OR true), (~0), (~(x ^ k))) END AS r FROM c ORDER BY id;

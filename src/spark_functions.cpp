@@ -12367,7 +12367,10 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 		if (!children.empty()) {
 			scan(*children[0]);
 		}
-		return !(index_zero && array && !SparkNullable(*array, sources));
+		// (a constant array's len(a) is folded into the message: a non-NULL constant, the macro's NULL test not taken;
+		// count(slice(array(0, 2), 2, -1)) is count(1) GROUP BY, WITH ROLLUP and OVER () too, CI seed 9175)
+		bool folded = !array && !children.empty() && children[0]->IsFoldable();
+		return !(index_zero && (folded || (array && !SparkNullable(*array, sources))));
 	}
 	return true;
 }
@@ -17231,6 +17234,8 @@ bool NullOutOfRangeBranchItems(ClientContext *context, unique_ptr<Expression> &e
 		if (base.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 		    !base.Cast<BoundConstantExpression>().GetValue().IsNull() &&
 		    base.GetReturnType().id() == LogicalTypeId::LIST) {
+			// (the array constructor, folded: array(1, 2) reaches here as [1, 2]; a constant list folded from another
+			// call, split('a,b', ',')[5], is not told apart, as in NullConditionalConstantItems)
 			size = ListValue::GetChildren(base.Cast<BoundConstantExpression>().GetValue()).size();
 		} else if (base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 		           base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value") {
@@ -17626,6 +17631,8 @@ static bool NullPropagatedFirst(ClientContext &context, const Expression &expr) 
 	return false;
 }
 
+static bool SparkFoldsToValue(ClientContext &context, const Expression &expr);
+
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	if (IsFailedBranchFold(expr)) {
 		return;
@@ -17726,6 +17733,11 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 			auto type = error.Type();
 			if (type == ExceptionType::INVALID_INPUT || type == ExceptionType::CONVERSION ||
 			    type == ExceptionType::OUT_OF_RANGE) {
+				// (DuckDB evaluates every operand of an And / Or in a value, Spark's eval stops where it is decided:
+				// 0 NOT BETWEEN 1 AND <failing> is Not(And(0 >= 1, ..)), true over no rows, CI seed 9175)
+				if (SparkFoldsToValue(context, expr)) {
+					return;
+				}
 				throw;
 			}
 		}
@@ -17808,6 +17820,11 @@ static bool IsFoldFailure(std::exception &ex) {
 }
 
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
+
+static bool SparkFoldsToValue(ClientContext &context, const Expression &expr) {
+	Value value;
+	return SparkFoldExpression(context, expr, value) == SparkFold::VALUE;
+}
 const char *SparkConditionalAlias();
 const char *SparkIfAlias();
 const char *SparkCallAlias();
