@@ -16632,21 +16632,6 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		if (!filter || filter->IsVolatile()) {
 			continue;
 		}
-		Value filter_value;
-		if (filter->IsFoldable() && !ContainsSubquery(*filter) &&
-		    ExpressionExecutor::TryEvaluateScalar(context, *filter, filter_value) &&
-		    (filter_value.IsNull() || !filter_value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>())) {
-			// EliminateAggregateFilter: FILTER (WHERE false / NULL) is the aggregate of no rows, its argument never
-			// evaluated (min(CAST(f AS SMALLINT) div 0) FILTER (WHERE CAST(NULL AS BOOLEAN)) is NULL under ANSI; live
-			// 3.5.10). A constant argument is ConstantFolding's (count(1 div 0) FILTER (WHERE false) raises); the FILTER
-			// stays, so no row reaches the aggregate
-			for (auto &arg : aggregate.GetChildrenMutable()) {
-				if (!arg->IsFoldable()) {
-					arg = make_uniq<BoundConstantExpression>(Value(arg->GetReturnType()));
-				}
-			}
-			continue;
-		}
 		vector<const Expression *> hoisted;
 		if (whole_stage) {
 			hoisted = repeated[i];
@@ -23938,7 +23923,14 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StrictInSubqueryOverAggregate(probe_state, *plan);
 	}
 	ScalarSubqueryErrorPlan(*plan);
-	CountOfConstructorPlan(input.context, *plan, values_nonnull);
+	{
+		// a window over a CTE of local data is local too (InlineCTE, then ConvertToLocalRelation)
+		auto local_ctes = LocalOnceCtes(*plan);
+		auto saved = push_local_ctes;
+		push_local_ctes = &local_ctes;
+		CountOfConstructorPlan(input.context, *plan, values_nonnull);
+		push_local_ctes = saved;
+	}
 	FoldCountNullTestsPlan(input.context, *plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
