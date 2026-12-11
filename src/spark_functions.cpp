@@ -12666,6 +12666,7 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 }
 
 bool SparkIsNondeterministic(const Expression &expr);
+static bool SparkNullLiteral(const Expression &e);
 
 //! (aggregate index, expression index) of the count aggregates whose IS [NOT] NULL tests were folded
 using FoldedCounts = vector<std::pair<idx_t, idx_t>>;
@@ -12681,11 +12682,8 @@ void FoldCountNullTests(ClientContext &context, ExprP &expr, const unordered_map
 		// NullPropagation: EqualNullSafe(agg, NULL) is IsNull(agg), of a non-nullable aggregate false, the aggregate
 		// never computed (count(1 div i) <=> NULL raises no DIVIDE_BY_ZERO)
 		auto &sides = expr->Cast<BoundFunctionExpression>().GetChildren();
-		// (a NULL literal, or what ConstantFolding makes one: CAST(NULL AS BIGINT) is the dialect's cast kernel)
 		auto null_literal = [&](const Expression &e) {
-			Value constant;
-			return e.IsFoldable() && !e.IsVolatile() && !SparkIsNondeterministic(e) && !ContainsSubquery(e) &&
-			       ExpressionExecutor::TryEvaluateScalar(context, e, constant) && constant.IsNull();
+			return SparkNullLiteral(e);
 		};
 		const Expression *other = null_literal(*sides[1]) ? sides[0].get()
 		                          : null_literal(*sides[0]) ? sides[1].get()
@@ -18322,9 +18320,32 @@ static void FoldNonNullTests(unique_ptr<Expression> &expr) {
 	FoldNonNullTest(expr);
 }
 
-static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false) {
+static bool SparkNullIntolerantNode(const Expression &expr);
+
+//! What Spark's NullPropagation / ConstantFolding make a NULL literal: a NULL constant, or a NullIntolerant node (a
+//! Cast, arithmetic, a comparison...) over foldable arguments one of which is such a NULL. Not a call Spark keeps
+//! (transform(CAST(NULL AS ARRAY<INT>), f), map_concat(NULL, m): live 3.5.10), even where it evaluates to NULL
+static bool SparkNullLiteral(const Expression &e) {
+	if (IsNullConstant(e)) {
+		return true;
+	}
+	// (spark_cast_result: the identity the dialect wraps a foldable integral cast in, BindCastValue)
+	bool identity = e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	                SparkNullabilityKey(e.Cast<BoundFunctionExpression>()) == "kernel:spark_cast_result";
+	if (!e.IsFoldable() || e.IsVolatile() || ContainsSubquery(e) || (!identity && !SparkNullIntolerantNode(e))) {
+		return false;
+	}
+	bool null_child = false;
+	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+		null_child = null_child || SparkNullLiteral(child);
+	});
+	return null_child;
+}
+
+static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false,
+                                      bool local = false) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		NullPropagationExpression(context, child, in_values);
+		NullPropagationExpression(context, child, in_values, local);
 	});
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable() &&
 	    (OrderedInCase(*expr) || SparkCallCase(context, *expr)) && FoldFails(context, *expr)) {
@@ -18550,14 +18571,12 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		// OptimizeIn: a list of one distinct value is EqualTo (every NULL literal is the same one, after
 		// ConstantFolding), and NullPropagation folds EqualTo(v, NULL) to NULL, v never evaluated:
 		// (1 div i) IN (NULL, CAST(NULL AS INT)) is NULL; IN (NULL, 1) stays an In
+		// (not over local data, nor a foldable value: Spark evaluates those first, ConvertToLocalRelation /
+		// ConstantFolding: (1 div 0) IN (NULL) raises)
 		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
-		bool all_null = children.size() >= 2;
+		bool all_null = !local && children.size() >= 2 && !children[0]->IsFoldable();
 		for (idx_t i = 1; i < children.size() && all_null; i++) {
-			auto &item = *children[i];
-			Value constant;
-			all_null = item.IsFoldable() && !item.IsVolatile() && !SparkIsNondeterministic(item) &&
-			           !ContainsSubquery(item) && ExpressionExecutor::TryEvaluateScalar(context, item, constant) &&
-			           constant.IsNull();
+			all_null = SparkNullLiteral(*children[i]);
 		}
 		if (all_null) {
 			auto alias = expr->GetAlias();
@@ -20993,13 +21012,14 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 		UnwrapCastConstants(context, *expr);
 	});
 	bool in_values = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET;
+	bool local = child_local || PushOverLocalData(op);
 	if (AnsiEnabled(context)) {
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			NullConditionalConstantItems(context, *expr, false);
 		});
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		NullPropagationExpression(context, *expr, in_values);
+		NullPropagationExpression(context, *expr, in_values, local);
 	});
 	for (auto &child : op.children) {
 		NullPropagationPlan(context, *child);

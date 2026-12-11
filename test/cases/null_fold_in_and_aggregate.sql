@@ -63,3 +63,28 @@ SELECT i, x IN (NULL) FROM nfi_t ORDER BY i;
 
 SELECT i, x NOT IN (NULL, NULL + 1) FROM nfi_t ORDER BY i;
 
+
+-- not where Spark evaluates the value first (ConstantFolding of a foldable value; ConvertToLocalRelation over local
+-- data), nor for a list item Spark never makes a NULL literal (a higher-order function, map_concat over NULL)
+
+SELECT (1 DIV 0) IN (NULL);
+
+SELECT (1 DIV 0) NOT IN (NULL);
+
+SELECT (1 DIV 0) IN (CAST(NULL AS INT));
+
+SELECT CASE WHEN (1 DIV 0) IN (NULL) THEN 1 ELSE 2 END;
+
+SELECT (1 DIV x) IN (NULL) FROM (SELECT 0 AS x);
+
+SELECT (1 DIV x) IN (NULL) FROM VALUES (0) AS v(x);
+
+SELECT i, (1 DIV i) IN (NULL) FROM range(2) t(i) ORDER BY i;
+
+SELECT i, array(1 DIV i) IN (transform(CAST(NULL AS ARRAY<INT>), y -> y)) FROM nfi_t ORDER BY i;
+
+SELECT i, map(1, 1 DIV i) IN (map_concat(CAST(NULL AS MAP<INT,INT>), map(1, 1))) FROM nfi_t ORDER BY i;
+
+SELECT count(1 DIV x) <=> NULL FROM VALUES (0) AS v(x);
+
+SELECT count(1 DIV x) IS NULL FROM VALUES (0) AS v(x);
