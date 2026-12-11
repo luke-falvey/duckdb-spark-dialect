@@ -17128,6 +17128,9 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 //! (array_contains, array_position, split_part, get_json_object, element_at, try_element_at): its mark SparkCallAlias,
 //! or (a select item's root, which carries its column name instead) the mark SparkCallWhenAlias on a condition
 static bool SparkCallCase(ClientContext &context, const Expression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		return expr.GetAlias() == SparkCallAlias();
+	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
 		return false;
 	}
@@ -28382,6 +28385,14 @@ const char *SparkBranchFoldedAlias() {
 
 //! Mark a call's CASE (SparkCallCase)
 void MarkSparkCall(Expression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// a COALESCE the dialect builds inside a call that is no conditional (array_position's 0 for not found): never
+		// a select item's root, so the alias is its mark
+		if (expr.GetAlias().empty()) {
+			expr.SetAlias(Identifier(SparkCallAlias()));
+		}
+		return;
+	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
 		return;
 	}
