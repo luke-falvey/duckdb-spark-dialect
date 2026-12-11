@@ -20,7 +20,8 @@ WITH c AS (SELECT id, g, bi x, g / mod(ti + 1, 0) y FROM lnc) SELECT id FROM c W
 
 WITH c AS (SELECT id, g, bi x, g / mod(ti + 1, 0) y FROM lnc) SELECT id FROM c WHERE contains(CAST(x AS STRING), y) OR id > 100 ORDER BY id;
 
-WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc) SELECT id, contains(CAST(CAST(s AS INT) AS STRING), y) FROM c ORDER BY id;
+-- (not row 7, whose malformed s raises CAST_INVALID_INPUT: which row Spark reads first would decide the error)
+WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc) SELECT id, contains(CAST(CAST(s AS INT) AS STRING), y) FROM c WHERE id <> 7 ORDER BY id;
 
 WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc) SELECT id, contains(CAST(CAST(s AS INT) AS STRING), y) FROM c WHERE id = 8 ORDER BY id;
 
