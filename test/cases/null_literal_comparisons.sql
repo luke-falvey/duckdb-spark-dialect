@@ -73,3 +73,5 @@ WITH c AS (SELECT id, CAST(NULL AS STRING) w FROM nlc) SELECT id FROM c WHERE up
 SELECT id FROM (SELECT id, z FROM (SELECT id, CAST(NULL AS INT) z FROM nlc) c0) c WHERE 'a' = z OR id > 6 ORDER BY id;
 
 WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nlc) SELECT id FROM c WHERE make_date(z, CAST('a' AS INT), 1) IS NULL AND id > 6 ORDER BY id;
+
+WITH l AS (SELECT * FROM VALUES (1), (2) AS v(id)), c AS (SELECT l.id, CAST(NULL AS INT) z FROM l) SELECT id FROM c WHERE 'a' = z OR id > 6 ORDER BY id;

@@ -34,7 +34,7 @@ python test/fuzz/args_sweep.py --types --emit                  # write test/case
 python test/make_golden.py test/cases/types/c6_function_args.sql   # every slot of every documented example x every type,
 python test/fuzz/args_sweep.py --types --record                # summarized in test/golden/signatures.json.gz
 python scripts/check_int_parameters.py                         # compare the INT_PARAMETERS table with Spark's answers
-python test/fuzz/isolation.py --duckdb-src /path/to/duckdb --budget 300
+python test/fuzz/isolation.py --duckdb-src /path/to/duckdb --budget 300   # or --files test/sql/... to pick files
 python test/fuzz/parse_budget.py                               # nested-input timing check, ~1 minute (below)
 python test/fuzz/spark_corpus.py fetch && python test/fuzz/spark_corpus.py run
 ```
@@ -62,7 +62,7 @@ empty LocalRelation, so a failing constant above it is never folded, seed 9167).
 dialect the finding is `local_relation_only` (reported with its count, never gating). A finding gates only when the
 dialect disagrees with both of Spark's plans.
 `tables_fixture.py` runs the same differential with `t` and `u` as parquet tables in both engines (same arguments);
-there Spark has only the table plan, and the nightly `tables` part gates on it (diff and conf-fuzz, budget 8,000 each,
+there Spark has only the table plan, and the nightly `tables` part gates on it (diff and conf-fuzz, budget 16,000 each,
 since round 43).
 
 ## Outcomes
@@ -130,3 +130,18 @@ a run. A numeric tolerance narrows an entry to mismatches in numbers alone: `rel
 of the results, `input_abs_tol` bounds the absolute difference by that fraction of the query's largest numeric literal
 (for cancellation noise whose exact result can be 0); `replay.py --known` also fails an example outside its tolerance. Add an entry only when a fix would need a disproportionate amount of
 new code, and keep the list short.
+
+## Isolation: the expected catalog footprint
+
+Any extension registers objects, so with it loaded a catalog listing shows its own rows: the schema `spark`
+(`information_schema.schemata`, `duckdb_schemas()`), its settings (`spark_ansi_enabled`), its functions and types.
+`isolation.py` enumerates that footprint from the loaded connection itself (what `duckdb_schemas()`, `duckdb_settings()`,
+`duckdb_functions()` and `duckdb_types()` list there and plain DuckDB does not) and checks it against the expected one:
+the schema `spark`, settings named `spark_*`, the 9 aggregates that stay in `main` (`spark_avg`, `spark_avg_exact`,
+`spark_mean`, `spark_sum`, `spark_sum_exact`, `spark_try_avg`, `spark_try_avg_exact`, `spark_try_sum`,
+`spark_try_sum_exact`: DuckDB 2.0.1 rebinds an exported aggregate state by bare name in `system.main` only), listed by
+name, and no type in `main`. Anything else is a `catalog-footprint` finding. It drops the rows holding one of those names from both results of a statement that reads a listing
+(`information_schema`, `SHOW`, `DESCRIBE`, `SUMMARIZE`); the rest of the listing is still compared. A count or other
+aggregate over a listing cannot be filtered and is skipped (`skipped_catalog_count`). `duckdb_*` table functions and the
+`pg_catalog` views stay skipped as a whole: their OIDs shift with every entry an extension registers (round 44; nightly
+seed 9168, `test/sql/table_function/information_schema.test`).
