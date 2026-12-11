@@ -1723,6 +1723,18 @@ const ParsedExpression &WithoutArgumentCheck(const ParsedExpression &expr) {
 	return expr;
 }
 
+//! The argument inside the null_type_literal(argument) mark of a NullType-coerced argument (WrapNullTypedArguments)
+const ParsedExpression &WithoutNullTypeMark(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.FunctionName() == Identifier("null_type_literal") && func.GetArguments().size() == 1 &&
+		    StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+			return func.GetArguments()[0].GetExpression();
+		}
+	}
+	return expr;
+}
+
 //! The arguments of an expression that is ExpectsInputTypes but not ImplicitCastInputTypes whose expected type does
 //! not accept NullType: ImplicitTypeCasts makes a NullType input a null literal, never evaluated (BindNullTypeLiteral;
 //! the positions live 3.5.10 with array()[2] under ANSI, local tables fuzz seed 9172). Around the argument check
@@ -1738,8 +1750,10 @@ void WrapNullTypedArguments(const string &name, vector<FunctionArgument> &argume
 	    {"xpath_double", {0, 1}}, {"xpath_float", {0, 1}}, {"xpath_int", {0, 1}}, {"xpath_long", {0, 1}},
 	    {"xpath_number", {0, 1}}, {"xpath_short", {0, 1}}, {"xpath_string", {0, 1}}};
 	bool integral = name == "bit_and" || name == "bit_or" || name == "bit_xor";
+	// (arrays_zip: inside too, where its expansion reads each argument from the check, ArraysZipName)
+	bool inside = integral || name == "arrays_zip";
 	auto null_entry = NULL_TYPED_PARAMETERS.find(name);
-	if (integral != before_check || null_entry == NULL_TYPED_PARAMETERS.end()) {
+	if (inside != before_check || null_entry == NULL_TYPED_PARAMETERS.end()) {
 		return;
 	}
 	for (auto &existing : arguments) {
@@ -1754,7 +1768,7 @@ void WrapNullTypedArguments(const string &name, vector<FunctionArgument> &argume
 			continue;
 		}
 		auto *argument = &arguments[position].GetExpressionMutable();
-		if (integral && &WithoutArgumentCheck(**argument) != argument->get()) {
+		if (inside && &WithoutArgumentCheck(**argument) != argument->get()) {
 			// (spark_strict's argument check, already around it)
 			argument = &(*argument)->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable();
 		}
@@ -3428,7 +3442,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		vector<string> field_names;
 		for (idx_t i = 0; i < args.size(); i++) {
-			auto &arg = WithoutArgumentCheck(*args[i]);
+			auto &arg = WithoutNullTypeMark(WithoutArgumentCheck(*args[i]));
 			field_names.push_back(arg.GetExpressionClass() == ExpressionClass::COLUMN_REF ? DefaultFieldName(arg, i)
 			                                                                               : to_string(i));
 		}
@@ -5462,7 +5476,7 @@ void CollectZipArguments(const ParsedExpression &expr, map<idx_t, const ParsedEx
 			if (parts.size() == 3 && parts[0] == "arrays_zip") {
 				idx_t index = std::stoull(parts[1]);
 				count = std::stoull(parts[2]);
-				found.emplace(index, &check->GetArguments()[0].GetExpression());
+				found.emplace(index, &WithoutNullTypeMark(check->GetArguments()[0].GetExpression()));
 				return;
 			}
 		}
@@ -5500,7 +5514,7 @@ bool ArraysZipName(const CaseExpression &expr, string &out) {
 		}
 		const ParsedExpression *operand = node.Cast<OperatorExpression>().GetChildren()[0].get();
 		if (auto check = NamedCall(*operand, "check_arg", 2)) {
-			operand = &check->GetArguments()[0].GetExpression();
+			operand = &WithoutNullTypeMark(check->GetArguments()[0].GetExpression());
 		}
 		operands.push_back(operand);
 		return true;
