@@ -98,6 +98,8 @@ const SparkMacro SPARK_MACROS[] = {
     // is not copied): right_value builds the conditional where PushFoldableIntoBranches needs it (seed 9158: a constant
     // len <= 0 is If(IsNull(str), NULL, '')), else the spark_right kernel
     {"right", "(s, n) AS " S "right_value(" S "as_string(s), n)"},
+    // U+0000 in `to` deletes (TranslateKernel)
+    {"translate", "(s, f, t) AS " S "translate_impl(s, f, t)"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
                     "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times

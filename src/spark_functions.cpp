@@ -23122,7 +23122,7 @@ static bool SparkNullIntolerantNode(const Expression &expr) {
 	    "~",          "<<",         ">>",         "shiftleft_impl", "shiftright_impl", "bit_count", "length",
 	    "upper",      "lower",      "initcap",    "reverse",     "soundex",     "md5",        "sha1",
 	    "sha256",     "crc32_impl", "hex",        "substr_impl", "instr",       "repeat_checked", "lpad_impl",
-	    "rpad_impl",  "translate",  "split_impl", "levenshtein_impl", "map_keys", "map_values", "list_contains",
+	    "rpad_impl",  "translate",  "translate_impl", "split_impl", "levenshtein_impl", "map_keys", "map_values", "list_contains",
 	    "array_contains", "date_add_days", "date_sub_days", "int_wrap", "year", "month", "day", "hour", "minute",
 	    "second",     "exp",        "sin",        "cos",         "tan",         "degrees",    "radians",
 	    "strlen",     "make_date_checked", "regexp_replace_java", "encode_charset", "decode_charset",
@@ -23298,7 +23298,7 @@ static bool StrictNullNode(const Expression &expr, vector<const Expression *> &c
 	static const unordered_set<string> FUNCTIONS = {
 	    "+",      "-",       "*",      "&",       "|",         "^",          "~",           "<<",
 	    ">>",     "length",  "strlen", "upper",   "lower",     "initcap",    "reverse",     "soundex",
-	    "md5",    "sha1",    "sha256", "crc32_impl", "hex",    "substr_impl", "translate",  "levenshtein_impl",
+	    "md5",    "sha1",    "sha256", "crc32_impl", "hex",    "substr_impl", "translate",  "translate_impl", "levenshtein_impl",
 	    "map_keys", "map_values", "year", "month", "day",      "hour",       "minute",      "second",
 	    "sin",    "cos",     "exp",    "degrees", "radians",   "bit_count",  "abs",         "ceil",
 	    "floor"};

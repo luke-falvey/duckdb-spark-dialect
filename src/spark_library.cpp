@@ -580,6 +580,63 @@ void LocateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                     });
 }
 
+//! Spark's StringTranslate: buildDict maps each character of `from` (the first occurrence wins) to the character of
+//! `to` at its position, or to U+0000 past the end of `to`; UTF8String.translate deletes a character whose replacement
+//! is U+0000, so a U+0000 written in `to` deletes too (translate('abc', 'a', chr(0)) is 'bc', local tables conf-fuzz
+//! seed 9176, live 3.5.10). Characters are code points; one dictionary while `from` and `to` stay the same
+struct TranslateDictionary {
+	string from, to;
+	bool built = false;
+	unordered_map<string, string> dict; // a deleted character: an empty replacement
+};
+
+static void Utf8Characters(const string &text, vector<string> &out) {
+	out.clear();
+	for (idx_t i = 0; i < text.size();) {
+		idx_t j = i + 1;
+		while (j < text.size() && (static_cast<unsigned char>(text[j]) & 0xC0) == 0x80) {
+			j++;
+		}
+		out.push_back(text.substr(i, j - i));
+		i = j;
+	}
+}
+
+void TranslateKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TranslateDictionary cache;
+	vector<string> from_chars, to_chars;
+	TernaryExecutor::Execute<string_t, string_t, string_t, string_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [&](string_t input, string_t from, string_t to) {
+		    if (!cache.built || from.GetString() != cache.from || to.GetString() != cache.to) {
+			    cache.from = from.GetString();
+			    cache.to = to.GetString();
+			    cache.dict.clear();
+			    Utf8Characters(cache.from, from_chars);
+			    Utf8Characters(cache.to, to_chars);
+			    for (idx_t i = 0; i < from_chars.size(); i++) {
+				    string replacement = i < to_chars.size() ? to_chars[i] : string(1, '\0');
+				    cache.dict.emplace(from_chars[i], replacement == string(1, '\0') ? string() : replacement);
+			    }
+			    cache.built = true;
+		    }
+		    auto data = input.GetData();
+		    auto size = input.GetSize();
+		    string out;
+		    out.reserve(size);
+		    for (idx_t i = 0; i < size;) {
+			    idx_t j = i + 1;
+			    while (j < size && (static_cast<unsigned char>(data[j]) & 0xC0) == 0x80) {
+				    j++;
+			    }
+			    string character(data + i, j - i);
+			    auto entry = cache.dict.find(character);
+			    out += entry == cache.dict.end() ? character : entry->second;
+			    i = j;
+		    }
+		    return StringVector::AddString(result, out);
+	    });
+}
+
 void LevenshteinKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, int32_t>(
 	    args.data[0], args.data[1], result, args.size(),
@@ -3864,6 +3921,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("url_encode"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, UrlEncodeKernel));
 	reg(ScalarFunction(Identifier("locate_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BIGINT,
 	                   LocateKernel));
+	reg(ScalarFunction(Identifier("translate_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                   LogicalType::VARCHAR, TranslateKernel));
 	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                   LogicalType::INTEGER, LevenshteinKernel));
 	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER},
