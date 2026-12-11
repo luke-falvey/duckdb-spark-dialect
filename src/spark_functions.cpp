@@ -11856,6 +11856,8 @@ bool VoidItemOutOfRange(const Expression &tagged) {
 // The rows come from Spark 3.5.10's expression classes (docs/plans/spark-parity/spark_nullable.md lists them with
 // their source lines) and are asserted against live Spark by test/test_spark_nullable.py.
 //===----------------------------------------------------------------------===//
+bool NullOutOfRangeBranchItems(ClientContext *context, unique_ptr<Expression> &expr);
+
 namespace {
 
 //! How a function's result follows its arguments (one row of the table)
@@ -11991,8 +11993,21 @@ bool SparkNullableCase(const BoundCaseExpression &case_expr, const vector<const 
 	// CaseWhen.nullable (a branch value or the ELSE is; no ELSE is NULL), after SimplifyConditionals: a branch that is
 	// never taken is dropped, one that is always taken ends the CASE. A value that raises (the dialect's error(...))
 	// returns nothing
+	// (a value's out-of-range item of the array constructor, its fold failing in a conditional's branch, is NULL once
+	// SimplifyExtractValueOps has run: if(CAST(NULL AS BOOLEAN), g, array(NULL)[3]) IS NULL is true, live 3.5.10)
+	bool branches = !case_expr.IsFoldable();
 	auto value_nullable = [&](const Expression &value) {
-		return !IsErrorCall(value) && SparkNullable(value, sources);
+		if (IsErrorCall(value)) {
+			return false;
+		}
+		if (SparkNullable(value, sources)) {
+			return true;
+		}
+		if (branches && value.IsFoldable()) {
+			auto copy = value.Copy();
+			return NullOutOfRangeBranchItems(nullptr, copy) && SparkNullable(*copy, sources);
+		}
+		return false;
 	};
 	// a branch that is always taken after one that may not be ends the CASE without an ELSE (SimplifyConditionals
 	// keeps CaseWhen(h :+ t.head, None), optimizer/expressions.scala:587-591): nullable
@@ -17197,6 +17212,88 @@ static void MarkFailedBranchFolds(ClientContext &context, const Expression &expr
 
 static void RaiseFoldErrors(ClientContext &context, Expression &expr);
 
+//! SimplifyExtractValueOps on a failed branch fold: GetArrayItem(CreateArray(elems), IntegerLiteral(i)) out of range
+//! is a NULL literal, ANSI or not. Outside a conditional ConstantFolding raises first; in a conditional's branch the
+//! failing fold is only tagged, and the rewrite (no fold) then makes it NULL: if(CAST(NULL AS BOOLEAN), g,
+//! array(NULL)[3]) IS NULL is true and its || ascii(g) NULL under ANSI (4b conf-fuzz 9177, live 3.5.10). The
+//! dialect's item: list_extract(<constant list or list_value>, spark_ansi_index(<INT index>, len(..))), under its tags
+bool NullOutOfRangeBranchItems(ClientContext *context, unique_ptr<Expression> &expr) {
+	auto out_of_range = [&](const Expression &e) {
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !e.IsFoldable() || e.IsVolatile()) {
+			return false;
+		}
+		auto &func = e.Cast<BoundFunctionExpression>();
+		if (func.Function().GetName().GetIdentifierName() != "list_extract" || func.GetChildren().size() != 2) {
+			return false;
+		}
+		auto &base = *func.GetChildren()[0];
+		idx_t size;
+		if (base.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		    !base.Cast<BoundConstantExpression>().GetValue().IsNull() &&
+		    base.GetReturnType().id() == LogicalTypeId::LIST) {
+			size = ListValue::GetChildren(base.Cast<BoundConstantExpression>().GetValue()).size();
+		} else if (base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		           base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value") {
+			size = base.Cast<BoundFunctionExpression>().GetChildren().size();
+		} else {
+			return false;
+		}
+		auto &index = *func.GetChildren()[1];
+		if (index.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
+		}
+		auto &check = index.Cast<BoundFunctionExpression>();
+		auto kernel = check.BindInfo() ? dynamic_cast<const SparkKernelData *>(check.BindInfo().get()) : nullptr;
+		if (!kernel || !StringUtil::StartsWith(kernel->key, "spark_ansi_index(") || check.GetChildren().size() != 2) {
+			return false;
+		}
+		const Expression *position = check.GetChildren()[0].get();
+		if (BoundCastExpression::IsCast(*position)) {
+			position = &BoundCastExpression::Child(position->Cast<BoundFunctionExpression>());
+		}
+		Value value;
+		// (without a context, a constant ordinal only)
+		if (position->GetReturnType().id() != LogicalTypeId::INTEGER || !position->IsFoldable()) {
+			return false;
+		}
+		if (position->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			value = position->Cast<BoundConstantExpression>().GetValue();
+		} else if (!context || !ExpressionExecutor::TryEvaluateScalar(*context, *position, value)) {
+			return false;
+		}
+		if (value.IsNull()) {
+			return false;
+		}
+		auto i = value.GetValue<int64_t>();
+		return i < 0 || i >= int64_t(size);
+	};
+	// (under the dialect's tags: spark_void_item, spark_not_nullable, spark_not_null_item)
+	const Expression *node = expr.get();
+	while (node->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = node->Cast<BoundFunctionExpression>();
+		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+		if (!kernel || func.GetChildren().empty() ||
+		    !(StringUtil::StartsWith(kernel->key, "spark_void_item(") ||
+		      StringUtil::StartsWith(kernel->key, "spark_not_nullable(") ||
+		      StringUtil::StartsWith(kernel->key, "spark_not_null_item("))) {
+			break;
+		}
+		node = func.GetChildren()[0].get();
+	}
+	if (out_of_range(*node)) {
+		auto alias = expr->GetAlias();
+		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+		expr->SetAlias(alias);
+		return true;
+	}
+	bool replaced = false;
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		replaced = NullOutOfRangeBranchItems(context, child) || replaced;
+	});
+	return replaced;
+}
+
+
 //! The operands of an And / Or (or a filter's conditions, DuckDB's split WHERE), left-associative as Spark parses them
 static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<unique_ptr<Expression>> &operands,
                                        bool is_or) {
@@ -18859,6 +18956,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			}
 			// (the CASE was not foldable: its branches were conditional to ConstantFolding)
 			if (!spark_foldable) {
+				NullOutOfRangeBranchItems(&context, expr);
 				MarkFailedBranchFolds(context, *expr);
 			}
 		}
@@ -22056,6 +22154,9 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 				if (!alias.empty() && !marked) {
 					expr->SetAlias(alias);
 				}
+				// (the CASE was not foldable: its branches were conditional to ConstantFolding)
+				NullOutOfRangeBranchItems(&context, expr);
+				MarkFailedBranchFolds(context, *expr);
 				return;
 			}
 			checks.erase(checks.begin() + i);
@@ -22071,6 +22172,8 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 			if (!alias.empty() && !marked) {
 				expr->SetAlias(alias);
 			}
+			NullOutOfRangeBranchItems(&context, expr);
+			MarkFailedBranchFolds(context, *expr);
 		}
 		return;
 	}
