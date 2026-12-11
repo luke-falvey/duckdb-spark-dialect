@@ -17559,6 +17559,13 @@ static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededCo
 				auto &group = *aggregate.groups[i];
 				if (aggregate.grouping_sets.size() <= 1 && !needed.count({aggregate.group_index.index, i}) &&
 				    SparkFoldableInput(group) && !SparkIsNondeterministic(group)) {
+					if (!ContainsSubquery(group) && FoldFails(context, group)) {
+						// never evaluated in Spark (PullOutGroupingExpressions puts it in a Project that ColumnPruning
+						// drops): one group, as a constant makes it (count(*) ... GROUP BY element_at(array(1, 2),
+						// if(CAST('a' AS INT) > 0, 1, 2)) is 2 under ANSI, live 3.5.10)
+						aggregate.groups[i] = make_uniq<BoundConstantExpression>(Value(group.GetReturnType()));
+						continue;
+					}
 					unread.insert(&group);
 				}
 			}
