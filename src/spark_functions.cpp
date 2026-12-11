@@ -34668,9 +34668,23 @@ ExprP BindFilterPredicate(FunctionBindExpressionInput &input) {
 	return predicate;
 }
 
-//! array_pair(a, b): `a` (the element types are checked and widened by array_widen)
+//! array_pair(a, b): `a` (the element types are checked and widened by array_widen). With a NULL literal `b` it is a NULL
+//! literal: the macros' guard, array_pair(a, b) IS NULL OR b IS NULL, then reads no `a` where DuckDB folds no guard
+//! (a lambda body: transform(array(1), x -> arrays_overlap(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>))) is
+//! [NULL] over parquet, NullPropagation, live 3.5.10)
 ExprP BindArrayPair(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "array_pair", 2, 2);
+	auto &other = *input.children[1];
+	if (IsNullConstant(other) || NullLiteralThroughCasts(input.context, other)) {
+		return make_uniq<BoundConstantExpression>(Value(input.children[0]->GetReturnType()));
+	}
+	// (array_widen's right NULL literal over local data is that literal elsewhere: `a` stays read over VALUES)
+	if (IsMapLookupMarker(other) && IsNullConstant(*other.Cast<BoundFunctionExpression>().GetChildren()[0])) {
+		Builder b(input.context);
+		auto a = Arg(input, 0);
+		ExprP null_value = make_uniq<BoundConstantExpression>(Value(a->GetReturnType()));
+		return SparkLocalDataChoice(b, std::move(null_value), std::move(a));
+	}
 	return Arg(input, 0);
 }
 

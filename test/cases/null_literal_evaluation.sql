@@ -35,3 +35,17 @@ SELECT map_zip_with(map_from_arrays(array_insert(ai, 0, 0), ai), CAST(NULL AS MA
 SELECT id, zip_with(ai, ai, (x, y) -> x + y), arrays_zip(ai, array(5)), map_concat(m, map('z', 9)), array_repeat(k, 2) FROM nle ORDER BY id;
 
 SELECT id, zip_with(ai, CAST(NULL AS ARRAY<INT>), (x, y) -> x), arrays_zip(ai, CAST(NULL AS ARRAY<INT>)), map_concat(m, CAST(NULL AS MAP<STRING, INT>)), array_repeat(k, CAST(NULL AS INT)) FROM nle ORDER BY id;
+
+-- ArraysOverlap / ArrayUnion / ArrayExcept with a NULL literal input inside a lambda body (NullPropagation folds it
+-- there too), and with a call ConstantFolding makes a NULL literal (array_insert of a NULL array)
+SELECT id, transform(array(1), x -> arrays_overlap(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>))) FROM nle ORDER BY id;
+
+SELECT id, transform(array(1), x -> array_union(CAST(NULL AS ARRAY<INT>), array_insert(ai, 0, 0))) FROM nle ORDER BY id;
+
+SELECT id, transform(array(1), x -> arrays_overlap(ai, CAST(NULL AS ARRAY<INT>))), transform(array(1), x -> array_except(ai, array(x))) FROM nle ORDER BY id;
+
+SELECT transform(array(1), x -> arrays_overlap(array_insert(a, 0, 0), CAST(NULL AS ARRAY<INT>))) FROM VALUES (array(1)) AS v(a);
+
+SELECT id, array_union(array_insert(ai, 0, 0), array_insert(CAST(NULL AS ARRAY<INT>), 1, 1)) FROM nle ORDER BY id;
+
+SELECT id, array_except(array_insert(ai, 1, 9), array_insert(CAST(NULL AS ARRAY<INT>), 1, 1)), array_intersect(ai, array_insert(ai, 1, 1)) FROM nle ORDER BY id;

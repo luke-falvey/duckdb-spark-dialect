@@ -3511,6 +3511,20 @@ private:
 		return found;
 	}
 
+	//! A NULL literal, or a call that reads no column with one as an argument (at any depth)
+	static bool NullInputConstant(const ParsedExpression &expr) {
+		if (IsNullLiteral(expr)) {
+			return true;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION || ReadsColumn(expr)) {
+			return false;
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || NullInputConstant(child); });
+		return found;
+	}
+
 	//! Does `expr` call one of SharedArrayCalls (or the shared form a nested call became) anywhere?
 	static bool CallsArrayInsert(const ParsedExpression &expr) {
 		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
@@ -3557,8 +3571,11 @@ private:
 		// (array_union / array_intersect / array_except / arrays_overlap are NullIntolerant: with a NULL literal other
 		// input NullPropagation makes the call NULL before the array is evaluated, so it keeps the macro, whose guard
 		// folds: arrays_overlap(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>)) is NULL, live 3.5.10; seed 9171)
+		// (also a call that reads no column over a NULL literal, which ConstantFolding makes one first:
+		// array_union(array_insert(ai, 0, 0), array_insert(CAST(NULL AS ARRAY<INT>), 1, 1)) is NULL, live 3.5.10; the
+		// macro's array_widen folds it)
 		if (!insert) {
-			if (IsNullLiteral(func.GetArguments()[1].GetExpression())) {
+			if (NullInputConstant(func.GetArguments()[1].GetExpression())) {
 				return;
 			}
 		}
