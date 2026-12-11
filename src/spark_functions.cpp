@@ -11883,6 +11883,8 @@ bool VoidItemOutOfRange(const Expression &tagged) {
 // The rows come from Spark 3.5.10's expression classes (docs/plans/spark-parity/spark_nullable.md lists them with
 // their source lines) and are asserted against live Spark by test/test_spark_nullable.py.
 //===----------------------------------------------------------------------===//
+bool NullOutOfRangeBranchItems(ClientContext *context, unique_ptr<Expression> &expr);
+
 namespace {
 
 //! How a function's result follows its arguments (one row of the table)
@@ -12018,8 +12020,21 @@ bool SparkNullableCase(const BoundCaseExpression &case_expr, const vector<const 
 	// CaseWhen.nullable (a branch value or the ELSE is; no ELSE is NULL), after SimplifyConditionals: a branch that is
 	// never taken is dropped, one that is always taken ends the CASE. A value that raises (the dialect's error(...))
 	// returns nothing
+	// (a value's out-of-range item of the array constructor, its fold failing in a conditional's branch, is NULL once
+	// SimplifyExtractValueOps has run: if(CAST(NULL AS BOOLEAN), g, array(NULL)[3]) IS NULL is true, live 3.5.10)
+	bool branches = !case_expr.IsFoldable();
 	auto value_nullable = [&](const Expression &value) {
-		return !IsErrorCall(value) && SparkNullable(value, sources);
+		if (IsErrorCall(value)) {
+			return false;
+		}
+		if (SparkNullable(value, sources)) {
+			return true;
+		}
+		if (branches && value.IsFoldable()) {
+			auto copy = value.Copy();
+			return NullOutOfRangeBranchItems(nullptr, copy) && SparkNullable(*copy, sources);
+		}
+		return false;
 	};
 	// a branch that is always taken after one that may not be ends the CASE without an ELSE (SimplifyConditionals
 	// keeps CaseWhen(h :+ t.head, None), optimizer/expressions.scala:587-591): nullable
@@ -12562,6 +12577,8 @@ static bool NonNullableOverColumns(const Expression &expr, const NonNullColumns 
 bool SparkIsNondeterministic(const Expression &expr);
 bool IsSparkNondeterministic(const Expression &e);
 
+static bool IsSparkNullItem(const Expression &e);
+
 void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
                                   const NonNullColumns *nonnull = nullptr, bool window_local = true) {
 	ExpressionIterator::EnumerateChildren(
@@ -12596,6 +12613,42 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		if (auto stand_in = NotNullableStandIn(*(*children)[0])) {
 			(*children)[0] = stand_in->Copy();
 			return;
+		}
+		// an ANSI out-of-range item of the array constructor (spark_null_item) is declared not nullable
+		// (computeNullabilityFromArray), and so is a call over it that is not nullable over a non-nullable argument:
+		// count(array(1, k)[-1]), count(array(1, k)[2] + 1) and count(CAST(array(1, k)[5] AS STRING)) count every row,
+		// in a window too (4b conf-fuzz 109176, live 3.5.10). Read with each item under the type-free not-nullable tag
+		// (no constant: a constant condition would read as always true, CASE WHEN array(true, b)[5] THEN 1 END being
+		// nullable). Not count(DISTINCT ...) over one row: NullPropagation's count rewrite is for a plain count only
+		bool distinct = expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+		                expr->Cast<BoundAggregateExpression>().IsDistinct();
+		bool has_item = false;
+		auto read = (*children)[0]->Copy();
+		std::function<void(ExprP &)> stand_in_items = [&](ExprP &e) {
+			if (IsSparkNullItem(*e)) {
+				auto type = e->GetReturnType();
+				ScalarFunction tag(Identifier("spark_not_null_item"), {type}, type, NullItemKernel);
+				tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+				tag.SetFallible();
+				Builder b(context);
+				e = b.Kernel(tag, std::move(e));
+				has_item = true;
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(*e, [&](ExprP &child) { stand_in_items(child); });
+		};
+		stand_in_items(read);
+		if (!distinct && has_item && NonNullableExpression(*read)) {
+			auto type = (*children)[0]->GetReturnType();
+			auto value = NonNullStandIn(type);
+			if (!value.IsNull()) {
+				ExprP constant = make_uniq<BoundConstantExpression>(value);
+				if (constant->GetReturnType() != type) {
+					constant = BoundCastExpression::AddCastToType(context, std::move(constant), type);
+				}
+				(*children)[0] = std::move(constant);
+				return;
+			}
 		}
 		// any other value Spark declares not nullable (SparkNonNullable: hash(...), CAST(map(...) AS STRING)) is
 		// counted without being evaluated too
@@ -13712,7 +13765,8 @@ bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
 	}
 	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
 	return kernel && (StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys") ||
-	                  StringUtil::StartsWith(kernel->key, "map_null_key_raise"));
+	                  StringUtil::StartsWith(kernel->key, "map_null_key_raise") ||
+	                  StringUtil::StartsWith(kernel->key, "map_last_win_build"));
 }
 
 //! Expression::IsVolatile, except DuckDB's error() (VOLATILE so that it is not folded; raise_error and assert_true
@@ -17186,6 +17240,90 @@ static void MarkFailedBranchFolds(ClientContext &context, const Expression &expr
 
 static void RaiseFoldErrors(ClientContext &context, Expression &expr);
 
+//! SimplifyExtractValueOps on a failed branch fold: GetArrayItem(CreateArray(elems), IntegerLiteral(i)) out of range
+//! is a NULL literal, ANSI or not. Outside a conditional ConstantFolding raises first; in a conditional's branch the
+//! failing fold is only tagged, and the rewrite (no fold) then makes it NULL: if(CAST(NULL AS BOOLEAN), g,
+//! array(NULL)[3]) IS NULL is true and its || ascii(g) NULL under ANSI (4b conf-fuzz 9177, live 3.5.10). The
+//! dialect's item: list_extract(<constant list or list_value>, spark_ansi_index(<INT index>, len(..))), under its tags
+bool NullOutOfRangeBranchItems(ClientContext *context, unique_ptr<Expression> &expr) {
+	auto out_of_range = [&](const Expression &e) {
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !e.IsFoldable() || e.IsVolatile()) {
+			return false;
+		}
+		auto &func = e.Cast<BoundFunctionExpression>();
+		if (func.Function().GetName().GetIdentifierName() != "list_extract" || func.GetChildren().size() != 2) {
+			return false;
+		}
+		auto &base = *func.GetChildren()[0];
+		idx_t size;
+		if (base.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		    !base.Cast<BoundConstantExpression>().GetValue().IsNull() &&
+		    base.GetReturnType().id() == LogicalTypeId::LIST) {
+			// (the array constructor, folded: array(1, 2) reaches here as [1, 2]; a constant list folded from another
+			// call, split('a,b', ',')[5], is not told apart, as in NullConditionalConstantItems)
+			size = ListValue::GetChildren(base.Cast<BoundConstantExpression>().GetValue()).size();
+		} else if (base.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		           base.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value") {
+			size = base.Cast<BoundFunctionExpression>().GetChildren().size();
+		} else {
+			return false;
+		}
+		auto &index = *func.GetChildren()[1];
+		if (index.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
+		}
+		auto &check = index.Cast<BoundFunctionExpression>();
+		auto kernel = check.BindInfo() ? dynamic_cast<const SparkKernelData *>(check.BindInfo().get()) : nullptr;
+		if (!kernel || !StringUtil::StartsWith(kernel->key, "spark_ansi_index(") || check.GetChildren().size() != 2) {
+			return false;
+		}
+		const Expression *position = check.GetChildren()[0].get();
+		if (BoundCastExpression::IsCast(*position)) {
+			position = &BoundCastExpression::Child(position->Cast<BoundFunctionExpression>());
+		}
+		Value value;
+		// (without a context, a constant ordinal only)
+		if (position->GetReturnType().id() != LogicalTypeId::INTEGER || !position->IsFoldable()) {
+			return false;
+		}
+		if (position->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			value = position->Cast<BoundConstantExpression>().GetValue();
+		} else if (!context || !ExpressionExecutor::TryEvaluateScalar(*context, *position, value)) {
+			return false;
+		}
+		if (value.IsNull()) {
+			return false;
+		}
+		auto i = value.GetValue<int64_t>();
+		return i < 0 || i >= int64_t(size);
+	};
+	// (under the dialect's tags: spark_void_item, spark_not_nullable, spark_not_null_item)
+	const Expression *node = expr.get();
+	while (node->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = node->Cast<BoundFunctionExpression>();
+		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+		if (!kernel || func.GetChildren().empty() ||
+		    !(StringUtil::StartsWith(kernel->key, "spark_void_item(") ||
+		      StringUtil::StartsWith(kernel->key, "spark_not_nullable(") ||
+		      StringUtil::StartsWith(kernel->key, "spark_not_null_item("))) {
+			break;
+		}
+		node = func.GetChildren()[0].get();
+	}
+	if (out_of_range(*node)) {
+		auto alias = expr->GetAlias();
+		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+		expr->SetAlias(alias);
+		return true;
+	}
+	bool replaced = false;
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		replaced = NullOutOfRangeBranchItems(context, child) || replaced;
+	});
+	return replaced;
+}
+
+
 //! The operands of an And / Or (or a filter's conditions, DuckDB's split WHERE), left-associative as Spark parses them
 static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<unique_ptr<Expression>> &operands,
                                        bool is_or) {
@@ -17518,6 +17656,8 @@ static bool NullPropagatedFirst(ClientContext &context, const Expression &expr) 
 	return false;
 }
 
+static bool SparkFoldsToValue(ClientContext &context, const Expression &expr);
+
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	if (IsFailedBranchFold(expr)) {
 		return;
@@ -17618,6 +17758,11 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 			auto type = error.Type();
 			if (type == ExceptionType::INVALID_INPUT || type == ExceptionType::CONVERSION ||
 			    type == ExceptionType::OUT_OF_RANGE) {
+				// (DuckDB evaluates every operand of an And / Or in a value, Spark's eval stops where it is decided:
+				// 0 NOT BETWEEN 1 AND <failing> is Not(And(0 >= 1, ..)), true over no rows, CI seed 9175)
+				if (SparkFoldsToValue(context, expr)) {
+					return;
+				}
 				throw;
 			}
 		}
@@ -17700,6 +17845,11 @@ static bool IsFoldFailure(std::exception &ex) {
 }
 
 static SparkFold SparkFoldExpression(ClientContext &context, const Expression &expr, Value &value);
+
+static bool SparkFoldsToValue(ClientContext &context, const Expression &expr) {
+	Value value;
+	return SparkFoldExpression(context, expr, value) == SparkFold::VALUE;
+}
 const char *SparkConditionalAlias();
 const char *SparkIfAlias();
 const char *SparkCallAlias();
@@ -18848,6 +18998,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			}
 			// (the CASE was not foldable: its branches were conditional to ConstantFolding)
 			if (!spark_foldable) {
+				NullOutOfRangeBranchItems(&context, expr);
 				MarkFailedBranchFolds(context, *expr);
 			}
 		}
@@ -21198,6 +21349,27 @@ static bool LazyBinaryOperator(const Expression &expr) {
 	                  StringUtil::StartsWith(kernel->key, "spark_remainder("));
 }
 
+//! A call Spark evaluates left to right up to its first NULL child (Binary/Ternary/...Expression's nullSafeEval): one
+//! NULL for a NULL argument, not division and remainder (DivModLike evaluates its right side first), nor the arithmetic
+//! kernel that stands for them, nor a higher-order function
+bool SparkLeftToRightNullIntolerant(const BoundFunctionExpression &func) {
+	static const unordered_set<string> RIGHT_FIRST = {"/", "//", "%", "divide", "div", "mod", "fmod", "remainder",
+	                                                  "pmod"};
+	auto name = func.Function().GetName().GetIdentifierName();
+	if (name == "spark_kernel" && func.BindInfo()) {
+		// a kernel's key starts with the name of the function it runs (spark_divide(...)->...)
+		auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
+		name = key.substr(0, key.find('('));
+	}
+	// (the decimal kernels too: try_divide(dl0, 0 % d) evaluates 0 % d where dl0 is NULL, live 3.5.10)
+	bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
+	                   StringUtil::StartsWith(name, "spark_remainder") ||
+	                   StringUtil::StartsWith(name, "spark_decimal_divide") ||
+	                   StringUtil::StartsWith(name, "spark_decimal_remainder") || name == "spark_kernel";
+	return func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
+	       !func.Function().HasBindLambdaCallback() && !right_first;
+}
+
 //! the conditions under which `target` (a node of `expr`) is evaluated; false when it is not found or under a lambda
 //! `conditional`: the path passes a CASE / COALESCE, whose later inputs Spark's subexpression elimination leaves alone
 //! (EquivalentExpressions.childrenToRecurse); a concat / AND / OR / binary operator's are counted and hoisted
@@ -21271,6 +21443,21 @@ static bool LazyConditions(const Expression &expr, const Expression *target, vec
 		conditions.push_back(LazyNullTest(*children[0], false));
 		if (LazyConditions(*children[1], target, conditions, conditional)) {
 			return true;
+		}
+		conditions.resize(size);
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().GetChildren().size() >= 2 &&
+	    SparkLeftToRightNullIntolerant(expr.Cast<BoundFunctionExpression>())) {
+		// another null-intolerant call: a child is evaluated where the ones before it are not NULL (contains(
+		// format_number(x, -1), y) never evaluates y; conf-fuzz seed 109178, live 3.5.10)
+		auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
+		for (auto &child : children) {
+			if (LazyConditions(*child, target, conditions, conditional)) {
+				return true;
+			}
+			conditions.push_back(LazyNullTest(*child, false));
 		}
 		conditions.resize(size);
 		return false;
@@ -21450,10 +21637,24 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 		}
 		// a use outside a projection's list or a filter's conjuncts is strict: no root to search a lazy position in
 		const Expression *root = projection || filter ? expr.get() : nullptr;
+		// the columns read in this root, and those read only by a skipped second read (see below)
+		set<pair<idx_t, idx_t>> read;
+		vector<ColumnBinding> skipped;
+		std::function<void(const Expression &)> skip = [&](const Expression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = e.Cast<BoundColumnRefExpression>();
+				if (ref.Depth() == 0) {
+					skipped.push_back(ref.Binding());
+				}
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(e, skip);
+		};
 		std::function<void(const Expression &)> visit = [&](const Expression &e) {
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				auto &ref = e.Cast<BoundColumnRefExpression>();
 				if (ref.Depth() == 0) {
+					read.insert(LazyKey(ref.Binding()));
 					set<pair<idx_t, idx_t>> origins;
 					LazyOrigins(state, LazyKey(ref.Binding()), origins);
 					for (auto &origin : origins) {
@@ -21462,9 +21663,44 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 				}
 				return;
 			}
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				// an ANSI cast's error check reads its input a second time, for the message (and the ANSI null check,
+				// the divisor check and the subscript's bounds check read an operand again): one read in Spark, so one
+				// use; hex(y) over an INT column y is hex(CAST(y AS BIGINT)), deferred like CAST(y + 0L AS STRING)
+				// (4b conf-fuzz 109176, live 3.5.10)
+				auto &func = e.Cast<BoundFunctionExpression>();
+				auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+				if (kernel && !func.GetChildren().empty() &&
+				    (StringUtil::StartsWith(kernel->key, "spark_cast_error@@") ||
+				     StringUtil::StartsWith(kernel->key, "spark_ansi_null_check(") ||
+				     StringUtil::StartsWith(kernel->key, "spark_ansi_index("))) {
+					visit(*func.GetChildren()[0]);
+					for (idx_t i = 1; i < func.GetChildren().size(); i++) {
+						skip(*func.GetChildren()[i]);
+					}
+					return;
+				}
+				if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_nonzero(") && func.GetChildren().size() == 2) {
+					skip(*func.GetChildren()[0]);
+					visit(*func.GetChildren()[1]);
+					return;
+				}
+			}
 			ExpressionIterator::EnumerateChildren(e, visit);
 		};
 		visit(*expr);
+		// a skipped read is one use only where the column is read elsewhere in the root too (the cast's value, the
+		// subscript's list_extract, the division's operand); otherwise it is a use of its own, strict
+		for (auto &binding : skipped) {
+			if (read.count(LazyKey(binding))) {
+				continue;
+			}
+			set<pair<idx_t, idx_t>> origins;
+			LazyOrigins(state, LazyKey(binding), origins);
+			for (auto &origin : origins) {
+				uses[origin].push_back(LazyUse {nullptr, nullptr, nullptr});
+			}
+		}
 	});
 }
 
@@ -21605,6 +21841,45 @@ static void LazyConstructorItems(ClientContext &context, LazyColumnsState &state
 	}
 }
 
+//! A foldable part of `expr` (Spark's sense: no higher-order function) whose folding fails
+//! Whether `node` is under a Spark conditional in `root` (any of its children, the first condition too): Spark's
+//! ConstantFolding tags a failing fold in a child of a non-foldable ConditionalExpression (If, CaseWhen, Coalesce)
+//! instead of raising it (expressions.scala:60-92). Not the dialect's own CASEs (null guards, a call's CASE, IN's)
+static bool SparkConditionalNode(ClientContext &context, const Expression &expr, bool calls);
+static bool UnderConditional(ClientContext &context, const Expression &root, const Expression *node) {
+	bool found = false;
+	std::function<bool(const Expression &, bool)> walk = [&](const Expression &e, bool conditional) {
+		if (&e == node) {
+			found = conditional;
+			return true;
+		}
+		// (not the calls Spark rewrites to one: right(CAST(contains(format_number(x, -1), y) AS STRING), 2) over a column
+		// y with a failing fold raises over no rows, live 3.5.10)
+		bool here = conditional || SparkConditionalNode(context, e, false);
+		bool done = false;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+			if (!done) {
+				done = walk(child, here);
+			}
+		});
+		return done;
+	};
+	walk(root, false);
+	return found;
+}
+
+static bool ContainsFailingFold(ClientContext &context, const Expression &expr) {
+	if (expr.IsFoldable() && !expr.IsVolatile() && !ContainsSubquery(expr) && !ContainsHigherOrderFunction(expr)) {
+		Value value;
+		return expr.CanThrow() && !ExpressionExecutor::TryEvaluateScalar(context, expr, value);
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsFailingFold(context, child);
+	});
+	return found;
+}
+
 static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 	LazyColumnsState state;
 	LazyCollect(plan, state);
@@ -21643,6 +21918,7 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 				}
 			}
 			vector<ExprP> guards;
+			bool plain_use = false;
 			for (idx_t i = 0; lazy && i < found->second.size(); i++) {
 				auto &use = found->second[i];
 
@@ -21681,12 +21957,25 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 					lazy = false;
 					break;
 				}
+				// (a use in a Spark conditional, its first condition or argument too, is a conditional branch for
+				// ConstantFolding: CASE WHEN contains(format_number(x, -1), y) THEN 1 END over no rows raises nothing;
+				// one in a CASE the dialect binds for a call is not: element_at(array(1, 2), length(...)) raises, live)
+				plain_use = plain_use || !UnderConditional(context, *use.root, use.node);
 				ExprP guard;
 				for (auto &condition : conditions) {
 					auto over = LazyOverProducer(state, *condition, producer, routes[0]);
-					if (!over || SubtreeCanThrow(*over)) {
+					if (!over) {
 						lazy = false;
 						break;
+					}
+					if (SubtreeCanThrow(*over)) {
+						// a condition that can raise is one Spark evaluates before the column, at the use: where it raises
+						// for a row that reaches the use, the use raises it too; for a row that does not (a filter between
+						// them), it must not raise here: TRY, a failure counting as not reached (contains(format_number(x,
+						// -1), y) over a CTE column y; conf-fuzz seed 109178, live 3.5.10)
+						auto tried = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, LogicalType::BOOLEAN);
+						tried->GetChildrenMutable().push_back(std::move(over));
+						over = std::move(tried);
 					}
 					guard = guard ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(guard),
 					                                                    std::move(over))
@@ -21696,7 +21985,11 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 					guards.push_back(std::move(guard));
 				}
 			}
-			if (!lazy || guards.empty()) {
+			// (inlined where it is no conditional branch, ConstantFolding folds the column's foldable parts and raises a
+			// failure while optimizing, over no rows too: WITH c AS (SELECT s || CAST('a' AS INT) y, ...) SELECT
+			// contains(format_number(x, -1), y) FROM c raises CAST_INVALID_INPUT under ANSI, live 3.5.10; the column
+			// stays as it is for FoldErrorsPlan)
+			if (!lazy || guards.empty() || (plain_use && ContainsFailingFold(context, *expr))) {
 				continue;
 			}
 			auto when = std::move(guards[0]);
@@ -21903,6 +22196,9 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 				if (!alias.empty() && !marked) {
 					expr->SetAlias(alias);
 				}
+				// (the CASE was not foldable: its branches were conditional to ConstantFolding)
+				NullOutOfRangeBranchItems(&context, expr);
+				MarkFailedBranchFolds(context, *expr);
 				return;
 			}
 			checks.erase(checks.begin() + i);
@@ -21918,6 +22214,8 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 			if (!alias.empty() && !marked) {
 				expr->SetAlias(alias);
 			}
+			NullOutOfRangeBranchItems(&context, expr);
+			MarkFailedBranchFolds(context, *expr);
 		}
 		return;
 	}
@@ -22265,7 +22563,9 @@ static bool CollectTables(const Expression &expr, unordered_set<idx_t> &tables, 
 //! An argument Spark's generated code may leave unevaluated, worth guarding: it can raise and is not folded (it may be
 //! volatile, as error() is: guarded, it is still evaluated at most once per row)
 static bool GuardableArgument(const Expression &expr) {
-	return !expr.IsFoldable() && expr.CanThrow() && !ContainsSubquery(expr);
+	// (a higher-order function is never foldable in Spark, also over a constant array: si * transform(array(), x ->
+	// 0)[2] is NULL for a NULL si under ANSI, the subscript never evaluated; live 3.5.10, conf-fuzz seed 109178)
+	return (!expr.IsFoldable() || ContainsHigherOrderFunction(expr)) && expr.CanThrow() && !ContainsSubquery(expr);
 }
 
 //! The alias that marks a guard (an inner expression's alias names nothing); an And / Or operand's guard (evaluated
@@ -22442,7 +22742,7 @@ static bool GuardableOperand(const Expression &expr, bool conditional, ClientCon
 	if (!expr.CanThrow() || ContainsSubquery(expr)) {
 		return false;
 	}
-	if (!expr.IsFoldable()) {
+	if (!expr.IsFoldable() || ContainsHigherOrderFunction(expr)) {
 		return true;
 	}
 	if (!conditional || !context) {
@@ -22596,23 +22896,8 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		                  type != ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
 		                  func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING;
 		// any other call that is NULL for a NULL argument: Spark's Binary/Ternary/...Expression evaluates its children
-		// left to right up to the first NULL (nullSafeEval, nullSafeCodeGen); not division and remainder, which
-		// evaluate their right side first (DivModLike), nor the arithmetic kernel that stands for them
-		static const unordered_set<string> RIGHT_FIRST = {"/", "//", "%", "divide", "div", "mod", "fmod", "remainder",
-		                                                  "pmod"};
-		auto name = func.Function().GetName().GetIdentifierName();
-		if (name == "spark_kernel" && func.BindInfo()) {
-			// a kernel's key starts with the name of the function it runs (spark_divide(...)->...)
-			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
-			name = key.substr(0, key.find('('));
-		}
-		// (the decimal kernels too: try_divide(dl0, 0 % d) evaluates 0 % d where dl0 is NULL, live 3.5.10)
-		bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
-		                   StringUtil::StartsWith(name, "spark_remainder") ||
-		                   StringUtil::StartsWith(name, "spark_decimal_divide") ||
-		                   StringUtil::StartsWith(name, "spark_decimal_remainder") || name == "spark_kernel";
-		bool null_intolerant = func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
-		                       !func.Function().HasBindLambdaCallback() && !right_first;
+		// left to right up to the first NULL (nullSafeEval, nullSafeCodeGen)
+		bool null_intolerant = SparkLeftToRightNullIntolerant(func);
 		if (comparison || null_intolerant) {
 			children = &func.GetChildrenMutable();
 		}
@@ -22867,6 +23152,13 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 		// subexpression; min(CAST(f AS SMALLINT) div 100) FILTER (WHERE id > 1) casts no excluded row; conf-fuzz 9169)
 		if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_nonzero(") && func.GetChildren().size() == 2) {
 			CseCount(*func.GetChildren()[1], counts);
+			return;
+		}
+		// (and the ANSI subscript's bounds check, spark_ansi_index(i, len(a)), reads the array again for its length:
+		// GetArrayItem evaluates its array once, so an array computed by a higher-order function is no repeated
+		// subexpression, evaluated for every row: si * transform(ai, x -> 0)[20] is NULL for a NULL si; live 3.5.10)
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index(") && !func.GetChildren().empty()) {
+			CseCount(*func.GetChildren()[0], counts);
 			return;
 		}
 	}
@@ -24174,21 +24466,10 @@ static void StripConditionalMarksExpression(Expression &expr) {
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { StripConditionalMarksExpression(child); });
 }
 
-//! The call marks (SparkCallCase) below a conditional the user wrote: ConstantFolding folds its children as
-//! conditional branches and keeps what fails unfolded for good (Spark 3.5 tags it), so a call there never raises while
-//! optimizing, also once SimplifyConditionals (NullPropagationPlan here) has replaced the conditional by a branch
-//! (NOT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) over no rows is empty, live 3.5.10)
-static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, bool in_conditional) {
-	if (in_conditional && (expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias())) {
-		expr.SetAlias(Identifier(""));
-	}
-	if (in_conditional && OrderedInCase(expr)) {
-		// (NOT if(true, i IN (i, CAST('a' AS INT)), false) over no rows is empty under ANSI, live 3.5.10)
-		auto &first = *expr.Cast<BoundCaseExpression>().CaseChecksMutable()[0].when_expr;
-		if (first.GetAlias().empty()) {
-			first.SetAlias(Identifier(SparkBranchFoldedAlias()));
-		}
-	}
+//! Whether `expr` is a conditional in Spark (If, CaseWhen, Coalesce, ...), whose children ConstantFolding folds as
+//! conditional branches: a conditional the user wrote (SparkUserConditional; not a call's own CASE, SparkCallCase),
+//! decode's CASE, or (`calls`) a call Spark rewrites to one (right, regr_avgx ...)
+static bool SparkConditionalNode(ClientContext &context, const Expression &expr, bool calls) {
 	// decode(e, s1, r1, ..., d) is CaseWhen in Spark, and the grammar spells it as a CASE with no conditional mark: its
 	// conditions are all `e IS NOT DISTINCT FROM s` (a CASE of that shape the dialect builds otherwise is only demoted,
 	// leaving its calls as they were); a call's own CASE is no conditional (a view's select item, named by it)
@@ -24218,8 +24499,26 @@ static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, 
 		}
 		return false;
 	};
-	bool conditional = in_conditional || decode_case() ||
-	                   (!SparkCallCase(context, expr) && SparkUserConditional(context, expr)) || conditional_call();
+	return decode_case() || (!SparkCallCase(context, expr) && SparkUserConditional(context, expr)) ||
+	       (calls && conditional_call());
+}
+
+//! The call marks (SparkCallCase) below a conditional the user wrote: ConstantFolding folds its children as
+//! conditional branches and keeps what fails unfolded for good (Spark 3.5 tags it), so a call there never raises while
+//! optimizing, also once SimplifyConditionals (NullPropagationPlan here) has replaced the conditional by a branch
+//! (NOT if(true, array_contains(ai, length(regexp_extract('0', '', 3))), false) over no rows is empty, live 3.5.10)
+static void DemoteCallMarksExpression(ClientContext &context, Expression &expr, bool in_conditional) {
+	if (in_conditional && (expr.GetAlias() == SparkCallAlias() || expr.GetAlias() == SparkCallWhenAlias())) {
+		expr.SetAlias(Identifier(""));
+	}
+	if (in_conditional && OrderedInCase(expr)) {
+		// (NOT if(true, i IN (i, CAST('a' AS INT)), false) over no rows is empty under ANSI, live 3.5.10)
+		auto &first = *expr.Cast<BoundCaseExpression>().CaseChecksMutable()[0].when_expr;
+		if (first.GetAlias().empty()) {
+			first.SetAlias(Identifier(SparkBranchFoldedAlias()));
+		}
+	}
+	bool conditional = in_conditional || SparkConditionalNode(context, expr, true);
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
 		DemoteCallMarksExpression(context, child, conditional);
 	});
@@ -32282,6 +32581,12 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		                        check_lengths ? MapLastWinBuildKernel<true> : MapLastWinBuildKernel<false>);
 		build_fn.SetFallible();
 		build_fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		// (VOLATILE for DuckDB only unless the whole map is constant, as the default policy's key check: a key the
+		// dialect folds to NULL later, elt(5, 0, st.b), built no map over no rows in Spark, whose CreateMap with a
+		// column is not foldable; CI seed 9175)
+		if (!keys->IsFoldable() || !values->IsFoldable()) {
+			build_fn.SetVolatile();
+		}
 		return b.Kernel(build_fn, std::move(keys), std::move(values));
 	}
 	if (check_lengths && keys->GetReturnType().id() == LogicalTypeId::LIST &&

@@ -376,16 +376,6 @@ INVALID_ARRAY_INDEX (post-sign-off; p3b)."""
 example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS ast FROM range(2)) WHERE chr(-2147483648) <=> nullif(' x ', ast[0])"
 
 [[difference]]
-signature = "duck_error|*CAST_INVALID_INPUT*"
-sql = '''(?is)\bWITH\b.*\bnvl2\s*\(\s*CAST\s*\(\s*(true|false|NULL)\s+AS\b'''
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """Deterministic in Spark; emulation deferred (ANSI; conf fuzz seed 9129; Spark expert, live 3.5.10): a constant
-nvl2 condition makes SimplifyConditionals drop the branch that reads a CTE / derived column x, CollapseProject inlines x
-into the remaining lazy branch (coalesce past a non-nullable value), so x's failing ANSI cast never runs; the dialect
-computes the CTE projection for every row (the derived-column inlining family)."""
-example = "WITH c AS (SELECT id, CAST(CAST(id AS STRING) || 'x' AS INT) AS x FROM range(2)) SELECT id, nvl2(CAST(false AS SMALLINT), coalesce(id, CASE id WHEN x THEN id ELSE 0 END), 3L) AS r FROM c"
-
-[[difference]]
 signature = "duck_error|*_LEGACY_ERROR_TEMP_2043*"
 sql = '''(?is)\bWHERE\b.*\bnegative\s*\('''
 conf = { "spark.sql.ansi.enabled" = "true" }
