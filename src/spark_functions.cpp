@@ -19163,7 +19163,7 @@ static bool InWithNullLiteral(ClientContext &context, const Expression &expr, bo
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
 		// a list item that is NULL once ConstantFolding has run (the same batch as ReplaceNullWithFalseInPredicate):
 		// a NULL literal, or an item Spark folds to NULL (size(CAST(NULL AS ARRAY<INT>)) under ANSI, conf-fuzz seed
-		// 9153; date_format(NULL, 'y'), whose session zone is foldable in Spark but VOLATILE in DuckDB, seed 9163)
+		// 9153; date_format(NULL, 'y'), whose session zone is foldable: CONSISTENT_WITHIN_QUERY, seed 9163)
 		// ConstantFolding runs first: an operand (value or item, before or after the NULL one) that raises when
 		// folded raises in Spark too, so the IN is not rewritten (WHERE s NOT IN ('x', date_format(NULL, 'y'),
 		// CAST(CAST('a' AS INT) AS STRING)) raises CAST_INVALID_INPUT under ANSI; live 3.5.10), except under a
