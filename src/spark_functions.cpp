@@ -6493,6 +6493,20 @@ void DateToTimestampCheckedKernel(DataChunk &args, ExpressionState &, Vector &re
 	});
 }
 
+//! TRY_CAST(date AS TIMESTAMP) where Spark's generated code returns the long's default for an overflow
+//! (BindTryCastValue): the day's midnight, or the second argument when its microseconds pass a LONG
+void DateToTimestampOrKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, timestamp_t, timestamp_t>(
+	    args.data[0], args.data[1], result, args.size(), [](date_t date, timestamp_t fallback) {
+		    int64_t micros;
+		    if (!date.IsFinite() || __builtin_mul_overflow(int64_t(date.days), Interval::MICROS_PER_DAY, &micros) ||
+		        !timestamp_t(micros).IsFinite()) {
+			    return fallback;
+		    }
+		    return timestamp_t(micros);
+	    });
+}
+
 void IntegralSecondsToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto convert = [](int64_t seconds) -> optional<timestamp_t> {
 		if (seconds < NumericLimits<int64_t>::Minimum() / Interval::MICROS_PER_SEC) {
@@ -11443,7 +11457,8 @@ static bool CharLiteralPadding(ClientContext &context, vector<ExprP *> &operands
 		return false;
 	}
 	auto n = idx_t(CharLength(CharColumnOperand(**operands[column_index])->GetReturnType()));
-	vector<pair<ExprP *, string>> literals;
+	vector<pair<ExprP *, Value>> items;
+	vector<idx_t> lengths; // of the items that are not NULL, in order
 	idx_t target = n;
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (i == column_index) {
@@ -11459,20 +11474,32 @@ static bool CharLiteralPadding(ClientContext &context, vector<ExprP *> &operands
 			if (!in_list) {
 				return true; // a NULL literal: no padding
 			}
-			continue;
+		} else {
+			lengths.push_back(Utf8CharCount(StringValue::Get(value)));
+			target = MaxValue(target, lengths.back());
 		}
-		auto text = StringValue::Get(value);
-		target = MaxValue(target, Utf8CharCount(text));
-		literals.emplace_back(operands[i], text);
+		items.emplace_back(operands[i], value);
 	}
-	for (auto &literal : literals) {
-		auto length = Utf8CharCount(literal.second);
-		if (length >= target) {
+	// In of literals: list.zip(literalCharLengths) ++ nulls. The lengths are those of the items that are not NULL,
+	// zipped with the list as written, so after a NULL item an item is padded by the length of another one, and the
+	// last items (as many as there are NULLs) are dropped for the NULLs: IN (CAST(NULL AS STRING), 'ab') never
+	// matches 'ab' (live 3.5.10, local tables seed 9177). A dropped item becomes a NULL (the NULLs are there anyway)
+	for (idx_t k = 0; k < items.size(); k++) {
+		auto &operand = *items[k].first;
+		auto type = operand->GetReturnType();
+		auto &value = items[k].second;
+		if (k >= lengths.size() || value.IsNull()) {
+			if (!value.IsNull() || operand->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				operand = VarcharRelabel(make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)), type);
+			}
 			continue;
 		}
-		auto &operand = *literal.first;
-		auto type = operand->GetReturnType();
-		auto padded = make_uniq<BoundConstantExpression>(Value(literal.second + string(target - length, ' ')));
+		if (lengths[k] >= target) {
+			continue; // (alwaysPad = false)
+		}
+		// rpad(item, target): target is no shorter than any item
+		auto text = StringValue::Get(value);
+		auto padded = make_uniq<BoundConstantExpression>(Value(text + string(target - Utf8CharCount(text), ' ')));
 		operand = VarcharRelabel(std::move(padded), type);
 	}
 	if (target == n) {
@@ -23122,7 +23149,7 @@ static bool SparkNullIntolerantNode(const Expression &expr) {
 	    "~",          "<<",         ">>",         "shiftleft_impl", "shiftright_impl", "bit_count", "length",
 	    "upper",      "lower",      "initcap",    "reverse",     "soundex",     "md5",        "sha1",
 	    "sha256",     "crc32_impl", "hex",        "substr_impl", "instr",       "repeat_checked", "lpad_impl",
-	    "rpad_impl",  "translate",  "split_impl", "levenshtein_impl", "map_keys", "map_values", "list_contains",
+	    "rpad_impl",  "translate",  "translate_impl", "split_impl", "levenshtein_impl", "map_keys", "map_values", "list_contains",
 	    "array_contains", "date_add_days", "date_sub_days", "int_wrap", "year", "month", "day", "hour", "minute",
 	    "second",     "exp",        "sin",        "cos",         "tan",         "degrees",    "radians",
 	    "strlen",     "make_date_checked", "regexp_replace_java", "encode_charset", "decode_charset",
@@ -23298,7 +23325,7 @@ static bool StrictNullNode(const Expression &expr, vector<const Expression *> &c
 	static const unordered_set<string> FUNCTIONS = {
 	    "+",      "-",       "*",      "&",       "|",         "^",          "~",           "<<",
 	    ">>",     "length",  "strlen", "upper",   "lower",     "initcap",    "reverse",     "soundex",
-	    "md5",    "sha1",    "sha256", "crc32_impl", "hex",    "substr_impl", "translate",  "levenshtein_impl",
+	    "md5",    "sha1",    "sha256", "crc32_impl", "hex",    "substr_impl", "translate",  "translate_impl", "levenshtein_impl",
 	    "map_keys", "map_values", "year", "month", "day",      "hour",       "minute",      "second",
 	    "sin",    "cos",     "exp",    "degrees", "radians",   "bit_count",  "abs",         "ceil",
 	    "floor"};
@@ -30910,7 +30937,21 @@ LogicalType SparkWiderCommonType(ClientContext &context, const vector<LogicalTyp
 //! in_list: args are an IN's value and list. ApplyCharTypePadding pads the literals of `<CHAR column> IN (<foldable
 //! values>)` (and the column, to the longest literal) and nothing else: a CHAR common type casts with DuckDB's padding
 //! CHAR cast there, Spark's Cast (no padding) elsewhere
+ExprP CharValueAsText(ClientContext &context, ExprP value);
+
 void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
+	if (in_list && args.size() > 1 && args[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	    CharLength(args[0]->GetReturnType()) >= 0) {
+		// InConversion casts every operand, the value too, to the common type when an item is not a string (an untyped
+		// NULL, a number): the value is no attribute then, and ApplyCharTypePadding pads nothing (ch IN ('ab', NULL)
+		// does not match 'ab   ', live 3.5.10)
+		for (idx_t i = 1; i < args.size(); i++) {
+			if (args[i]->GetReturnType().id() != LogicalTypeId::VARCHAR) {
+				args[0] = CharValueAsText(b.context, std::move(args[0]));
+				break;
+			}
+		}
+	}
 	vector<LogicalType> types;
 	for (auto &arg : args) {
 		types.push_back(arg->GetReturnType());
@@ -30993,10 +31034,19 @@ ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in, ClientContext &context) 
 	null_check.when_expr = std::move(is_null);
 	null_check.then_expr = make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN));
 	ordered->CaseChecksMutable().push_back(std::move(null_check));
+	// the comparisons stand for the In: ApplyCharTypePadding pads a CHAR column's In only when every item is foldable
+	// (CharLiteralPadding), so with another item the column is compared as it is, not as in a comparison of its own
+	// (ch NOT IN (nvl(rpad(vc, 2, vc), 'q'), lcase('é')) is true for 'é    ', local tables seed 9177, live 3.5.10)
+	bool all_foldable = true;
+	for (idx_t i = 1; i < children.size(); i++) {
+		all_foldable = all_foldable && children[i]->IsFoldable();
+	}
+	auto char_column = all_foldable ? nullptr : CharColumnOperand(*children[0]);
 	for (idx_t i = 1; i < children.size(); i++) {
 		BoundCaseCheck check;
+		auto value = char_column ? CharValueAsText(context, char_column->Copy()) : children[0]->Copy();
 		check.when_expr =
-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, children[0]->Copy(), children[i]->Copy());
+		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(value), children[i]->Copy());
 		check.then_expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 		ordered->CaseChecksMutable().push_back(std::move(check));
 	}
@@ -36568,6 +36618,36 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	bool keeps_nullability = (SparkKindOf(source) == SparkTypeKind::STRING &&
 	                          SparkKindOf(target) == SparkTypeKind::BINARY) ||
 	                         SparkModelCanUpCast(e->GetReturnType(), input.children.size() > 2 ? NtzType() : target);
+	// Spark's nullability lie: TRY_CAST of a DATE to TIMESTAMP / TIMESTAMP_NTZ is an up-cast, so it is not nullable when
+	// the date is not, and the generated code drops the NULL that TryCast catches daysToMicros' "long overflow" into:
+	// the value is the long's default, -1 (1969-12-31 23:59:59.999999 UTC). try_cast(date_from_unix_date(hash(k)) AS
+	// TIMESTAMP) - INTERVAL 0 MINUTE is that instant over a table (conf-fuzz seed 209175, live 3.5.10); a constant
+	// folds through the interpreted TryCast to NULL, and a nullable date is NULL. (Over a local relation Spark's
+	// interpreted projection writes 0 instead: the dialect follows the generated code.)
+	bool overflow_is_default = source.id() == LogicalTypeId::DATE && target.id() == LogicalTypeId::TIMESTAMP &&
+	                           keeps_nullability && !e->IsFoldable() && !SparkNullable(*e, nullptr);
+	if (overflow_is_default) {
+		// (a kernel, not coalesce(try_cast, -1): the TRY_CAST is not nullable, so NullPropagation would keep only it)
+		ExprP fallback;
+		if (input.children.size() > 2) {
+			fallback = b.Constant(Value::TIMESTAMP(timestamp_t(-1))); // (a wall clock: no zone)
+		} else {
+			// the instant -1 as the session's wall clock (timestamp_micros(-1))
+			vector<ExprP> at_utc;
+			at_utc.push_back(b.Constant(Value("UTC")));
+			at_utc.push_back(b.Constant(Value::TIMESTAMP(timestamp_t(-1))));
+			fallback = b.Cast(b.Spark("instant_wall", b.Call("timezone", std::move(at_utc))), LogicalType::TIMESTAMP);
+		}
+		ScalarFunction function(Identifier("spark_date_to_timestamp_or"), {LogicalType::DATE, LogicalType::TIMESTAMP},
+		                        LogicalType::TIMESTAMP, DateToTimestampOrKernel);
+		vector<ExprP> args;
+		args.push_back(b.Cast(std::move(e), LogicalType::DATE));
+		args.push_back(std::move(fallback));
+		auto result = b.Kernel(function, std::move(args));
+		return input.children.size() > 2
+		           ? MarkNtz(b, std::move(result), input.children[2]->GetReturnType().id() == LogicalTypeId::VARCHAR)
+		           : std::move(result);
+	}
 	auto result = SparkTryCast(b, std::move(e), target, input.children.size() > 2);
 	if (!keeps_nullability) {
 		result = NullableValue(b, std::move(result));

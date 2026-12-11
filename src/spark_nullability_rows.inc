@@ -105,6 +105,7 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"substr_impl", SparkNullRule::CHILDREN, "Substring"},
     {"substring_index_impl", SparkNullRule::CHILDREN, "SubstringIndex"},
     {"translate", SparkNullRule::CHILDREN, "StringTranslate"},
+    {"translate_impl", SparkNullRule::CHILDREN, "StringTranslate"},
     {"trim", SparkNullRule::CHILDREN, "StringTrim"},
     {"ucase", SparkNullRule::CHILDREN, "Upper"},
     {"upper", SparkNullRule::CHILDREN, "Upper"},
