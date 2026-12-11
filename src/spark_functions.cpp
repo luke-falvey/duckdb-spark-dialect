@@ -32126,11 +32126,13 @@ ExprP SparkNeverFolded(Builder &b, ExprP value);
 ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	vector<ExprP> args;
+	vector<ExprP> evaluated;
 	ExprP any_null;
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		auto arg = Arg(input, i);
 		auto is_null = b.IsNull(arg->Copy());
 		any_null = any_null ? b.Or(std::move(any_null), std::move(is_null)) : std::move(is_null);
+		evaluated.push_back(arg->Copy());
 		args.push_back(std::move(arg));
 	}
 	if (args.empty()) {
@@ -32180,7 +32182,33 @@ ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 	auto type = result->GetReturnType();
 	// (MapConcat is never folded in Spark 3.5.10, not even map_concat(NULL, NULL): live, its optimized plan keeps the
 	// call, so a NULL argument makes no NULL literal for NullPropagation)
-	return SparkNeverFolded(b, b.Case(std::move(any_null), b.NullOf(type), std::move(result)));
+	// MapConcat evaluates every map before it sees a NULL one: a NULL literal argument still has the others evaluated
+	// (map_concat(<failing>, CAST(NULL AS MAP<INT, INT>)) raises, live 3.5.10)
+	// (only a NULL literal needs this: a runtime NULL is found by any_null, which evaluates every map first)
+	ExprP null_result = b.NullOf(type);
+	idx_t first_literal = evaluated.size();
+	for (idx_t i = 0; i < evaluated.size(); i++) {
+		if (IsNullConstant(*evaluated[i]) || IsNullLiteralArgument(*evaluated[i])) {
+			first_literal = i;
+			break;
+		}
+	}
+	if (first_literal > 0 && first_literal < evaluated.size()) {
+		// (left to right, stopping at the first NULL map: the maps before the NULL literal are evaluated)
+		FunctionBinder binder(input.context);
+		vector<ExprP> discard;
+		discard.push_back(b.NullOf(type));
+		for (idx_t j = 0; j < first_literal; j++) {
+			discard.push_back(evaluated[j]->Copy());
+		}
+		ExprP first_null =
+		    binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("spark_eval_discard"), std::move(discard));
+		for (idx_t i = first_literal; i-- > 0;) {
+			first_null = b.Case(b.IsNull(evaluated[i]->Copy()), b.NullOf(type), std::move(first_null));
+		}
+		null_result = std::move(first_null);
+	}
+	return SparkNeverFolded(b, b.Case(std::move(any_null), std::move(null_result), std::move(result)));
 }
 
 //! (keys, values) -> keys, once each row's two lists have the same length (ArrayBasedMapBuilder.putAll checks it
