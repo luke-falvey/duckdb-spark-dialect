@@ -97,3 +97,15 @@ SELECT id, size(map(CAST(NULL AS STRING), 1)) FROM mcl ORDER BY id;
 SELECT id, size(map('a', 1, 'a', 2)) FROM mcl ORDER BY id;
 
 SELECT id, size(nvl(map('a', 1, 'a', 2), map('x', 2))) FROM mcl ORDER BY id;
+
+-- @setup
+CREATE TABLE mcm (id INT, m MAP<INT, INT>) USING parquet;
+
+-- @setup
+INSERT INTO mcm VALUES (1, map(1, 10, 2, 20)), (2, NULL);
+
+SELECT id, m[CAST('a' AS INT)] FROM mcm ORDER BY id;
+
+SELECT id, m[1], m[3], m['2'] FROM mcm ORDER BY id;
+
+SELECT count(*) FROM mcm WHERE m[CAST('a' AS INT)] IS NULL AND false;
