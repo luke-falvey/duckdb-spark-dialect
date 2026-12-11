@@ -22238,7 +22238,9 @@ static bool CollectTables(const Expression &expr, unordered_set<idx_t> &tables, 
 //! An argument Spark's generated code may leave unevaluated, worth guarding: it can raise and is not folded (it may be
 //! volatile, as error() is: guarded, it is still evaluated at most once per row)
 static bool GuardableArgument(const Expression &expr) {
-	return !expr.IsFoldable() && expr.CanThrow() && !ContainsSubquery(expr);
+	// (a higher-order function is never foldable in Spark, also over a constant array: si * transform(array(), x ->
+	// 0)[2] is NULL for a NULL si under ANSI, the subscript never evaluated; live 3.5.10, conf-fuzz seed 109178)
+	return (!expr.IsFoldable() || ContainsHigherOrderFunction(expr)) && expr.CanThrow() && !ContainsSubquery(expr);
 }
 
 //! The alias that marks a guard (an inner expression's alias names nothing); an And / Or operand's guard (evaluated
@@ -22415,7 +22417,7 @@ static bool GuardableOperand(const Expression &expr, bool conditional, ClientCon
 	if (!expr.CanThrow() || ContainsSubquery(expr)) {
 		return false;
 	}
-	if (!expr.IsFoldable()) {
+	if (!expr.IsFoldable() || ContainsHigherOrderFunction(expr)) {
 		return true;
 	}
 	if (!conditional || !context) {
