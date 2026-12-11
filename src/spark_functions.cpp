@@ -12457,6 +12457,7 @@ static bool NonNullableOverColumns(const Expression &expr, const NonNullColumns 
 }
 
 bool SparkIsNondeterministic(const Expression &expr);
+bool IsSparkNondeterministic(const Expression &e);
 
 void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
                                   const NonNullColumns *nonnull = nullptr) {
@@ -12479,7 +12480,7 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 			children = &window.GetChildrenMutable();
 		}
 	}
-	if (children && children->size() == 1 && SparkIsNondeterministic(*(*children)[0])) {
+	if (children && children->size() == 1 && IsSparkNondeterministic(*(*children)[0])) {
 		// not for a nondeterministic argument: Spark rejects it at analysis (AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_
 		// EXPRESSION, a check the dialect does not make); evaluated, it fails as the query does (count(map(CASE WHEN
 		// rand() < 2 THEN NULL END, 1)) raises NULL_MAP_KEY instead of counting)
@@ -16352,7 +16353,7 @@ static bool SparkUpdateFragments(const BoundAggregateExpression &aggregate, vect
 	}
 	if (args.size() == 1 && name == "count") {
 		auto &arg = *args[0];
-		if (!SparkIsNondeterministic(arg) &&
+		if (!IsSparkNondeterministic(arg) &&
 		    (IsSparkMapConstructor(arg) || (NonNullableExpression(arg) && !NonNullStandIn(arg.GetReturnType()).IsNull()))) {
 			// NullPropagation makes it count(1) before codegen: its argument is in no update expression
 			return true;
@@ -16510,7 +16511,7 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		bool count = aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct();
 		bool discarded = hoisted.empty();
 		for (auto &arg : aggregate.GetChildrenMutable()) {
-			if (count && !SparkIsNondeterministic(*arg) &&
+			if (count && !IsSparkNondeterministic(*arg) &&
 			    (IsSparkMapConstructor(*arg) ||
 			     (NonNullableExpression(*arg) && !NonNullStandIn(arg->GetReturnType()).IsNull()))) {
 				// count(map(...)) or of any value Spark declares not nullable never evaluates it (CountOfConstructorPlan,
