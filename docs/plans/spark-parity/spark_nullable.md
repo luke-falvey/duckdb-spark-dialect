@@ -41,6 +41,10 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `map` | CHILDREN | MapFromArrays (left.nullable or right.nullable; CreateMap is IsSparkConstructor, never NULL) | MapFromArrays collectionOperations.scala |
 | `kernel:map_duplicate_check_keys` | CHILDREN | map_from_arrays' duplicate-key check (raises) | MapFromArrays collectionOperations.scala |
 | `kernel:map_length_check` | CHILDREN | map_from_arrays' length check (raises; returns the keys) | MapFromArrays collectionOperations.scala |
+| `list_select` | CHILDREN | LAST_WIN's selection of the kept keys / values / entries (NULL list -> NULL) | ArrayBasedMapBuilder (mapKeyDedupPolicy=LAST_WIN) |
+| `kernel:map_dedup_first` | CHILDREN | LAST_WIN: positions of the kept keys (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
+| `kernel:map_dedup_last` | CHILDREN | LAST_WIN: positions of the kept values (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
+| `kernel:map_dedup_entries` | CHILDREN | LAST_WIN: positions of the kept entries (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
 | `list_sort` | CHILDREN | SortArray / ArraySort (nullable as the array; the order arguments are constants) | SortArray collectionOperations.scala; ArraySort higherOrderFunctions.scala |
 | `list_reverse_sort` | CHILDREN | SortArray descending (nullable as the array) | SortArray collectionOperations.scala |
 | `list_filter` | CUSTOM | ArrayFilter / MapFilter / ArrayDistinct / ArrayCompact (argument.nullable) | ArrayFilter / MapFilter higherOrderFunctions.scala; ArrayDistinct collectionOperations.scala |

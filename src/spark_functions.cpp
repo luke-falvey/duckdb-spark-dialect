@@ -12674,13 +12674,38 @@ bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx
 	return false;
 }
 
+bool SparkIsNondeterministic(const Expression &expr);
+static bool SparkNullLiteral(const Expression &e);
+
 //! (aggregate index, expression index) of the count aggregates whose IS [NOT] NULL tests were folded
 using FoldedCounts = vector<std::pair<idx_t, idx_t>>;
 
-void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates, FoldedCounts &folded) {
-	ExpressionIterator::EnumerateChildren(*expr,
-	                                      [&](ExprP &child) { FoldCountNullTests(child, aggregates, folded); });
+void FoldCountNullTests(ClientContext &context, ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates,
+                        FoldedCounts &folded) {
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](ExprP &child) { FoldCountNullTests(context, child, aggregates, folded); });
 	auto type = expr->GetExpressionType();
+	if ((type == ExpressionType::COMPARE_NOT_DISTINCT_FROM || type == ExpressionType::COMPARE_DISTINCT_FROM) &&
+	    expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr->Cast<BoundFunctionExpression>().GetChildren().size() == 2) {
+		// NullPropagation: EqualNullSafe(agg, NULL) is IsNull(agg), of a non-nullable aggregate false, the aggregate
+		// never computed (count(1 div i) <=> NULL raises no DIVIDE_BY_ZERO)
+		auto &sides = expr->Cast<BoundFunctionExpression>().GetChildren();
+		auto null_literal = [&](const Expression &e) {
+			return SparkNullLiteral(e);
+		};
+		const Expression *other = null_literal(*sides[1]) ? sides[0].get()
+		                          : null_literal(*sides[0]) ? sides[1].get()
+		                                                    : nullptr;
+		if (!other || !IsNonNullableAggregateValue(*other, aggregates)) {
+			return;
+		}
+		CollectAggregateReferences(*other, aggregates, folded);
+		auto alias = expr->GetAlias();
+		expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(type == ExpressionType::COMPARE_DISTINCT_FROM));
+		expr->SetAlias(alias);
+		return;
+	}
 	if ((type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL) ||
 	    expr->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
 		return;
@@ -12708,14 +12733,14 @@ void CountColumnReferencesPlan(LogicalOperator &op, unordered_map<string, idx_t>
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountColumnReferences(**expr, counts); });
 }
 
-void FoldCountNullTestsPlan(LogicalOperator &op, FoldedCounts &folded,
+void FoldCountNullTestsPlan(ClientContext &context, LogicalOperator &op, FoldedCounts &folded,
                             unordered_map<idx_t, LogicalAggregate *> &all_aggregates) {
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		all_aggregates[aggregate.aggregate_index.index] = &aggregate;
 	}
 	for (auto &child : op.children) {
-		FoldCountNullTestsPlan(*child, folded, all_aggregates);
+		FoldCountNullTestsPlan(context, *child, folded, all_aggregates);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_FILTER && op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
 		return;
@@ -12726,16 +12751,16 @@ void FoldCountNullTestsPlan(LogicalOperator &op, FoldedCounts &folded,
 		return;
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op,
-	                                             [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates, folded); });
+	                                             [&](ExprP *expr) { FoldCountNullTests(context, *expr, aggregates, folded); });
 }
 
 //! A folded count that nothing else reads is not computed by Spark (the aggregate is dropped): its argument becomes a
 //! NULL constant, so that a DISTINCT count's grouping (DuckDB plans it before dropping unused aggregates) does not
 //! evaluate it either (HAVING count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL, differential seed 9012)
-void FoldCountNullTestsPlan(LogicalOperator &plan) {
+void FoldCountNullTestsPlan(ClientContext &context, LogicalOperator &plan) {
 	FoldedCounts folded;
 	unordered_map<idx_t, LogicalAggregate *> aggregates;
-	FoldCountNullTestsPlan(plan, folded, aggregates);
+	FoldCountNullTestsPlan(context, plan, folded, aggregates);
 	if (folded.empty()) {
 		return;
 	}
@@ -18324,9 +18349,32 @@ static void FoldNonNullTests(unique_ptr<Expression> &expr) {
 	FoldNonNullTest(expr);
 }
 
-static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false) {
+static bool SparkNullIntolerantNode(const Expression &expr);
+
+//! What Spark's NullPropagation / ConstantFolding make a NULL literal: a NULL constant, or a NullIntolerant node (a
+//! Cast, arithmetic, a comparison...) over foldable arguments one of which is such a NULL (NullPropagation folds it
+//! before ConstantFolding would evaluate a raising sibling: NULL + (1 DIV 0))
+static bool SparkNullLiteral(const Expression &e) {
+	if (IsNullConstant(e)) {
+		return true;
+	}
+	// (spark_cast_result: the identity the dialect wraps a foldable integral cast in, BindCastValue)
+	bool identity = e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	                SparkNullabilityKey(e.Cast<BoundFunctionExpression>()) == "kernel:spark_cast_result";
+	if (!e.IsFoldable() || e.IsVolatile() || ContainsSubquery(e) || (!identity && !SparkNullIntolerantNode(e))) {
+		return false;
+	}
+	bool null_child = false;
+	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+		null_child = null_child || SparkNullLiteral(child);
+	});
+	return null_child;
+}
+
+static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false,
+                                      bool local = false) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		NullPropagationExpression(context, child, in_values);
+		NullPropagationExpression(context, child, in_values, local);
 	});
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable() &&
 	    (OrderedInCase(*expr) || SparkCallCase(context, *expr)) && FoldFails(context, *expr)) {
@@ -18544,6 +18592,34 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
 	    expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
 		FoldNonNullTest(expr);
+		return;
+	}
+	if ((expr->GetExpressionType() == ExpressionType::COMPARE_IN ||
+	     expr->GetExpressionType() == ExpressionType::COMPARE_NOT_IN) &&
+	    expr->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		// OptimizeIn: a list of one distinct value is EqualTo (every NULL literal is the same one, after
+		// ConstantFolding), and NullPropagation folds EqualTo(v, NULL) to NULL, v never evaluated:
+		// (1 div i) IN (NULL, CAST(NULL AS INT)) is NULL; IN (NULL, 1) stays an In
+		// (not over local data, nor a foldable value: Spark evaluates those first, ConvertToLocalRelation /
+		// ConstantFolding: (1 div 0) IN (NULL) raises)
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
+		bool all_null = !local && children.size() >= 2 && !children[0]->IsFoldable();
+		for (idx_t i = 1; i < children.size() && all_null; i++) {
+			// a NULL literal after NullPropagation (NULL + (1 DIV 0) included), or after ConstantFolding: any foldable
+			// item that evaluates to NULL (round(NULL), size(CAST(NULL AS ARRAY<INT>))); not a higher-order function,
+			// which Spark does not fold (transform(CAST(NULL AS ARRAY<INT>), f): the In stays; live 3.5.10)
+			auto &item = *children[i];
+			Value constant;
+			all_null = SparkNullLiteral(item) ||
+			           (item.IsFoldable() && !item.IsVolatile() && !SparkIsNondeterministic(item) &&
+			            !ContainsSubquery(item) && !ContainsHigherOrderFunction(item) &&
+			            ExpressionExecutor::TryEvaluateScalar(context, item, constant) && constant.IsNull());
+		}
+		if (all_null) {
+			auto alias = expr->GetAlias();
+			expr = make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN));
+			expr->SetAlias(alias);
+		}
 		return;
 	}
 	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE && !in_values) {
@@ -19421,7 +19497,7 @@ static bool SparkCastLike(const Expression &expr) {
 	return name == "as_string" || name == "as_double" || name == "binary_collated";
 }
 
-static bool SparkNullLiteral(const Expression &expr) {
+static bool SparkEarlyNullLiteral(const Expression &expr) {
 	if (IsNullConstant(expr) || IsNullLiteralArgument(expr)) {
 		return true;
 	}
@@ -19430,13 +19506,13 @@ static bool SparkNullLiteral(const Expression &expr) {
 	}
 	bool null_child = false;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-		null_child = null_child || SparkNullLiteral(child);
+		null_child = null_child || SparkEarlyNullLiteral(child);
 	});
 	return null_child;
 }
 
 //! The columns of NullColumnsPlan that CollapseProject / PushDownPredicates / InlineCTE / PushProjectionThroughUnion
-//! inline as a NULL literal (SparkNullLiteral) before NullPropagation runs: through projections, filters, CTE
+//! inline as a NULL literal (SparkEarlyNullLiteral) before NullPropagation runs: through projections, filters, CTE
 //! references and every branch of a UNION ALL. NullPropagation then makes a NullIntolerant call or comparison over one
 //! NULL before ConstantFolding evaluates its other operands (live 3.5.10, ANSI, parquet tables: WITH c AS (SELECT id,
 //! NULL y FROM t) SELECT id FROM c WHERE '' <> contains(y, y) OR id > 6 returns rows; seed 9168). Not through a
@@ -19447,6 +19523,7 @@ struct EarlyNullColumns {
 	set<pair<idx_t, idx_t>> columns;
 	unordered_map<idx_t, vector<idx_t>> ctes;
 };
+static bool PushOverLocalData(LogicalOperator &op);
 
 static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pair<idx_t, idx_t>> &nulls,
                             unordered_map<idx_t, vector<idx_t>> &cte_nulls, EarlyNullColumns &early) {
@@ -19598,7 +19675,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			auto &expr = *projection.expressions[i];
-			if (SparkNullLiteral(expr)) {
+			if (SparkEarlyNullLiteral(expr)) {
 				// a NULL literal to NullPropagation, also when foldable: CAST(NULL AS INT), CAST(NULL AS INT) + 1
 				early.columns.insert(std::make_pair(idx_t(projection.table_index.index), i));
 			} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
@@ -19620,7 +19697,8 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 				continue;
 			}
 			auto copy = expr.Copy();
-			NullPropagationExpression(context, copy);
+			// (as NullPropagationPlan folds it: over local data the IN fold waits, push_local_ctes set by the caller)
+			NullPropagationExpression(context, copy, false, PushOverLocalData(op));
 			if (IsNullConstant(*copy)) {
 				nulls.insert(std::make_pair(idx_t(projection.table_index.index), i));
 			}
@@ -20697,8 +20775,9 @@ static bool SparkPushableCall(const BoundFunctionExpression &func) {
 	    "kernel:spark_decimal_add_wide@@", "kernel:spark_decimal_subtract_wide@@",
 	    // BinaryMathExpression
 	    "kernel:spark_atan2", "pow", "power", "hypot",
-	    // Cast under ANSI: the dialect's check of a cast's NULL result (its second argument the input's IS NOT NULL)
-	    "kernel:spark_ansi_null_check",
+	    // Cast under ANSI: the dialect's check of a cast's NULL result (its second argument the input's IS NOT NULL), and
+	    // its error kernel (RaiseCastError: the second argument the input itself)
+	    "kernel:spark_ansi_null_check", "kernel:spark_cast_error@@",
 	    // RoundBase
 	    "kernel:spark_round", "kernel:spark_bround",
 	    // StringPredicate, StringRegexExpression
@@ -20776,7 +20855,8 @@ static bool OperandNullTest(const Expression &e, const BoundCaseExpression &mark
 }
 
 //! Whether argument `i` of `func` is the dialect's own re-read of the pushed operand, which Spark's expression does not
-//! have: argument 1 of an ANSI cast's NULL check (spark_ansi_null_check(cast, <CASE> IS NOT NULL)) or the ANSI divisor
+//! have: argument 1 of an ANSI cast's NULL check (spark_ansi_null_check(cast, <CASE> IS NOT NULL)) or of its error
+//! kernel (spark_cast_error(cast, <CASE>): the input, for the message), or the ANSI divisor
 //! check of div / % / pmod (spark_ansi_nonzero(<CASE> IS NOT NULL, divisor)). Nothing else reading the CASE is (a
 //! conditional the user wrote again, under a call Spark does not push into: if(c, 1, 2) - coalesce(if(c, 1, 2), 7))
 static bool DialectOperandReread(const BoundFunctionExpression &func, idx_t i, const Expression &arg,
@@ -20787,6 +20867,9 @@ static bool DialectOperandReread(const BoundFunctionExpression &func, idx_t i, c
 	const Expression *e = &arg;
 	while (BoundCastExpression::IsCast(*e)) {
 		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	if (i == 1 && SparkNullabilityKey(func) == "kernel:spark_cast_error@@") {
+		return SameConditions(*e, mark);
 	}
 	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -21153,14 +21236,27 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 		UnwrapCastConstants(context, *expr);
 	});
 	bool in_values = op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET;
+	bool local = child_local || PushOverLocalData(op);
 	if (AnsiEnabled(context)) {
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			NullConditionalConstantItems(context, *expr, false);
 		});
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		NullPropagationExpression(context, *expr, in_values);
-	});
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		// over local data only the grouping keys are a Project ConvertToLocalRelation evaluates
+		// (PullOutGroupingExpressions); the aggregates' arguments stay in the Aggregate: count((1 DIV x) IN (NULL)) is 0
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		for (auto &group : aggregate.groups) {
+			NullPropagationExpression(context, group, in_values, local);
+		}
+		for (auto &expr : aggregate.expressions) {
+			NullPropagationExpression(context, expr, in_values, false);
+		}
+	} else {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			NullPropagationExpression(context, *expr, in_values, local);
+		});
+	}
 	for (auto &child : op.children) {
 		NullPropagationPlan(context, *child);
 	}
@@ -23520,7 +23616,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		set<pair<idx_t, idx_t>> nulls;
 		unordered_map<idx_t, vector<idx_t>> cte_nulls;
 		EarlyNullColumns early;
+		auto local_ctes = LocalOnceCtes(*plan);
+		auto saved = push_local_ctes;
+		push_local_ctes = &local_ctes;
 		NullColumnsPlan(input.context, *plan, nulls, cte_nulls, early);
+		push_local_ctes = saved;
 	}
 	LazyColumnsPlan(input.context, *plan);
 	{
@@ -23568,7 +23668,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	ScalarSubqueryErrorPlan(*plan);
 	CountOfConstructorPlan(input.context, *plan, values_nonnull);
-	FoldCountNullTestsPlan(*plan);
+	FoldCountNullTestsPlan(input.context, *plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
@@ -23675,7 +23775,8 @@ ExprP UnaryNumericOperand(Builder &b, ExprP e) {
 }
 
 //! Spark's implicit cast of a value to a common type: Spark's CAST semantics, and under ANSI a string that does not
-//! convert is CAST_INVALID_INPUT when it is evaluated (an untaken CASE branch does not fail)
+//! convert is CAST_INVALID_INPUT when it is evaluated (an untaken CASE branch does not fail), the ANSI Cast's error
+//! naming the value and the types (AnsiCastValue)
 ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
 	if (IsNtzType(target) && IsString(source)) {
@@ -23694,10 +23795,8 @@ ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 		return AnsiCastValue(b, std::move(e), target);
 	}
 	if (AnsiEnabled(b.context) && IsString(source) && !IsString(target) && !IsNull(target)) {
-		auto copy = e->Copy();
-		vector<ExprP> inputs;
-		inputs.push_back(std::move(copy));
-		return AnsiNullCheck(b, SparkCast(b, std::move(e), target), std::move(inputs));
+		// Spark's implicit Cast is an ANSI cast: its CAST_INVALID_INPUT names the value and both types
+		return AnsiCastValue(b, std::move(e), target);
 	}
 	if (AnsiEnabled(b.context) && IsDecimal(source) && IsDecimal(target) && IntegerDigits(source) >= 0 &&
 	    IntegerDigits(source) > IntegerDigits(target) && !e->IsVolatile() && !e->HasSubquery()) {
