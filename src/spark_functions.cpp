@@ -11443,7 +11443,8 @@ static bool CharLiteralPadding(ClientContext &context, vector<ExprP *> &operands
 		return false;
 	}
 	auto n = idx_t(CharLength(CharColumnOperand(**operands[column_index])->GetReturnType()));
-	vector<pair<ExprP *, string>> literals;
+	vector<pair<ExprP *, Value>> items;
+	vector<idx_t> lengths; // of the items that are not NULL, in order
 	idx_t target = n;
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (i == column_index) {
@@ -11459,20 +11460,32 @@ static bool CharLiteralPadding(ClientContext &context, vector<ExprP *> &operands
 			if (!in_list) {
 				return true; // a NULL literal: no padding
 			}
-			continue;
+		} else {
+			lengths.push_back(Utf8CharCount(StringValue::Get(value)));
+			target = MaxValue(target, lengths.back());
 		}
-		auto text = StringValue::Get(value);
-		target = MaxValue(target, Utf8CharCount(text));
-		literals.emplace_back(operands[i], text);
+		items.emplace_back(operands[i], value);
 	}
-	for (auto &literal : literals) {
-		auto length = Utf8CharCount(literal.second);
-		if (length >= target) {
+	// In of literals: list.zip(literalCharLengths) ++ nulls. The lengths are those of the items that are not NULL,
+	// zipped with the list as written, so after a NULL item an item is padded by the length of another one, and the
+	// last items (as many as there are NULLs) are dropped for the NULLs: IN (CAST(NULL AS STRING), 'ab') never
+	// matches 'ab' (live 3.5.10, local tables seed 9177). A dropped item becomes a NULL (the NULLs are there anyway)
+	for (idx_t k = 0; k < items.size(); k++) {
+		auto &operand = *items[k].first;
+		auto type = operand->GetReturnType();
+		auto &value = items[k].second;
+		if (k >= lengths.size() || value.IsNull()) {
+			if (!value.IsNull() || operand->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				operand = VarcharRelabel(make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)), type);
+			}
 			continue;
 		}
-		auto &operand = *literal.first;
-		auto type = operand->GetReturnType();
-		auto padded = make_uniq<BoundConstantExpression>(Value(literal.second + string(target - length, ' ')));
+		if (lengths[k] >= target) {
+			continue; // (alwaysPad = false)
+		}
+		// rpad(item, target): target is no shorter than any item
+		auto text = StringValue::Get(value);
+		auto padded = make_uniq<BoundConstantExpression>(Value(text + string(target - Utf8CharCount(text), ' ')));
 		operand = VarcharRelabel(std::move(padded), type);
 	}
 	if (target == n) {
@@ -30910,7 +30923,21 @@ LogicalType SparkWiderCommonType(ClientContext &context, const vector<LogicalTyp
 //! in_list: args are an IN's value and list. ApplyCharTypePadding pads the literals of `<CHAR column> IN (<foldable
 //! values>)` (and the column, to the longest literal) and nothing else: a CHAR common type casts with DuckDB's padding
 //! CHAR cast there, Spark's Cast (no padding) elsewhere
+ExprP CharValueAsText(ClientContext &context, ExprP value);
+
 void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
+	if (in_list && args.size() > 1 && args[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	    CharLength(args[0]->GetReturnType()) >= 0) {
+		// InConversion casts every operand, the value too, to the common type when an item is not a string (an untyped
+		// NULL, a number): the value is no attribute then, and ApplyCharTypePadding pads nothing (ch IN ('ab', NULL)
+		// does not match 'ab   ', live 3.5.10)
+		for (idx_t i = 1; i < args.size(); i++) {
+			if (args[i]->GetReturnType().id() != LogicalTypeId::VARCHAR) {
+				args[0] = CharValueAsText(b.context, std::move(args[0]));
+				break;
+			}
+		}
+	}
 	vector<LogicalType> types;
 	for (auto &arg : args) {
 		types.push_back(arg->GetReturnType());
@@ -30993,10 +31020,19 @@ ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in, ClientContext &context) 
 	null_check.when_expr = std::move(is_null);
 	null_check.then_expr = make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN));
 	ordered->CaseChecksMutable().push_back(std::move(null_check));
+	// the comparisons stand for the In: ApplyCharTypePadding pads a CHAR column's In only when every item is foldable
+	// (CharLiteralPadding), so with another item the column is compared as it is, not as in a comparison of its own
+	// (ch NOT IN (nvl(rpad(vc, 2, vc), 'q'), lcase('é')) is true for 'é    ', local tables seed 9177, live 3.5.10)
+	bool all_foldable = true;
+	for (idx_t i = 1; i < children.size(); i++) {
+		all_foldable = all_foldable && children[i]->IsFoldable();
+	}
+	auto char_column = all_foldable ? nullptr : CharColumnOperand(*children[0]);
 	for (idx_t i = 1; i < children.size(); i++) {
 		BoundCaseCheck check;
+		auto value = char_column ? CharValueAsText(context, char_column->Copy()) : children[0]->Copy();
 		check.when_expr =
-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, children[0]->Copy(), children[i]->Copy());
+		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(value), children[i]->Copy());
 		check.then_expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 		ordered->CaseChecksMutable().push_back(std::move(check));
 	}
