@@ -142,3 +142,13 @@ SELECT if(false, f, bi) + 0D AS v FROM VALUES (123456789012L, 1.5F) AS t(bi, f);
 SELECT bi, CASE WHEN b THEN CAST(bi AS FLOAT) END + 0D AS a, if(b, CAST(bi AS FLOAT), NULL) + 0D AS b2, CASE WHEN b THEN CAST(bi AS FLOAT) ELSE 2.5F END + 0D AS c, CASE WHEN b THEN CAST(bi AS FLOAT) ELSE CAST(bi AS FLOAT) END + 0D AS d FROM scf ORDER BY bi;
 
 SELECT bi, CASE WHEN b THEN CAST(bi AS FLOAT) ELSE f END + 0D AS a, coalesce(CAST(bi AS FLOAT), f) + 0D AS b2, CASE WHEN b THEN CAST(bi AS FLOAT) WHEN NOT b THEN CAST(bi AS FLOAT) END + 0D AS c FROM scf ORDER BY bi;
+
+-- ... also once CollapseProject has merged the conditional's projection into the cast's (a subquery, a CTE); not where
+-- the conditional is read twice (CollapseProject keeps a non-cheap expression apart)
+SELECT x + 0D AS v FROM (SELECT bi, if(b, CAST(bi AS FLOAT), NULL) AS x FROM scf) ORDER BY bi;
+
+WITH c AS (SELECT bi, CASE WHEN b THEN CAST(bi AS FLOAT) END AS x FROM scf) SELECT x + 0D AS v FROM c ORDER BY bi;
+
+SELECT x + 0D AS v, x FROM (SELECT bi, if(b, CAST(bi AS FLOAT), NULL) AS x FROM scf) ORDER BY bi;
+
+SELECT x + 0D AS v FROM (SELECT bi, if(b, f, bi) AS x FROM scf) ORDER BY bi;

@@ -23418,7 +23418,7 @@ static void CollapseFloatUpCasts(UpCastState &state, unique_ptr<Expression> &exp
 	}
 	auto &outer = expr->Cast<BoundFunctionExpression>();
 	auto &inner = BoundCastExpression::ChildMutable(outer);
-	if (inner->GetExpressionClass() == ExpressionClass::BOUND_CASE && SparkIsConditionalMark(*inner) &&
+	if (inner->GetExpressionClass() == ExpressionClass::BOUND_CASE && SparkUserConditional(state.probe.context, *inner) &&
 	    inner->GetReturnType().id() == LogicalTypeId::FLOAT) {
 		// PushFoldableIntoBranches pushes a Cast into an If / CaseWhen whose values are all foldable but at most one
 		// (atMostOneUnfoldable), then SimplifyCasts collapses the pushed Cast(Cast(bi AS FLOAT) AS DOUBLE) in that
@@ -23617,19 +23617,33 @@ static void CollapsedFloatUpCasts(UpCastState &state, LogicalProjection &op) {
 			return;
 		}
 		auto &inner = producer->expressions[column];
-		if (!BoundCastExpression::IsCast(*inner) || inner->GetReturnType().id() != LogicalTypeId::FLOAT ||
-		    inner->GetAlias().GetIdentifierName() == SPARK_INTERNAL_CAST) {
-			return;
-		}
-		auto &operand = BoundCastExpression::ChildMutable(inner->Cast<BoundFunctionExpression>());
-		auto source = operand->GetReturnType().id();
-		if (source != LogicalTypeId::INTEGER && source != LogicalTypeId::BIGINT) {
-			return;
-		}
-		// (a constant operand is folded first, with its FLOAT rounding)
-		Value folded;
-		if (operand->IsFoldable() || FoldProbe(state.probe, *operand, *producer->children[0], folded)) {
-			return;
+		ExprP double_value;
+		if (inner->GetExpressionClass() == ExpressionClass::BOUND_CASE &&
+		    SparkUserConditional(state.probe.context, *inner) && inner->GetReturnType().id() == LogicalTypeId::FLOAT) {
+			// an If / CaseWhen the outer Cast is pushed into once CollapseProject has merged the projections
+			// (SELECT x + 0D FROM (SELECT if(b, CAST(bi AS FLOAT), NULL) x ...) is exact, also through a CTE; live
+			// 3.5.10): the producer computes the pushed CASE, collapsed, as its DOUBLE column
+			double_value = BoundCastExpression::AddCastToType(state.probe.context, inner->Copy(), LogicalType::DOUBLE);
+			CollapseFloatUpCasts(state, double_value, *producer->children[0]);
+			if (double_value->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+				return;
+			}
+		} else {
+			if (!BoundCastExpression::IsCast(*inner) || inner->GetReturnType().id() != LogicalTypeId::FLOAT ||
+			    inner->GetAlias().GetIdentifierName() == SPARK_INTERNAL_CAST) {
+				return;
+			}
+			auto &operand = BoundCastExpression::ChildMutable(inner->Cast<BoundFunctionExpression>());
+			auto source = operand->GetReturnType().id();
+			if (source != LogicalTypeId::INTEGER && source != LogicalTypeId::BIGINT) {
+				return;
+			}
+			// (a constant operand is folded first, with its FLOAT rounding)
+			Value folded;
+			if (operand->IsFoldable() || FoldProbe(state.probe, *operand, *producer->children[0], folded)) {
+				return;
+			}
+			double_value = BoundCastExpression::AddCastToType(state.probe.context, operand->Copy(), LogicalType::DOUBLE);
 		}
 		// the producer also computes Cast(operand AS DOUBLE); the pass-through projections above it pass that on
 		// (a TRY_CAST and a CAST of an INT / BIGINT to DOUBLE are the same: neither fails, so one column serves both)
@@ -23639,8 +23653,7 @@ static void CollapsedFloatUpCasts(UpCastState &state, LogicalProjection &op) {
 		if (cached != state.collapsed_columns.end()) {
 			double_column = cached->second;
 		} else {
-			producer->expressions.push_back(
-			    BoundCastExpression::AddCastToType(state.probe.context, operand->Copy(), LogicalType::DOUBLE));
+			producer->expressions.push_back(std::move(double_value));
 			double_column = producer->expressions.size() - 1;
 			state.collapsed_columns[key] = double_column;
 		}
