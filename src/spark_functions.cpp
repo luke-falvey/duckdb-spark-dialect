@@ -18262,7 +18262,8 @@ static bool NullIntolerantCall(const Expression &expr) {
 }
 
 
-ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression &key, const LogicalType &value_type);
+ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression &key, const LogicalType &value_type,
+                           bool local_marker = true);
 
 //! (NullPropagationPlan) the plan's columns Spark declares not nullable (CollectNonNullColumns): IsNull of one folds
 static const NonNullColumns *null_propagation_nonnull = nullptr;
@@ -18623,7 +18624,8 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		// is CASE WHEN 'a' = ch THEN 100 END: the map is never built; P7 differential seed 9026)
 		auto &call = expr->Cast<BoundFunctionExpression>();
 		Builder b(context);
-		if (auto lookup = MapConstructorLookup(b, *call.GetChildren()[0], *call.GetChildren()[1], expr->GetReturnType())) {
+		if (auto lookup = MapConstructorLookup(b, *call.GetChildren()[0], *call.GetChildren()[1], expr->GetReturnType(),
+		                                         false)) {
 			auto alias = expr->GetAlias();
 			expr = std::move(lookup);
 			if (!alias.empty()) {
@@ -20992,6 +20994,7 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 //! The CTEs whose definition is local data (Spark's InlineCTE inlines them, also when referenced twice: each reference
 //! is then a Project over VALUES)
 static thread_local const unordered_set<idx_t> *push_local_ctes = nullptr;
+void ResolveMapLookupMarkersPlan(LogicalOperator &op);
 
 //! The operator is VALUES data, or reads only it through Projects / Filters / Limits and once-referenced CTEs (Spark's
 //! ConvertToLocalRelation shapes), or a SELECT without FROM: Spark evaluates these before PushFoldableIntoBranches
@@ -23440,10 +23443,24 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StripNullMapKeyLookupPlan(*plan);
 		StripConditionalMarks(*plan);
 		StripFoldOnlyPlan(*plan);
+		{
+			auto local_ctes = LocalOnceCtes(*plan);
+			auto saved = push_local_ctes;
+			push_local_ctes = &local_ctes;
+			ResolveMapLookupMarkersPlan(*plan);
+			push_local_ctes = saved;
+		}
 		return;
 	}
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
 		CartesianProductErrorPlan(input.context, *plan);
+	}
+	{
+		auto local_ctes = LocalOnceCtes(*plan);
+		auto saved = push_local_ctes;
+		push_local_ctes = &local_ctes;
+		ResolveMapLookupMarkersPlan(*plan);
+		push_local_ctes = saved;
 	}
 	DemoteCallMarksPlan(input.context, *plan);
 	CalendarDistinctPlan(*plan);
@@ -28259,9 +28276,17 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 //! builds the map, and so does ConstantFolding, which runs earlier in the same batch: a lookup made only of literals
 //! is evaluated whole, so map('x', 1, 'x', 2)['x'] raises DUPLICATED_MAP_KEY. nullptr when `base` is not such a
 //! constructor, the lookup is foldable, or the key cannot be evaluated more than once.
-ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression &key, const LogicalType &value_type) {
+ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression &key, const LogicalType &value_type,
+                           bool local_marker) {
 	if (!IsSparkMapConstructor(base) || key.IsVolatile() || ContainsSubquery(key) ||
 	    (base.IsFoldable() && key.IsFoldable())) {
+		return nullptr;
+	}
+	// the map's own key check fails (a NULL or repeated foldable key): CaseKeyWhen raises nothing, but a Project /
+	// Filter over VALUES data builds the map first (ConvertToLocalRelation): the lookup is decided where the operator is
+	// known (spark_map_lookup_case, ResolveMapLookupMarkersPlan)
+	bool base_fails = FoldFails(b.context, base);
+	if (base_fails && !local_marker) {
 		return nullptr;
 	}
 	auto &map = base.Cast<BoundFunctionExpression>();
@@ -28318,7 +28343,56 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 		result = b.Case(b.Compare(ExpressionType::COMPARE_EQUAL, key.Copy(), std::move(k)), std::move(v),
 		                std::move(result));
 	}
+	if (base_fails) {
+		auto original = b.Call("map_extract_value", base.Copy(), key.Copy());
+		ScalarFunction marker(Identifier("spark_map_lookup_case"), {result->GetReturnType(), original->GetReturnType()},
+		                      result->GetReturnType(), IdentityKernel);
+		marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		vector<ExprP> arguments;
+		arguments.push_back(std::move(result));
+		arguments.push_back(std::move(original));
+		return b.Kernel(marker, std::move(arguments));
+	}
 	return result;
+}
+
+//! spark_map_lookup_case(<CaseKeyWhen>, <the map's lookup>) (MapConstructorLookup): the lookup in a Project / Filter
+//! that ConvertToLocalRelation evaluates over VALUES data (the map is built: NULL_MAP_KEY / DUPLICATED_MAP_KEY, live
+//! 3.5.10: SELECT map(CAST(NULL AS STRING), y)['b'] FROM VALUES (1) AS v(y) raises), CaseKeyWhen elsewhere. One left
+//! unresolved (a lambda body) evaluates both arguments: the map is built, as before
+static bool IsMapLookupMarker(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_map_lookup_case(") && func.GetChildren().size() == 2;
+}
+
+static void ResolveMapLookupMarkersExpression(unique_ptr<Expression> &expr, bool local) {
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { ResolveMapLookupMarkersExpression(child, local); });
+	if (!IsMapLookupMarker(*expr)) {
+		return;
+	}
+	auto alias = expr->GetAlias();
+	ExprP chosen = std::move(expr->Cast<BoundFunctionExpression>().GetChildrenMutable()[local ? 1 : 0]);
+	expr = std::move(chosen);
+	if (!alias.empty()) {
+		expr->SetAlias(alias);
+	}
+}
+
+static bool PushOverLocalData(LogicalOperator &op);
+
+void ResolveMapLookupMarkersPlan(LogicalOperator &op) {
+	bool local = (op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER) &&
+	             PushOverLocalData(op);
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](unique_ptr<Expression> *expr) { ResolveMapLookupMarkersExpression(*expr, local); });
+	for (auto &child : op.children) {
+		ResolveMapLookupMarkersPlan(*child);
+	}
 }
 
 //! `checked`: under ANSI an index out of bounds is INVALID_ARRAY_INDEX ([]); get() is NULL whatever the setting

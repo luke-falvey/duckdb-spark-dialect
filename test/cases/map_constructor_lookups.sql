@@ -49,3 +49,15 @@ SELECT id, map_from_arrays(array(s), array(1))['b'] FROM mcl ORDER BY id;
 SELECT id, map_from_entries(array(struct(s, 1)))['b'] FROM mcl ORDER BY id;
 
 SELECT id, map(CAST(NULL AS STRING), id)['b'] IS NULL FROM mcl WHERE id > 0 ORDER BY id;
+
+SELECT map(CAST(NULL AS STRING), y)['b'] FROM VALUES (1), (2) AS v(y);
+
+SELECT map('a', y, 'a', 2)['a'] FROM VALUES (1), (2) AS v(y);
+
+SELECT * FROM (SELECT map(CAST(NULL AS STRING), y)['b'] AS c FROM VALUES (1), (2) AS v(y)) d;
+
+WITH v AS (SELECT * FROM VALUES (1), (2) AS v(y)) SELECT map('a', y, 'a', 2)['a'] FROM v;
+
+SELECT y FROM VALUES (1), (2) AS v(y) WHERE map(CAST(NULL AS STRING), y)['b'] IS NULL;
+
+SELECT max(map(CAST(NULL AS STRING), y)['b']) FROM VALUES (1), (2) AS v(y);
