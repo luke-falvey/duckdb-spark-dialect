@@ -17104,6 +17104,26 @@ static void StripNullMapKeyLookupPlan(LogicalOperator &op) {
 	}
 }
 
+//! The parts of a conditional's branch whose folding fails, once SimplifyConditionals (NullPropagationPlan) has
+//! replaced the conditional by that branch: Spark's ConstantFolding folded them as conditional branches first (the
+//! conditional was not foldable) and tagged them FAILED_TO_EVALUATE, never to be folded again, so they raise for a
+//! row only (CASE WHEN equal_null(0, NULL) THEN tn ELSE '' END over no rows is empty under ANSI, live 3.5.10, CI
+//! seed 9173). Filled by NullPropagationPlan, read by the FoldErrorsPlan right after it (the same plan, no copy between)
+static thread_local unordered_set<const Expression *> failed_branch_folds;
+
+//! The maximal foldable parts of `expr` whose folding fails (ConstantFolding top-down: a foldable node is folded whole)
+static void MarkFailedBranchFolds(ClientContext &context, const Expression &expr) {
+	if (expr.IsFoldable() && !expr.IsVolatile() && !ContainsSubquery(expr)) {
+		Value value;
+		if (expr.CanThrow() && !ExpressionExecutor::TryEvaluateScalar(context, expr, value)) {
+			failed_branch_folds.insert(&expr);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { MarkFailedBranchFolds(context, child); });
+}
+
 static void RaiseFoldErrors(ClientContext &context, Expression &expr);
 
 //! The operands of an And / Or (or a filter's conditions, DuckDB's split WHERE), left-associative as Spark parses them
@@ -17439,6 +17459,9 @@ static bool NullPropagatedFirst(ClientContext &context, const Expression &expr) 
 }
 
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
+	if (failed_branch_folds.count(&expr)) {
+		return;
+	}
 	if (IsNullMapKeyLookup(expr)) {
 		ThrowNullMapKey();
 	}
@@ -18750,6 +18773,8 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			if (!alias.empty()) {
 				expr->SetAlias(alias);
 			}
+			// (the CASE was not foldable: its branches were conditional to ConstantFolding)
+			MarkFailedBranchFolds(context, *expr);
 		}
 		return;
 	}
@@ -24283,6 +24308,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		auto nonnull = ValuesNonNullColumns(*plan);
 		auto saved_nonnull = null_propagation_nonnull;
 		null_propagation_nonnull = &nonnull;
+		failed_branch_folds.clear();
 		NullPropagationPlan(input.context, *plan);
 		null_propagation_nonnull = saved_nonnull;
 		push_local_ctes = saved;
@@ -24303,6 +24329,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 			prepare.prepared->properties.always_require_rebind = true;
 		}
 	}
+	failed_branch_folds.clear();
 	// after FoldErrorsPlan: ConstantFolding folds a FILTER aggregate's argument as any other (max(CAST('x' AS INT))
 	// FILTER (WHERE c) over no rows raises under ANSI, live 3.5.10); the CASE WHEN c THEN arg END built here would
 	// make it a conditional branch
