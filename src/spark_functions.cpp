@@ -11529,6 +11529,17 @@ static unique_ptr<BaseStatistics> CharTextStatistics(ClientContext &, FunctionSt
 	return input.child_stats[0].ToUnique();
 }
 
+//! A CHAR(n) / VARCHAR(n) value as a plain VARCHAR that ApplyCharTypePadding leaves alone (no attribute) and that no
+//! optimizer rule treats as an invertible cast: spark_char_text, an identity
+ExprP CharValueAsText(ClientContext &context, ExprP value) {
+	auto type = value->GetReturnType();
+	ScalarFunction text(Identifier("spark_char_text"), {type}, LogicalType::VARCHAR, NullItemKernel);
+	text.SetStatisticsCallback(CharTextStatistics);
+	text.SetErrorMode(FunctionErrors::CANNOT_ERROR);
+	Builder b(context);
+	return b.Kernel(text, std::move(value));
+}
+
 //! The operands of one comparison (also a join condition's two sides) or IN, padded as ApplyCharTypePadding does
 void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_list) {
 	if (CharLiteralPadding(context, operands, in_list)) {
@@ -11554,11 +11565,7 @@ void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_
 			      StringUtil::StartsWith(child_type.GetAlias(), "spark_varchar_"))) {
 				continue;
 			}
-			ScalarFunction text(Identifier("spark_char_text"), {child_type}, LogicalType::VARCHAR, NullItemKernel);
-			text.SetStatisticsCallback(CharTextStatistics);
-			text.SetErrorMode(FunctionErrors::CANNOT_ERROR);
-			Builder b(context);
-			operand = b.Kernel(text, std::move(child));
+			operand = CharValueAsText(context, std::move(child));
 		}
 	}
 	// a string that is not a literal is compared as it is (or padded below): DuckDB's cast of it to the other side's
@@ -23882,6 +23889,47 @@ static void CollapseFloatUpCasts(UpCastState &state, unique_ptr<Expression> &exp
 	}
 	auto &outer = expr->Cast<BoundFunctionExpression>();
 	auto &inner = BoundCastExpression::ChildMutable(outer);
+	if (inner->GetExpressionClass() == ExpressionClass::BOUND_CASE && SparkUserConditional(state.probe.context, *inner) &&
+	    inner->GetReturnType().id() == LogicalTypeId::FLOAT) {
+		// PushFoldableIntoBranches pushes a Cast into an If / CaseWhen whose values are all foldable but at most one
+		// (atMostOneUnfoldable), then SimplifyCasts collapses the pushed Cast(Cast(bi AS FLOAT) AS DOUBLE) in that
+		// branch: CASE WHEN b THEN CAST(bi AS FLOAT) END + 0D is exact; with two columns among the values the CASE
+		// keeps the FLOAT rounding (if(b, f, bi) + 0D; local tables fuzz seed 9171, live 3.5.10)
+		auto &case_expr = inner->Cast<BoundCaseExpression>();
+		vector<ExprP *> values;
+		for (auto &check : case_expr.CaseChecksMutable()) {
+			values.push_back(&check.then_expr);
+		}
+		values.push_back(&case_expr.ElseMutable());
+		idx_t unfoldable = 0;
+		bool collapses = false;
+		for (auto value : values) {
+			if (!(*value)->IsFoldable()) {
+				unfoldable++;
+			}
+			auto &v = **value;
+			if (BoundCastExpression::IsCast(v) && v.GetReturnType().id() == LogicalTypeId::FLOAT) {
+				auto source = BoundCastExpression::Child(v.Cast<BoundFunctionExpression>()).GetReturnType().id();
+				collapses = collapses || source == LogicalTypeId::INTEGER || source == LogicalTypeId::BIGINT;
+			}
+		}
+		if (unfoldable > 1 || !collapses) {
+			return;
+		}
+		bool try_cast = BoundCastExpression::IsTryCast(outer);
+		for (auto value : values) {
+			*value = BoundCastExpression::AddCastToType(state.probe.context, std::move(*value), LogicalType::DOUBLE,
+			                                            try_cast);
+			CollapseFloatUpCasts(state, *value, scope);
+		}
+		auto alias = expr->GetAlias();
+		inner->SetReturnType(LogicalType::DOUBLE);
+		expr = std::move(inner);
+		if (!alias.empty()) {
+			expr->SetAlias(alias);
+		}
+		return;
+	}
 	if (!BoundCastExpression::IsCast(*inner) || inner->GetReturnType().id() != LogicalTypeId::FLOAT) {
 		return;
 	}
@@ -24040,19 +24088,33 @@ static void CollapsedFloatUpCasts(UpCastState &state, LogicalProjection &op) {
 			return;
 		}
 		auto &inner = producer->expressions[column];
-		if (!BoundCastExpression::IsCast(*inner) || inner->GetReturnType().id() != LogicalTypeId::FLOAT ||
-		    inner->GetAlias().GetIdentifierName() == SPARK_INTERNAL_CAST) {
-			return;
-		}
-		auto &operand = BoundCastExpression::ChildMutable(inner->Cast<BoundFunctionExpression>());
-		auto source = operand->GetReturnType().id();
-		if (source != LogicalTypeId::INTEGER && source != LogicalTypeId::BIGINT) {
-			return;
-		}
-		// (a constant operand is folded first, with its FLOAT rounding)
-		Value folded;
-		if (operand->IsFoldable() || FoldProbe(state.probe, *operand, *producer->children[0], folded)) {
-			return;
+		ExprP double_value;
+		if (inner->GetExpressionClass() == ExpressionClass::BOUND_CASE &&
+		    SparkUserConditional(state.probe.context, *inner) && inner->GetReturnType().id() == LogicalTypeId::FLOAT) {
+			// an If / CaseWhen the outer Cast is pushed into once CollapseProject has merged the projections
+			// (SELECT x + 0D FROM (SELECT if(b, CAST(bi AS FLOAT), NULL) x ...) is exact, also through a CTE; live
+			// 3.5.10): the producer computes the pushed CASE, collapsed, as its DOUBLE column
+			double_value = BoundCastExpression::AddCastToType(state.probe.context, inner->Copy(), LogicalType::DOUBLE);
+			CollapseFloatUpCasts(state, double_value, *producer->children[0]);
+			if (double_value->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+				return;
+			}
+		} else {
+			if (!BoundCastExpression::IsCast(*inner) || inner->GetReturnType().id() != LogicalTypeId::FLOAT ||
+			    inner->GetAlias().GetIdentifierName() == SPARK_INTERNAL_CAST) {
+				return;
+			}
+			auto &operand = BoundCastExpression::ChildMutable(inner->Cast<BoundFunctionExpression>());
+			auto source = operand->GetReturnType().id();
+			if (source != LogicalTypeId::INTEGER && source != LogicalTypeId::BIGINT) {
+				return;
+			}
+			// (a constant operand is folded first, with its FLOAT rounding)
+			Value folded;
+			if (operand->IsFoldable() || FoldProbe(state.probe, *operand, *producer->children[0], folded)) {
+				return;
+			}
+			double_value = BoundCastExpression::AddCastToType(state.probe.context, operand->Copy(), LogicalType::DOUBLE);
 		}
 		// the producer also computes Cast(operand AS DOUBLE); the pass-through projections above it pass that on
 		// (a TRY_CAST and a CAST of an INT / BIGINT to DOUBLE are the same: neither fails, so one column serves both)
@@ -24062,8 +24124,7 @@ static void CollapsedFloatUpCasts(UpCastState &state, LogicalProjection &op) {
 		if (cached != state.collapsed_columns.end()) {
 			double_column = cached->second;
 		} else {
-			producer->expressions.push_back(
-			    BoundCastExpression::AddCastToType(state.probe.context, operand->Copy(), LogicalType::DOUBLE));
+			producer->expressions.push_back(std::move(double_value));
 			double_column = producer->expressions.size() - 1;
 			state.collapsed_columns[key] = double_column;
 		}
@@ -24248,6 +24309,19 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		NullPropagationPlan(input.context, *plan);
 		null_propagation_nonnull = saved_nonnull;
 		push_local_ctes = saved;
+	}
+	{
+		// SimplifyCasts runs in the same fixed-point batch as SimplifyConditionals / NullPropagation: a conditional they
+		// reduce to its BIGINT -> FLOAT branch under a cast to DOUBLE (sqrt(if(false, f, bi)), nvl(NULL, CAST(bi AS
+		// FLOAT)) + 0D) collapses to CAST(bi AS DOUBLE) too, no FLOAT rounding (local tables fuzz seed 9171; live 3.5.10)
+		UpCastState again(input.context);
+		again.subquery_ops = up_casts.subquery_ops;
+		CollectProbeCTEs(*plan, again.probe.ctes);
+		CollectUpCastCTEs(again, *plan);
+		FloatUpCastPlan(again, *plan);
+		if (!again.collapsed_columns.empty()) {
+			plan->ResolveOperatorTypes();
+		}
 	}
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
@@ -29117,6 +29191,23 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 	ExprP result = b.NullOf(value_type);
 	for (idx_t i = keys.size(); i-- > 0;) {
 		auto &k = keys[i];
+		// CaseKeyWhen is built by the optimizer, after ApplyCharTypePadding: a CHAR column's key (under the relabelling
+		// to STRING the map's constructor gives it) is compared as it is read (padded), the lookup key unpadded
+		// (map(ch, 0)[''] misses ch = '', read '     '; local tables fuzz seed 9172, live 3.5.10)
+		auto is_char_type = [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
+			       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+			        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+		};
+		if (is_char_type(k->GetReturnType())) {
+			k = CharValueAsText(b.context, std::move(k));
+		} else if (BoundCastExpression::IsCast(*k) && k->GetReturnType() == LogicalType::VARCHAR &&
+		           !k->GetReturnType().HasAlias() &&
+		           is_char_type(BoundCastExpression::Child(k->Cast<BoundFunctionExpression>()).GetReturnType())) {
+			// (only the constructor's relabelling to STRING: a cast to another CHAR(m) would pad)
+			k = CharValueAsText(b.context,
+			                    std::move(BoundCastExpression::ChildMutable(k->Cast<BoundFunctionExpression>())));
+		}
 		if (k->GetReturnType() != key.GetReturnType()) {
 			k = BoundCastExpression::AddCastToType(b.context, std::move(k), key.GetReturnType());
 		}
@@ -29124,7 +29215,17 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 		if (v->GetReturnType() != value_type) {
 			v = BoundCastExpression::AddCastToType(b.context, std::move(v), value_type);
 		}
-		result = b.Case(b.Compare(ExpressionType::COMPARE_EQUAL, key.Copy(), std::move(k)), std::move(v),
+		// (likewise a CHAR column as the lookup key: map('ab', 0)[ch] misses ch = 'ab', read 'ab   ')
+		auto lookup = key.Copy();
+		if (is_char_type(lookup->GetReturnType())) {
+			lookup = CharValueAsText(b.context, std::move(lookup));
+		} else if (BoundCastExpression::IsCast(*lookup) && lookup->GetReturnType() == LogicalType::VARCHAR &&
+		           !lookup->GetReturnType().HasAlias() &&
+		           is_char_type(BoundCastExpression::Child(lookup->Cast<BoundFunctionExpression>()).GetReturnType())) {
+			lookup = CharValueAsText(
+			    b.context, std::move(BoundCastExpression::ChildMutable(lookup->Cast<BoundFunctionExpression>())));
+		}
+		result = b.Case(b.Compare(ExpressionType::COMPARE_EQUAL, std::move(lookup), std::move(k)), std::move(v),
 		                std::move(result));
 	}
 	if (base_fails) {

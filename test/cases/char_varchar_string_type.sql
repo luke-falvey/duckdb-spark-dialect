@@ -128,3 +128,14 @@ SELECT x = 'ab', length(x) FROM (SELECT CASE WHEN b THEN ch ELSE ch END AS x FRO
 SELECT m = 'abcde', m = 'ab', length(m) FROM (SELECT max(ch) AS m FROM cvs);
 
 SELECT x = 'ab' FROM (SELECT y AS x FROM (SELECT CASE WHEN b THEN ch END AS y FROM cvs WHERE id = 1));
+
+-- ===== a CHAR column as a map key: CaseKeyWhen (SimplifyExtractValueOps) is built by the optimizer, after
+-- ApplyCharTypePadding, so the key is compared as it is read (padded) and the lookup key unpadded (local tables fuzz
+-- seed 9172) =====
+SELECT id, map(ch, 0)['ab'], map(ch, 0)['ab   '], map(ch, 0)['abcde'], map(ch, 0, 'q', 1)['q'], map(vc, 0)['xy'] FROM cvs ORDER BY id;
+
+SELECT min(map(ch, 0)['ab']), min(map(ch, 0)['ab   ']), count(map(ch, 1)['ab']) FROM cvs;
+
+SELECT ch, map(ch, 0)['ab'] FROM cvs GROUP BY ch ORDER BY ch;
+
+SELECT id, map('ab', 0)[ch], map('ab   ', 0)[ch], map('abcde', 1)[ch] FROM cvs ORDER BY id;
