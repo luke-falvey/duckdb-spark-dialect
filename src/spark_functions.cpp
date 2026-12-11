@@ -19901,7 +19901,73 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			// (the aggregate made its early grouping columns `joined`, for a HAVING)
 			auto bindings = child->GetColumnBindings();
 			auto &positions = early.dedup_ctes[op.Cast<LogicalMaterializedCTE>().table_index.index];
-			for (idx_t i = 0; i < bindings.size(); i++) {
+			// RewritePredicateSubquery: the semi join's condition holds the IN key, the correlation predicates and the
+			// subquery's outer references; it is pushed into one side of an outer join only when all of them read that
+			// side (live 3.5.10: c JOIN t x ... WHERE x.id IN (SELECT ... 'a' = c.z ...), or a subquery reading c.z
+			// and x.i, raise). The correlated columns (the aggregate's groups) and the outer columns of the semi /
+			// mark joins in the rest of the plan
+			vector<pair<const LogicalOperator *, idx_t>> read_sides;
+			for (auto &binding : bindings) {
+				auto found =
+				    early.sides.find(std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex()));
+				if (found != early.sides.end()) {
+					read_sides.insert(read_sides.end(), found->second.begin(), found->second.end());
+				}
+			}
+			if (op.children.size() > 1) {
+				unordered_map<idx_t, idx_t> cte_of_reference;
+				std::function<void(LogicalOperator &)> references = [&](LogicalOperator &node) {
+					if (node.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+						auto &reference = node.Cast<LogicalCTERef>();
+						cte_of_reference[reference.table_index.index] = reference.cte_index.index;
+					}
+					for (auto &node_child : node.children) {
+						references(*node_child);
+					}
+				};
+				references(*op.children[1]);
+				std::function<void(LogicalOperator &)> semi_keys = [&](LogicalOperator &node) {
+					if (node.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+						auto &join = node.Cast<LogicalComparisonJoin>();
+						if (join.join_type == JoinType::MARK || join.join_type == JoinType::SEMI ||
+						    join.join_type == JoinType::ANTI) {
+							for (auto &condition : join.conditions) {
+								std::set<std::pair<idx_t, idx_t>> read;
+								AddReferencedColumns(condition.LeftReference().operator*(), read);
+								for (auto &key : read) {
+									auto cte = cte_of_reference.find(key.first);
+									if (cte == cte_of_reference.end()) {
+										continue;
+									}
+									auto sides = early.cte_sides.find(cte->second);
+									if (sides != early.cte_sides.end() && key.second < sides->second.size()) {
+										auto &column_sides = sides->second[key.second];
+										read_sides.insert(read_sides.end(), column_sides.begin(), column_sides.end());
+									}
+								}
+							}
+						}
+					}
+					for (auto &node_child : node.children) {
+						semi_keys(*node_child);
+					}
+				};
+				semi_keys(*op.children[1]);
+			}
+			map<const LogicalOperator *, idx_t> side_of_join;
+			bool one_side = true;
+			for (auto &join_side : read_sides) {
+				if (join_side.first->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+					continue; // (the dedup aggregate itself: its groups are one "side")
+				}
+				auto found = side_of_join.find(join_side.first);
+				if (found == side_of_join.end()) {
+					side_of_join[join_side.first] = join_side.second;
+				} else if (found->second != join_side.second) {
+					one_side = false;
+				}
+			}
+			for (idx_t i = 0; i < bindings.size() && one_side; i++) {
 				if (early.joined.count(
 				        std::make_pair(idx_t(bindings[i].table_index.index), bindings[i].column_index.GetIndex()))) {
 					positions.push_back(i);
