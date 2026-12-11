@@ -52,3 +52,29 @@ SELECT id FROM (SELECT id, CAST(NULL AS INT) z FROM nar ORDER BY id) c WHERE 'a'
 SELECT id FROM (SELECT id, CAST(NULL AS INT) z FROM nar UNION SELECT id, CAST(NULL AS INT) z FROM nar) c WHERE 'a' = z OR id > 6 ORDER BY id;
 
 SELECT id FROM (SELECT DISTINCT id, CAST(NULL AS INT) z FROM nar) c WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT c.id FROM c JOIN nar b ON c.id = b.id GROUP BY c.id, c.z HAVING 'a' = c.z OR c.id > 6 ORDER BY 1;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT c.id FROM c LEFT JOIN nar b ON c.id = b.id GROUP BY c.id, c.z HAVING 'a' = c.z OR c.id > 6 ORDER BY 1;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT c.id FROM c JOIN nar b ON c.id = b.id GROUP BY c.id, c.z, b.id HAVING 'a' = c.z OR b.id > 6 ORDER BY 1;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT c.id, count(*) FROM c JOIN nar b ON c.id = b.id GROUP BY c.id, c.z HAVING 'a' = c.z OR count(*) > 5 ORDER BY 1;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM c WHERE id IN (SELECT id FROM nar) AND ('a' = z OR id > 6) ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM c WHERE 'a' = z OR id IN (SELECT id FROM nar WHERE id > 6) ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM c WHERE id NOT IN (SELECT id FROM nar WHERE id > 7) AND ('a' = z OR id > 6) ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM c WHERE EXISTS (SELECT 1 FROM nar WHERE nar.id = c.id) AND ('a' = z OR id > 6) ORDER BY id;
+
+SELECT id FROM (SELECT id, CAST(NULL AS INT) z FROM nar INTERSECT SELECT id, CAST(NULL AS INT) z FROM nar) c WHERE 'a' = z OR id > 6 ORDER BY id;
+
+SELECT id FROM (SELECT id, CAST(NULL AS INT) z FROM nar INTERSECT SELECT id, 1 z FROM nar) c WHERE 'a' = z OR id > 6 ORDER BY id;
+
+SELECT id FROM (SELECT id, CAST(NULL AS INT) z FROM nar EXCEPT SELECT id, CAST(NULL AS INT) z FROM nar WHERE id > 7) c WHERE 'a' = z OR id > 6 ORDER BY id;
+
+SELECT id FROM (SELECT id, 1 z FROM nar INTERSECT SELECT id, CAST(NULL AS INT) z FROM nar) c WHERE 'a' = z OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nar) SELECT id FROM (SELECT id, z FROM c INTERSECT ALL SELECT id, z FROM c) d WHERE 'a' = z OR id > 6 ORDER BY id;

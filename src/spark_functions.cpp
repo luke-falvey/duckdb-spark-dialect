@@ -19725,10 +19725,13 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		for (auto &child : op.children) {
 			for (auto &binding : child->GetColumnBindings()) {
 				auto key = std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex());
-				if (early.columns.erase(key) > 0) {
+				bool was_early = early.columns.erase(key) > 0;
+				was_early = early.joined.erase(key) > 0 || was_early;
+				if (was_early) {
+					// (also from below a join: a HAVING conjunct on grouping columns of one side is pushed below the
+					// aggregate and then into that side; live 3.5.10)
 					group_early.insert(key);
 				}
-				early.joined.erase(key);
 			}
 		}
 		// (only a HAVING conjunct that reads grouping columns alone is pushed: a projection over the aggregate and a
@@ -19736,7 +19739,21 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		// other "side", as for a join)
 		for (auto &binding : op.GetColumnBindings()) {
 			auto key = std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex());
-			early.sides[key].emplace_back(&op, binding.table_index == aggregate.group_index ? 0 : 1);
+			auto &sides = early.sides[key];
+			if (binding.table_index == aggregate.group_index && binding.column_index.GetIndex() < aggregate.groups.size()) {
+				// a grouping column inherits the join sides of the column it reads
+				auto &group = *aggregate.groups[binding.column_index.GetIndex()];
+				if (group.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					auto &source = group.Cast<BoundColumnRefExpression>().Binding();
+					auto found = early.sides.find(
+					    std::make_pair(idx_t(source.table_index.index), source.column_index.GetIndex()));
+					if (found != early.sides.end()) {
+						auto inherited = found->second;
+						sides.insert(sides.end(), inherited.begin(), inherited.end());
+					}
+				}
+			}
+			sides.emplace_back(&op, binding.table_index == aggregate.group_index ? 0 : 1);
 		}
 		if (aggregate.grouping_sets.size() <= 1) {
 			for (idx_t i = 0; i < aggregate.groups.size(); i++) {
@@ -19759,6 +19776,18 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
 		JoinType join_type = op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ? JoinType::INNER
 		                                                                          : op.Cast<LogicalJoin>().join_type;
+		if ((join_type == JoinType::SEMI || join_type == JoinType::ANTI || join_type == JoinType::MARK) &&
+		    op.children.size() == 2) {
+			// a predicate subquery (IN / NOT IN / EXISTS) is an expression of the filter until RewritePredicateSubquery,
+			// after the operator optimizations: the outer side's early columns stay early (id IN (SELECT ..) AND ('a' =
+			// z OR ..), 'a' = z OR id IN (SELECT ..) return rows, live 3.5.10); the subquery's do not reach above
+			for (auto &binding : op.children[1]->GetColumnBindings()) {
+				auto key = std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex());
+				early.columns.erase(key);
+				early.joined.erase(key);
+			}
+			break;
+		}
 		for (idx_t side = 0; side < op.children.size(); side++) {
 			bool kept = op.children.size() == 2 &&
 			            (join_type == JoinType::INNER || (join_type == JoinType::LEFT && side == 0) ||
@@ -19773,6 +19802,28 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 				} else {
 					early.joined.erase(key);
 				}
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_INTERSECT: {
+		// ReplaceIntersectWithSemiJoin: the left side's columns, pushed into as for a semi join (live 3.5.10, also with
+		// a right side that is not NULL); EXCEPT's anti join keeps the filter above (it raises)
+		auto &setop = op.Cast<LogicalSetOperation>();
+		// (not INTERSECT ALL: RewriteIntersectAll builds a Union, an Aggregate and a Generate; the filter stays above
+		// and raises, live 3.5.10)
+		if (!op.children.empty() && !setop.setop_all) {
+			auto bindings = op.children[0]->GetColumnBindings();
+			for (idx_t i = 0; i < setop.column_count && i < bindings.size(); i++) {
+				if (early.columns.count(std::make_pair(idx_t(bindings[i].table_index.index),
+				                                       bindings[i].column_index.GetIndex()))) {
+					early.columns.insert(std::make_pair(idx_t(setop.table_index.index), i));
+				}
+			}
+		}
+		for (idx_t c = 1; c < op.children.size(); c++) {
+			for (auto &binding : op.children[c]->GetColumnBindings()) {
+				early.columns.erase(std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex()));
 			}
 		}
 		break;
@@ -32318,7 +32369,15 @@ ExprP BindSize(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::ARRAY) {
 		e = b.Cast(std::move(e), LogicalType::LIST(ArrayType::GetChildType(type)));
 	}
-	auto pairs = type.id() == LogicalTypeId::MAP ? MapConstructorPairCount(*e) : -1;
+	const Expression *constructor = e.get();
+	while (constructor->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+	       !constructor->Cast<BoundOperatorExpression>().GetChildren().empty() &&
+	       IsSparkMapConstructor(*constructor->Cast<BoundOperatorExpression>().GetChildren()[0])) {
+		// NullPropagation ends a Coalesce at its first argument that is not nullable, a map constructor
+		// (size(nvl(map(s, 1), m)) is 1 over a NULL s, live 3.5.10; conf-fuzz seed 9132)
+		constructor = constructor->Cast<BoundOperatorExpression>().GetChildren()[0].get();
+	}
+	auto pairs = type.id() == LogicalTypeId::MAP ? MapConstructorPairCount(*constructor) : -1;
 	auto function = ScalarFunction(Identifier(ansi ? "spark_size_ansi" : "spark_size"), {e->GetReturnType()},
 	                               LogicalType::INTEGER, ansi ? SizeKernel<false> : SizeKernel<true>);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
