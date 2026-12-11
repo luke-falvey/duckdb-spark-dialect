@@ -11656,7 +11656,14 @@ bool IsSparkMapConstructor(const Expression &expr) {
 		return false;
 	}
 	auto &map = expr.Cast<BoundFunctionExpression>();
-	if (map.Function().GetName().GetIdentifierName() != "map" || map.GetChildren().size() != 2) {
+	// (or LAST_WIN's map of nondeterministic keys / values, read once: map_last_win_build(<keys>, <values>), its
+	// arguments the lists as written; not map_last_win_build_lengths, map_from_arrays)
+	bool last_win = false;
+	if (map.Function().GetName().GetIdentifierName() == "spark_kernel" && map.BindInfo()) {
+		auto kernel = dynamic_cast<const SparkKernelData *>(map.BindInfo().get());
+		last_win = kernel && StringUtil::StartsWith(kernel->key, "map_last_win_build(");
+	}
+	if ((map.Function().GetName().GetIdentifierName() != "map" && !last_win) || map.GetChildren().size() != 2) {
 		return false;
 	}
 	auto is_list = [](const Expression &e) {
@@ -12449,6 +12456,8 @@ static bool NonNullableOverColumns(const Expression &expr, const NonNullColumns 
 	return !SparkNullable(*copy, &sources);
 }
 
+bool SparkIsNondeterministic(const Expression &expr);
+
 void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
                                   const NonNullColumns *nonnull = nullptr) {
 	ExpressionIterator::EnumerateChildren(
@@ -12469,6 +12478,12 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		    window.GetChildren().size() == 1 && window.GetChildren()[0]->IsFoldable()) {
 			children = &window.GetChildrenMutable();
 		}
+	}
+	if (children && children->size() == 1 && SparkIsNondeterministic(*(*children)[0])) {
+		// not for a nondeterministic argument: Spark rejects it at analysis (AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_
+		// EXPRESSION, a check the dialect does not make); evaluated, it fails as the query does (count(map(CASE WHEN
+		// rand() < 2 THEN NULL END, 1)) raises NULL_MAP_KEY instead of counting)
+		return;
 	}
 	if (children && children->size() == 1) {
 		if (auto stand_in = NotNullableStandIn(*(*children)[0])) {
@@ -16337,6 +16352,11 @@ static bool SparkUpdateFragments(const BoundAggregateExpression &aggregate, vect
 	}
 	if (args.size() == 1 && name == "count") {
 		auto &arg = *args[0];
+		if (!SparkIsNondeterministic(arg) &&
+		    (IsSparkMapConstructor(arg) || (NonNullableExpression(arg) && !NonNullStandIn(arg.GetReturnType()).IsNull()))) {
+			// NullPropagation makes it count(1) before codegen: its argument is in no update expression
+			return true;
+		}
 		if (arg.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
 			auto &checks = arg.Cast<BoundCaseExpression>().CaseChecks();
 			if (checks.size() == 1) {
@@ -16490,7 +16510,9 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		bool count = aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct();
 		bool discarded = hoisted.empty();
 		for (auto &arg : aggregate.GetChildrenMutable()) {
-			if (count && (IsSparkMapConstructor(*arg) || (!SparkIsNondeterministic(*arg) && NonNullableExpression(*arg)))) {
+			if (count && !SparkIsNondeterministic(*arg) &&
+			    (IsSparkMapConstructor(*arg) ||
+			     (NonNullableExpression(*arg) && !NonNullStandIn(arg->GetReturnType()).IsNull()))) {
 				// count(map(...)) or of any value Spark declares not nullable never evaluates it (CountOfConstructorPlan,
 				// Spark's NullPropagation makes it count(1) before the FILTER is applied): count(map_filter(map(vc, 1),
 				// f)) FILTER (WHERE id > 2) raises no NULL_MAP_KEY. (Spark's determinism: the map key checks are volatile

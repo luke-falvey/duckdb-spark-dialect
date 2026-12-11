@@ -22,3 +22,10 @@ SELECT map_from_arrays(array(1, 1), array(rand() > 2, rand() > 2));
 SELECT size(map(CASE WHEN id < 2 THEN 1 ELSE 2 END, rand() > 2)) FROM range(3) ORDER BY 1;
 
 SELECT map(CASE WHEN rand() < 2 THEN CAST(NULL AS INT) END, 1) FROM range(3);
+
+-- a lookup in a map written in place is CaseKeyWhen over the keys as written (the first equal one), the map not built
+SELECT map(CASE WHEN rand() < 2 THEN CAST(NULL AS INT) END, 1, 1, 2)[1] FROM range(2);
+
+SELECT map(1, rand() > 2, 1, rand() < 2)[1] FROM range(2);
+
+SELECT element_at(map(1, rand() > 2, 1, rand() < 2), 1) FROM range(2);

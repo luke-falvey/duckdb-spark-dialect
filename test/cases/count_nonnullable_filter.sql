@@ -27,3 +27,10 @@ SELECT id % 2, count(transform_values(map(vc, 1), (k, v) -> v)) FILTER (WHERE x 
 SELECT count(DISTINCT map_filter(map(vc, 1), (k, v) -> v IS NULL)) FILTER (WHERE id > 2) FROM cnf_t;
 
 SELECT count(1 DIV x) FILTER (WHERE x > 0) FROM cnf_t;
+
+-- the count(1) has no argument for Spark's whole-stage common subexpressions: the other aggregates' FILTER protects
+SELECT count(hash(1 DIV x)) FILTER (WHERE x > 0), max(1 DIV x) FILTER (WHERE x > 0) FROM cnf_t;
+
+SELECT count(map(1 DIV x, 1)) FILTER (WHERE x > 0), sum(1 DIV x) FILTER (WHERE x > 0) FROM cnf_t;
+
+SELECT count(hash(1 DIV x)) FILTER (WHERE x > 0), count(hash(1 DIV x)) FILTER (WHERE x > 1) FROM cnf_t;
