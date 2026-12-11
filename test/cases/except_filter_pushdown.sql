@@ -167,3 +167,5 @@ WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c WHERE N
 
 WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id, c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) FROM c ORDER BY c.id;
 
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id, c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) FROM c JOIN efp_a x ON x.id = c.id ORDER BY 1;
+
