@@ -11529,6 +11529,17 @@ static unique_ptr<BaseStatistics> CharTextStatistics(ClientContext &, FunctionSt
 	return input.child_stats[0].ToUnique();
 }
 
+//! A CHAR(n) / VARCHAR(n) value as a plain VARCHAR that ApplyCharTypePadding leaves alone (no attribute) and that no
+//! optimizer rule treats as an invertible cast: spark_char_text, an identity
+ExprP CharValueAsText(ClientContext &context, ExprP value) {
+	auto type = value->GetReturnType();
+	ScalarFunction text(Identifier("spark_char_text"), {type}, LogicalType::VARCHAR, NullItemKernel);
+	text.SetStatisticsCallback(CharTextStatistics);
+	text.SetErrorMode(FunctionErrors::CANNOT_ERROR);
+	Builder b(context);
+	return b.Kernel(text, std::move(value));
+}
+
 //! The operands of one comparison (also a join condition's two sides) or IN, padded as ApplyCharTypePadding does
 void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_list) {
 	if (CharLiteralPadding(context, operands, in_list)) {
@@ -11554,11 +11565,7 @@ void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_
 			      StringUtil::StartsWith(child_type.GetAlias(), "spark_varchar_"))) {
 				continue;
 			}
-			ScalarFunction text(Identifier("spark_char_text"), {child_type}, LogicalType::VARCHAR, NullItemKernel);
-			text.SetStatisticsCallback(CharTextStatistics);
-			text.SetErrorMode(FunctionErrors::CANNOT_ERROR);
-			Builder b(context);
-			operand = b.Kernel(text, std::move(child));
+			operand = CharValueAsText(context, std::move(child));
 		}
 	}
 	// a string that is not a literal is compared as it is (or padded below): DuckDB's cast of it to the other side's
@@ -29184,6 +29191,21 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 	ExprP result = b.NullOf(value_type);
 	for (idx_t i = keys.size(); i-- > 0;) {
 		auto &k = keys[i];
+		// CaseKeyWhen is built by the optimizer, after ApplyCharTypePadding: a CHAR column's key (under the relabelling
+		// to STRING the map's constructor gives it) is compared as it is read (padded), the lookup key unpadded
+		// (map(ch, 0)[''] misses ch = '', read '     '; local tables fuzz seed 9172, live 3.5.10)
+		auto is_char_type = [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
+			       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+			        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+		};
+		if (is_char_type(k->GetReturnType())) {
+			k = CharValueAsText(b.context, std::move(k));
+		} else if (BoundCastExpression::IsCast(*k) &&
+		           is_char_type(BoundCastExpression::Child(k->Cast<BoundFunctionExpression>()).GetReturnType())) {
+			k = CharValueAsText(b.context,
+			                    std::move(BoundCastExpression::ChildMutable(k->Cast<BoundFunctionExpression>())));
+		}
 		if (k->GetReturnType() != key.GetReturnType()) {
 			k = BoundCastExpression::AddCastToType(b.context, std::move(k), key.GetReturnType());
 		}
