@@ -33,7 +33,9 @@ SELECT CAST('1e38' AS DECIMAL(38, 0)) AS d;
 
 SELECT CAST('1e999999999' AS DECIMAL(10, 0)) AS d;
 
-SELECT CAST('1e-999999999' AS DECIMAL(10, 2)) AS d;
+-- (an exponent below about -646,000,000 makes Spark's rounding build a power of ten past BigInteger's range: an
+-- unclassified ArithmeticException, a JVM limit the dialect does not emulate; it answers 0)
+SELECT CAST('1e-5000' AS DECIMAL(10, 2)) AS a, CAST('-9e-5000' AS DECIMAL(38, 38)) AS b;
 
 SELECT CAST('1e9999999999' AS DECIMAL(10, 0)) AS d;
 
