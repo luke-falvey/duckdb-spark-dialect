@@ -3169,15 +3169,6 @@ ExprP RaiseWhereNull(Builder &b, ExprP value, vector<ExprP> inputs, const string
 	return b.Kernel(function, std::move(args));
 }
 
-//! ANSI mode: a decimal result that does not fit its type (Decimal.toPrecision without nullOnOverflow)
-ExprP AnsiDecimalOverflowCheck(Builder &b, ExprP value, vector<ExprP> inputs, const LogicalType &type) {
-	auto message = StringUtil::Format(
-	    "[NUMERIC_VALUE_OUT_OF_RANGE] The result cannot be represented as Decimal(%d, %d). If necessary set "
-	    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
-	    DecimalType::GetWidth(type), DecimalType::GetScale(type));
-	return RaiseWhereNull(b, std::move(value), std::move(inputs), message);
-}
-
 ExprP ZeroToNull(Builder &b, ExprP value) {
 	auto type = value->GetReturnType();
 	scalar_function_t fn;
@@ -3213,18 +3204,13 @@ void IntDivKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                   });
 }
 
-//! `div` of two decimals of one scale (DECIMAL(38, s), stored as HUGEINT): the truncated quotient of the unscaled
-//! values, wrapped to 64 bits like Spark's Decimal.toLong (NULL for a zero divisor)
-void DecimalIntDivKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<hugeint_t, hugeint_t, int64_t>(args.data[0], args.data[1], result, args.size(),
-	                                                       [](hugeint_t a, hugeint_t b) -> optional<int64_t> {
-		                                                       if (b == hugeint_t(0)) {
-			                                                       return optional<int64_t>();
-		                                                       }
-		                                                       // |a|, |b| < 10^38: the quotient cannot overflow
-		                                                       hugeint_t q = a / b;
-		                                                       return int64_t(q.lower);
-	                                                       });
+//! A decimal result that does not fit its type: NULL, or under ANSI (`overflow` the error) the error
+template <class T>
+optional<T> DecimalOverflow(const string &overflow) {
+	if (!overflow.empty()) {
+		throw InvalidInputException(overflow);
+	}
+	return optional<T>();
 }
 
 // Unsigned 128-bit arithmetic for the decimal division kernel: the compiler's native type where there is one (its
@@ -3258,6 +3244,58 @@ U128 PowerOfTen(idx_t n) {
 		return t;
 	}();
 	return table[n];
+}
+
+//! `div` of two decimals (Spark's IntegralDivide: Decimal.quot of the operands as they are, no common type): the
+//! quotient of a / 10^s1 by b / 10^s2 truncated toward zero, NULL for a zero divisor (ANSI checked it before); a
+//! quotient of 10^38 or more does not fit the result type DECIMAL(min(p1 - s1 + s2, 38), 0) (it is always below
+//! 10^(p1 - s1 + s2), so 10^38 is the only bound that can be reached): NULL, or under ANSI the error `overflow`. Then
+//! wrapped to 64 bits (Decimal.toLong).
+void DecimalIntDivKernel(DataChunk &args, ExpressionState &, Vector &result, int s1, int s2, const string &overflow) {
+	const U128 limit = PowerOfTen(38);
+	// q = a / (b * 10^(s1 - s2)) or (a * 10^(s2 - s1)) / b; |a|, |b| < 10^38
+	const U128 mult = PowerOfTen(idx_t(s1 >= s2 ? s1 - s2 : s2 - s1));
+	const U128 bound = (limit - U128(1)) / mult; // b * mult (a * mult) cannot exceed 10^38 - 1 up to here
+	BinaryExecutor::Execute<hugeint_t, hugeint_t, int64_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](hugeint_t a, hugeint_t b) -> optional<int64_t> {
+		    if (b == hugeint_t(0)) {
+			    return optional<int64_t>();
+		    }
+		    bool negative = (a < hugeint_t(0)) != (b < hugeint_t(0));
+		    U128 ua = ToU128(a < hugeint_t(0) ? -a : a), ub = ToU128(b < hugeint_t(0) ? -b : b);
+		    U128 q;
+		    if (s1 >= s2) {
+			    // a divisor past 10^38 - 1 exceeds every dividend
+			    q = ub > bound ? U128(0) : ua / (ub * mult);
+		    } else if (ua <= bound) {
+			    q = ua * mult / ub;
+		    } else {
+			    // (a * 10^(s2 - s1)) / b, one decimal digit at a time: the remainder stays below b < 10^38, and
+			    // r * 10 (as ten additions) below 2b < 2^128
+			    q = ua / ub;
+			    U128 r = ua % ub;
+			    for (int i = s1; i < s2; i++) {
+				    U128 digit = 0, t = 0;
+				    for (int j = 0; j < 10; j++) {
+					    t += r;
+					    if (t >= ub) {
+						    t -= ub;
+						    digit += 1;
+					    }
+				    }
+				    r = t;
+				    if (q > (limit - U128(1) - digit) / U128(10)) {
+					    return DecimalOverflow<int64_t>(overflow);
+				    }
+				    q = q * U128(10) + digit;
+			    }
+		    }
+		    if (q >= limit) {
+			    return DecimalOverflow<int64_t>(overflow);
+		    }
+		    auto value = FromU128(q);
+		    return int64_t((negative ? -value : value).lower);
+	    });
 }
 
 //! Spark's decimal division: both operands as DECIMAL(38, s1) / DECIMAL(38, s2), the quotient rounded HALF_UP to the
@@ -6555,7 +6593,7 @@ void MicrosAsSecondsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                           [](int64_t micros) { return hugeint_t(micros); });
 }
 
-ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
+ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target, const string &overflow = string());
 
 //! The BINARY a STRING value was cast from (CAST(bin AS STRING), string(bin)), or null. A VARCHAR is valid UTF-8, so
 //! the cast replaced malformed bytes with U+FFFD; Spark's UTF8String keeps the bytes. Functions of the bytes (hex,
@@ -16998,10 +17036,25 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr);
 
 //! A macro Spark implements as a higher-order function (array_compact, array_sort(a)): only the parts outside its
 //! lambda calls are folded (the arguments), never the call
+static void RaiseFoldErrorsInLambdaBody(ClientContext &context, Expression &expr);
+
 static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression &expr) {
 	if (!HasListLambdaCall(expr)) {
 		RaiseFoldErrors(context, expr);
 		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// a lambda call (the macro's own, or a user's higher-order function in its argument): its body's parts that
+		// read no lambda variable are folded as Spark folds them (array_sort(transform(ai, x -> x + <failing>))
+		// raises over no rows, live 3.5.10)
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
 		if (child.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
@@ -17011,6 +17064,56 @@ static void RaiseFoldErrorsOutsideLambdaCalls(ClientContext &context, Expression
 }
 
 static bool IsNullLiteralChain(const Expression &expr);
+
+static bool ContainsBoundRef(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || ContainsBoundRef(child); });
+	return found;
+}
+
+static bool OrderedInCase(const Expression &expr);
+static bool SparkCallCase(ClientContext &context, const Expression &expr);
+
+//! The guard the grammar wraps around zip_with / map_zip_with / arrays_zip (NullIfAnyNull: WHEN hof_null_guard(a IS
+//! NULL OR ...) THEN NULL ELSE <call>): no conditional of Spark's, its children are folded
+static bool HofNullGuardCase(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+	return !checks.empty() && IsHofNullGuard(*checks[0].when_expr);
+}
+
+//! A user's lambda body (a higher-order function's ListLambdaBindData): ConstantFolding folds its foldable parts too,
+//! the parts that read no lambda variable (transform(ai, x -> x + length(regexp_extract('0', '', 3))) raises over no
+//! rows, also over a NULL array; live 3.5.10). Its parameters and captures are bound references: a part without one
+//! is folded as any (RaiseFoldErrors: its conditionals included), a CASE / COALESCE over them is a conditional
+//! (if(x > 0, <failing>, 0) raises nothing), and a nested higher-order function's body is read the same way
+static void RaiseFoldErrorsInLambdaBody(ClientContext &context, Expression &expr) {
+	if (!ContainsBoundRef(expr)) {
+		RaiseFoldErrors(context, expr);
+		return;
+	}
+	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
+	    !OrderedInCase(expr) && !SparkCallCase(context, expr) && !HofNullGuardCase(expr)) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrorsInLambdaBody(context, child); });
+}
 
 //! The grammar's count(a, b, ...): CASE WHEN a IS NULL OR b IS NULL ... THEN NULL ELSE struct_pack / row(a, b, ...) END
 //! (spark_grammar.cpp), not a user's CASE (count(CASE WHEN c THEN NULL ELSE struct(x) END) keeps x a conditional
@@ -17248,7 +17351,7 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	}
 	if ((expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
 	     expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) &&
-	    !OrderedInCase(expr) && !SparkCallCase(context, expr)) {
+	    !OrderedInCase(expr) && !SparkCallCase(context, expr) && !HofNullGuardCase(expr)) {
 		// (only In's ordered evaluation and a marked call's CASE (SparkCallCase) are entered below: the dialect's other CASEs stand for Spark conditionals
 		// (decode, count_if's NullIf, ...) or for null guards NullPropagation removes first, which a CASE alone does
 		// not tell apart)
@@ -17266,6 +17369,17 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		// NULL literal input, is NULL, its other children never folded (CAST(NULL AS INT) NOT IN (s, CAST('a' AS
 		// INT)) returns rows, live 3.5.10)
 		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// a user's higher-order function: its lambda body's foldable parts (RaiseFoldErrorsInLambdaBody)
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					RaiseFoldErrorsInLambdaBody(context, *lambda->lambda_expr);
+				}
+			}
+		}
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
 }
@@ -20372,7 +20486,7 @@ static bool SparkPushableCall(const BoundFunctionExpression &func) {
 	static const unordered_set<string> BINARY = {
 	    // BinaryArithmetic
 	    "+", "-", "*", "/", "%", "&", "|", "xor", "kernel:spark_integral_op", "kernel:spark_integral_try_op",
-	    "kernel:spark_divide", "kernel:spark_div", "kernel:spark_div_decimal", "kernel:spark_remainder",
+	    "kernel:spark_divide", "kernel:spark_div", "kernel:spark_div_decimal@@", "kernel:spark_remainder",
 	    "kernel:spark_decimal_divide@@", "kernel:spark_decimal_multiply@@", "kernel:spark_decimal_multiply_exact@@",
 	    "kernel:spark_decimal_remainder@@", "kernel:spark_decimal_add_exact@@", "kernel:spark_decimal_subtract_exact@@",
 	    "kernel:spark_decimal_add_wide@@", "kernel:spark_decimal_subtract_wide@@",
@@ -21631,6 +21745,8 @@ struct InferSources {
 	unordered_set<idx_t> tables;                 // table scans, aggregates' and windows' outputs
 	unordered_set<idx_t> correlated;             // DuckDB's delim CTE references, DelimGet
 	column_binding_set_t inferable;              // projection / group / CTE columns that are
+	//! the filters of a NOT EXISTS / NOT IN subquery read as a plain NOT(mark) filter conjunct: KeyedSubqueryFilters
+	unordered_set<const LogicalOperator *> keyed_filters;
 };
 
 static void CollectInferSources(LogicalOperator &op, InferSources &sources, column_binding_map_t<const Expression *> &defs,
@@ -21761,7 +21877,12 @@ static bool StrictNullNode(const Expression &expr, vector<const Expression *> &c
 			}
 			return checked_divisor && all_children();
 		}
-		if (StringUtil::StartsWith(key, "spark_decimal_divide@@") && StringUtil::Contains(key, "@@ansi")) {
+		if ((StringUtil::StartsWith(key, "spark_decimal_divide@@") || StringUtil::StartsWith(key, "spark_decimal_multiply@@") ||
+		     StringUtil::StartsWith(key, "spark_div_decimal@@") ||
+		     StringUtil::StartsWith(key, "spark_decimal_add_wide@@") ||
+		     StringUtil::StartsWith(key, "spark_decimal_subtract_wide@@") ||
+		     StringUtil::StartsWith(key, "spark_decimal_result@@")) &&
+		    StringUtil::Contains(key, "@@ansi")) {
 			// (ANSI: an overflow raises, a zero divisor raised before)
 			return all_children();
 		}
@@ -21840,6 +21961,117 @@ static bool InferableColumn(const ColumnBinding &binding, const InferSources &so
 	return result;
 }
 
+//! Spark's RewritePredicateSubquery makes NOT EXISTS / NOT IN a LeftAnti join, and EXISTS / IN under an OR or in a
+//! projection an ExistenceJoin; PushPredicateThroughJoin keeps their outer-only conjuncts in the join condition, after the
+//! equi keys (ExtractEquiJoinKeys), so such a conjunct runs only for pairs whose keys match: a NULL key evaluates
+//! nothing (live 3.5.10: NOT EXISTS (SELECT 1 FROM i WHERE 10 / coalesce(o.x, 0) > 1 AND i.y = o.x) returns the row
+//! whose x is NULL). A plain EXISTS / IN conjunct is a LeftSemi join, whose outer-only conjuncts are pushed to the outer
+//! side and run for every row. DuckDB 2.0.1 plans each as a MARK join (PlanCorrelatedSubquery, DelimJoinCTERewriter).
+//! Only the plain anti shape is taken: the mark read once, as a filter conjunct NOT(mark) (through projections that
+//! pass it on). Any other read (a bare EXISTS conjunct, NOT NOT, `= true`, under an OR, in a projection, a group key,
+//! through a CTE) leaves the subquery as it was: Spark simplifies some of those back to a LeftSemi join first, and the
+//! ExistenceJoin forms are left for later (they over-raise, as before). Collected here: the filters on the right-hand
+//! chain (projections and filters) of such a MARK join.
+static void ClassifyMarks(LogicalOperator &op, column_binding_map_t<idx_t> &marks, unordered_set<idx_t> &anti,
+                          unordered_set<idx_t> &other) {
+	for (auto &child : op.children) {
+		ClassifyMarks(*child, marks, anti, other);
+	}
+	auto mark_of = [&](const Expression &e, idx_t &mark) {
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		auto entry = marks.find(e.Cast<BoundColumnRefExpression>().Binding());
+		if (entry == marks.end()) {
+			return false;
+		}
+		mark = entry->second;
+		return true;
+	};
+	std::function<void(const Expression &)> reads = [&](const Expression &e) {
+		idx_t mark;
+		if (mark_of(e, mark)) {
+			other.insert(mark);
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { reads(child); });
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	    op.Cast<LogicalComparisonJoin>().join_type == JoinType::MARK) {
+		auto index = op.Cast<LogicalComparisonJoin>().mark_index;
+		marks[ColumnBinding(index, ProjectionIndex(0))] = index.index;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			idx_t mark;
+			if (mark_of(*projection.expressions[i], mark)) {
+				// (passed on: read where the projection's column is)
+				marks[ColumnBinding(projection.table_index, ProjectionIndex(i))] = mark;
+			} else {
+				reads(*projection.expressions[i]);
+			}
+		}
+		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		std::function<void(const Expression &)> conjunct = [&](const Expression &e) {
+			idx_t mark;
+			if (e.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				ExpressionIterator::EnumerateChildren(e, conjunct);
+			} else if (e.GetExpressionType() == ExpressionType::OPERATOR_NOT &&
+			           e.Cast<BoundOperatorExpression>().GetChildren().size() == 1 &&
+			           mark_of(*e.Cast<BoundOperatorExpression>().GetChildren()[0], mark)) {
+				anti.insert(mark);
+			} else {
+				reads(e);
+			}
+		};
+		for (auto &expr : op.expressions) {
+			conjunct(*expr);
+		}
+		return;
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *e) { reads(**e); });
+}
+
+static void CollectKeyedFilters(LogicalOperator &op, const unordered_set<idx_t> &keyed,
+                                unordered_set<const LogicalOperator *> &filters) {
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.children.size() == 2) {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.join_type == JoinType::MARK && keyed.count(join.mark_index.index)) {
+			LogicalOperator *current = op.children[1].get();
+			while (current && (current->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+			                   current->type == LogicalOperatorType::LOGICAL_FILTER) &&
+			       current->children.size() == 1) {
+				if (current->type == LogicalOperatorType::LOGICAL_FILTER) {
+					filters.insert(current);
+				}
+				current = current->children[0].get();
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CollectKeyedFilters(*child, keyed, filters);
+	}
+}
+
+static void KeyedSubqueryFilters(LogicalOperator &plan, unordered_set<const LogicalOperator *> &filters) {
+	column_binding_map_t<idx_t> marks;
+	unordered_set<idx_t> anti;
+	unordered_set<idx_t> other;
+	ClassifyMarks(plan, marks, anti, other);
+	unordered_set<idx_t> keyed;
+	for (auto mark : anti) {
+		if (!other.count(mark)) {
+			keyed.insert(mark);
+		}
+	}
+	if (!keyed.empty()) {
+		CollectKeyedFilters(plan, keyed, filters);
+	}
+}
+
 static InferSources CollectInferSources(LogicalOperator &plan) {
 	InferSources sources;
 	column_binding_map_t<const Expression *> defs;
@@ -21848,6 +22080,7 @@ static InferSources CollectInferSources(LogicalOperator &plan) {
 	unordered_set<idx_t> delim_ctes;
 	CollectInferSources(plan, sources, defs, aliases, ctes, delim_ctes);
 	CollectCteRefs(plan, sources, aliases, ctes, delim_ctes);
+	KeyedSubqueryFilters(plan, sources.keyed_filters);
 	// (resolved now: the expressions change as the guards are added)
 	column_binding_map_t<bool> memo;
 	for (auto &entry : defs) {
@@ -22279,6 +22512,61 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 				merged[target] = b.Case(std::move(merged[target]), std::move(conjunct), b.Constant(Value::BOOLEAN(false)));
 			}
 			conjuncts = std::move(merged);
+		}
+		if (sources.keyed_filters.count(&op)) {
+			// a keyed subquery's filter (KeyedSubqueryFilters): an outer-only conjunct that can raise runs only where the
+			// equi keys (= or <=>, between outer and inner columns) hold, as in Spark's join condition after its keys
+			auto side = [&](const Expression &e, int &out) {
+				unordered_set<idx_t> tables;
+				if (!CollectTables(e, tables, unsafe) || tables.empty()) {
+					return false;
+				}
+				idx_t outer = 0;
+				for (auto table : tables) {
+					outer += sources.correlated.count(table);
+				}
+				out = outer == tables.size() ? 1 : outer == 0 ? 0 : -1;
+				return out >= 0;
+			};
+			// (Plan cost: a guarded conjunct is no longer pushed below the join onto the deduplicated outer side; it
+			// becomes the join's residual, evaluated per matched pair. Only under ANSI, only for an outer-only conjunct
+			// that can raise.)
+			unique_ptr<Expression> keys;
+			bool mixed = false;
+			for (auto &conjunct : conjuncts) {
+				auto type = conjunct->GetExpressionType();
+				int which = 0;
+				bool is_key = false;
+				// an equi key that can raise is still one of Spark's join keys, evaluated first; it only guards nothing
+				if (conjunct->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				    BoundComparisonExpression::IsComparison(*conjunct) && !conjunct->IsVolatile() &&
+				    (type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
+					auto &sides = conjunct->Cast<BoundFunctionExpression>().GetChildren();
+					int l = 0;
+					int r = 0;
+					is_key = sides.size() == 2 && side(*sides[0], l) && side(*sides[1], r) && l != r;
+				}
+				if (is_key) {
+					if (!SubtreeCanThrow(*conjunct)) {
+						keys = keys ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+						                                                    std::move(keys), conjunct->Copy())
+						            : conjunct->Copy();
+					}
+				} else if (unordered_set<idx_t> tables; !CollectTables(*conjunct, tables, unsafe) ||
+				           (!tables.empty() && !side(*conjunct, which))) {
+					// a condition between the sides that is no key, or one whose tables are unknown: Spark evaluates
+					// the outer-only conjuncts before it, DuckDB's join after it (as a hash join's condition) -- the
+					// filter is left as it was
+					mixed = true;
+				}
+			}
+			for (auto &conjunct : conjuncts) {
+				int which = 0;
+				if (keys && !mixed && SubtreeCanThrow(*conjunct) && !conjunct->IsVolatile() && !ContainsSubquery(*conjunct) &&
+				    side(*conjunct, which) && which == 1) {
+					conjunct = b.Case(keys->Copy(), std::move(conjunct), b.NullOf(LogicalType::BOOLEAN));
+				}
+			}
 		}
 		op.expressions = std::move(conjuncts);
 	}
@@ -23333,10 +23621,11 @@ void NullDecimalOperand(FunctionBindExpressionInput &input, LogicalType &left_de
 	}
 }
 
-ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
-ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target);
+ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target, const string &overflow);
+ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target,
+                               const string &overflow = string());
 ExprP SparkWideDecimalAddSub(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target,
-                             bool subtract);
+                             bool subtract, const string &overflow = string());
 ExprP SparkExactDecimalMultiply(Builder &b, ExprP left, const LogicalType &lt, ExprP right, const LogicalType &rt,
                                 const LogicalType &target);
 ExprP SparkExactDecimalAddSub(Builder &b, ExprP left, const LogicalType &lt, ExprP right, const LogicalType &rt,
@@ -23847,21 +24136,15 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 			precision = MaxValue(p1 - s1, p2 - s2) + scale + 1;
 		}
 		auto result_type = AdjustDecimal(precision, scale, SparkConfBool(input.context, "spark.sql.decimalOperations.allowPrecisionLoss"));
-		ExprP left_copy, right_copy;
+		// ANSI: the overflow of the result type is an error, not NULL, raised by the kernel itself from the operands
+		// it has (re-testing a NULL result against copies of the operands made them repeated subexpressions)
+		string overflow;
 		if (ansi) {
-			left_copy = left->Copy();
-			right_copy = right->Copy();
+			overflow = StringUtil::Format(
+			    "[NUMERIC_VALUE_OUT_OF_RANGE] The result cannot be represented as Decimal(%d, %d). If necessary set "
+			    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
+			    DecimalType::GetWidth(result_type), DecimalType::GetScale(result_type));
 		}
-		auto finish = [&](ExprP result) {
-			if (!ansi) {
-				return result;
-			}
-			// the overflow of the result type is an error, not NULL
-			vector<ExprP> inputs;
-			inputs.push_back(std::move(left_copy));
-			inputs.push_back(std::move(right_copy));
-			return AnsiDecimalOverflowCheck(b, std::move(result), std::move(inputs), result_type);
-		};
 		ExprP value;
 		if (op == "*") {
 			if (precision <= 38) {
@@ -23872,16 +24155,16 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 				auto wide_left = LogicalType::DECIMAL(uint8_t(MinValue(38, MaxValue(p1, 38 - p2))), uint8_t(s1));
 				value = b.Op("*", b.Cast(std::move(left), wide_left), b.Cast(std::move(right), rd));
 			} else {
-				return finish(SparkWideDecimalMultiply(b, std::move(left), s1, std::move(right), s2, result_type));
+				return SparkWideDecimalMultiply(b, std::move(left), s1, std::move(right), s2, result_type, overflow);
 			}
 		} else {
 			if (precision <= 38 && (op == "+" || op == "-")) {
 				// the exact sum fits Spark's result type: align the scales and add the stored integers
 				return SparkExactDecimalAddSub(b, std::move(left), ld, std::move(right), rd, result_type, op == "-");
 			}
-			return finish(SparkWideDecimalAddSub(b, std::move(left), s1, std::move(right), s2, result_type, op == "-"));
+			return SparkWideDecimalAddSub(b, std::move(left), s1, std::move(right), s2, result_type, op == "-", overflow);
 		}
-		return finish(SparkDecimalResult(b, std::move(value), result_type));
+		return SparkDecimalResult(b, std::move(value), result_type, overflow);
 	}
 	auto datetime = [](const LogicalType &type) {
 		return type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP ||
@@ -23897,7 +24180,8 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 //! Decimal result of Spark arithmetic: lower the scale with HALF_UP rounding and NULL on overflow. DuckDB's
 //! TRY_CAST does the same but is ~500x slower for 38-digit decimals when the scale goes down.
 template <class IN, class OUT>
-void DecimalRescaleKernel(DataChunk &args, ExpressionState &, Vector &result, hugeint_t divisor, hugeint_t limit) {
+void DecimalRescaleKernel(DataChunk &args, ExpressionState &, Vector &result, hugeint_t divisor, hugeint_t limit,
+                          const string &overflow) {
 	bool small_divisor = divisor < hugeint_t(NumericLimits<int64_t>::Maximum());
 	int64_t divisor64 = small_divisor ? Hugeint::Cast<int64_t>(divisor) : 0;
 	bool small_limit = limit < hugeint_t(NumericLimits<int64_t>::Maximum());
@@ -23916,7 +24200,7 @@ void DecimalRescaleKernel(DataChunk &args, ExpressionState &, Vector &result, hu
 				}
 			}
 			if (small_limit && (q >= limit64 || q <= -limit64)) {
-				return optional<OUT>();
+				return DecimalOverflow<OUT>(overflow);
 			}
 			return OUT(q);
 		}
@@ -23932,27 +24216,27 @@ void DecimalRescaleKernel(DataChunk &args, ExpressionState &, Vector &result, hu
 			value = quotient;
 		}
 		if (value >= limit || value <= -limit) {
-			return optional<OUT>();
+			return DecimalOverflow<OUT>(overflow);
 		}
 		return Hugeint::Cast<OUT>(value);
 	});
 }
 
 template <class IN>
-scalar_function_t DecimalRescaleFor(PhysicalType out, hugeint_t divisor, hugeint_t limit) {
+scalar_function_t DecimalRescaleFor(PhysicalType out, hugeint_t divisor, hugeint_t limit, const string &overflow) {
 	switch (out) {
 	case PhysicalType::INT16:
-		return [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalRescaleKernel<IN, int16_t>(a, st, r, divisor, limit); };
+		return [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalRescaleKernel<IN, int16_t>(a, st, r, divisor, limit, overflow); };
 	case PhysicalType::INT32:
-		return [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalRescaleKernel<IN, int32_t>(a, st, r, divisor, limit); };
+		return [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalRescaleKernel<IN, int32_t>(a, st, r, divisor, limit, overflow); };
 	case PhysicalType::INT64:
-		return [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalRescaleKernel<IN, int64_t>(a, st, r, divisor, limit); };
+		return [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalRescaleKernel<IN, int64_t>(a, st, r, divisor, limit, overflow); };
 	default:
-		return [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalRescaleKernel<IN, hugeint_t>(a, st, r, divisor, limit); };
+		return [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalRescaleKernel<IN, hugeint_t>(a, st, r, divisor, limit, overflow); };
 	}
 }
 
-ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target) {
+ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target, const string &overflow) {
 	auto source = value->GetReturnType();
 	if (source == target) {
 		return value;
@@ -23966,19 +24250,24 @@ ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target) {
 	scalar_function_t fn;
 	switch (source.InternalType()) {
 	case PhysicalType::INT16:
-		fn = DecimalRescaleFor<int16_t>(target.InternalType(), divisor, limit);
+		fn = DecimalRescaleFor<int16_t>(target.InternalType(), divisor, limit, overflow);
 		break;
 	case PhysicalType::INT32:
-		fn = DecimalRescaleFor<int32_t>(target.InternalType(), divisor, limit);
+		fn = DecimalRescaleFor<int32_t>(target.InternalType(), divisor, limit, overflow);
 		break;
 	case PhysicalType::INT64:
-		fn = DecimalRescaleFor<int64_t>(target.InternalType(), divisor, limit);
+		fn = DecimalRescaleFor<int64_t>(target.InternalType(), divisor, limit, overflow);
 		break;
 	default:
-		fn = DecimalRescaleFor<hugeint_t>(target.InternalType(), divisor, limit);
+		fn = DecimalRescaleFor<hugeint_t>(target.InternalType(), divisor, limit, overflow);
 		break;
 	}
-	return b.Kernel(ScalarFunction(Identifier("spark_decimal_result@@"), {source}, target, fn), std::move(value));
+	ScalarFunction result(Identifier(overflow.empty() ? "spark_decimal_result@@" : "spark_decimal_result@@ansi"), {source},
+	                      target, fn);
+	if (!overflow.empty()) {
+		result.SetFallible();
+	}
+	return b.Kernel(result, std::move(value));
 }
 
 //! Decimal multiplication whose operand precisions add up to more than 38: the exact 128-bit product (NULL when
@@ -24046,7 +24335,7 @@ bool WideProductRound(hugeint_t a, hugeint_t b, int drop, hugeint_t limit, hugei
 
 template <class OUT>
 void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, hugeint_t divisor, hugeint_t limit,
-                           int drop) {
+                           int drop, const string &overflow) {
 	bool small_divisor = divisor < hugeint_t(NumericLimits<int64_t>::Maximum());
 	int64_t divisor64 = small_divisor ? Hugeint::Cast<int64_t>(divisor) : 0;
 	bool small_limit = limit < hugeint_t(NumericLimits<int64_t>::Maximum());
@@ -24070,7 +24359,7 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 					    }
 				    }
 				    if (small_limit && (q >= limit64 || q <= -limit64)) {
-					    return optional<OUT>();
+					    return DecimalOverflow<OUT>(overflow);
 				    }
 				    return OUT(q);
 			    }
@@ -24079,7 +24368,7 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 		    if (drop > 38 || !Hugeint::TryMultiply(a, b, value)) {
 			    hugeint_t rounded;
 			    if (!WideProductRound(a, b, drop, limit, rounded)) {
-				    return optional<OUT>();
+				    return DecimalOverflow<OUT>(overflow);
 			    }
 			    return Hugeint::Cast<OUT>(rounded);
 		    }
@@ -24095,13 +24384,14 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 			    value = quotient;
 		    }
 		    if (value >= limit || value <= -limit) {
-			    return optional<OUT>();
+			    return DecimalOverflow<OUT>(overflow);
 		    }
 		    return Hugeint::Cast<OUT>(value);
 	    });
 }
 
-ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target) {
+ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target,
+                               const string &overflow) {
 	int drop = s1 + s2 - DecimalType::GetScale(target);
 	// past 10^38 (DECIMAL(38,38) * DECIMAL(38,38) drops 39 digits) the divisor is no hugeint: every product goes
 	// through the 256-bit rounding of WideProductRound
@@ -24110,22 +24400,27 @@ ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int 
 	scalar_function_t fn;
 	switch (target.InternalType()) {
 	case PhysicalType::INT16:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int16_t>(a, st, r, divisor, limit, drop); };
+		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int16_t>(a, st, r, divisor, limit, drop, overflow); };
 		break;
 	case PhysicalType::INT32:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int32_t>(a, st, r, divisor, limit, drop); };
+		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int32_t>(a, st, r, divisor, limit, drop, overflow); };
 		break;
 	case PhysicalType::INT64:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int64_t>(a, st, r, divisor, limit, drop); };
+		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int64_t>(a, st, r, divisor, limit, drop, overflow); };
 		break;
 	default:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<hugeint_t>(a, st, r, divisor, limit, drop); };
+		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<hugeint_t>(a, st, r, divisor, limit, drop, overflow); };
 		break;
 	}
 	auto lt = LogicalType::DECIMAL(38, uint8_t(s1));
 	auto rt = LogicalType::DECIMAL(38, uint8_t(s2));
-	return b.Kernel(ScalarFunction(Identifier("spark_decimal_multiply@@" + to_string(s1) + "_" + to_string(s2)), {lt, rt}, target, fn),
-	                b.Cast(std::move(left), lt), b.Cast(std::move(right), rt));
+	ScalarFunction multiply(Identifier("spark_decimal_multiply@@" + to_string(s1) + "_" + to_string(s2) +
+	                                   (overflow.empty() ? "" : "@@ansi")),
+	                        {lt, rt}, target, fn);
+	if (!overflow.empty()) {
+		multiply.SetFallible();
+	}
+	return b.Kernel(multiply, b.Cast(std::move(left), lt), b.Cast(std::move(right), rt));
 }
 
 template <class OUT, class A, class B>
@@ -24282,7 +24577,7 @@ scalar_function_t ExactAddSubDispatch(PhysicalType left, PhysicalType right, Phy
 //! when it does not fit (or an operand does not fit 128 bits at that scale). Each operand is split at the result
 //! scale into a quotient and a remainder, so nothing is scaled beyond the operands' own digits.
 void WideDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result, int s1, int s2, int scale,
-                             idx_t precision, bool subtract) {
+                             idx_t precision, bool subtract, const string &overflow) {
 	auto limit = To128(Hugeint::POWERS_OF_TEN[precision]);
 	int fine = MaxValue(MaxValue(s1, s2), scale);
 	auto unit = To128(Hugeint::POWERS_OF_TEN[fine - scale]);
@@ -24300,7 +24595,7 @@ void WideDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result,
 	    args.data[0], args.data[1], result, args.size(), [&](hugeint_t a, hugeint_t b) -> optional<hugeint_t> {
 		    __int128 qa, ra, qb, rb;
 		    if (!split(To128(a), s1, qa, ra) || !split(To128(b), s2, qb, rb)) {
-			    return optional<hugeint_t>();
+			    return DecimalOverflow<hugeint_t>(overflow);
 		    }
 		    if (subtract) {
 			    qb = -qb;
@@ -24308,7 +24603,7 @@ void WideDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result,
 		    }
 		    __int128 q, rem = ra + rb;
 		    if (__builtin_add_overflow(qa, qb, &q) || __builtin_add_overflow(q, rem / unit, &q)) {
-			    return optional<hugeint_t>();
+			    return DecimalOverflow<hugeint_t>(overflow);
 		    }
 		    rem %= unit;
 		    if (q > 0 && rem < 0) {
@@ -24322,25 +24617,29 @@ void WideDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result,
 			    q += rem < 0 ? -1 : 1;
 		    }
 		    if (q >= limit || q <= -limit) {
-			    return optional<hugeint_t>();
+			    return DecimalOverflow<hugeint_t>(overflow);
 		    }
 		    return From128<hugeint_t>(q);
 	    });
 }
 
 ExprP SparkWideDecimalAddSub(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target,
-                             bool subtract) {
+                             bool subtract, const string &overflow) {
 	auto scale = int(DecimalType::GetScale(target));
 	auto precision = idx_t(DecimalType::GetWidth(target));
 	auto wide_left = LogicalType::DECIMAL(38, uint8_t(s1)), wide_right = LogicalType::DECIMAL(38, uint8_t(s2));
 	auto wide_target = LogicalType::DECIMAL(38, uint8_t(scale));
 	// distinct names: equal-looking expressions are deduplicated by name and arguments
-	auto name = string(subtract ? "spark_decimal_subtract_wide@@" : "spark_decimal_add_wide@@") + to_string(precision);
-	auto sum = b.Kernel(ScalarFunction(Identifier(name), {wide_left, wide_right}, wide_target,
-	                                   [=](DataChunk &args, ExpressionState &state, Vector &out) {
-		                                   WideDecimalAddSubKernel(args, state, out, s1, s2, scale, precision, subtract);
-	                                   }),
-	                    b.Cast(std::move(left), wide_left), b.Cast(std::move(right), wide_right));
+	auto name = string(subtract ? "spark_decimal_subtract_wide@@" : "spark_decimal_add_wide@@") + to_string(precision) +
+	            (overflow.empty() ? "" : "@@ansi");
+	ScalarFunction add(Identifier(name), {wide_left, wide_right}, wide_target,
+	                   [=](DataChunk &args, ExpressionState &state, Vector &out) {
+		                   WideDecimalAddSubKernel(args, state, out, s1, s2, scale, precision, subtract, overflow);
+	                   });
+	if (!overflow.empty()) {
+		add.SetFallible();
+	}
+	auto sum = b.Kernel(add, b.Cast(std::move(left), wide_left), b.Cast(std::move(right), wide_right));
 	return b.Cast(std::move(sum), target);
 }
 
@@ -24841,20 +25140,28 @@ ExprP BindDivImpl(FunctionBindExpressionInput &input) {
 		                b.Cast(std::move(left), LogicalType::BIGINT), b.Cast(std::move(right), LogicalType::BIGINT));
 	}
 	if ((IsDecimal(lt) || IsDecimal(rt)) && (IsDecimal(lt) || IsIntegral(lt)) && (IsDecimal(rt) || IsIntegral(rt))) {
-		// Spark: both operands are cast (NULL on overflow) to the wider decimal type, the quotient is truncated and
-		// wrapped to a BIGINT (Decimal.toLong)
+		// Spark: the operands as they are (no common decimal type), the quotient truncated, checked against
+		// DECIMAL(min(p1 - s1 + s2, 38), 0) and wrapped to a BIGINT (Decimal.toLong)
 		auto ld = IsDecimal(lt) ? lt : left_decimal;
 		auto rd = IsDecimal(rt) ? rt : right_decimal;
 		int s1 = DecimalType::GetScale(ld), s2 = DecimalType::GetScale(rd);
-		int scale = MaxValue(s1, s2);
-		int precision = MaxValue(DecimalType::GetWidth(ld) - s1, DecimalType::GetWidth(rd) - s2) + scale;
-		auto wider = LogicalType::DECIMAL(uint8_t(MinValue(precision, 38)), uint8_t(MinValue(scale, 38)));
-		auto common = LogicalType::DECIMAL(38, uint8_t(MinValue(scale, 38)));
-		auto l = b.Cast(SparkCast(b, std::move(left), wider), common);
-		auto r = b.Cast(SparkCast(b, std::move(right), wider), common);
-		return b.Kernel(ScalarFunction(Identifier("spark_div_decimal"), {common, common}, LogicalType::BIGINT,
-		                               DecimalIntDivKernel),
-		                std::move(l), std::move(r));
+		string overflow;
+		if (AnsiEnabled(input.context)) {
+			overflow = "[NUMERIC_VALUE_OUT_OF_RANGE] The result cannot be represented as Decimal(38, 0). If necessary "
+			           "set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.";
+		}
+		auto wide_left = LogicalType::DECIMAL(38, uint8_t(s1));
+		auto wide_right = LogicalType::DECIMAL(38, uint8_t(s2));
+		ScalarFunction div(Identifier("spark_div_decimal@@" + to_string(s1) + "_" + to_string(s2) +
+		                              (overflow.empty() ? "" : "@@ansi")),
+		                   {wide_left, wide_right}, LogicalType::BIGINT,
+		                   [s1, s2, overflow](DataChunk &args, ExpressionState &state, Vector &out) {
+			                   DecimalIntDivKernel(args, state, out, s1, s2, overflow);
+		                   });
+		if (!overflow.empty()) {
+			div.SetFallible();
+		}
+		return b.Kernel(div, b.Cast(std::move(left), wide_left), b.Cast(std::move(right), wide_right));
 	}
 	return b.Kernel(ScalarFunction(Identifier("spark_div"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 	                               LogicalType::BIGINT, DoubleDivTruncKernel),
