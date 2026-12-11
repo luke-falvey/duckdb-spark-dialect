@@ -36,3 +36,9 @@ SELECT id, to_json(array()[2]) AS a, to_csv(array()[2]) AS b, to_csv(NULL) AS c,
 SELECT id, array()[2] + 1 AS a FROM nta ORDER BY id;
 
 SELECT id, upper(array()[2]) AS a FROM nta ORDER BY id;
+
+-- a NullType scalar subquery is replaced too (never run: no SCALAR_SUBQUERY_TOO_MANY_ROWS)
+SELECT bit_xor((SELECT NULL FROM range(2))) AS a FROM nta;
+
+-- the window form
+SELECT id, bit_or(NULL) OVER () AS a, bit_xor(array()[2]) OVER (ORDER BY id) AS b, bit_and(CAST(NULL AS BIGINT)) OVER () AS c FROM nta ORDER BY id;

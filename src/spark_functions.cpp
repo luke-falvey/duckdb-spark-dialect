@@ -1053,7 +1053,7 @@ static ExprP BindSharingSubqueriesInner(FunctionBindExpressionInput &input, cons
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
-	if (name == "element_at" || name == "try_element_at" ||
+	if (name == "element_at" || name == "try_element_at" || name == "null_type_literal" ||
 	    (name == "subtract" && input.children.size() == 2 &&
 	     (ArgType(input, 0).id() == LogicalTypeId::DATE ||
 	      (!input.bind_data && input.children[0]->GetReturnType() == LogicalType::TIMESTAMP)) &&
@@ -32507,7 +32507,13 @@ ExprP BindNullTypeLiteral(FunctionBindExpressionInput &input) {
 		if (e->GetReturnType().id() != LogicalTypeId::SQLNULL) {
 			return e;
 		}
-		auto name = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+		auto &type_name = *input.children[1];
+		if (type_name.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+		    type_name.GetReturnType().id() != LogicalTypeId::VARCHAR ||
+		    type_name.Cast<BoundConstantExpression>().GetValue().IsNull()) {
+			throw BinderException("null_type_literal: the type must be a string literal");
+		}
+		auto name = type_name.Cast<BoundConstantExpression>().GetValue().ToString();
 		return make_uniq<BoundConstantExpression>(Value(TransformStringToLogicalType(name, input.context)));
 	}
 	// around the argument check, which has cast the input to the expected type already (its default concrete type):

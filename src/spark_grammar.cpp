@@ -1723,6 +1723,60 @@ const ParsedExpression &WithoutArgumentCheck(const ParsedExpression &expr) {
 	return expr;
 }
 
+//! The arguments of an expression that is ExpectsInputTypes but not ImplicitCastInputTypes whose expected type does
+//! not accept NullType: ImplicitTypeCasts makes a NullType input a null literal, never evaluated (BindNullTypeLiteral;
+//! the positions live 3.5.10 with array()[2] under ANSI, local tables fuzz seed 9172). Around the argument check
+//! (before_check false), but inside it for bit_* (before_check true), whose check would give the NULL its default
+//! concrete type first (BIGINT where IntegralType's is IntegerType). A call and a window function alike
+void WrapNullTypedArguments(const string &name, vector<FunctionArgument> &arguments, bool before_check) {
+	static const unordered_map<string, vector<idx_t>> NULL_TYPED_PARAMETERS = {
+	    {"array_distinct", {0}}, {"array_join", {0, 1, 2}}, {"array_repeat", {1}}, {"arrays_zip", {}},
+	    {"bit_and", {0}}, {"bit_or", {0}}, {"bit_xor", {0}}, {"format_number", {0, 1}}, {"from_csv", {0}},
+	    {"from_json", {0}}, {"get_json_object", {0, 1}}, {"map_entries", {0}}, {"map_keys", {0}},
+	    {"map_values", {0}}, {"map_from_arrays", {0, 1}}, {"parse_url", {0, 1, 2}}, {"sort_array", {0}},
+	    {"str_to_map", {0, 1, 2}}, {"to_json", {0}}, {"to_csv", {0}}, {"xpath", {0, 1}}, {"xpath_boolean", {0, 1}},
+	    {"xpath_double", {0, 1}}, {"xpath_float", {0, 1}}, {"xpath_int", {0, 1}}, {"xpath_long", {0, 1}},
+	    {"xpath_number", {0, 1}}, {"xpath_short", {0, 1}}, {"xpath_string", {0, 1}}};
+	bool integral = name == "bit_and" || name == "bit_or" || name == "bit_xor";
+	auto null_entry = NULL_TYPED_PARAMETERS.find(name);
+	if (integral != before_check || null_entry == NULL_TYPED_PARAMETERS.end()) {
+		return;
+	}
+	for (auto &existing : arguments) {
+		if (existing.HasName()) {
+			return;
+		}
+	}
+	for (idx_t position = 0; position < arguments.size(); position++) {
+		// (arrays_zip: every argument)
+		auto &positions = null_entry->second;
+		if (!positions.empty() && std::find(positions.begin(), positions.end(), position) == positions.end()) {
+			continue;
+		}
+		auto *argument = &arguments[position].GetExpressionMutable();
+		if (integral && &WithoutArgumentCheck(**argument) != argument->get()) {
+			// (spark_strict's argument check, already around it)
+			argument = &(*argument)->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable();
+		}
+		*argument = integral ? SparkCall("null_type_literal", std::move(*argument), ConstantExpression::String("INTEGER"))
+		                     : SparkCall("null_type_literal", std::move(*argument));
+	}
+}
+
+//! A window function's argument checks (WrapArgTypeChecks) with its NULL-typed arguments (WrapNullTypedArguments)
+void WrapWindowArguments(ParsedExpression &expr, bool strict) {
+	auto &window = expr.Cast<WindowExpression>();
+	auto lower = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	bool unqualified = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty();
+	if (unqualified) {
+		WrapNullTypedArguments(lower, window.GetArgumentsMutable(), true);
+	}
+	WrapArgTypeChecks(expr, strict, nullptr);
+	if (unqualified) {
+		WrapNullTypedArguments(lower, window.GetArgumentsMutable(), false);
+	}
+}
+
 bool IsFoldable(const ParsedExpression &expr);
 ExprPtr RewriteFunction(ExprPtr expr);
 ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
@@ -2707,49 +2761,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	// the call as written, for its name when Spark's cannot be built (a `?` parameter): DuckDB's text of the call
 	auto written_call = macro_aggregate ? expr->ToString() : string();
-	// the arguments of an expression that is ExpectsInputTypes but not ImplicitCastInputTypes whose expected type does
-	// not accept NullType: ImplicitTypeCasts makes a NullType input a null literal, never evaluated (BindNullTypeLiteral;
-	// the positions live 3.5.10 with array()[2] under ANSI, local tables fuzz seed 9172). Around the argument check, but
-	// inside it for bit_*, whose check would give the NULL its default concrete type first (BIGINT where IntegralType's
-	// is IntegerType)
-	static const unordered_map<string, vector<idx_t>> NULL_TYPED_PARAMETERS = {
-	    {"array_distinct", {0}}, {"array_join", {0, 1, 2}}, {"array_repeat", {1}}, {"arrays_zip", {}},
-	    {"bit_and", {0}}, {"bit_or", {0}}, {"bit_xor", {0}}, {"format_number", {0, 1}}, {"from_csv", {0}},
-	    {"from_json", {0}}, {"get_json_object", {0, 1}}, {"map_entries", {0}}, {"map_keys", {0}},
-	    {"map_values", {0}}, {"map_from_arrays", {0, 1}}, {"parse_url", {0, 1, 2}}, {"sort_array", {0}},
-	    {"str_to_map", {0, 1, 2}}, {"to_json", {0}}, {"to_csv", {0}}, {"xpath", {0, 1}}, {"xpath_boolean", {0, 1}},
-	    {"xpath_double", {0, 1}}, {"xpath_float", {0, 1}}, {"xpath_int", {0, 1}}, {"xpath_long", {0, 1}},
-	    {"xpath_number", {0, 1}}, {"xpath_short", {0, 1}}, {"xpath_string", {0, 1}}};
-	bool integral_null_typed = name == "bit_and" || name == "bit_or" || name == "bit_xor";
-	auto wrap_null_typed = [&]() {
-		auto null_entry = NULL_TYPED_PARAMETERS.find(name);
-		if (null_entry == NULL_TYPED_PARAMETERS.end()) {
-			return;
-		}
-		auto &arguments = func.GetArgumentsMutable();
-		for (idx_t position = 0; position < arguments.size(); position++) {
-			// (arrays_zip: every argument)
-			auto &positions = null_entry->second;
-			if (!positions.empty() && std::find(positions.begin(), positions.end(), position) == positions.end()) {
-				continue;
-			}
-			auto *argument = &arguments[position].GetExpressionMutable();
-			if (integral_null_typed && &WithoutArgumentCheck(**argument) != argument->get()) {
-				// (spark_strict's argument check, already around it)
-				argument = &(*argument)->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable();
-			}
-			*argument = integral_null_typed ? SparkCall("null_type_literal", std::move(*argument),
-			                                            ConstantExpression::String("INTEGER"))
-			                                : SparkCall("null_type_literal", std::move(*argument));
-		}
-	};
-	if (integral_null_typed) {
-		wrap_null_typed();
-	}
+	WrapNullTypedArguments(name, func.GetArgumentsMutable(), true);
 	WrapArgTypeChecks(*expr, false, &name);
-	if (!integral_null_typed) {
-		wrap_null_typed();
-	}
+	WrapNullTypedArguments(name, func.GetArgumentsMutable(), false);
 	if (macro_aggregate) {
 		// DuckDB rejects DISTINCT and FILTER on a macro: the body, with them on its aggregates, in a marker that keeps
 		// the call's column name (bound to the body)
@@ -12654,7 +12668,7 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 		if (window_name == "ntile" || window_name == "nth_value") {
 			CheckFoldableArguments(*expr);
 		}
-		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
+		WrapWindowArguments(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
 	HistogramNumericFilter(*expr);
 	if (!expr->HasQueryLocation() && pr.GetOffset().IsValid()) {
@@ -13224,7 +13238,11 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		CheckNullLiteralArguments(*expr);
 	}
 	HistogramNumericFilter(*expr);
-	WrapArgTypeChecks(*expr, true);
+	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
+		WrapWindowArguments(*expr, true);
+	} else {
+		WrapArgTypeChecks(*expr, true);
+	}
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
 	}
