@@ -19812,9 +19812,14 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && !(op.children.size() == 1 && OverLocalRelation(*op.children[0]))) {
 		// (not a projection over VALUES data: ConvertToLocalRelation evaluates it, as written, before any folding)
 		auto &projection = op.Cast<LogicalProjection>();
+		bool local_projection = PushOverLocalData(op);
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			auto &expr = *projection.expressions[i];
-			if (SparkEarlyNullLiteral(expr)) {
+			if (local_projection) {
+				// (over local data, through Filters / Limits / local CTEs too: ConvertToLocalRelation evaluates the
+				// Project before NullPropagation; WITH l AS (VALUES ...), c AS (SELECT l.id, CAST(NULL AS INT) z FROM l)
+				// SELECT id FROM c WHERE 'a' = z OR id > 6 raises under ANSI, live 3.5.10)
+			} else if (SparkEarlyNullLiteral(expr)) {
 				// a NULL literal to NullPropagation, also when foldable: CAST(NULL AS INT), CAST(NULL AS INT) + 1
 				early.columns.insert(std::make_pair(idx_t(projection.table_index.index), i));
 			} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
