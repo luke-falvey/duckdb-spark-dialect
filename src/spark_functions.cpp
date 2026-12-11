@@ -20114,8 +20114,9 @@ static bool SparkPushableCall(const BoundFunctionExpression &func) {
 	    "kernel:spark_decimal_add_wide@@", "kernel:spark_decimal_subtract_wide@@",
 	    // BinaryMathExpression
 	    "kernel:spark_atan2", "pow", "power", "hypot",
-	    // Cast under ANSI: the dialect's check of a cast's NULL result (its second argument the input's IS NOT NULL)
-	    "kernel:spark_ansi_null_check",
+	    // Cast under ANSI: the dialect's check of a cast's NULL result (its second argument the input's IS NOT NULL), and
+	    // its error kernel (RaiseCastError: the second argument the input itself)
+	    "kernel:spark_ansi_null_check", "kernel:spark_cast_error@@",
 	    // RoundBase
 	    "kernel:spark_round", "kernel:spark_bround",
 	    // StringPredicate, StringRegexExpression
@@ -20193,7 +20194,8 @@ static bool OperandNullTest(const Expression &e, const BoundCaseExpression &mark
 }
 
 //! Whether argument `i` of `func` is the dialect's own re-read of the pushed operand, which Spark's expression does not
-//! have: argument 1 of an ANSI cast's NULL check (spark_ansi_null_check(cast, <CASE> IS NOT NULL)) or the ANSI divisor
+//! have: argument 1 of an ANSI cast's NULL check (spark_ansi_null_check(cast, <CASE> IS NOT NULL)) or of its error
+//! kernel (spark_cast_error(cast, <CASE>): the input, for the message), or the ANSI divisor
 //! check of div / % / pmod (spark_ansi_nonzero(<CASE> IS NOT NULL, divisor)). Nothing else reading the CASE is (a
 //! conditional the user wrote again, under a call Spark does not push into: if(c, 1, 2) - coalesce(if(c, 1, 2), 7))
 static bool DialectOperandReread(const BoundFunctionExpression &func, idx_t i, const Expression &arg,
@@ -20204,6 +20206,9 @@ static bool DialectOperandReread(const BoundFunctionExpression &func, idx_t i, c
 	const Expression *e = &arg;
 	while (BoundCastExpression::IsCast(*e)) {
 		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	if (i == 1 && SparkNullabilityKey(func) == "kernel:spark_cast_error@@") {
+		return SameConditions(*e, mark);
 	}
 	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -23033,7 +23038,8 @@ ExprP UnaryNumericOperand(Builder &b, ExprP e) {
 }
 
 //! Spark's implicit cast of a value to a common type: Spark's CAST semantics, and under ANSI a string that does not
-//! convert is CAST_INVALID_INPUT when it is evaluated (an untaken CASE branch does not fail)
+//! convert is CAST_INVALID_INPUT when it is evaluated (an untaken CASE branch does not fail), the ANSI Cast's error
+//! naming the value and the types (AnsiCastValue)
 ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
 	if (IsNtzType(target) && IsString(source)) {
