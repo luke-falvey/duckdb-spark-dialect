@@ -22893,6 +22893,13 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 			CseCount(*func.GetChildren()[1], counts);
 			return;
 		}
+		// (and the ANSI subscript's bounds check, spark_ansi_index(i, len(a)), reads the array again for its length:
+		// GetArrayItem evaluates its array once, so an array computed by a higher-order function is no repeated
+		// subexpression, evaluated for every row: si * transform(ai, x -> 0)[20] is NULL for a NULL si; live 3.5.10)
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index(") && !func.GetChildren().empty()) {
+			CseCount(*func.GetChildren()[0], counts);
+			return;
+		}
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CseCount(child, counts); });
 }
