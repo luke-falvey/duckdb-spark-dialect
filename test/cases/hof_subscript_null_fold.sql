@@ -72,3 +72,13 @@ SELECT k, transform(array(), x -> x)[-1] || k FROM hsn_t;
 SELECT k, startswith(transform(array(NULL), x -> upper(x))[-1] || (~k), substring(vc, -1)) FROM hsn_t;
 
 SELECT k, transform(array(k), x -> x + 1)[-1], transform(array(k), x -> x + 1)[0] FROM hsn_t;
+
+-- concat of a constant higher-order function result with a NULL array: DuckDB's binder folds the call to NULL over the
+-- NULL argument, which is Spark's result too (tables fixture seed 9168; an internal error before)
+SELECT size(concat(filter(CAST(NULL AS ARRAY<INT>), x -> x = 0), CAST(NULL AS ARRAY<INT>))) AS r;
+
+SELECT concat(filter(CAST(NULL AS ARRAY<INT>), x -> x = 0), CAST(NULL AS ARRAY<INT>)) AS r, concat(CAST(NULL AS ARRAY<INT>), transform(array(1), x -> x + 1)) AS s;
+
+SELECT k, size(concat(filter(CAST(NULL AS ARRAY<INT>), x -> x = 0), CAST(NULL AS ARRAY<INT>))) AS r FROM hsn_t;
+
+SELECT k, concat(transform(array(k), x -> x + 1), CAST(NULL AS ARRAY<INT>)) AS r FROM hsn_t;

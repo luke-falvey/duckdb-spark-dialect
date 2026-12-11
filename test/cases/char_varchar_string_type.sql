@@ -91,3 +91,25 @@ INSERT INTO cvs_out SELECT 'ok', 'abcdefgh' FROM cvs WHERE false;
 INSERT INTO cvs_out SELECT upper(s2) || 'abcdefgh', 'x' FROM cvs WHERE id = 1;
 
 INSERT INTO cvs_out VALUES ('abcdefgh', 'x');
+
+-- ===== set operations: Spark moves the write check into each UNION ALL branch (PushProjectionThroughUnion) and onto the
+-- left side of an INTERSECT / EXCEPT, so a constant branch raises unwrapped, even a branch that reads no row; a UNION's
+-- Distinct keeps it above, and a column still fails in the write task =====
+INSERT INTO cvs_out SELECT s2, 'x' FROM cvs UNION ALL SELECT 'abcdefgh', 'x';
+
+INSERT INTO cvs_out SELECT 'abcdefgh', 'x' FROM cvs WHERE false UNION ALL SELECT 'ok', 'x';
+
+INSERT INTO cvs_out SELECT * FROM (SELECT s2 AS v, 'x' AS c FROM cvs WHERE id = 1 UNION ALL SELECT 'ok', 'abcdefgh' FROM cvs WHERE false) WHERE v <> 'q';
+
+INSERT INTO cvs_out SELECT 'abcdefgh', 'x' FROM cvs EXCEPT SELECT s2, 'x' FROM cvs;
+
+INSERT INTO cvs_out SELECT 'ok', 'abcdefgh' FROM cvs WHERE false INTERSECT SELECT s2, 'x' FROM cvs;
+
+INSERT INTO cvs_out SELECT s2, 'x' FROM cvs WHERE id = 1 UNION SELECT 'abcdefgh', 'x';
+
+INSERT INTO cvs_out SELECT upper(s), 'x' FROM cvs UNION ALL SELECT 'ok', 'x';
+
+-- @setup
+INSERT INTO cvs_out SELECT s2, 'u' FROM cvs WHERE id = 1 UNION ALL SELECT 'abcde', 'u' FROM cvs WHERE false UNION ALL SELECT 'uv', 'u';
+
+SELECT v, c FROM cvs_out WHERE c = 'u' ORDER BY v;

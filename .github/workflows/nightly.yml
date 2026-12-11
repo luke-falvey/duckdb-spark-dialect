@@ -84,9 +84,12 @@ jobs:
           echo "seed=$SEED" >> "$GITHUB_OUTPUT"
           echo "Fuzz seed: $SEED" >> "$GITHUB_STEP_SUMMARY"
 
-  # The fuzz work runs as five parallel jobs (one per matrix part) with the same seed, commands and counts that one
+  # The fuzz work runs as six parallel jobs (one per matrix part) with the same seed, commands and counts that one
   # sequential job used to run; in sequence they did not fit in one job's time limit. Each part uploads its own
   # findings (nightly-fuzz-<part>) and gates its own comparison steps; "Fuzz gate" fails unless every part succeeded.
+  # `tables` (round 43) is the table-semantics gate: the differential with t and u as parquet tables in both engines
+  # (test/fuzz/tables_fixture.py), where Spark has only the table plan; the VALUES-view runs gate a finding only where
+  # the dialect disagrees with both of Spark's plans (ConvertToLocalRelation on and off: local_relation_only).
   fuzz:
     name: Fuzz (${{ matrix.part }})
     needs: [build, seed]
@@ -95,7 +98,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [mutate-release, mutate-sanitizer, sweep-differential, conf-fuzz, isolation-budget]
+        part: [mutate-release, mutate-sanitizer, sweep-differential, conf-fuzz, isolation-budget, tables]
     env:
       SEED: ${{ needs.seed.outputs.seed }}
       SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
@@ -123,7 +126,7 @@ jobs:
           python-version: "3.12"
 
       - uses: actions/setup-java@v4
-        if: ${{ matrix.part == 'sweep-differential' || matrix.part == 'conf-fuzz' }}
+        if: ${{ matrix.part == 'sweep-differential' || matrix.part == 'conf-fuzz' || matrix.part == 'tables' }}
         with:
           distribution: temurin
           java-version: "17"
@@ -161,6 +164,19 @@ jobs:
         continue-on-error: true
         run: python test/fuzz/differential.py --seed "$SEED" --budget 20000 --depth 4 --conf-fuzz --out test/fuzz/out/conf-fuzz
 
+      # about 2 hours for both on a hosted runner (2 x 8000 statements, measured locally at round 43)
+      - name: Differential fuzzing over parquet tables
+        id: tables_differential
+        if: ${{ !cancelled() && matrix.part == 'tables' }}
+        continue-on-error: true
+        run: python test/fuzz/tables_fixture.py --seed "$SEED" --budget 8000 --depth 4 --out test/fuzz/out/tables-differential
+
+      - name: Differential fuzzing over parquet tables under random settings
+        id: tables_conf_fuzz
+        if: ${{ !cancelled() && matrix.part == 'tables' }}
+        continue-on-error: true
+        run: python test/fuzz/tables_fixture.py --seed "$SEED" --budget 8000 --depth 4 --conf-fuzz --out test/fuzz/out/tables-conf-fuzz
+
       - name: Dialect isolation
         id: isolation
         if: ${{ !cancelled() && matrix.part == 'isolation-budget' }}
@@ -180,8 +196,8 @@ jobs:
       # The comparison steps run to the end even when one fails (continue-on-error), then gate here. A step fails when
       # it has a finding of a failing kind (test/fuzz/compare.py FAILING: mismatch, duck_error, strict_reject,
       # strict_lenient, strict_mismatch, crash, timeout, internal, slow_parse) that test/fuzz/known_differences.toml
-      # does not cover; lenient, lenient_runtime, type_mismatch and phase_mismatch are reported only. isolation fails on
-      # any difference. Each part checks the comparison steps it runs; a step of another part is skipped here, and a
+      # does not cover; lenient, lenient_runtime, local_relation_only, type_mismatch and phase_mismatch are reported
+      # only. isolation fails on any difference. Each part checks the comparison steps it runs; a step of another part is skipped here, and a
       # step this part should have run counts as failed unless it succeeded. This is the pass criterion of the
       # sign-off's seven seeded runs.
       - name: Gate on the comparison steps
@@ -191,6 +207,7 @@ jobs:
             sweep-differential) want="sweep:${{ steps.sweep.outcome }} differential:${{ steps.differential.outcome }}" ;;
             conf-fuzz) want="conf-fuzz:${{ steps.conf_fuzz.outcome }}" ;;
             isolation-budget) want="isolation:${{ steps.isolation.outcome }}" ;;
+            tables) want="tables-differential:${{ steps.tables_differential.outcome }} tables-conf-fuzz:${{ steps.tables_conf_fuzz.outcome }}" ;;
             *) want="" ;;
           esac
           failed=""
