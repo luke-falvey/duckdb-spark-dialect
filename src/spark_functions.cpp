@@ -21471,6 +21471,25 @@ static void LazyUses(LogicalOperator &op, LazyColumnsState &state, map<pair<idx_
 				}
 				return;
 			}
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				// an ANSI cast's error check reads its input a second time, for the message (and the ANSI null check,
+				// the divisor check and the subscript's bounds check read an operand again): one read in Spark, so one
+				// use; hex(y) over an INT column y is hex(CAST(y AS BIGINT)), deferred like CAST(y + 0L AS STRING)
+				// (4b conf-fuzz 109176, live 3.5.10)
+				auto &func = e.Cast<BoundFunctionExpression>();
+				auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+				if (kernel && !func.GetChildren().empty() &&
+				    (StringUtil::StartsWith(kernel->key, "spark_cast_error") ||
+				     StringUtil::StartsWith(kernel->key, "spark_ansi_null_check") ||
+				     StringUtil::StartsWith(kernel->key, "spark_ansi_index("))) {
+					visit(*func.GetChildren()[0]);
+					return;
+				}
+				if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_nonzero(") && func.GetChildren().size() == 2) {
+					visit(*func.GetChildren()[1]);
+					return;
+				}
+			}
 			ExpressionIterator::EnumerateChildren(e, visit);
 		};
 		visit(*expr);
