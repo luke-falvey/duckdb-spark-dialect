@@ -1,0 +1,29 @@
+-- count(x) FILTER (WHERE c) of an x Spark declares not nullable is count(1) FILTER (WHERE c) (NullPropagation, before
+-- the aggregate is planned): x is never evaluated, a map with a NULL key raises nothing. The dialect computes a
+-- filtered aggregate's argument as CASE WHEN c THEN x END (FilteredAggregateInputsPlan), which hid x from the count
+-- fold for anything but map(...) itself. Live 3.5.10 goldens.
+-- @matrix spark.sql.ansi.enabled=false,true
+
+-- @setup
+CREATE TABLE cnf_t (id INT, vc STRING, x INT) USING parquet;
+
+-- @setup
+INSERT INTO cnf_t VALUES (1, 'a', 0), (2, NULL, 1), (3, 'b', 2), (4, NULL, 0);
+
+SELECT count(map_filter(map(vc, 1), (x, v) -> v IS NULL)) FILTER (WHERE id > 2) FROM cnf_t;
+
+SELECT count(map(vc, 1)) FILTER (WHERE id > 2) FROM cnf_t;
+
+SELECT count(map_from_arrays(array(vc), array(1))) FILTER (WHERE id > 1) FROM cnf_t;
+
+SELECT count(map_filter(map(vc, 1), (k, v) -> v > 0)) FILTER (WHERE id > 2), count(*) FROM cnf_t;
+
+SELECT count(hash(1 DIV x)) FILTER (WHERE id > 2) FROM cnf_t;
+
+SELECT count(map_filter(map(vc, 1), (k, v) -> v IS NULL)) FILTER (WHERE id > 2), sum(id) FILTER (WHERE id > 1) FROM cnf_t;
+
+SELECT id % 2, count(transform_values(map(vc, 1), (k, v) -> v)) FILTER (WHERE x > 0) AS c FROM cnf_t GROUP BY id % 2 ORDER BY 1;
+
+SELECT count(DISTINCT map_filter(map(vc, 1), (k, v) -> v IS NULL)) FILTER (WHERE id > 2) FROM cnf_t;
+
+SELECT count(1 DIV x) FILTER (WHERE x > 0) FROM cnf_t;

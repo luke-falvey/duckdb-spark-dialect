@@ -33,6 +33,8 @@ SELECT count(map_concat(map(vc, 1), map('a', 2))) FROM cmlw_u;
 
 SELECT count(transform_values(map(vc, 1), (x, v) -> v + 1)) FROM cmlw_u;
 
+SELECT count(map_filter(map(vc, 1), (x, v) -> v IS NULL)) FILTER (WHERE id > 2) FROM cmlw_u;
+
 SELECT id, map(s, id) FROM cmlw_u WHERE s IS NOT NULL ORDER BY id;
 
 SELECT id, map(vc, id) FROM cmlw_u ORDER BY id;

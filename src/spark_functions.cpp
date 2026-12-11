@@ -16490,8 +16490,11 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		bool count = aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct();
 		bool discarded = hoisted.empty();
 		for (auto &arg : aggregate.GetChildrenMutable()) {
-			if (count && IsSparkMapConstructor(*arg)) {
-				// count(map(...)) never evaluates the map (CountOfConstructorPlan, Spark's NullPropagation)
+			if (count && (IsSparkMapConstructor(*arg) || (!SparkIsNondeterministic(*arg) && NonNullableExpression(*arg)))) {
+				// count(map(...)) or of any value Spark declares not nullable never evaluates it (CountOfConstructorPlan,
+				// Spark's NullPropagation makes it count(1) before the FILTER is applied): count(map_filter(map(vc, 1),
+				// f)) FILTER (WHERE id > 2) raises no NULL_MAP_KEY. (Spark's determinism: the map key checks are volatile
+				// to DuckDB only so that it does not fold them)
 				continue;
 			}
 			auto cls = arg->GetExpressionClass();
@@ -29335,6 +29338,90 @@ void MapDedupIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+//! The positions LAST_WIN keeps of a map's keys: per distinct key, its first and its last position (NULL_MAP_KEY for a
+//! NULL key; `skip_null` for a NULL entry of map_from_entries, which makes the map NULL elsewhere)
+static void LastWinPositions(const vector<Value> &keys, const vector<bool> &skip_null, vector<idx_t> &first,
+                             vector<idx_t> &last) {
+	for (idx_t i = 0; i < keys.size(); i++) {
+		if (keys[i].IsNull() && !skip_null[i]) {
+			ThrowNullMapKey();
+		}
+		idx_t found = first.size();
+		for (idx_t j = 0; j < first.size(); j++) {
+			if (ValueOperations::NotDistinctFrom(keys[first[j]], keys[i])) {
+				found = j;
+				break;
+			}
+		}
+		if (found == first.size()) {
+			first.push_back(i);
+			last.push_back(i);
+		} else {
+			last[found] = i;
+		}
+	}
+}
+
+//! LAST_WIN map(keys, values) of keys / values that are evaluated once (a nondeterministic argument: the position
+//! kernels over copies of it would read other values): NULL for a NULL list (MapFromArrays is null-safe), the length
+//! check (map_from_arrays), NULL_MAP_KEY, then the first position of each key with its last value
+template <bool CHECK_LENGTHS>
+void MapLastWinBuildKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &map_type = result.GetType();
+	auto key_type = MapType::KeyType(map_type);
+	auto value_type = MapType::ValueType(map_type);
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto keys_list = args.data[0].GetValue(row);
+		auto values_list = args.data[1].GetValue(row);
+		if (keys_list.IsNull() || values_list.IsNull()) {
+			result.SetValue(row, Value(map_type));
+			continue;
+		}
+		auto &keys = ListValue::GetChildren(keys_list);
+		auto &values = ListValue::GetChildren(values_list);
+		if (CHECK_LENGTHS && keys.size() != values.size()) {
+			throw InvalidInputException("[_LEGACY_ERROR_TEMP_2128] The key array and value array of MapData must have "
+			                            "the same length.");
+		}
+		vector<idx_t> first, last;
+		LastWinPositions(keys, vector<bool>(keys.size(), false), first, last);
+		vector<Value> out_keys, out_values;
+		for (idx_t j = 0; j < first.size(); j++) {
+			out_keys.push_back(keys[first[j]].DefaultCastAs(key_type));
+			out_values.push_back(last[j] < values.size() ? values[last[j]].DefaultCastAs(value_type) : Value(value_type));
+		}
+		result.SetValue(row, Value::MAP(key_type, value_type, std::move(out_keys), std::move(out_values)));
+	}
+}
+
+//! LAST_WIN map_from_entries over entries evaluated once (see MapLastWinBuildKernel): the entries kept, each key at
+//! its first position with its last entry
+void MapLastWinEntriesKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &list_type = result.GetType();
+	auto entry_type = ListType::GetChildType(list_type);
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto list = args.data[0].GetValue(row);
+		if (list.IsNull()) {
+			result.SetValue(row, Value(list_type));
+			continue;
+		}
+		auto &items = ListValue::GetChildren(list);
+		vector<Value> keys;
+		vector<bool> skip;
+		for (auto &item : items) {
+			keys.push_back(item.IsNull() ? item : StructValue::GetChildren(item)[0]);
+			skip.push_back(item.IsNull());
+		}
+		vector<idx_t> first, last;
+		LastWinPositions(keys, skip, first, last);
+		vector<Value> out;
+		for (idx_t j = 0; j < first.size(); j++) {
+			out.push_back(items[last[j]]);
+		}
+		result.SetValue(row, Value::LIST(entry_type, std::move(out)));
+	}
+}
+
 // the keys (or the {key, value} entries) of a map must be distinct: Spark's [DUPLICATED_MAP_KEY], where DuckDB's map
 // only says that the keys must be unique. The list passes through unchanged.
 [[noreturn]] void ThrowDuplicateMapKey(const Value &key) {
@@ -29563,11 +29650,19 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
 	    entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	    ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
-		ScalarFunction last_fn(Identifier("map_dedup_entries"), {entries->GetReturnType()},
-		                       LogicalType::LIST(LogicalType::BIGINT), MapDedupIndexKernel<true, true>);
-		last_fn.SetFallible();
-		auto last = b.Kernel(last_fn, entries->Copy());
-		entries = b.Call("list_select", std::move(entries), std::move(last));
+		if (SparkIsNondeterministic(*entries)) {
+			// entries that are not deterministic are read once (the position kernel over a copy would read others)
+			ScalarFunction select_fn(Identifier("map_last_win_entries"), {entries->GetReturnType()},
+			                         entries->GetReturnType(), MapLastWinEntriesKernel);
+			select_fn.SetFallible();
+			entries = b.Kernel(select_fn, std::move(entries));
+		} else {
+			ScalarFunction last_fn(Identifier("map_dedup_entries"), {entries->GetReturnType()},
+			                       LogicalType::LIST(LogicalType::BIGINT), MapDedupIndexKernel<true, true>);
+			last_fn.SetFallible();
+			auto last = b.Kernel(last_fn, entries->Copy());
+			entries = b.Call("list_select", std::move(entries), std::move(last));
+		}
 	} else if (entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	           ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
 		ScalarFunction check_fn(Identifier("map_duplicate_check_entries"), {entries->GetReturnType()},
@@ -29950,6 +30045,20 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		keys_null->GetChildrenMutable().push_back(std::move(keys));
 		return make_uniq<BoundCaseExpression>(std::move(keys_null),
 		                                      make_uniq<BoundConstantExpression>(Value(map_type)), std::move(result));
+	}
+	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
+	    keys->GetReturnType().id() == LogicalTypeId::LIST && values->GetReturnType().id() == LogicalTypeId::LIST &&
+	    (SparkIsNondeterministic(*keys) || SparkIsNondeterministic(*values))) {
+		// keys or values that are not deterministic are read once (the length check and the position kernels below
+		// would each read a copy: map(rand() > 0.5, 1, rand() > 0.5, 2) selected positions of other keys)
+		auto map_type = LogicalType::MAP(ListType::GetChildType(keys->GetReturnType()),
+		                                 ListType::GetChildType(values->GetReturnType()));
+		ScalarFunction build_fn(Identifier(check_lengths ? "map_last_win_build_lengths" : "map_last_win_build"),
+		                        {keys->GetReturnType(), values->GetReturnType()}, map_type,
+		                        check_lengths ? MapLastWinBuildKernel<true> : MapLastWinBuildKernel<false>);
+		build_fn.SetFallible();
+		build_fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		return b.Kernel(build_fn, std::move(keys), std::move(values));
 	}
 	if (check_lengths && keys->GetReturnType().id() == LogicalTypeId::LIST &&
 	    values->GetReturnType().id() == LogicalTypeId::LIST) {

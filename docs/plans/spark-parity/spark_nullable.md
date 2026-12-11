@@ -45,6 +45,9 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:map_dedup_first` | CHILDREN | LAST_WIN: positions of the kept keys (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
 | `kernel:map_dedup_last` | CHILDREN | LAST_WIN: positions of the kept values (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
 | `kernel:map_dedup_entries` | CHILDREN | LAST_WIN: positions of the kept entries (raises NULL_MAP_KEY) | ArrayBasedMapBuilder.put |
+| `kernel:map_last_win_build` | CHILDREN | LAST_WIN map of nondeterministic keys / values, read once | CreateMap / ArrayBasedMapBuilder |
+| `kernel:map_last_win_build_lengths` | CHILDREN | LAST_WIN map_from_arrays of nondeterministic arrays, read once | MapFromArrays |
+| `kernel:map_last_win_entries` | CHILDREN | LAST_WIN kept entries of nondeterministic entries, read once | MapFromEntries |
 | `list_sort` | CHILDREN | SortArray / ArraySort (nullable as the array; the order arguments are constants) | SortArray collectionOperations.scala; ArraySort higherOrderFunctions.scala |
 | `list_reverse_sort` | CHILDREN | SortArray descending (nullable as the array) | SortArray collectionOperations.scala |
 | `list_filter` | CUSTOM | ArrayFilter / MapFilter / ArrayDistinct / ArrayCompact (argument.nullable) | ArrayFilter / MapFilter higherOrderFunctions.scala; ArrayDistinct collectionOperations.scala |
