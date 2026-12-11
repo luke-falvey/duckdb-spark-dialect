@@ -13659,7 +13659,7 @@ void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope, bool ha
 //! The operator produces at most one row, for NON_DETERMINISTIC_LATERAL_SUBQUERIES (Spark's maxRows <= 1)
 bool AtMostOneRow(LogicalOperator &op);
 
-//! The NULL_MAP_KEY / DUPLICATED_MAP_KEY check of a map's keys, or the LAST_WIN dedup kernels (BindMapFromArraysImpl):
+//! The NULL_MAP_KEY / DUPLICATED_MAP_KEY check of a map's keys:
 //! VOLATILE only so that a key list that is not wholly constant is not checked when the plan is optimized (Spark
 //! builds the map, and raises, per row)
 bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
@@ -13668,7 +13668,6 @@ bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
 	}
 	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
 	return kernel && (StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys") ||
-	                  StringUtil::StartsWith(kernel->key, "map_dedup_") ||
 	                  StringUtil::StartsWith(kernel->key, "map_null_key_raise"));
 }
 
@@ -29908,57 +29907,11 @@ ExprP BindArray(FunctionBindExpressionInput &input) {
 	return b.Call("list_value", std::move(args));
 }
 
-// spark.sql.mapKeyDedupPolicy=LAST_WIN: the 1-based positions of the entries a map keeps, in the order of the first
-// occurrence of every key (LAST = false: the position of the first entry of the key, LAST = true: of its last one)
 //! Spark's error for a NULL key of a map being built (DuckDB's map says "Map keys can not be NULL")
 [[noreturn]] void ThrowNullMapKey() {
 	throw InvalidInputException("[NULL_MAP_KEY] Cannot use null as map key.");
 }
 
-template <bool LAST, bool ENTRIES = false>
-void MapDedupIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	idx_t count = args.size();
-	vector<vector<Value>> out(count);
-	vector<bool> nulls(count, false);
-	for (idx_t row = 0; row < count; row++) {
-		auto list = args.data[0].GetValue(row);
-		if (list.IsNull()) {
-			nulls[row] = true;
-			continue;
-		}
-		auto &items = ListValue::GetChildren(list);
-		vector<Value> keys;
-		for (auto &item : items) {
-			keys.push_back(ENTRIES ? (item.IsNull() ? item : StructValue::GetChildren(item)[0]) : item);
-		}
-		vector<idx_t> first, last;
-		for (idx_t i = 0; i < keys.size(); i++) {
-			if (keys[i].IsNull() && (!ENTRIES || !items[i].IsNull())) {
-				ThrowNullMapKey();
-			}
-			idx_t found = first.size();
-			for (idx_t j = 0; j < first.size(); j++) {
-				if (ValueOperations::NotDistinctFrom(keys[first[j]], keys[i])) {
-					found = j;
-					break;
-				}
-			}
-			if (found == first.size()) {
-				first.push_back(i);
-				last.push_back(i);
-			} else {
-				last[found] = i;
-			}
-		}
-		for (idx_t j = 0; j < first.size(); j++) {
-			out[row].push_back(Value::BIGINT(int64_t((LAST ? last[j] : first[j]) + 1)));
-		}
-	}
-	for (idx_t row = 0; row < count; row++) {
-		result.SetValue(row, nulls[row] ? Value(LogicalType::LIST(LogicalType::BIGINT))
-		                               : Value::LIST(LogicalType::BIGINT, out[row]));
-	}
-}
 
 //! The positions LAST_WIN keeps of a map's keys: per distinct key, its first and its last position (NULL_MAP_KEY for a
 //! NULL key; `skip_null` for a NULL entry of map_from_entries, which makes the map NULL elsewhere)
@@ -30272,19 +30225,11 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
 	    entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	    ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
-		if (SparkIsNondeterministic(*entries)) {
-			// entries that are not deterministic are read once (the position kernel over a copy would read others)
-			ScalarFunction select_fn(Identifier("map_last_win_entries"), {entries->GetReturnType()},
-			                         entries->GetReturnType(), MapLastWinEntriesKernel);
-			select_fn.SetFallible();
-			entries = b.Kernel(select_fn, std::move(entries));
-		} else {
-			ScalarFunction last_fn(Identifier("map_dedup_entries"), {entries->GetReturnType()},
-			                       LogicalType::LIST(LogicalType::BIGINT), MapDedupIndexKernel<true, true>);
-			last_fn.SetFallible();
-			auto last = b.Kernel(last_fn, entries->Copy());
-			entries = b.Call("list_select", std::move(entries), std::move(last));
-		}
+		// the entries read once (see BindMapFromArraysImpl's LAST_WIN kernel)
+		ScalarFunction select_fn(Identifier("map_last_win_entries"), {entries->GetReturnType()}, entries->GetReturnType(),
+		                         MapLastWinEntriesKernel);
+		select_fn.SetFallible();
+		entries = b.Kernel(select_fn, std::move(entries));
 	} else if (entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	           ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
 		ScalarFunction check_fn(Identifier("map_duplicate_check_entries"), {entries->GetReturnType()},
@@ -30669,10 +30614,13 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		                                      make_uniq<BoundConstantExpression>(Value(map_type)), std::move(result));
 	}
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
-	    keys->GetReturnType().id() == LogicalTypeId::LIST && values->GetReturnType().id() == LogicalTypeId::LIST &&
-	    (SparkIsNondeterministic(*keys) || SparkIsNondeterministic(*values))) {
-		// keys or values that are not deterministic are read once (the length check and the position kernels below
-		// would each read a copy: map(rand() > 0.5, 1, rand() > 0.5, 2) selected positions of other keys)
+	    keys->GetReturnType().id() == LogicalTypeId::LIST && values->GetReturnType().id() == LogicalTypeId::LIST) {
+		// LAST_WIN: one kernel reads the keys and values once (length check, NULL_MAP_KEY, dedup). Positions computed
+		// over copies of the keys read them again: other draws of nondeterministic keys (map(rand() > 0.5, 1, ...)
+		// selected positions of other keys), and repeated subexpressions the Spark CSE emulation then evaluates for
+		// every row, past a null-safe parent (endswith(ch, CAST(map(hex(vc), si) AS STRING)) built the map of a NULL
+		// key where ch is NULL: seed 9169). IsSparkMapConstructor reads map_last_win_build(<keys>, <values>) as
+		// CreateMap
 		auto map_type = LogicalType::MAP(ListType::GetChildType(keys->GetReturnType()),
 		                                 ListType::GetChildType(values->GetReturnType()));
 		ScalarFunction build_fn(Identifier(check_lengths ? "map_last_win_build_lengths" : "map_last_win_build"),
@@ -30688,28 +30636,6 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		                         keys->GetReturnType(), MapLengthCheckKernel);
 		length_fn.SetFallible();
 		keys = b.Kernel(length_fn, std::move(keys), values->Copy());
-	}
-	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
-	    keys->GetReturnType().id() == LogicalTypeId::LIST) {
-		auto list_type = LogicalType::LIST(LogicalType::BIGINT);
-		ScalarFunction first_fn(Identifier("map_dedup_first"), {keys->GetReturnType()}, list_type,
-		                        MapDedupIndexKernel<false>);
-		ScalarFunction last_fn(Identifier("map_dedup_last"), {keys->GetReturnType()}, list_type,
-		                       MapDedupIndexKernel<true>);
-		first_fn.SetFallible();
-		last_fn.SetFallible();
-		// as the key check below: not folded unless the whole map is constant (map(NULL || id, bi) over no rows builds
-		// no map and raises nothing; conf-fuzz 9162-2). The NULL key check is ArrayBasedMapBuilder.put's whatever the
-		// policy (Spark expert)
-		if (!keys->IsFoldable() || !values->IsFoldable()) {
-			first_fn.SetVolatile();
-			last_fn.SetVolatile();
-		}
-		auto first = b.Kernel(first_fn, keys->Copy());
-		auto last = b.Kernel(last_fn, keys->Copy());
-		auto new_keys = b.Call("list_select", std::move(keys), std::move(first));
-		auto new_values = b.Call("list_select", std::move(values), std::move(last));
-		return b.Call("map", std::move(new_keys), std::move(new_values));
 	}
 	if (keys->GetReturnType().id() == LogicalTypeId::LIST) {
 		ScalarFunction check_fn(Identifier("map_duplicate_check_keys"), {keys->GetReturnType()}, keys->GetReturnType(),
