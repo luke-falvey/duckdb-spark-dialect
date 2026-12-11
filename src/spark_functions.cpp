@@ -19373,11 +19373,40 @@ static bool NullIntolerantComparison(const Expression &expr) {
 	}
 }
 
+//! The nodes the early fold makes NULL: Spark NullIntolerant expressions only, named (not DuckDB's null handling, which
+//! the dialect's kernels use for Spark expressions that are not NullIntolerant: Round / BRound evaluate their scale,
+//! round(<NULL column>, CAST('a' AS INT)) raises under ANSI, live 3.5.10): comparisons, NOT, casts and the dialect's
+//! implicit-cast helpers, arithmetic, Contains / ArrayContains, Length, Upper / Lower
+static bool SparkNullIntolerantFold(const Expression &expr) {
+	if (NullIntolerantComparison(expr) || expr.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !NullIntolerantCall(expr)) {
+		return false;
+	}
+	if (BoundCastExpression::IsCast(expr)) {
+		return true;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto &name = func.Function().GetName().GetIdentifierName();
+	if (name == "spark_kernel") {
+		auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+		return kernel && (StringUtil::StartsWith(kernel->key, "spark_integral_op(") ||
+		                  StringUtil::StartsWith(kernel->key, "spark_integral_try_op(") ||
+		                  StringUtil::StartsWith(kernel->key, "spark_cast_result("));
+	}
+	static const unordered_set<string> NAMES = {"+",          "-",          "*",          "/",           "%",
+	                                            "//",         "contains",   "list_contains", "array_contains",
+	                                            "map_contains", "as_string", "as_double",  "binary_collated",
+	                                            "length",     "upper",      "lower"};
+	return NAMES.count(name) > 0;
+}
+
 static bool SparkNullLiteral(const Expression &expr) {
 	if (IsNullConstant(expr) || IsNullLiteralArgument(expr)) {
 		return true;
 	}
-	if (!NullIntolerantCall(expr) && !NullIntolerantComparison(expr)) {
+	if (!SparkNullIntolerantFold(expr)) {
 		return false;
 	}
 	bool null_child = false;
@@ -19456,9 +19485,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 					                                         bindings[i].column_index.GetIndex()));
 				}
 				if (all) {
-					auto key = std::make_pair(idx_t(setop.table_index.index), i);
-					early.columns.insert(key);
-					nulls.insert(key);
+					early.columns.insert(std::make_pair(idx_t(setop.table_index.index), i));
 				}
 			}
 		}
@@ -19495,29 +19522,29 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			return;
 		}
 	}
-	if (!nulls.empty()) {
+	if (!nulls.empty() || !early.columns.empty()) {
 		bool inline_early = op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
 		                    op.type == LogicalOperatorType::LOGICAL_FILTER;
-		// true when `expr` holds an early NULL column read: its NullIntolerant ancestors with a NULL literal child
-		// are NULL (EarlyNullColumns)
+		// true when `expr` is an early NULL column read, or a node folded over one: a Spark NullIntolerant parent
+		// (SparkNullIntolerantFold) is then NULL. An early column that is not in `nulls` is replaced only as part of
+		// such a parent (round(z, CAST('a' AS INT)) keeps z: DuckDB would stop at a NULL first argument)
 		std::function<bool(unique_ptr<Expression> &)> replace = [&](unique_ptr<Expression> &expr) -> bool {
 			if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				auto &ref = expr->Cast<BoundColumnRefExpression>();
 				auto key = std::make_pair(idx_t(ref.Binding().table_index.index), ref.Binding().column_index.GetIndex());
+				bool is_early = inline_early && ref.Depth() == 0 && early.columns.count(key);
 				if (ref.Depth() == 0 && nulls.count(key)) {
 					auto alias = expr->GetAlias();
 					expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
 					expr->SetAlias(alias);
-					return inline_early && early.columns.count(key);
 				}
-				return false;
+				return is_early;
 			}
 			bool early_child = false;
 			ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 				early_child = replace(child) || early_child;
 			});
-			if (!early_child || !(NullIntolerantCall(*expr) || NullIntolerantComparison(*expr)) ||
-			    !SparkNullLiteral(*expr)) {
+			if (!early_child || !SparkNullIntolerantFold(*expr)) {
 				return false;
 			}
 			auto alias = expr->GetAlias();
@@ -19533,10 +19560,12 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			auto &expr = *projection.expressions[i];
 			if (SparkNullLiteral(expr)) {
-				// (folded already when bound: lpad(vc, 5, NULL); or NULL to NullPropagation, also when foldable:
-				// CAST(NULL AS INT), CAST(NULL AS INT) + 1)
-				nulls.insert(std::make_pair(idx_t(projection.table_index.index), i));
+				// a NULL literal to NullPropagation, also when foldable: CAST(NULL AS INT), CAST(NULL AS INT) + 1
 				early.columns.insert(std::make_pair(idx_t(projection.table_index.index), i));
+			}
+			if (IsNullConstant(expr)) {
+				// (folded already when bound: lpad(vc, 5, NULL))
+				nulls.insert(std::make_pair(idx_t(projection.table_index.index), i));
 				continue;
 			}
 			if (expr.IsVolatile() || expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ||

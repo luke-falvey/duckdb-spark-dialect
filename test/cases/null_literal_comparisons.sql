@@ -63,3 +63,9 @@ SELECT '' <=> CAST(NULL AS BOOLEAN) FROM nlc;
 SELECT 'x' = b FROM nlc;
 
 SELECT t1.id FROM nlc t1 JOIN nlc t2 ON '' <> contains(NULL, NULL) OR t1.id = t2.id ORDER BY 1;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nlc) SELECT id FROM c WHERE round(z, CAST('a' AS INT)) > 0 OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM nlc) SELECT id FROM c WHERE bround(z, CAST('a' AS INT)) > 0 OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, CAST(NULL AS STRING) w FROM nlc) SELECT id FROM c WHERE upper(w) <> CAST(CAST('a' AS INT) AS STRING) OR id > 6 ORDER BY id;
