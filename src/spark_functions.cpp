@@ -19693,13 +19693,46 @@ struct EarlyNullColumns {
 	set<pair<idx_t, idx_t>> joined;
 	//! the joins a column is below, with its side
 	map<pair<idx_t, idx_t>, vector<pair<const LogicalOperator *, idx_t>>> sides;
+	//! inside the subquery of a correlated IN / EXISTS (a semi / anti / mark dependent join): its outer references
+	//! to early columns are early too
+	idx_t outer_ok = 0;
+	//! DuckDB's decorrelation (FlattenDependentJoins): the positions of a __duckdb_delim_dedup CTE (the distinct
+	//! correlated columns) that read early columns; read inside a correlated IN / EXISTS they are the outer columns
+	unordered_map<idx_t, vector<idx_t>> dedup_ctes;
+	//! those outer columns: early, and no side of the subquery's cross product
+	set<pair<idx_t, idx_t>> outer_columns;
 };
 static bool PushOverLocalData(LogicalOperator &op);
 
 static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pair<idx_t, idx_t>> &nulls,
                             unordered_map<idx_t, vector<idx_t>> &cte_nulls, EarlyNullColumns &early) {
 	for (auto &child : op.children) {
+		bool correlated_side = false;
+		if ((op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		     op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) &&
+		    child.get() != op.children[0].get()) {
+			// a correlated IN / EXISTS subquery reads the outer early columns (c.id IN (SELECT id FROM t WHERE 'a' =
+			// c.z OR id > 1) returns rows, live 3.5.10); a correlated scalar subquery (a single join) raises
+			auto join_type = op.Cast<LogicalJoin>().join_type;
+			correlated_side =
+			    join_type == JoinType::SEMI || join_type == JoinType::ANTI || join_type == JoinType::MARK;
+		}
+		early.outer_ok += correlated_side ? 1 : 0;
 		NullColumnsPlan(context, *child, nulls, cte_nulls, early);
+		early.outer_ok -= correlated_side ? 1 : 0;
+		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && child.get() == op.children[0].get() &&
+		    child->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+		    StringUtil::StartsWith(op.Cast<LogicalMaterializedCTE>().ctename.GetIdentifierName(), "__duckdb_delim_dedup")) {
+			// (the aggregate made its early grouping columns `joined`, for a HAVING)
+			auto bindings = child->GetColumnBindings();
+			auto &positions = early.dedup_ctes[op.Cast<LogicalMaterializedCTE>().table_index.index];
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				if (early.joined.count(
+				        std::make_pair(idx_t(bindings[i].table_index.index), bindings[i].column_index.GetIndex()))) {
+					positions.push_back(i);
+				}
+			}
+		}
 		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && child.get() == op.children[0].get() &&
 		    child->type == LogicalOperatorType::LOGICAL_PROJECTION && !PlanIsNondeterministic(*child)) {
 			// (a nondeterministic CTE referenced twice is not inlined by Spark)
@@ -19730,6 +19763,14 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 		if (early_entry != early.ctes.end()) {
 			for (auto i : early_entry->second) {
 				early.columns.insert(std::make_pair(idx_t(reference.table_index.index), i));
+			}
+		}
+		auto dedup_entry = early.dedup_ctes.find(reference.cte_index.index);
+		if (dedup_entry != early.dedup_ctes.end() && early.outer_ok > 0) {
+			for (auto i : dedup_entry->second) {
+				auto key = std::make_pair(idx_t(reference.table_index.index), i);
+				early.columns.insert(key);
+				early.outer_columns.insert(key);
 			}
 		}
 	}
@@ -19797,9 +19838,26 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 	}
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
 		JoinType join_type = op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ? JoinType::INNER
 		                                                                          : op.Cast<LogicalJoin>().join_type;
+		if ((op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
+		     !((join_type == JoinType::SEMI || join_type == JoinType::ANTI || join_type == JoinType::MARK) &&
+		       !op.Cast<LogicalComparisonJoin>().delim_flipped)) ||
+		    (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
+		     !(join_type == JoinType::SEMI || join_type == JoinType::ANTI || join_type == JoinType::MARK))) {
+			// (another correlated join: as before, nothing passes)
+			for (auto &child : op.children) {
+				for (auto &binding : child->GetColumnBindings()) {
+					auto key = std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex());
+					early.columns.erase(key);
+					early.joined.erase(key);
+				}
+			}
+			break;
+		}
 		if ((join_type == JoinType::SEMI || join_type == JoinType::ANTI || join_type == JoinType::MARK) &&
 		    op.children.size() == 2) {
 			// a predicate subquery (IN / NOT IN / EXISTS) is an expression of the filter until RewritePredicateSubquery,
@@ -19818,6 +19876,10 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			             (join_type == JoinType::RIGHT && side == 1));
 			for (auto &binding : op.children[side]->GetColumnBindings()) {
 				auto key = std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex());
+				if (early.outer_columns.count(key)) {
+					// (a correlated column of the subquery: the outer query's value, no side)
+					continue;
+				}
 				early.sides[key].emplace_back(&op, side);
 				bool was_early = early.columns.erase(key) > 0;
 				was_early = early.joined.count(key) > 0 || was_early;
@@ -19841,6 +19903,35 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			for (idx_t i = 0; i < setop.column_count && i < bindings.size(); i++) {
 				if (early.columns.count(std::make_pair(idx_t(bindings[i].table_index.index),
 				                                       bindings[i].column_index.GetIndex()))) {
+					early.columns.insert(std::make_pair(idx_t(setop.table_index.index), i));
+				}
+			}
+		}
+		for (idx_t c = 1; c < op.children.size(); c++) {
+			for (auto &binding : op.children[c]->GetColumnBindings()) {
+				early.columns.erase(std::make_pair(idx_t(binding.table_index.index), binding.column_index.GetIndex()));
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_EXCEPT: {
+		// EXCEPT (not ALL) is an anti join, or a filter of the left side (ReplaceExceptWithFilter): a filter above is
+		// pushed into the left side, except where the right side's column is itself a NULL literal (live 3.5.10:
+		// c EXCEPT SELECT id, i FROM t, also with a WHERE, and c EXCEPT SELECT id, z FROM c WHERE .. return rows;
+		// .. EXCEPT SELECT id, CAST(NULL AS INT) FROM t WHERE .. and EXCEPT ALL raise)
+		auto &setop = op.Cast<LogicalSetOperation>();
+		if (op.children.size() == 2 && !setop.setop_all) {
+			auto left = op.children[0]->GetColumnBindings();
+			auto &right = *op.children[1];
+			for (idx_t i = 0; i < setop.column_count && i < left.size(); i++) {
+				// (ReplaceExceptWithFilter: a right side that filters; with a NULL literal there Spark raises, live
+				// 3.5.10; without a filter it returns rows)
+				bool right_literal = right.type == LogicalOperatorType::LOGICAL_PROJECTION &&
+				                     i < right.expressions.size() && SparkEarlyNullLiteral(*right.expressions[i]) &&
+				                     !right.children.empty() &&
+				                     right.children[0]->type == LogicalOperatorType::LOGICAL_FILTER;
+				if (!right_literal &&
+				    early.columns.count(std::make_pair(idx_t(left[i].table_index.index), left[i].column_index.GetIndex()))) {
 					early.columns.insert(std::make_pair(idx_t(setop.table_index.index), i));
 				}
 			}
@@ -19918,7 +20009,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			}
 			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				auto &ref = e.Cast<BoundColumnRefExpression>();
-				return inline_early && ref.Depth() == 0 &&
+				return inline_early && (ref.Depth() == 0 || early.outer_ok > 0) &&
 				       is_early_key(std::make_pair(idx_t(ref.Binding().table_index.index),
 				                                   ref.Binding().column_index.GetIndex()));
 			}
@@ -19936,7 +20027,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				auto &ref = expr->Cast<BoundColumnRefExpression>();
 				auto key = std::make_pair(idx_t(ref.Binding().table_index.index), ref.Binding().column_index.GetIndex());
-				bool is_early = inline_early && ref.Depth() == 0 && is_early_key(key);
+				bool is_early = inline_early && (ref.Depth() == 0 || early.outer_ok > 0) && is_early_key(key);
 				if (ref.Depth() == 0 && nulls.count(key)) {
 					auto alias = expr->GetAlias();
 					expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
@@ -19944,8 +20035,21 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 				}
 				return is_early;
 			}
+			// a concatenation with a foldable argument that fails: Spark inlines the NULL and evaluates the whole
+			// foldable Concat (every argument: CAST_INVALID_INPUT under ANSI, live 3.5.10, conf-fuzz residual); a NULL
+			// constant here would let DuckDB drop the failing argument, the column keeps it evaluated and folded
+			bool keep_columns = false;
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    expr->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "||") {
+				for (auto &child : expr->Cast<BoundFunctionExpression>().GetChildren()) {
+					keep_columns = keep_columns || (child->IsFoldable() && FoldFails(context, *child));
+				}
+			}
 			bool early_child = false;
 			ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+				if (keep_columns && child->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					return;
+				}
 				early_child = replace(child) || early_child;
 			});
 			if (early_child && inline_early) {
@@ -19982,7 +20086,7 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 					auto &ref = child->Cast<BoundColumnRefExpression>();
 					auto key =
 					    std::make_pair(idx_t(ref.Binding().table_index.index), ref.Binding().column_index.GetIndex());
-					if (ref.Depth() == 0 && is_early_key(key)) {
+					if ((ref.Depth() == 0 || early.outer_ok > 0) && is_early_key(key)) {
 						auto alias = child->GetAlias();
 						child = make_uniq<BoundConstantExpression>(Value(child->GetReturnType()));
 						child->SetAlias(alias);
@@ -29246,6 +29350,16 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 		if (auto lookup = MapConstructorLookup(b, *base, *index, MapType::ValueType(type))) {
 			return lookup;
 		}
+		if (index->IsFoldable() && FoldFails(context, *index)) {
+			// DuckDB's binder of map_extract_value evaluates a constant key: a key that fails (m[CAST('a' AS INT)]
+			// under ANSI) would raise while binding, where Spark's ConstantFolding raises it when the plan is
+			// optimized (FoldErrorsPlan raises it there); the key is hidden from the binder
+			auto key_type = index->GetReturnType();
+			ScalarFunction hidden(Identifier("spark_fold_barrier"), {key_type}, key_type, IdentityKernel);
+			hidden.SetStability(FunctionStability::VOLATILE);
+			hidden.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			index = b.Kernel(hidden, std::move(index));
+		}
 		return b.Call("map_extract_value", std::move(base), std::move(index));
 	}
 	if (type.id() == LogicalTypeId::STRUCT) {
@@ -31649,9 +31763,13 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 		} else {
 			fn = JavaRoundKernel<float, HALF_EVEN>;
 		}
-		return b.Kernel(ScalarFunction(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"),
-		                               {type, LogicalType::INTEGER}, type, fn),
-		                b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
+		// (SPECIAL_HANDLING, the executors still make a NULL input NULL: Round / BRound are not NullIntolerant, so
+		// DuckDB's binder must not fold a call with a NULL argument and drop its scale; round(CAST(NULL AS DOUBLE),
+		// CAST('a' AS INT)) raises under ANSI, live 3.5.10)
+		ScalarFunction java_round(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER},
+		                          type, fn);
+		java_round.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		return b.Kernel(java_round, b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
 	}
 	scalar_function_t integral;
 	bool ansi = AnsiEnabled(input.context);
@@ -31687,6 +31805,7 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 	}
 	ScalarFunction function(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER}, type,
 	                        integral);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	if (ansi) {
 		function.SetFallible();
 	}
