@@ -11753,7 +11753,9 @@ bool IsSparkMapConstructor(const Expression &expr) {
 	return is_list(*unwrap(map.GetChildren()[0].get())) && is_list(*unwrap(map.GetChildren()[1].get()));
 }
 
-//! A constructor Spark knows is never NULL: map(...) (above), named_struct / struct (struct_pack), array (list_value)
+//! A constructor Spark knows is never NULL: map(...) (above), named_struct / struct (struct_pack), the row constructor
+//! (a, b) where it stays DuckDB's row(...) (a WHERE / HAVING operand: isnotnull((g, 1 div 0)) is true, live 3.5.10,
+//! fuzz seed 9172), array (list_value)
 bool IsSparkConstructor(const Expression &expr) {
 	if (IsSparkMapConstructor(expr)) {
 		return true;
@@ -11762,7 +11764,7 @@ bool IsSparkConstructor(const Expression &expr) {
 		return false;
 	}
 	auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-	return name == "struct_pack" || name == "list_value";
+	return name == "struct_pack" || name == "row" || name == "list_value";
 }
 
 //! Spark's Expression.nullable == false, the one table the dialect's rules read (NullPropagation's IsNull /

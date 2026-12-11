@@ -17,7 +17,7 @@ Ground truth is Spark's *optimized* nullability: whether the optimizer folds `is
 | COALESCE | Coalesce nullExpressions.scala:51 | children.forall(nullable) |
 | IS [NOT] NULL, <=>, IS DISTINCT FROM | IsNull / IsNotNull / EqualNullSafe | never nullable |
 | comparisons, BETWEEN, AND, OR, NOT, IN | BinaryComparison / And / Or / Not / In | nullable when a child is |
-| CreateArray / CreateMap / CreateNamedStruct | — | never nullable (`IsSparkConstructor`) |
+| CreateArray / CreateMap / CreateNamedStruct | — | never nullable (`IsSparkConstructor`: `list_value`, `map`, `struct_pack`, and the row constructor `(a, b)` where it stays `row(...)`) |
 | column reference, parameter, anything else | — | nullable (DuckDB NOT NULL constraints and statistics are not Spark's metadata) |
 
 ## Rows (functions and kernels)
