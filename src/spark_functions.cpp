@@ -28372,6 +28372,18 @@ static bool IsMapLookupMarker(const Expression &expr) {
 static void ResolveMapLookupMarkersExpression(unique_ptr<Expression> &expr, bool local) {
 	ExpressionIterator::EnumerateChildren(
 	    *expr, [&](unique_ptr<Expression> &child) { ResolveMapLookupMarkersExpression(child, local); });
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// a higher-order function's lambda body: decided as its operator (transform(array(1), x -> map('a', x, 'a',
+		// id)['a']) returns rows over a table, live 3.5.10)
+		auto &info = expr->Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					ResolveMapLookupMarkersExpression(lambda->lambda_expr, local);
+				}
+			}
+		}
+	}
 	if (!IsMapLookupMarker(*expr)) {
 		return;
 	}
@@ -28385,14 +28397,50 @@ static void ResolveMapLookupMarkersExpression(unique_ptr<Expression> &expr, bool
 
 static bool PushOverLocalData(LogicalOperator &op);
 
-void ResolveMapLookupMarkersPlan(LogicalOperator &op) {
+static void AddReferencedColumns(Expression &expr, std::set<std::pair<idx_t, idx_t>> &needed);
+
+//! `sort_only`: the columns of this projection that only an ORDER BY above it reads (DuckDB computes a sort key in the
+//! projection below the ORDER; Spark keeps it in the Sort, which ConvertToLocalRelation does not evaluate: SELECT y FROM
+//! VALUES ... ORDER BY map(CAST(NULL AS STRING), y)['b'] returns rows, live 3.5.10)
+static void ResolveMapLookupMarkersPlan(LogicalOperator &op, LogicalOperator *parent,
+                                        const std::set<std::pair<idx_t, idx_t>> *sort_only) {
 	bool local = (op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER) &&
 	             PushOverLocalData(op);
-	LogicalOperatorVisitor::EnumerateExpressions(
-	    op, [&](unique_ptr<Expression> *expr) { ResolveMapLookupMarkersExpression(*expr, local); });
-	for (auto &child : op.children) {
-		ResolveMapLookupMarkersPlan(*child);
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && sort_only) {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			bool sort_key = sort_only->count(std::make_pair(idx_t(projection.table_index.index), i)) > 0;
+			ResolveMapLookupMarkersExpression(op.expressions[i], local && !sort_key);
+		}
+	} else {
+		LogicalOperatorVisitor::EnumerateExpressions(
+		    op, [&](unique_ptr<Expression> *expr) { ResolveMapLookupMarkersExpression(*expr, local); });
 	}
+	std::set<std::pair<idx_t, idx_t>> child_sort_only;
+	bool order = (op.type == LogicalOperatorType::LOGICAL_ORDER_BY || op.type == LogicalOperatorType::LOGICAL_TOP_N) &&
+	             op.children.size() == 1 && op.children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION;
+	if (order) {
+		std::set<std::pair<idx_t, idx_t>> sorted, above;
+		LogicalOperatorVisitor::EnumerateExpressions(
+		    op, [&](unique_ptr<Expression> *expr) { AddReferencedColumns(**expr, sorted); });
+		if (parent) {
+			LogicalOperatorVisitor::EnumerateExpressions(
+			    *parent, [&](unique_ptr<Expression> *expr) { AddReferencedColumns(**expr, above); });
+		}
+		for (auto &column : sorted) {
+			// (with no operator above, every column is the result's)
+			if (parent && !above.count(column)) {
+				child_sort_only.insert(column);
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		ResolveMapLookupMarkersPlan(*child, &op, order ? &child_sort_only : nullptr);
+	}
+}
+
+void ResolveMapLookupMarkersPlan(LogicalOperator &op) {
+	ResolveMapLookupMarkersPlan(op, nullptr, nullptr);
 }
 
 //! `checked`: under ANSI an index out of bounds is INVALID_ARRAY_INDEX ([]); get() is NULL whatever the setting

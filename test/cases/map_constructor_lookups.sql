@@ -61,3 +61,13 @@ WITH v AS (SELECT * FROM VALUES (1), (2) AS v(y)) SELECT map('a', y, 'a', 2)['a'
 SELECT y FROM VALUES (1), (2) AS v(y) WHERE map(CAST(NULL AS STRING), y)['b'] IS NULL;
 
 SELECT max(map(CAST(NULL AS STRING), y)['b']) FROM VALUES (1), (2) AS v(y);
+
+SELECT y FROM VALUES (1), (2) AS v(y) ORDER BY map(CAST(NULL AS STRING), y)['b'], y;
+
+SELECT map(CAST(NULL AS STRING), y)['b'] AS c FROM VALUES (1), (2) AS v(y) ORDER BY c;
+
+SELECT id, transform(array(1), x -> map(CAST(NULL AS STRING), x + id)['b']) FROM mcl ORDER BY id;
+
+SELECT id, transform(array(1), x -> map('a', x, 'a', id)['a']) FROM mcl ORDER BY id;
+
+SELECT transform(array(1), x -> map(CAST(NULL AS STRING), x + y)['b']) FROM VALUES (1), (2) AS v(y);
