@@ -17164,7 +17164,6 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 }
 
 static bool SparkUserConditional(ClientContext &context, const Expression &expr);
-static bool SparkCallCase(ClientContext &context, const Expression &expr);
 static bool IsNullConstant(const Expression &expr);
 const char *SparkBranchFoldedAlias();
 //! OrderedIn's CASE: WHEN v IS NULL THEN NULL, WHEN v = item THEN true ..., ELSE v IN (..); not one below a Spark
@@ -17440,6 +17439,11 @@ static bool SparkUserConditional(ClientContext &context, const Expression &expr)
 	if (alias.empty() || StringUtil::StartsWith(alias.GetIdentifierName(), "__spark_null_guard") ||
 	    alias == SparkCallAlias()) {
 		// (the dialect's guards: a call's and an And / Or operand's; a call's CASE, SparkCallCase)
+		return false;
+	}
+	if (SparkCallCase(context, expr)) {
+		// a call's CASE at a select item's root, its conditions marked (sqrt's guard in sqrt(if(..) - n) AS x): the
+		// dialect's, also where the statement does not spell the item (a view's)
 		return false;
 	}
 	// a named root: the statement's own select item at its location and of its name decides (the dialect's guard CASE

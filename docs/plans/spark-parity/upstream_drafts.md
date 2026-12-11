@@ -459,6 +459,19 @@ allocates.
 > reservation against it when a list is reserved), so an oversized list raises DuckDB's out-of-memory error; and
 > compute a timestamp series' length arithmetically when the step has no months.
 
+## U27 An exported aggregate state is re-bound by name in schema `main` only
+
+`BindExportedAggregate` (`src/function/scalar/system/aggregate_export.cpp:239`) looks the aggregate up as
+`system.main.<name>`, and the state type records only the bare name (`EncodeStateParameters`: `function_name`). The
+grouping sets optimizer (ROLLUP / CUBE cascade), partial aggregate pushdown and aggregate reuse all go through it for
+an aggregate with a `get_state_type` callback. The dialect's `spark_sum` / `spark_avg` family therefore has to be
+registered in `main` as well as in the `spark` schema (`RegisterInMain`, `src/spark_aggregates.cpp`), where the
+default dialect can see it. Dropping the state export instead costs about 28% on a three-column ROLLUP (20M rows,
+round 44 measurement).
+
+> **Draft: record the aggregate's schema in the state type** (as `FunctionSerializer` already writes `schema_name`)
+> and look it up there in `BindExportedAggregate`, falling back to `main` for states written before the change.
+
 ## Spark-side note (not a DuckDB draft): SimplifyCasts drops a lossy INT / LONG -> FLOAT rounding
 
 Found by the differential fuzzer (2c seed 9004). Spark 3.5.10's `SimplifyCasts` (optimizer/expressions.scala:1067-1081,

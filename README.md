@@ -478,6 +478,10 @@ Some other rejections apply in both dialects too:
   `con.view()`, whose SQL names no generated relation, still fail with `PARSE_SYNTAX_ERROR`, as do `rel.describe()`,
   `rel.to_table()` and `rel.to_csv()` / `to_parquet()`. Use the lenient dialect for those (`test/relation_api_check.py`).
 - A prepared statement keeps the parser settings of its `PREPARE`.
+- Nine internal aggregates (`spark_sum`, `spark_avg`, `spark_mean`, `spark_try_sum`, `spark_try_avg` and the four
+  `*_exact` variants) are also registered in schema `main`, so they show in `duckdb_functions()` there and resolve in
+  the default DuckDB dialect. DuckDB re-binds an exported aggregate state (the ROLLUP / CUBE cascade, partial aggregate
+  pushdown below joins, aggregate reuse) by name in `main` only. Closed by: upstream (U27).
 
 Other gaps without a test case are listed in the [sign-off](docs/plans/spark-parity/signoff.md#known-gaps-without-a-test-case).
 
