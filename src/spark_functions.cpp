@@ -19734,6 +19734,8 @@ struct EarlyNullColumns {
 	//! a CTE's positions that are joined early columns, and the join sides of every position
 	unordered_map<idx_t, vector<idx_t>> cte_joined;
 	unordered_map<idx_t, vector<vector<pair<const LogicalOperator *, idx_t>>>> cte_sides;
+	//! the plan's root (a filter that consumes an IN's mark sits above the decorrelation CTEs)
+	LogicalOperator *root = nullptr;
 };
 static bool PushOverLocalData(LogicalOperator &op);
 
@@ -19926,24 +19928,31 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 					}
 				};
 				references(*op.children[1]);
+				set<idx_t> marks;
+				auto outer_sides = [&](const std::pair<idx_t, idx_t> &key) {
+					auto cte = cte_of_reference.find(key.first);
+					if (cte == cte_of_reference.end()) {
+						return;
+					}
+					auto sides = early.cte_sides.find(cte->second);
+					if (sides != early.cte_sides.end() && key.second < sides->second.size()) {
+						auto &column_sides = sides->second[key.second];
+						read_sides.insert(read_sides.end(), column_sides.begin(), column_sides.end());
+					}
+				};
 				std::function<void(LogicalOperator &)> semi_keys = [&](LogicalOperator &node) {
 					if (node.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 						auto &join = node.Cast<LogicalComparisonJoin>();
+						if (join.join_type == JoinType::MARK) {
+							marks.insert(join.mark_index.index);
+						}
 						if (join.join_type == JoinType::MARK || join.join_type == JoinType::SEMI ||
 						    join.join_type == JoinType::ANTI) {
 							for (auto &condition : join.conditions) {
 								std::set<std::pair<idx_t, idx_t>> read;
 								AddReferencedColumns(condition.LeftReference().operator*(), read);
 								for (auto &key : read) {
-									auto cte = cte_of_reference.find(key.first);
-									if (cte == cte_of_reference.end()) {
-										continue;
-									}
-									auto sides = early.cte_sides.find(cte->second);
-									if (sides != early.cte_sides.end() && key.second < sides->second.size()) {
-										auto &column_sides = sides->second[key.second];
-										read_sides.insert(read_sides.end(), column_sides.begin(), column_sides.end());
-									}
+									outer_sides(key);
 								}
 							}
 						}
@@ -19953,6 +19962,84 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 					}
 				};
 				semi_keys(*op.children[1]);
+				// a filter conjunct that holds the IN's mark (c.id IN (...) OR x.id > 5) is the condition Spark has
+				// to push: its other columns count too (live 3.5.10: it raises; OR c.id > 5 returns rows). The
+				// filter sits above the decorrelation CTEs and reads the mark through projections: columns are traced
+				// from the plan's root to a mark or a CTE reference
+				if (!marks.empty() && early.root) {
+					unordered_map<idx_t, LogicalOperator *> producers;
+					std::function<void(LogicalOperator &)> index_producers = [&](LogicalOperator &node) {
+						if (node.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+							producers[node.Cast<LogicalProjection>().table_index.index] = &node;
+						} else if (node.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+							auto &reference = node.Cast<LogicalCTERef>();
+							producers[reference.table_index.index] = &node;
+							cte_of_reference[reference.table_index.index] = reference.cte_index.index;
+						}
+						for (auto &node_child : node.children) {
+							index_producers(*node_child);
+						}
+					};
+					index_producers(*early.root);
+					// (the sides a column reads; whether it is an IN's mark)
+					std::function<bool(const std::pair<idx_t, idx_t> &, vector<std::pair<idx_t, idx_t>> &, idx_t)>
+					    trace = [&](const std::pair<idx_t, idx_t> &key, vector<std::pair<idx_t, idx_t>> &outer,
+					                idx_t depth) {
+						    if (marks.count(key.first)) {
+							    return true;
+						    }
+						    auto producer = producers.find(key.first);
+						    if (producer == producers.end() || depth > 64) {
+							    return false;
+						    }
+						    if (producer->second->type == LogicalOperatorType::LOGICAL_CTE_REF) {
+							    outer.push_back(key);
+							    return false;
+						    }
+						    auto &expressions = producer->second->expressions;
+						    if (key.second >= expressions.size()) {
+							    return false;
+						    }
+						    std::set<std::pair<idx_t, idx_t>> read;
+						    AddReferencedColumns(*expressions[key.second], read);
+						    bool mark = false;
+						    for (auto &source : read) {
+							    mark = trace(source, outer, depth + 1) || mark;
+						    }
+						    return mark;
+					    };
+					std::function<void(LogicalOperator &)> mark_conjuncts = [&](LogicalOperator &node) {
+						if (node.type == LogicalOperatorType::LOGICAL_FILTER) {
+							std::function<void(Expression &)> conjunct = [&](Expression &expr) {
+								if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+									for (auto &part : expr.Cast<BoundConjunctionExpression>().GetChildrenMutable()) {
+										conjunct(*part);
+									}
+									return;
+								}
+								std::set<std::pair<idx_t, idx_t>> read;
+								AddReferencedColumns(expr, read);
+								vector<std::pair<idx_t, idx_t>> outer;
+								bool holds_mark = false;
+								for (auto &key : read) {
+									holds_mark = trace(key, outer, 0) || holds_mark;
+								}
+								if (holds_mark) {
+									for (auto &key : outer) {
+										outer_sides(key);
+									}
+								}
+							};
+							for (auto &expr : node.expressions) {
+								conjunct(*expr);
+							}
+						}
+						for (auto &node_child : node.children) {
+							mark_conjuncts(*node_child);
+						}
+					};
+					mark_conjuncts(*early.root);
+				}
 			}
 			map<const LogicalOperator *, idx_t> side_of_join;
 			bool one_side = true;
@@ -20112,6 +20199,25 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
 		JoinType join_type = op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ? JoinType::INNER
 		                                                                          : op.Cast<LogicalJoin>().join_type;
+		if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && join_type == JoinType::MARK) {
+			// the IN's mark reads the join sides of its outer keys (the IN key and the correlated columns): a filter
+			// conjunct 'a' = c.z OR c.id IN (SELECT ... id = x.id) reads both sides of c JOIN t x (live 3.5.10: raises)
+			auto &join = op.Cast<LogicalComparisonJoin>();
+			vector<pair<const LogicalOperator *, idx_t>> mark_sides;
+			for (auto &condition : join.conditions) {
+				std::set<std::pair<idx_t, idx_t>> read;
+				AddReferencedColumns(condition.LeftReference().operator*(), read);
+				for (auto &key : read) {
+					auto found = early.sides.find(key);
+					if (found != early.sides.end()) {
+						mark_sides.insert(mark_sides.end(), found->second.begin(), found->second.end());
+					}
+				}
+			}
+			if (!mark_sides.empty()) {
+				early.sides[std::make_pair(idx_t(join.mark_index.index), idx_t(0))] = std::move(mark_sides);
+			}
+		}
 		if ((op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
 		     !((join_type == JoinType::SEMI || join_type == JoinType::ANTI || join_type == JoinType::MARK) &&
 		       !op.Cast<LogicalComparisonJoin>().delim_flipped)) ||
@@ -24385,6 +24491,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		set<pair<idx_t, idx_t>> nulls;
 		unordered_map<idx_t, vector<idx_t>> cte_nulls;
 		EarlyNullColumns early;
+		early.root = plan.get();
 		auto local_ctes = LocalOnceCtes(*plan);
 		auto saved = push_local_ctes;
 		push_local_ctes = &local_ctes;

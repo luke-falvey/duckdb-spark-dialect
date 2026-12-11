@@ -113,3 +113,57 @@ WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) , d AS (SELECT c.id, c.z F
 
 WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) , d AS (SELECT c.id, c.z, a.i FROM c JOIN efp_a a ON a.id = c.id) SELECT id FROM d WHERE 'a' = z OR i > 6;
 
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > x.i) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT x.id FROM efp_a x JOIN c ON x.id = c.id WHERE x.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) ORDER BY x.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE EXISTS (SELECT 1 FROM efp_a WHERE efp_a.id = c.id AND ('a' = c.z OR efp_a.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE EXISTS (SELECT 1 FROM efp_a WHERE efp_a.id = x.id AND ('a' = c.z OR efp_a.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE NOT EXISTS (SELECT 1 FROM efp_a WHERE efp_a.id = c.id + 10 AND ('a' = c.z OR efp_a.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE NOT EXISTS (SELECT 1 FROM efp_a WHERE efp_a.id = x.id + 10 AND ('a' = c.z OR efp_a.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE EXISTS (SELECT 1 FROM efp_a WHERE efp_a.id = c.id AND efp_a.i = c.id AND ('a' = c.z OR efp_a.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE EXISTS (SELECT 1 FROM efp_a WHERE efp_a.id = c.id AND efp_a.i = x.i AND ('a' = c.z OR efp_a.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE id IN (SELECT id FROM efp_n WHERE 'a' = c.z OR efp_n.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE EXISTS (SELECT 1 FROM efp_n WHERE efp_n.id = efp_a.id AND ('a' = c.z OR efp_n.id > 6))) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c WHERE c.id IN (SELECT id FROM efp_a WHERE id IN (SELECT id FROM efp_n WHERE 'a' = c.z OR efp_n.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c LEFT JOIN efp_a x ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT x.id FROM efp_a x LEFT JOIN c ON x.id = c.id WHERE x.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) ORDER BY x.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT x.id FROM efp_a x LEFT JOIN c ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) ORDER BY x.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c LEFT JOIN efp_a x ON x.id = c.id WHERE EXISTS (SELECT 1 FROM efp_a WHERE efp_a.id = c.id AND ('a' = c.z OR efp_a.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id JOIN efp_n n ON n.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) AND x.id IN (SELECT id FROM efp_n) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) OR x.id > 5 ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE 'a' = c.z OR c.id IN (SELECT id FROM efp_a WHERE id = x.id) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE ('a' = c.z OR c.id > 6) AND x.id IN (SELECT id FROM efp_a WHERE id = x.i) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c WHERE EXISTS (SELECT 1 FROM efp_a a JOIN efp_n n ON n.id = a.id WHERE a.id = c.id AND ('a' = c.z OR n.id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) OR c.id > 5 ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c WHERE c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) OR c.id > 5 ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c JOIN efp_a x ON x.id = c.id WHERE NOT (c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id FROM c WHERE NOT (c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6)) ORDER BY c.id;
+
+WITH c AS (SELECT id, CAST(NULL AS INT) z FROM efp_a) SELECT c.id, c.id IN (SELECT id FROM efp_a WHERE 'a' = c.z OR id > 6) FROM c ORDER BY c.id;
+
