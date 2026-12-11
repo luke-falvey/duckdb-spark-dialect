@@ -29,6 +29,7 @@
 #include "re2/re2.h"
 
 #include "utf8proc.hpp"
+#include "utf8proc_wrapper.hpp"
 #include "spark_fdlibm_math.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 
@@ -587,51 +588,83 @@ void LocateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 struct TranslateDictionary {
 	string from, to;
 	bool built = false;
-	unordered_map<string, string> dict; // a deleted character: an empty replacement
+	//! per code point: the replacement code point, DELETE, or (ASCII table) NONE
+	static constexpr int32_t NONE = -2;
+	static constexpr int32_t DELETE = -1;
+	int32_t ascii[128];
+	unordered_map<int32_t, int32_t> other;
+
+	static bool Same(const string &cached, string_t value) {
+		return cached.size() == value.GetSize() && memcmp(cached.data(), value.GetData(), cached.size()) == 0;
+	}
+	void Build(string_t from_value, string_t to_value) {
+		from = from_value.GetString();
+		to = to_value.GetString();
+		std::fill(ascii, ascii + 128, NONE);
+		other.clear();
+		idx_t j = 0;
+		for (idx_t i = 0; i < from.size();) {
+			int size;
+			auto key = Utf8Proc::UTF8ToCodepoint(from.data() + i, size, from.size() - i);
+			i += size;
+			int32_t replacement = DELETE;
+			if (j < to.size()) {
+				int to_size;
+				replacement = Utf8Proc::UTF8ToCodepoint(to.data() + j, to_size, to.size() - j);
+				j += to_size;
+				if (replacement == 0) {
+					replacement = DELETE;
+				}
+			}
+			// (the first occurrence of a character of `from` wins)
+			if (key >= 0 && key < 128) {
+				if (ascii[key] == NONE) {
+					ascii[key] = replacement;
+				}
+			} else {
+				other.emplace(key, replacement);
+			}
+		}
+		built = true;
+	}
 };
 
-static void Utf8Characters(const string &text, vector<string> &out) {
-	out.clear();
-	for (idx_t i = 0; i < text.size();) {
-		idx_t j = i + 1;
-		while (j < text.size() && (static_cast<unsigned char>(text[j]) & 0xC0) == 0x80) {
-			j++;
-		}
-		out.push_back(text.substr(i, j - i));
-		i = j;
-	}
-}
-
 void TranslateKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	TranslateDictionary cache;
-	vector<string> from_chars, to_chars;
+	TranslateDictionary dict;
+	string out;
 	TernaryExecutor::Execute<string_t, string_t, string_t, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(), [&](string_t input, string_t from, string_t to) {
-		    if (!cache.built || from.GetString() != cache.from || to.GetString() != cache.to) {
-			    cache.from = from.GetString();
-			    cache.to = to.GetString();
-			    cache.dict.clear();
-			    Utf8Characters(cache.from, from_chars);
-			    Utf8Characters(cache.to, to_chars);
-			    for (idx_t i = 0; i < from_chars.size(); i++) {
-				    string replacement = i < to_chars.size() ? to_chars[i] : string(1, '\0');
-				    cache.dict.emplace(from_chars[i], replacement == string(1, '\0') ? string() : replacement);
-			    }
-			    cache.built = true;
+		    if (!dict.built || !TranslateDictionary::Same(dict.from, from) || !TranslateDictionary::Same(dict.to, to)) {
+			    dict.Build(from, to);
 		    }
 		    auto data = input.GetData();
 		    auto size = input.GetSize();
-		    string out;
-		    out.reserve(size);
+		    out.clear();
 		    for (idx_t i = 0; i < size;) {
-			    idx_t j = i + 1;
-			    while (j < size && (static_cast<unsigned char>(data[j]) & 0xC0) == 0x80) {
-				    j++;
+			    auto byte = static_cast<unsigned char>(data[i]);
+			    int32_t replacement;
+			    int length = 1;
+			    if (byte < 0x80) {
+				    replacement = dict.ascii[byte];
+			    } else {
+				    auto codepoint = Utf8Proc::UTF8ToCodepoint(data + i, length, size - i);
+				    auto entry = dict.other.find(codepoint);
+				    replacement = entry == dict.other.end() ? TranslateDictionary::NONE : entry->second;
 			    }
-			    string character(data + i, j - i);
-			    auto entry = cache.dict.find(character);
-			    out += entry == cache.dict.end() ? character : entry->second;
-			    i = j;
+			    if (replacement == TranslateDictionary::NONE) {
+				    out.append(data + i, length);
+			    } else if (replacement != TranslateDictionary::DELETE) {
+				    char encoded[4];
+				    int encoded_size;
+				    Utf8Proc::CodepointToUtf8(replacement, encoded_size, encoded);
+				    out.append(encoded, encoded_size);
+			    }
+			    i += length;
+		    }
+		    if (out.size() > string_t::MAX_STRING_SIZE) {
+			    throw OutOfRangeException(
+			        "String of size %u is too large to be stored. The maximum supported string size is %u",
+			        out.size(), string_t::MAX_STRING_SIZE);
 		    }
 		    return StringVector::AddString(result, out);
 	    });
