@@ -9,7 +9,8 @@ parse time grow as 2^depth. This module times statements without executing them:
 
 and reports a statement whose parse or plan time exceeds the budget. `differential.py --parse-budget` times every
 generated query this way; run standalone, it is a deterministic check that nests every SpAtom keyword function
-and every predicate form DEPTH levels deep:
+and every predicate form DEPTH levels deep, once as is and once around a syntax error (the form's name with a `!`:
+an error inside N nested position(...) calls took 2^N to report):
 
   python test/fuzz/parse_budget.py                         # all forms, spark and spark_strict, depth 25, 1 s
   python test/fuzz/parse_budget.py --depth 25 --budget 1 --forms position_comma_first,substr_from
@@ -71,7 +72,8 @@ def _timer_worker(conn, extension, dialect, workdir, setup):
         error = None
         start = time.perf_counter()
         try:
-            con.sql(sql)
+            # (EXPLAIN runs the optimizer, the dialect's plan passes included, without running the query)
+            con.execute("EXPLAIN " + sql).fetchall()
         except Exception as e:  # noqa: BLE001
             error = first_line(e)
         conn.send(("planned", time.perf_counter() - start, error))
@@ -194,6 +196,8 @@ FORMS = {
     "position_comma_second": ("position('a', {})", "'abc'"),
     "position_comma_third": ("position('a', 'abc', {})", "1"),
     "position_mixed": ("position(position({} IN 'abc') || '', '12')", "'a'"),
+    "position_in_list": ("position(1 IN ({}, 2), 'true')", "1"),
+    "position_not": ("position(NOT ({}) = 1, 'false')", "true"),
     "any": ("any({})", "true"),
     "some": ("some({})", "true"),
     "every": ("every({})", "true"),
@@ -241,6 +245,36 @@ FORMS = {
     "window": ("window({}, '5 minutes').start", "TIMESTAMP '2021-01-01 00:07:30'"),
     "width_bucket": ("width_bucket({}, 0, 100, 10)", "57"),
     "width_bucket_bounds": ("width_bucket(5, 0, {}, 10)", "57"),
+    # And / Or chains whose operands can raise (ANSI casts of a column): the dialect guards each later operand by the
+    # ones before it (NullGuardExpression), which copied the guarded operands, doubling per operand (2.3s at 12)
+    "or_of_ands_ansi": ("({}) OR (CAST(s AS INT) > 1 AND CAST(s AS INT) < 9)", "CAST(s AS INT) > 0"),
+    "and_of_ors_ansi": ("({}) AND (CAST(s AS INT) > 1 OR CAST(s AS INT) < 9)", "CAST(s AS INT) > 0"),
+    # alternating nesting: each Or's left operand is the guarded And below it (5.5s at depth 12 before)
+    "and_or_nested_ansi": ("CAST(s AS INT) > 1 AND (({}) OR CAST(s AS INT) < 9)", "CAST(s AS INT) > 0"),
+    # nested under a null test: the Or's operand `(...) IS NULL` is never NULL and decides alone (5.2s at depth 12
+    # before, when each later operand's guard copied it)
+    "or_isnull_nested_ansi": ("(CAST(s AS INT) > 1 OR ({})) IS NULL OR CAST(s AS INT) < 9", "CAST(s AS INT) > 0"),
+    "and_isnotnull_nested_ansi": ("(CAST(s AS INT) > 1 AND ({})) IS NOT NULL AND CAST(s AS INT) < 9",
+                                  "CAST(s AS INT) > 0"),
+    # that decision as an earlier operand of an enclosing And / Or: tested by the later guard without a copy
+    "notnull_and_or_nested_ansi": ("(s IS NOT NULL AND ({})) OR CAST(s AS INT) < 9", "CAST(s AS INT) > 0"),
+    "isnull_or_and_nested_ansi": ("(s IS NULL OR ({})) AND CAST(s AS INT) < 9", "CAST(s AS INT) > 0"),
+}
+
+# Forms that need a session of their own: form -> (setup statements, the statement with {} for the expression)
+FORM_SESSIONS = {
+    "or_of_ands_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
+    "and_of_ors_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
+    "and_or_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
+                           "SELECT 1 FROM pb_s WHERE {}"),
+    "or_isnull_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
+                              "SELECT 1 FROM pb_s WHERE {}"),
+    "and_isnotnull_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
+                                  "SELECT 1 FROM pb_s WHERE {}"),
+    "notnull_and_or_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
+                                   "SELECT 1 FROM pb_s WHERE {}"),
+    "isnull_or_and_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
+                                  "SELECT 1 FROM pb_s WHERE {}"),
 }
 
 # Forms over budget today: form -> (stage, reason). Remove an entry when its fix lands (it is XPASS otherwise); a
@@ -251,24 +285,38 @@ KNOWN_SLOW = {
 }
 
 
-def nested_sql(form, depth):
+# appended to the leaf in the syntax-error variant of a form: every enclosing level then fails, and the time it takes to
+# report the error is what counts (an alternative that is retried for each failed level makes it 2^depth)
+SYNTAX_ERROR = " {"
+
+
+def nested_sql(form, depth, syntax_error=False):
     template, leaf = FORMS[form]
-    expr = leaf
+    expr = leaf + (SYNTAX_ERROR if syntax_error else "")
     for _ in range(depth):
         expr = template.replace("{}", expr)
-    return f"SELECT {expr}"
+    return FORM_SESSIONS.get(form, ((), "SELECT {}"))[1].replace("{}", expr)
 
 
 def check_nested(forms, dialects, depth, budget, hard_timeout, extension=None, out=print):
     """Times every form at `depth` in every dialect; returns [(form, dialect, Timing, verdict)]."""
     results = []
     for dialect in dialects:
-        timer = ParseTimer(dialect, hard_timeout=hard_timeout, extension=extension)
+        timers = {}
+
+        def timer_for(form):
+            setup = FORM_SESSIONS.get(form, ((), ""))[0]
+            if setup not in timers:
+                timers[setup] = ParseTimer(dialect, setup=setup, hard_timeout=hard_timeout, extension=extension)
+            return timers[setup]
+
         try:
-            for form in forms:
-                t = timer.measure(nested_sql(form, depth))
+            for form, syntax_error in [(f, e) for f in forms for e in (False, True)]:
+                t = timer_for(form).measure(nested_sql(form, depth, syntax_error))
                 slow = t.over(budget)
-                known = KNOWN_SLOW.get(form)
+                known = None if syntax_error else KNOWN_SLOW.get(form)
+                if syntax_error:
+                    form = form + "!"
                 if known:
                     verdict = ("XSLOW" if t.stage == known[0] else "SLOW") if slow else "XPASS"
                 else:
@@ -278,7 +326,8 @@ def check_nested(forms, dialects, depth, budget, hard_timeout, extension=None, o
                 note = f"  [known {known[0]}: {known[1][:70]}...]" if known else ""
                 out(f"{verdict:6} {dialect:13} {form:24} {t.describe()}{err}{note}")
         finally:
-            timer.close()
+            for timer in timers.values():
+                timer.close()
     return results
 
 

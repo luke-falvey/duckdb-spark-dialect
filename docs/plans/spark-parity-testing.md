@@ -158,6 +158,9 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   itself, so hash joins are unchanged), and a HAVING condition is cast with Spark's cast (a string that is not a boolean
   and a date are NULL, a timestamp is true unless it is the epoch); FLOAT with DECIMAL combines to DOUBLE (a
   combine-types rule: set operations, `VALUES`, `IN (subquery)`). Pinned by `test/cases/common_types.sql`.
+  `spark_strict` checks both `assert_true` arguments before evaluating the macro, including the message
+  for a constant true predicate. These are bind rules only: they do not change DuckDB's execution of
+  scalar subqueries in a CASE arm or provide Spark's lazy assertion-message semantics.
   Measured on DuckDB v2.0.1 against the base before the pass: passing cases (PASS, `spark` / `spark_strict`) default
   61,625 / 66,621 -> 63,017 / 70,255 (55 of them the new `common_types.sql`: 30 / 54; 3 / 3 from the base's goldens
   re-recorded with Spark 3.5.10), ANSI 27,913 / 31,180 -> 27,968 / 33,164, time zone 13,284 / 16,097 -> 13,312 /
@@ -195,7 +198,16 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   decimal below the microsecond raises like Spark; `to_json` writes NaN / infinities as strings and binaries as base64;
   `format_string('%s')` renders maps and structs like Spark's internal rows; a DOUBLE literal out of range and a decimal
   literal of more than 38 digits are errors; `date_add` / `date_sub` with a constant non-integer string is
-  SECOND_FUNCTION_ARGUMENT_NOT_INTEGER (not under ANSI, where it is a run-time cast); a NULL map key is NULL_MAP_KEY (after
+  SECOND_FUNCTION_ARGUMENT_NOT_INTEGER (under ANSI, a malformed day string literal next to a date, timestamp or
+  string literal raises CAST_INVALID_INPUT at runtime). This includes explicit-zone `TIMESTAMP` and `TIMESTAMP_NTZ`
+  literals; a written cast to the same type is not a literal. This does not generalize to arbitrary expressions.
+  `test/diagnostics/date_day_baseline.sql` records the remaining differences from Spark 3.5.9/3.5.10:
+  without ANSI, Spark rejects `left('1', 1)` during analysis and propagates INVALID_INDEX_OF_ZERO while analyzing
+  the foldable string cast of `element_at(array(1), 0)`, even for a NULL date. The dialect can fold the former and
+  evaluates the latter at runtime or skips it. In either mode, a throwing scalar-subquery day can run with a
+  volatile NULL date where Spark skips it. Conversely Spark can fold a malformed ANSI *literal* cast and raise
+  with that same volatile NULL date where the dialect returns NULL. These diagnostics are not XFAIL retirements.
+  A NULL map key is NULL_MAP_KEY (after
   any duplicate key of an earlier row); store assignment under LEGACY rejects what `CAST` rejects (both dialects),
   STRICT does not up-cast BIGINT to TIMESTAMP_NTZ; `INSERT OVERWRITE` binds the INSERT before the DELETE, so an analysis
   error leaves the table as it was (it emptied it). `spark_strict` now rejects the operand types Spark rejects for `/`,
@@ -283,17 +295,97 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     argument errors carry Spark's classes; shift functions (INT unless BIGINT), `lpad` / `rpad` paddings of other types,
     `try_to_binary` / `try_aes_decrypt` with non-string formats, `array_remove` / `array_position` (Spark's
     findTightestCommonType; `ARRAY_FUNCTION_DIFF_TYPES` in `spark_strict`, part of `strict-array-function-types`).
+  - [x] C12 strict `min` / `max`: Spark 3.5.9 rejects a map or an array/struct containing a map at analysis with
+    `DATATYPE_MISMATCH.INVALID_ORDERING_TYPE`, even for typed NULLs. A VOID argument returns VOID NULL; an orderable
+    typed NULL keeps its type. `types/extrema_orderability.sql` records both ANSI modes. This retires 20 strict
+    cases in each of default, ANSI and Los Angeles.
+  - [x] C12 strict `lag` / `lead` with an explicit scalar default: coerce the bound third argument to the value type;
+    do not widen the result. A DATE NULL default for an INT value fails **analysis** with
+    `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`; an untyped NULL is legal. A malformed string default for INT
+    produces NULL in legacy mode and `CAST_INVALID_INPUT` at runtime under ANSI. The lenient and native
+    binders are unchanged. A string default for an ANSI interval uses the target range (`'1'` for DAY means
+    one day). Interval defaults must match the logical range even inside collections: MINUTE and
+    CalendarInterval are not HOUR. A string's zone offset is ignored for TIMESTAMP_NTZ, applied for TIMESTAMP.
+    `types/offset_window_default.sql` records 45 cases on Spark 3.5.10 in both modes. Eight strict `lag`
+    cells retire per C12 configuration.
+    Nested defaults are validated for known type mismatches but converted by the native binder, as before
+    `8b918b63`. DuckDB LIST stores only its child type; MAP stores key and value types, not Spark's
+    `containsNull` or `valueContainsNull`. The window binder cannot recover those flags from a bound column.
+    In legacy Spark, a string-to-int element/value cast can introduce NULL. The non-nullable targets require
+    `UNEXPECTED_INPUT_TYPE`, while the nullable controls (cases 35–36) return `[7, 8]` and `{3: 7}`.
+    The dialect accepts both pairs.
+    `test/diagnostics/offset_window_baseline.sql` retains the Spark 3.5.10 goldens for the explicitly
+    out-of-parity inputs. Run `test/run_duckdb.py --dialect <dialect> test/diagnostics/offset_window_baseline.sql`
+    separately from CI. Actual FAILs expected: **spark_strict** cases 1–2 (legacy nullability); **spark**
+    cases 3–4 (ANSI day/hour defaults parsed as seconds) and case 5 (both settings, ordinary TIMESTAMP
+    ignores the string's offset). These are not xfails. The `offset_default` parser checks also enforce
+    the correct strict day/hour and ordinary timestamp values independently of the lenient differences.
+    Frame-rejection checks and the missing-column class remain open differences.
+  - [x] Ordered, unqualified `lag` and `lead` accept postfix `IGNORE NULLS` / `RESPECT NULLS` in both Spark
+    dialects. Spark 3.5's `SqlBaseParser.g4` places the option after the call and before `OVER`; the dialect PEG
+    uses the existing window's null-treatment flag, without moving tokens or changing native DuckDB syntax.
+    `types/offset_window_null_treatment.sql` covers named windows, partitions, negative and zero offsets,
+    defaults and a matching explicit lead frame. With an explicit postfix offset, `spark_strict` checks the
+    bound offset before DuckDB widens it to BIGINT. A row-dependent INT raises `DATATYPE_MISMATCH.NON_FOLDABLE_INPUT`;
+    an INT expression or bound INT parameter may be foldable. Spark 3.5.9 and 3.5.10 report
+    `_LEGACY_ERROR_TEMP_1035` for a BIGINT literal (implicit coercion changes the required frame) and
+    `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE` for a boolean `lead` offset. A typed INT NULL passes analysis
+    but fails at execution on nonempty input. The lenient binder retains its native behavior.
+    Explicit frames still use the ordinary offset-window binder:
+    it can accept mismatched frames Spark rejects. Explicit aliases agree; inferred labels retain DuckDB's
+    spelling rather than Spark's synthetic offset frame. Postfix treatment on `first_value`, `last_value`,
+    `nth_value` and other functions is outside this change, including Spark's no-op `RESPECT NULLS` on aggregates.
+  - [x] C12 strict **plain `collect_set` input validation**: the existing macro rejects MAP anywhere in its bound
+    argument at analysis (`DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE`), even for typed NULL or empty input.
+    `collect_list`, lenient `collect_set`, native DISTINCT and projection naming are unchanged.
+    `types/collect_set_input.sql` records Spark 3.5.9/3.5.10 in both ANSI settings. It also pins three **open** gaps:
+    - CalendarInterval is legal in Spark. One month and thirty days make two set members, both as scalars and
+      inside arrays. The dialect's sorted macro still rejects CalendarInterval; native DISTINCT counts one in
+      each case. Input validation does not implement component-wise equality.
+    - An external DISTINCT or FILTER is still rejected as a macro modifier. Spark checks a nondeterministic
+      FILTER first (`_LEGACY_ERROR_TEMP_1024`), even for a MAP operand and even when `rand` has a constant seed.
+    - OVER still fails rather than producing a window column. Spark's labels, outer references and explicit
+      alias for ROWS-only and expression-ordered windows are recorded as controls, not implemented here.
+  - [x] C12 strict `min_by` / `max_by`: Spark 3.5.9 and 3.5.10 validate only the ordering key. A MAP or
+    CalendarInterval, including inside arrays or structs, fails analysis even for typed NULLs and filtered or
+    window aggregates. A VOID key is legal and yields NULL of the payload type. Year-month and day-time keys
+    are orderable. `types/by_orderability.sql` covers both ANSI modes; `values_exact.sql:328` no longer needs
+    `strict-calendar-interval-gaps`. Lenient windows retain their native behavior; no tie-breaker is specified.
+    For competing errors, Spark 3.5.10 checks a non-boolean aggregate FILTER before the key; with a boolean
+    filter, it checks the key before rejecting a filtered or DISTINCT window. `types/by_error_precedence.sql`
+    records both ANSI modes. Missing operands still fail resolution first (DuckDB's native missing-column
+    diagnostic can lack Spark's `UNRESOLVED_COLUMN` class).
+  - [x] Strict inline-table string phase gap: the remaining 36 C6 queries (repeated under ANSI) mixed strings with
+    day-time or year-month intervals. The strict `VALUES` check now folds those interval types without string
+    promotion instead of letting DuckDB convert a string at execution. If DuckDB rejects the column before the
+    post-bind check (e.g. string first), the error is still at analysis but may not have Spark's error class.
   - [ ] Left, with reasons: `round` / `bround` DECIMAL result types (left to `work/round-perf`, which changes the same
-    bind); inline tables of mixed types in C6's generated `VALUES` (`INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE`,
-    about 1,200 `spark_strict` cases: Spark's inline-table common type without string promotion, the common-types work);
+    bind);
     `NOT` / arithmetic on non-numeric operands found by C6 (operator typing); `approx_percentile` values (Spark's
     Greenwald-Khanna summary with the accuracy argument; DuckDB's quantile_disc differs for small accuracies);
     `types-struct-field-names` (a parenthesized tuple is DuckDB's unnamed `row()`; naming it after the column / lambda
-    variable needs the tuple rule of the grammar, shared with IN tuples); `subquery-argument` (DuckDB rejects subqueries
+    variable without changing inferred projection labels is still open). `lambda_result_tuples.sql` records the
+    schema and lookup contract, including decoded string keys versus dynamic keys. Replacing `row` with `struct_pack`
+    changes even enclosing expressions' inferred labels. A `FunctionExpression` subclass rendering the original
+    `row` preserved live labels but not stored views: after reopening the database, DuckDB deserialized an ordinary
+    `struct_pack`, and the view's CTE could no longer resolve the saved `row` header. Keep the native tuple and `IN`
+    rules until the binding and naming behavior can both survive that round trip.
+    `subquery-argument` (DuckDB rejects subqueries
     in lambda bodies; would need hoisting uncorrelated subqueries out of the lambda); `foldable-arguments` (Spark folds
-    `coalesce('a', 'a')` before checking; the dialect checks literals in the grammar); `min` / `max` / `collect_set` /
-    `sort_array` over maps and `lag` defaults of another type are accepted in `spark_strict` (DuckDB's own functions,
-    no bind hook); `median` / `percentile` with ORDER BY or a frame in a window are accepted (Spark:
+    some constant expressions that other functions' literal checks reject). For `named_struct`, source eligibility
+    and the bound expression must both be foldable: the dialect recognizes literals, parameters with supplied
+    values, COALESCE, CASE, IF, GREATEST/LEAST, CAST, array construction/subscript and named struct construction/field
+    access. Other source forms and deeply nested names are conservatively rejected; there is no general Catalyst
+    evaluator. Name resolution still uses DuckDB's binder. Unlike Spark's optimizer, a false filter can prevent
+    a constant ANSI cast in a **value** from running; schema discovery never evaluates values.
+    Strict `sort_array` checks its bound array for MAP or CalendarInterval, including inside arrays and structs.
+    The check runs inside the builtin macro, after argument binding. It applies to positional and named arguments
+    of `system.spark.sort_array`, not to user-schema macros, and does not change projection labels.
+    The nonliteral direction check still runs during transformation so it also rejects invalid directions in unused
+    CTEs. On a referenced call with two errors, this can report the direction before an unresolved column or a
+    non-orderable array; Spark resolves the children and checks the array first. This change does not tighten
+    literal direction coercion or untyped NULL result typing. `lag` defaults of another type are accepted;
+    `median` / `percentile` with ORDER BY or a frame in a window are accepted (Spark:
     INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC).
 
 **Workstream D: configurations**
@@ -330,9 +422,25 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   not reproduce on purpose. The entries filed as `phase-regex-literal` / `phase-like-escape` / `phase-array-repeat` were
   inline tables mixing a string literal with another type (Spark: `INCOMPATIBLE_TYPES_IN_INLINE_TABLE` at analysis;
   DuckDB casts the literal and fails when the query runs); `xfail_from_failures.py` now files them as
-  `strict-inline-table-string` (common types: DuckDB's VALUES binder adapts the literal), map lookups with a key of
-  another type as `phase-map-key-type`, and `'abc' LIKE 'abc\'` as `lexer-backslash-quote` (Spark's lexer: an
+  `strict-inline-table-string` (common types: DuckDB's VALUES binder adapts the literal), map function analysis/runtime
+  mismatches as `phase-map-key-type`, and `'abc' LIKE 'abc\'` as `lexer-backslash-quote` (Spark's lexer: an
   unterminated string; the dialect's leaves it to DuckDB's tokenizer)
+- [x] The two remaining `phase-map-key-type` reproductions (C6 11508 and 11511) were `map_contains_key`.
+  `spark_strict` now checks its arguments at bind time without string promotion. Neither lookup path changed:
+  Spark accepts a numeric string subscript on an integer-keyed map but rejects it in `element_at`, ANSI on or off.
+  This is a validation-only change. In legacy mode a decimal cast that could turn a source map key into NULL is
+  rejected at analysis; the reverse conversion of the lookup is nullable. Under ANSI Spark can instead raise
+  `NUMERIC_VALUE_OUT_OF_RANGE` converting the source before evaluating the lookup.
+  The legacy check uses the source type's integral-digit requirement (3, 5, 10 or 20 for the four integer
+  widths), even when the key is zero. Legacy struct fields cannot widen, but their names are compared with the
+  session's Spark resolver, including within nested arrays and structs. After successful binding, native
+  membership can still return false for equal keys whose field names differ in non-ASCII case (`ä`/`Ä`).
+
+  Runtime limits reproduced on `8f6b1229` remain in `types/map_key_args.sql`: native membership can collide on
+  widened FLOAT keys and does not implement Spark's bounded decimal conversion. The original NULL-key guard can
+  evaluate a volatile lookup twice or evaluate a failing lookup on a NULL map. A correlated cast inside a scalar
+  subquery belongs to the subquery plan: wrapping the outer call in `CASE` does not guard that cast. This change
+  neither moves subquery projections nor changes scalar cardinality; the multi-row scalar control still errors.
 - [x] Result of branch `work/ansi-phase` against its base (42b1080, groups base / types-casts / types-operators /
   types-common / types-rest): no case that passed fails; default `spark` PASS 30,647 -> 30,661 (30,728 with the 67
   new cases), `spark_strict` 34,356 -> 34,374 (34,451); ANSI `spark` 27,913 -> 28,328, `spark_strict` 31,180 ->
@@ -902,7 +1010,7 @@ the text here. Ask only if a measurement contradicts the premise stated with a d
 ### 9.1 Settings the dialect does not emulate: reject, never ignore
 
 - `SET <key> = <value>` for a `semantic` setting that is not emulated raises
-  `[UNSUPPORTED_FEATURE.SET_CONF] spark_dialect does not emulate <key> = <value>` in both dialects when
+  `[SPARK_DIALECT_UNSUPPORTED_CONF] spark_dialect does not emulate <key> = <value>` in both dialects when
   the value differs from Spark's default. Setting the default value succeeds and is stored.
 - A setting emulated for some values only (`status = "partial"`) rejects the other values the same way.
 - Settings of class `execution`, `storage`, `client` and `command` are accepted, stored and returned by

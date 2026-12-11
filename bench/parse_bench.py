@@ -31,6 +31,10 @@ SHAPES = {
     "and_chain": lambda n: "SELECT * FROM t WHERE " + " AND ".join(f"c{i % 7} > {i}" for i in range(n)),
     "pred_chain": lambda n: "SELECT * FROM t WHERE " + " AND ".join(PREDICATES[i % len(PREDICATES)].format(c=f"c{i % 7}", i=i) for i in range(n)),
     "function_calls": lambda n: "SELECT " + ", ".join(f"upper(concat(s, '{i}'))" for i in range(n)) + " FROM t",
+    "named_params": lambda n: "SELECT * FROM t WHERE c1 IN (" + ", ".join(f":p{i}" for i in range(n)) + ")",
+    "table_args": lambda n: "SELECT * FROM " + ", ".join("range(TABLE(t))" for _ in range(n)),
+    "expr_subqueries": lambda n: "SELECT * FROM t WHERE " + " AND ".join(f"EXISTS (SELECT {i} FROM t WHERE c1 IN (SELECT c{i % 7}))" for i in range(n)),
+    "window_refs": lambda n: "SELECT " + ", ".join(f"sum(c1) OVER w AS a{i}" for i in range(n)) + " FROM t WINDOW w AS (ORDER BY c1)",
 }
 
 

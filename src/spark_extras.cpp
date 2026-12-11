@@ -1,11 +1,12 @@
 //===----------------------------------------------------------------------===//
 // Less common Spark functions with exact Spark output: aes_encrypt / aes_decrypt (ECB, CBC, GCM),
 // count_min_sketch (Spark's CountMinSketchImpl serialization), to_char / to_number number formats,
-// and the xpath family (a small XML reader and an XPath subset).
+// and the xpath family (kernels over the XPath 1.0 evaluator of spark_xpath.cpp).
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -28,6 +29,7 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "spark_keywords.hpp"
+#include "spark_xpath.hpp"
 
 #include <cmath>
 #include <random>
@@ -351,6 +353,9 @@ bool AesDecrypt(const string &input, const string &key, const string &mode_p, co
 	auto mode = ResolveMode(mode_p, padding);
 	if (mode == "ECB") {
 		out = input;
+		if (out.empty()) {
+			return true; // no blocks: Cipher.doFinal decrypts nothing (an empty binary)
+		}
 		if (out.size() % 16 != 0) {
 			return false;
 		}
@@ -360,6 +365,10 @@ bool AesDecrypt(const string &input, const string &key, const string &mode_p, co
 		return Pkcs7Unpad(out);
 	}
 	if (mode == "CBC") {
+		if (input.size() == 16) {
+			out.clear(); // the IV alone: Spark decrypts no blocks (an empty binary)
+			return true;
+		}
 		if (input.size() < 32 || input.size() % 16 != 0) {
 			return false;
 		}
@@ -397,11 +406,21 @@ bool ArgNull(DataChunk &args, idx_t column, idx_t row) {
 	return args.data[column].GetValue(row).IsNull();
 }
 
+//! AesEncrypt / AesDecrypt are StaticInvokes with propagateNull: a NULL in any argument (mode, padding, iv, aad) is NULL
+bool AesArgsNull(DataChunk &args, idx_t row) {
+	for (idx_t column = 0; column < args.ColumnCount(); column++) {
+		if (ArgNull(args, column, row)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void AesEncryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<string_t>(result);
 	for (idx_t i = 0; i < args.size(); i++) {
-		if (ArgNull(args, 0, i) || ArgNull(args, 1, i)) {
+		if (AesArgsNull(args, i)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
 		}
@@ -411,12 +430,45 @@ void AesEncryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+//! spark_strict (decision D7): Spark 3.5.10's aes_decrypt lets two JDK exceptions through unclassified: a GCM input
+//! under 12 bytes (new GCMParameterSpec(128, input, 0, 12): "Invalid buffer arguments") and a CBC input under 16 bytes
+//! (new IvParameterSpec(input, 0, 16)); the catch at ExpressionImplUtils.java:238 takes only GeneralSecurityException
+//! (Spark expert, live 3.5.10). Asked only when decryption has failed.
+void ThrowStrictAesBufferError(ExpressionState &state, const string &input, const string &mode_p,
+                               const string &padding) {
+	if (!state.HasContext()) {
+		return;
+	}
+	auto &dialect = ClientConfig::GetConfig(state.GetContext()).current_dialect;
+	if (!dialect.has_value() || *dialect != "spark_strict") {
+		return;
+	}
+	string mode;
+	try {
+		mode = ResolveMode(mode_p, padding);
+	} catch (std::exception &) {
+		return;
+	}
+	if (mode == "GCM" && input.size() < 12) {
+		throw InvalidInputException("java.lang.IllegalArgumentException: Invalid buffer arguments");
+	}
+	if (mode == "GCM" && input.size() < 28) {
+		// shorter than the IV and the tag: the JDK's GCM cipher (Java 17, the goldens' JVM) throws a
+		// ProviderException, which the catch does not classify either
+		throw InvalidInputException("java.security.ProviderException: the GCM input is shorter than its tag");
+	}
+	if (mode == "CBC" && input.size() < 16) {
+		throw InvalidInputException(
+		    "java.lang.IllegalArgumentException: IV buffer too short for given offset/length combination");
+	}
+}
+
 template <bool TRY>
-void AesDecryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
+void AesDecryptKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<string_t>(result);
 	for (idx_t i = 0; i < args.size(); i++) {
-		if (ArgNull(args, 0, i) || ArgNull(args, 1, i)) {
+		if (AesArgsNull(args, i)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
 		}
@@ -436,6 +488,7 @@ void AesDecryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				FlatVector::ValidityMutable(result).SetInvalid(i);
 				continue;
 			}
+			ThrowStrictAesBufferError(state, ArgString(args, 0, i), ArgString(args, 2, i), ArgString(args, 3, i));
 			throw InvalidInputException("[INVALID_PARAMETER_VALUE.AES_CRYPTO_ERROR] The value of parameter(s) `expr`, "
 			                            "`key` in `aes_decrypt` is invalid: detail message: decryption failed");
 		}
@@ -472,6 +525,11 @@ void CountMinSketchKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto out = FlatVector::GetDataMutable<string_t>(result);
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto items = args.data[0].GetValue(row);
+		if (args.data[1].GetValue(row).IsNull() || args.data[2].GetValue(row).IsNull() ||
+		    args.data[3].GetValue(row).IsNull()) {
+			FlatVector::SetNull(result, row, true);
+			continue;
+		}
 		double eps = args.data[1].GetValue(row).GetValue<double>();
 		double confidence = args.data[2].GetValue(row).GetValue<double>();
 		int32_t seed = args.data[3].GetValue(row).GetValue<int32_t>();
@@ -594,125 +652,488 @@ struct NumberFormat {
 		if (!is_digits(int_part) || !is_digits(frac)) {
 			return false;
 		}
-		while (int_part.size() > 1 && int_part[0] == '0') {
+		// formatSplitInputBeforeAndAfterDecimalPoint: every leading zero goes (0 has no integer digits: to_char(0, '999')
+		// is spaces, to_char(0.5BD, '.9') = '.5'; a point after spaces makes the last one a zero, '0.0')
+		while (!int_part.empty() && int_part[0] == '0') {
 			int_part = int_part.substr(1);
-		}
-		if (int_part == "0" && int_digits == 0) {
-			int_part.clear(); // to_char(0.5BD, '.9') = '.5'
 		}
 		// Spark compares the digits without trailing zeros after the point: more than the format has is an overflow
 		// too (to_char(1.5BD, '999') = '###'), they are not rounded away
 		while (!frac.empty() && frac.back() == '0') {
 			frac.pop_back();
 		}
-		if (int_part.size() > int_digits || frac.size() > frac_digits) {
-			out.clear();
-			for (auto c : format) {
-				out += (c == '0' || c == '9') ? '#' : c;
-			}
-			return true;
+		bool overflow = int_part.size() > int_digits || frac.size() > frac_digits;
+		if (overflow) {
+			// ToNumberParser.format of a value that does not fit: every digit position a '#', formatted like a number
+			// otherwise (a ',' / G after a '#' is a space, D a '.', S / MI / PR the value's sign: '-# ###', '<# ###>')
+			int_part = string(int_digits, '#');
+			frac = string(frac_digits, '#');
 		}
 		while (frac.size() < frac_digits) {
 			frac += '0';
 		}
 		frac = frac.substr(0, frac_digits);
-		// fill the integer digit positions from the right
+		// ToNumberParser.format: the integer digit positions filled from the right, the unused ones spaces; a sign or
+		// '<' written before them moves right past those spaces, one written after them moves left
 		string padded = string(int_digits - int_part.size(), ' ') + int_part;
+		// formatDigitGroups: an integer digit position with no input digit is a '0' when its run of 0 / 9 characters
+		// begins with '0' (ExactlyAsManyDigits: '0G999' pads with zeros, '990' with spaces), else a space
+		vector<bool> exact;
+		{
+			bool before_point = true;
+			for (idx_t i = 0; i < format.size() && before_point;) {
+				char c = format[i];
+				if (c == '.' || c == 'D') {
+					before_point = false;
+				} else if (c == '0' || c == '9') {
+					bool run_exact = c == '0';
+					while (i < format.size() && (format[i] == '0' || format[i] == '9')) {
+						exact.push_back(run_exact);
+						i++;
+					}
+					continue;
+				}
+				i++;
+			}
+		}
 		idx_t int_index = 0, frac_index = 0;
 		bool after_point = false;
-		bool started = false;
 		out.clear();
+		auto space_after_sign = [&]() { // addSpaceCheckingTrailingCharacters
+			out += ' ';
+			for (idx_t k = out.size() - 1;
+			     k >= 1 && (out[k - 1] == '+' || out[k - 1] == '-' || out[k - 1] == '<') && out[k] == ' '; k--) {
+				std::swap(out[k], out[k - 1]);
+			}
+		};
+		auto char_after_spaces = [&](char sign) { // addCharacterCheckingTrailingSpaces
+			out += sign;
+			for (idx_t k = out.size() - 1; k >= 1 && out[k - 1] == ' ' && out[k] == sign; k--) {
+				std::swap(out[k], out[k - 1]);
+			}
+		};
+		auto strip_lone_point = [&]() { // stripTrailingLoneDecimalPoint
+			auto at = out.find('.');
+			if (at != string::npos && (at + 1 == out.size() || out[at + 1] == ' ')) {
+				out[at] = ' ';
+			}
+		};
+		if (brackets && negative) {
+			out += '<'; // OpeningAngleBracket, prepended to the tokens
+		}
 		for (idx_t i = 0; i < format.size(); i++) {
 			char c = format[i];
 			if (c == '0' || c == '9') {
 				if (after_point) {
 					out += frac[frac_index++];
 				} else {
+					bool exact_position = int_index < exact.size() && exact[int_index];
 					char d = padded[int_index++];
-					if (d == ' ' && (c == '0' || leading_zero)) {
-						d = '0';
+					if (d == ' ' && exact_position) {
+						out += '0';
+					} else if (d == ' ') {
+						space_after_sign();
+					} else {
+						out += d;
 					}
-					if (d != ' ') {
-						started = true;
-					}
-					// unused leading positions are spaces: the result has the width of the format, like Spark
-					out += d;
 				}
 			} else if (c == '.' || c == 'D') {
+				if (!out.empty() && out.back() == ' ') {
+					out.back() = '0';
+				}
 				out += '.';
 				after_point = true;
 			} else if (c == ',' || c == 'G') {
-				out += started ? ',' : ' ';
+				if (!out.empty() && isdigit((unsigned char)out.back())) {
+					out += ',';
+				} else {
+					space_after_sign();
+				}
 			} else if (c == '$') {
 				out += '$';
 			} else if (c == 'S') {
-				out += negative ? '-' : '+';
+				strip_lone_point();
+				char_after_spaces(negative ? '-' : '+');
 			} else if (format.compare(i, 2, "MI") == 0) {
-				out += negative ? '-' : ' ';
+				if (negative) {
+					strip_lone_point();
+					char_after_spaces('-');
+				} else {
+					out += ' ';
+				}
 				i++;
 			} else if (format.compare(i, 2, "PR") == 0) {
+				strip_lone_point();
+				if (negative) {
+					char_after_spaces('>');
+				} else {
+					out += "  ";
+				}
 				i++;
 			} else {
 				out += c;
 			}
 		}
-		if (brackets && negative) {
-			out = "<" + out + ">";
+		strip_lone_point();
+		if (out.empty() || out == "+" || out == "-") {
+			out = "0";
 		}
 		// without S / MI / PR in the format, Spark prints the absolute value
 		return true;
 	}
 
-	//! parses `input`; the result is the unscaled digits and a sign
+	//! parses `input` like Spark's ToNumberParser.parse; the result is the digits with a sign and a point
 	bool Parse(const string &input, string &number) const {
-		string digits_int, digits_frac;
-		bool negative = false, after_point = false;
-		idx_t i = 0;
-		string s = input;
-		if (brackets && s.size() >= 2 && s.front() == '<' && s.back() == '>') {
-			negative = true;
-			s = s.substr(1, s.size() - 2);
-		}
-		for (; i < s.size(); i++) {
-			char c = s[i];
-			if (c >= '0' && c <= '9') {
-				(after_point ? digits_frac : digits_int) += c;
-			} else if (c == '.') {
-				if (!has_point || after_point) {
-					return false;
-				}
-				after_point = true;
-			} else if (c == ',') {
+		// the format's tokens, digit runs and thousands separators grouped (formatTokens)
+		enum Kind { EXACT, AT_MOST, POINT, SEP, DOLLAR, SIGN, MINUS, OPEN, CLOSE, OTHER, GROUP };
+		struct Token {
+			Kind kind;
+			idx_t num;
+			vector<pair<Kind, idx_t>> digits; // a GROUP: its digit runs, last first
+		};
+		vector<Token> tokens;
+		bool reached_point = false;
+		for (idx_t i = 0; i < format.size();) {
+			char c = format[i];
+			if (c == '0' || c == '9') {
+				auto prev = i;
+				do {
+					i++;
+				} while (i < format.size() && (format[i] == '0' || format[i] == '9'));
+				tokens.push_back({c == '0' && !reached_point ? EXACT : AT_MOST, i - prev, {}});
 				continue;
+			}
+			if (c == '.' || c == 'D') {
+				tokens.push_back({POINT, 0, {}});
+				reached_point = true;
+			} else if (c == ',' || c == 'G') {
+				tokens.push_back({SEP, 0, {}});
 			} else if (c == '$') {
-				if (format.find('$') == string::npos) {
-					return false;
-				}
-			} else if (c == '-') {
-				if (!sign_start && !sign_end && !mi_end) {
-					return false;
-				}
-				negative = true;
-			} else if (c == '+') {
-				if (!sign_start && !sign_end) {
-					return false;
-				}
-			} else if (c == ' ') {
-				continue;
+				tokens.push_back({DOLLAR, 0, {}});
+			} else if (c == 'S') {
+				tokens.push_back({SIGN, 0, {}});
+			} else if (c == 'M' && i + 1 < format.size() && format[i + 1] == 'I') {
+				tokens.push_back({MINUS, 0, {}});
+				i++;
+			} else if (c == 'P' && i + 1 < format.size() && format[i + 1] == 'R') {
+				tokens.insert(tokens.begin(), Token {OPEN, 0, {}});
+				tokens.push_back({CLOSE, 0, {}});
+				i++;
 			} else {
-				return false;
+				tokens.push_back({OTHER, 0, {}});
+			}
+			i++;
+		}
+		vector<Token> grouped;
+		Token group {GROUP, 0, {}};
+		bool in_group = false;
+		for (auto &token : tokens) {
+			if (token.kind == EXACT || token.kind == AT_MOST || token.kind == SEP) {
+				in_group = true;
+				if (token.kind != SEP) {
+					group.digits.insert(group.digits.begin(), {token.kind, token.num});
+				}
+				continue;
+			}
+			if (in_group) {
+				grouped.push_back(group);
+				group.digits.clear();
+				in_group = false;
+			}
+			grouped.push_back(token);
+		}
+		if (in_group) {
+			grouped.push_back(group);
+		}
+		idx_t scale = 0;
+		bool seen_point = false;
+		for (auto &token : grouped) {
+			seen_point = seen_point || token.kind == POINT;
+			if (seen_point && token.kind == GROUP) {
+				for (auto &d : token.digits) {
+					scale += d.second;
+				}
 			}
 		}
-		if (digits_int.size() > int_digits || digits_frac.size() > frac_digits) {
+		string before, after;
+		bool reached_decimal = false, opened = false, closed = false, negate = false;
+		idx_t at = 0;
+		auto is_space = [](char c) {
+			return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (c >= 0x1C && c <= 0x1F);
+		};
+		for (auto &token : grouped) {
+			bool has_char = at < input.size();
+			char c = has_char ? input[at] : '\0';
+			switch (token.kind) {
+			case GROUP: {
+				// parseDigitGroups: the sizes of the input's digit groups, last first
+				vector<idx_t> sizes;
+				idx_t current = 0;
+				while (at < input.size()) {
+					char ch = input[at];
+					if (is_space(ch)) {
+					} else if (ch >= '0' && ch <= '9') {
+						current++;
+						(reached_decimal ? after : before) += ch;
+					} else if (ch == ',') {
+						sizes.insert(sizes.begin(), current);
+						current = 0;
+					} else {
+						sizes.insert(sizes.begin(), current);
+						break;
+					}
+					at++;
+				}
+				if (at == input.size()) {
+					sizes.insert(sizes.begin(), current);
+				}
+				if (sizes.size() > token.digits.size()) {
+					return false;
+				}
+				for (idx_t k = 0; k < token.digits.size(); k++) {
+					auto actual = k < sizes.size() ? sizes[k] : 0;
+					auto &expected = token.digits[k];
+					if (expected.first == EXACT ? actual != expected.second : actual > expected.second) {
+						return false;
+					}
+				}
+				break;
+			}
+			case POINT:
+				if (has_char && c == '.') {
+					reached_decimal = true;
+					at++;
+				}
+				break;
+			case DOLLAR:
+				if (has_char) {
+					if (c != '$') {
+						return false;
+					}
+					at++;
+				}
+				break;
+			case SIGN:
+				if (has_char && (c == '+' || c == '-')) {
+					negate = c == '-' ? !negate : negate;
+					at++;
+				}
+				break;
+			case MINUS:
+				if (has_char && c == '-') {
+					negate = !negate;
+					at++;
+				}
+				break;
+			case OPEN:
+				if (has_char && c == '<') {
+					if (opened) {
+						return false;
+					}
+					opened = true;
+					at++;
+				}
+				break;
+			case CLOSE:
+				if (has_char && c == '>') {
+					if (!opened) {
+						return false;
+					}
+					closed = true;
+					negate = !negate;
+					at++;
+				}
+				break;
+			default:
+				break;
+			}
+		}
+		if (at < input.size() || opened != closed) {
 			return false;
 		}
-		if (digits_int.empty() && digits_frac.empty()) {
-			return false;
+		if (before.empty() && after.empty() && scale == 0) {
+			// parseResultToDecimalValue builds BigDecimal("") (or "-"), whose NumberFormatException nothing catches:
+			// to_number and try_to_number both fail (to_number(' ', '999'), try_to_number('<>', '999PR')). With a
+			// scale the text is ".00", zero (to_number('', '$99.99') = 0.00, to_number(' ', '99.9') = 0.0)
+			throw InvalidInputException(negate ? "java.lang.NumberFormatException: No digits found."
+			                                   : "java.lang.NumberFormatException");
 		}
-		number = (negative ? "-" : "") + (digits_int.empty() ? "0" : digits_int) + "." + digits_frac;
+		while (after.size() < scale) {
+			after += '0';
+		}
+		number = (negate ? "-" : "") + (before.empty() ? "0" : before) + "." + after;
 		return true;
 	}
 };
+
+} // namespace
+
+//! Spark's ToNumberParser.checkInputDataTypes: a to_number / try_to_number / to_char format is validated when the
+//! call is analyzed ([INVALID_FORMAT.*]); `format` is the format as written (Spark checks it in upper case)
+void CheckSparkNumberFormat(const string &format_p) {
+	auto format = StringUtil::Upper(format_p);
+	auto fail = [&](const char *sub, const string &detail) {
+		throw BinderException("[INVALID_FORMAT.%s] The format is invalid: '%s'.%s", sub, format, detail);
+	};
+	if (format.empty()) {
+		fail("EMPTY", " The number format string cannot be empty.");
+	}
+	// the format's tokens (ToNumberParser.formatTokens); digit runs and thousands separators make digit groups
+	enum Kind { DIGITS, POINT, SEP, DOLLAR, SIGN, MINUS, OPEN, CLOSE, OTHER, GROUP };
+	struct Token {
+		Kind kind;
+		char c;
+		vector<Kind> members; // a GROUP: its DIGITS / SEP tokens in order
+	};
+	vector<Token> tokens;
+	for (idx_t i = 0; i < format.size();) {
+		char c = format[i];
+		if (c == '0' || c == '9') {
+			while (i < format.size() && (format[i] == '0' || format[i] == '9')) {
+				i++;
+			}
+			tokens.push_back({DIGITS, c, {}});
+			continue;
+		}
+		if (c == '.' || c == 'D') {
+			tokens.push_back({POINT, c, {}});
+		} else if (c == ',' || c == 'G') {
+			tokens.push_back({SEP, c, {}});
+		} else if (c == '$') {
+			tokens.push_back({DOLLAR, c, {}});
+		} else if (c == 'S') {
+			tokens.push_back({SIGN, c, {}});
+		} else if (c == 'M' && i + 1 < format.size() && format[i + 1] == 'I') {
+			tokens.push_back({MINUS, c, {}});
+			i++;
+		} else if (c == 'P' && i + 1 < format.size() && format[i + 1] == 'R') {
+			tokens.insert(tokens.begin(), Token {OPEN, '<', {}});
+			tokens.push_back({CLOSE, '>', {}});
+			i++;
+		} else {
+			tokens.push_back({OTHER, c, {}});
+		}
+		i++;
+	}
+	vector<Token> grouped;
+	Token group {GROUP, 0, {}};
+	for (auto &token : tokens) {
+		if (token.kind == DIGITS || token.kind == SEP) {
+			group.members.push_back(token.kind);
+			continue;
+		}
+		if (!group.members.empty()) {
+			grouped.push_back(group);
+			group.members.clear();
+		}
+		grouped.push_back(token);
+	}
+	if (!group.members.empty()) {
+		grouped.push_back(group);
+	}
+	auto index_of = [&](Kind kind) -> int64_t {
+		for (idx_t i = 0; i < grouped.size(); i++) {
+			if (grouped[i].kind == kind) {
+				return int64_t(i);
+			}
+		}
+		return -1;
+	};
+	auto first_dollar = index_of(DOLLAR), first_digit = index_of(GROUP), first_point = index_of(POINT);
+	if (first_digit == -1) {
+		fail("WRONG_NUM_DIGIT", " The format string requires at least one number digit.");
+	}
+	if (first_digit < first_dollar) {
+		fail("CUR_MUST_BEFORE_DIGIT", " Currency characters must appear before any digits in the number format.");
+	}
+	if (first_point != -1 && first_point < first_dollar) {
+		fail("CUR_MUST_BEFORE_DEC", " Currency characters must appear before any decimal point in the number format.");
+	}
+	for (idx_t i = 0; i < grouped.size(); i++) {
+		if (grouped[i].kind != GROUP) {
+			continue;
+		}
+		// Spark reverses the group's tokens; the checks are symmetric
+		auto &m = grouped[i].members;
+		bool before_point = first_point == -1 || int64_t(i) < first_point;
+		if (before_point) {
+			for (idx_t j = 0; j < m.size(); j++) {
+				if (m[j] == SEP && (j == 0 || j + 1 == m.size() || m[j - 1] == SEP || m[j + 1] == SEP)) {
+					fail("CONT_THOUSANDS_SEPS", " Thousands separators (, or G) must have digits in between them in the "
+					                            "number format.");
+				}
+			}
+		} else if (int64_t(i) > first_point) {
+			for (auto kind : m) {
+				if (kind == SEP) {
+					fail("THOUSANDS_SEPS_MUST_BEFORE_DEC", " Thousands separators (, or G) may not appear after the "
+					                                       "decimal point in the number format.");
+				}
+			}
+		}
+	}
+	for (auto kind : {POINT, SIGN, MINUS, DOLLAR, CLOSE}) {
+		idx_t count = 0;
+		for (auto &token : grouped) {
+			count += token.kind == kind;
+		}
+		if (count > 1) {
+			static const char *const NAMES[] = {"digit sequence", ". or D", ", or G", "$", "S", "MI", "PR", "PR"};
+			fail("WRONG_NUM_TOKEN", StringUtil::Format(" At most one %s is allowed in the number format.", NAMES[kind]));
+		}
+	}
+	// [PR] [MI | S] [$] [digits] [. | D] [digits] [$] [PR | MI | S]
+	const vector<vector<Kind>> allowed = {{OPEN}, {MINUS, SIGN}, {DOLLAR}, {GROUP}, {POINT}, {GROUP}, {DOLLAR},
+	                                      {MINUS, SIGN, CLOSE}};
+	idx_t at = 0;
+	for (auto &kinds : allowed) {
+		if (at < grouped.size() && std::find(kinds.begin(), kinds.end(), grouped[at].kind) != kinds.end()) {
+			at++;
+		}
+	}
+	if (at < grouped.size()) {
+		auto &token = grouped[at];
+		string name;
+		switch (token.kind) {
+		case GROUP:
+			name = "digit sequence";
+			break;
+		case POINT:
+			name = ". or D";
+			break;
+		case DOLLAR:
+			name = "$";
+			break;
+		case SIGN:
+			name = "S";
+			break;
+		case MINUS:
+			name = "MI";
+			break;
+		case OPEN:
+		case CLOSE:
+			name = "PR";
+			break;
+		default:
+			name = string("character '") + token.c + "''";
+		}
+		fail("UNEXPECTED_TOKEN", " Found the unexpected " + name + " in the format string; the structure of the valid "
+		                         "format is [MI|S] [$] [0|9|G|,]* [.|D] [0|9]* [$] [PR|MI|S].");
+	}
+}
+
+namespace {
+
+//! to_char_impl(text, format): a foldable format is validated when the call is bound, as Spark's ToCharacter does
+unique_ptr<FunctionData> ToCharBind(BindScalarFunctionInput &input) {
+	auto &format = *input.GetArguments()[1];
+	Value value;
+	if (format.IsFoldable() && !format.HasParameter() &&
+	    ExpressionExecutor::TryEvaluateScalar(input.GetClientContext(), format, value) && !value.IsNull()) {
+		CheckSparkNumberFormat(value.ToString());
+	}
+	return nullptr;
+}
 
 void ToCharKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
@@ -740,278 +1161,40 @@ void ToNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			                                "'%s'.",
 			                                input.GetString(), fmt.GetString());
 		    }
+		    // Spark builds Decimal(digits, precision, scale) of the format: digits before the point past
+		    // precision - scale do not fit, an error also for try_to_number (Decimal.set, not a format mismatch)
+		    auto point = number.find('.');
+		    auto integral = number.substr(number[0] == '-' ? 1 : 0, point - (number[0] == '-' ? 1 : 0));
+		    while (integral.size() > 1 && integral[0] == '0') {
+			    integral.erase(0, 1);
+		    }
+		    if (integral != "0" && integral.size() > format.int_digits) {
+			    throw InvalidInputException("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%llu, "
+			                                "%llu). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
+			                                "this error, and return NULL instead.",
+			                                number, (unsigned long long)(format.int_digits + format.frac_digits),
+			                                (unsigned long long)format.frac_digits);
+		    }
 		    return StringVector::AddString(result, number);
 	    });
 }
 
 //===----------------------------------------------------------------------===//
-// XML + XPath subset: location paths (/, //, *, text(), @attr, [n]), sum(), count()
+// The xpath family (UDFXPathUtil): XPath 1.0 over the XML document (spark_xpath.cpp). NULL when the XML or the path is
+// NULL or empty; the path compiles before the document is read.
 //===----------------------------------------------------------------------===//
-struct XmlNode {
-	string name; // element name, "#text" or "@attr"
-	string value;
-	vector<unique_ptr<XmlNode>> children;
-	vector<unique_ptr<XmlNode>> attributes;
-
-	string StringValue() const {
-		if (name == "#text" || (!name.empty() && name[0] == '@')) {
-			return value;
-		}
-		string out;
-		for (auto &child : children) {
-			out += child->StringValue();
-		}
-		return out;
-	}
-};
-
-struct XmlParser {
-	explicit XmlParser(const string &s) : text(s) {
-	}
-	const string &text;
-	idx_t pos = 0;
-
-	static string Decode(const string &s) {
-		string out;
-		for (idx_t i = 0; i < s.size(); i++) {
-			if (s[i] == '&') {
-				auto end = s.find(';', i);
-				if (end != string::npos) {
-					auto entity = s.substr(i + 1, end - i - 1);
-					if (entity == "lt") {
-						out += '<';
-					} else if (entity == "gt") {
-						out += '>';
-					} else if (entity == "amp") {
-						out += '&';
-					} else if (entity == "quot") {
-						out += '"';
-					} else if (entity == "apos") {
-						out += '\'';
-					} else {
-						out += s.substr(i, end - i + 1);
-					}
-					i = end;
-					continue;
-				}
-			}
-			out += s[i];
-		}
-		return out;
-	}
-
-	unique_ptr<XmlNode> ParseDocument() {
-		auto root = make_uniq<XmlNode>();
-		root->name = "#document";
-		while (pos < text.size()) {
-			SkipMisc();
-			if (pos >= text.size()) {
-				break;
-			}
-			if (text[pos] != '<') {
-				throw InvalidInputException("Invalid XML document");
-			}
-			root->children.push_back(ParseElement());
-			SkipMisc();
-		}
-		if (root->children.empty()) {
-			throw InvalidInputException("Invalid XML document");
-		}
-		return root;
-	}
-	void SkipMisc() {
-		while (pos < text.size()) {
-			if (isspace((unsigned char)text[pos])) {
-				pos++;
-			} else if (text.compare(pos, 2, "<?") == 0) {
-				pos = text.find("?>", pos) + 2;
-			} else if (text.compare(pos, 4, "<!--") == 0) {
-				pos = text.find("-->", pos) + 3;
-			} else {
-				break;
-			}
-		}
-	}
-	unique_ptr<XmlNode> ParseElement() {
-		pos++; // '<'
-		auto node = make_uniq<XmlNode>();
-		while (pos < text.size() && !isspace((unsigned char)text[pos]) && text[pos] != '>' && text[pos] != '/') {
-			node->name += text[pos++];
-		}
-		while (true) {
-			while (pos < text.size() && isspace((unsigned char)text[pos])) {
-				pos++;
-			}
-			if (pos >= text.size()) {
-				throw InvalidInputException("Invalid XML document");
-			}
-			if (text[pos] == '/') {
-				pos += 2;
-				return node;
-			}
-			if (text[pos] == '>') {
-				pos++;
-				break;
-			}
-			string attr;
-			while (pos < text.size() && text[pos] != '=' && !isspace((unsigned char)text[pos])) {
-				attr += text[pos++];
-			}
-			while (pos < text.size() && text[pos] != '"' && text[pos] != '\'') {
-				pos++;
-			}
-			char quote = text[pos++];
-			auto end = text.find(quote, pos);
-			auto attribute = make_uniq<XmlNode>();
-			attribute->name = "@" + attr;
-			attribute->value = Decode(text.substr(pos, end - pos));
-			node->attributes.push_back(std::move(attribute));
-			pos = end + 1;
-		}
-		while (pos < text.size()) {
-			if (text.compare(pos, 2, "</") == 0) {
-				pos = text.find('>', pos) + 1;
-				return node;
-			}
-			if (text.compare(pos, 4, "<!--") == 0) {
-				pos = text.find("-->", pos) + 3;
-				continue;
-			}
-			if (text.compare(pos, 9, "<![CDATA[") == 0) {
-				auto end = text.find("]]>", pos);
-				auto t = make_uniq<XmlNode>();
-				t->name = "#text";
-				t->value = text.substr(pos + 9, end - pos - 9);
-				node->children.push_back(std::move(t));
-				pos = end + 3;
-				continue;
-			}
-			if (text[pos] == '<') {
-				node->children.push_back(ParseElement());
-				continue;
-			}
-			auto end = text.find('<', pos);
-			auto t = make_uniq<XmlNode>();
-			t->name = "#text";
-			t->value = Decode(text.substr(pos, end - pos));
-			node->children.push_back(std::move(t));
-			pos = end;
-		}
-		throw InvalidInputException("Invalid XML document");
-	}
-};
-
-using NodeSet = vector<const XmlNode *>;
-
-void Descendants(const XmlNode &node, NodeSet &out) {
-	for (auto &child : node.children) {
-		out.push_back(child.get());
-		Descendants(*child, out);
-	}
-}
-
-NodeSet EvaluatePath(const XmlNode &document, const string &path_p) {
-	string path = path_p;
-	StringUtil::Trim(path);
-	NodeSet current = {&document};
-	idx_t i = 0;
-	bool descendant = false;
-	if (StringUtil::StartsWith(path, "//")) {
-		descendant = true;
-		i = 2;
-	} else if (StringUtil::StartsWith(path, "/")) {
-		i = 1;
-	}
-	while (i <= path.size()) {
-		auto end = path.find('/', i);
-		string step = path.substr(i, end == string::npos ? string::npos : end - i);
-		int64_t index = -1;
-		auto bracket = step.find('[');
-		if (bracket != string::npos) {
-			index = std::stoll(step.substr(bracket + 1, step.find(']') - bracket - 1));
-			step = step.substr(0, bracket);
-		}
-		NodeSet next;
-		for (auto node : current) {
-			NodeSet candidates;
-			if (descendant) {
-				Descendants(*node, candidates);
-			} else {
-				for (auto &child : node->children) {
-					candidates.push_back(child.get());
-				}
-			}
-			NodeSet matched;
-			if (!step.empty() && step[0] == '@') {
-				NodeSet owners = descendant ? candidates : NodeSet {node};
-				for (auto owner : owners) {
-					for (auto &attr : owner->attributes) {
-						if (step == "@*" || attr->name == step) {
-							matched.push_back(attr.get());
-						}
-					}
-				}
-			} else {
-				for (auto candidate : candidates) {
-					bool is_text = candidate->name == "#text";
-					if ((step == "text()" && is_text) || (step == "node()") ||
-					    (!is_text && (step == "*" || candidate->name == step))) {
-						matched.push_back(candidate);
-					}
-				}
-			}
-			if (index > 0) {
-				if (idx_t(index) <= matched.size()) {
-					next.push_back(matched[index - 1]);
-				}
-			} else {
-				next.insert(next.end(), matched.begin(), matched.end());
-			}
-		}
-		current = next;
-		descendant = false;
-		if (end == string::npos) {
-			break;
-		}
-		i = end + 1;
-		if (i < path.size() && path[i] == '/') {
-			descendant = true;
-			i++;
-		}
-	}
-	return current;
-}
-
-double ToNumber(const string &s) {
-	string v = s;
-	StringUtil::Trim(v);
-	char *end;
-	double d = strtod(v.c_str(), &end);
-	if (v.empty() || *end != '\0') {
-		return std::nan("");
-	}
-	return d;
-}
-
-//! evaluates an XPath expression to a number (sum(), count(), or the first node's value)
-double EvaluateNumber(const XmlNode &document, const string &expr_p) {
-	string expr = expr_p;
-	StringUtil::Trim(expr);
-	if (StringUtil::StartsWith(expr, "sum(") && expr.back() == ')') {
-		double total = 0;
-		for (auto node : EvaluatePath(document, expr.substr(4, expr.size() - 5))) {
-			total += ToNumber(node->StringValue());
-		}
-		return total;
-	}
-	if (StringUtil::StartsWith(expr, "count(") && expr.back() == ')') {
-		return double(EvaluatePath(document, expr.substr(6, expr.size() - 7)).size());
-	}
-	auto nodes = EvaluatePath(document, expr);
-	if (nodes.empty()) {
-		return std::nan("");
-	}
-	return ToNumber(nodes[0]->StringValue());
+template <class T, class F>
+void XPathScalarKernel(DataChunk &args, Vector &result, F evaluate) {
+	BinaryExecutor::Execute<string_t, string_t, T>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t xml, string_t path) -> optional<T> {
+		    if (xml.GetSize() == 0 || path.GetSize() == 0) {
+			    return optional<T>();
+		    }
+		    auto compiled = spark_xpath::CompileXPath(path.GetString());
+		    auto text = xml.GetString();
+		    auto document = spark_xpath::ParseXml(text);
+		    return optional<T>(evaluate(*document, *compiled, text));
+	    });
 }
 
 void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -1021,19 +1204,23 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	vector<vector<pair<bool, string>>> rows(count);
 	vector<bool> valid(count, true);
 	idx_t total = 0;
+	UnifiedVectorFormat xml_format, path_format;
+	args.data[0].ToUnifiedFormat(count, xml_format);
+	args.data[1].ToUnifiedFormat(count, path_format);
+	auto xmls = UnifiedVectorFormat::GetData<string_t>(xml_format);
+	auto paths = UnifiedVectorFormat::GetData<string_t>(path_format);
 	for (idx_t i = 0; i < count; i++) {
-		auto xml = args.data[0].GetValue(i);
-		auto path = args.data[1].GetValue(i);
-		if (xml.IsNull() || path.IsNull()) {
+		auto xi = xml_format.sel->get_index(i);
+		auto pi = path_format.sel->get_index(i);
+		if (!xml_format.validity.RowIsValid(xi) || !path_format.validity.RowIsValid(pi) || xmls[xi].GetSize() == 0 ||
+		    paths[pi].GetSize() == 0) {
 			valid[i] = false;
 			continue;
 		}
-		auto document = XmlParser(StringValue::Get(xml)).ParseDocument();
-		for (auto node : EvaluatePath(*document, StringValue::Get(path))) {
-			// org.w3c.dom.Node.getNodeValue(): null for elements
-			bool has_value = node->name == "#text" || node->name[0] == '@';
-			rows[i].emplace_back(has_value, node->value);
-		}
+		auto compiled = spark_xpath::CompileXPath(paths[pi].GetString());
+		auto text = xmls[xi].GetString();
+		auto document = spark_xpath::ParseXml(text);
+		rows[i] = spark_xpath::EvaluateNodeValues(*document, *compiled, text);
 		total += rows[i].size();
 	}
 	ListVector::Reserve(result, total);
@@ -1057,33 +1244,57 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		}
 	}
 	ListVector::SetListSize(result, total);
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 void XPathStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, string_t>(args.data[0], args.data[1], result, args.size(),
-	                                                      [&](string_t xml, string_t path) {
-		                                                      auto document =
-		                                                          XmlParser(xml.GetString()).ParseDocument();
-		                                                      auto nodes = EvaluatePath(*document, path.GetString());
-		                                                      string value = nodes.empty() ? "" : nodes[0]->StringValue();
-		                                                      return StringVector::AddString(result, value);
-	                                                      });
+	XPathScalarKernel<string_t>(args, result, [&](const spark_xpath::XmlDocument &doc,
+	                                              const spark_xpath::CompiledXPath &path, const string &xml) {
+		return StringVector::AddString(result, spark_xpath::EvaluateString(doc, path, xml));
+	});
 }
 
 void XPathBooleanKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, bool>(args.data[0], args.data[1], result, args.size(),
-	                                                  [&](string_t xml, string_t path) {
-		                                                  auto document = XmlParser(xml.GetString()).ParseDocument();
-		                                                  return !EvaluatePath(*document, path.GetString()).empty();
-	                                                  });
+	XPathScalarKernel<bool>(args, result,
+	                        [](const spark_xpath::XmlDocument &doc, const spark_xpath::CompiledXPath &path,
+	                           const string &xml) { return spark_xpath::EvaluateBoolean(doc, path, xml); });
 }
 
 void XPathNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, double>(args.data[0], args.data[1], result, args.size(),
-	                                                    [&](string_t xml, string_t path) {
-		                                                    auto document = XmlParser(xml.GetString()).ParseDocument();
-		                                                    return EvaluateNumber(*document, path.GetString());
-	                                                    });
+	XPathScalarKernel<double>(args, result,
+	                          [](const spark_xpath::XmlDocument &doc, const spark_xpath::CompiledXPath &path,
+	                             const string &xml) { return spark_xpath::EvaluateNumber(doc, path, xml); });
+}
+
+//! xpath_int / xpath_long / xpath_short: Double.intValue() / longValue() (truncating, NaN 0, saturating) and
+//! shortValue() (the int narrowed, wrapping)
+template <class T>
+T JavaNarrow(double d) {
+	if (std::isnan(d)) {
+		return 0;
+	}
+	if (std::is_same<T, int64_t>::value) {
+		if (d >= 9223372036854775807.0) {
+			return T(NumericLimits<int64_t>::Maximum());
+		}
+		if (d <= -9223372036854775808.0) {
+			return T(NumericLimits<int64_t>::Minimum());
+		}
+		return T(int64_t(d));
+	}
+	int32_t i = d >= 2147483647.0 ? NumericLimits<int32_t>::Maximum()
+	            : d <= -2147483648.0 ? NumericLimits<int32_t>::Minimum()
+	                                 : int32_t(d);
+	return T(i);
+}
+
+template <class T>
+void XPathIntegralKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	XPathScalarKernel<T>(args, result,
+	                     [](const spark_xpath::XmlDocument &doc, const spark_xpath::CompiledXPath &path,
+	                        const string &xml) { return JavaNarrow<T>(spark_xpath::EvaluateNumber(doc, path, xml)); });
 }
 
 //! locate(sub, s, p) (StringLocate): 1-based position of sub in s at or after character p; 0 when p is NULL or
@@ -1237,6 +1448,12 @@ void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto ts_data = UnifiedVectorFormat::GetData<timestamp_t>(ts);
 	auto duration_data = UnifiedVectorFormat::GetData<interval_t>(durations);
 	auto slide_data = UnifiedVectorFormat::GetData<interval_t>(slides);
+	// window(t, d, s, startTime): the windows start startTime after the slide boundaries
+	UnifiedVectorFormat starts_from;
+	bool has_start = args.ColumnCount() > 3;
+	if (has_start) {
+		args.data[3].ToUnifiedFormat(starts_from);
+	}
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto list_entries = FlatVector::GetDataMutable<list_entry_t>(result);
 	auto epoch = [](interval_t i) {
@@ -1252,6 +1469,15 @@ void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		auto ti = ts.sel->get_index(i), di = durations.sel->get_index(i), si = slides.sel->get_index(i);
 		list_entries[i].offset = offset;
 		list_entries[i].length = 0;
+		interval_t start_offset {0, 0, 0};
+		if (has_start) {
+			auto oi = starts_from.sel->get_index(i);
+			if (!starts_from.validity.RowIsValid(oi)) {
+				FlatVector::ValidityMutable(result).SetInvalid(i);
+				continue;
+			}
+			start_offset = UnifiedVectorFormat::GetData<interval_t>(starts_from)[oi];
+		}
 		if (!durations.validity.RowIsValid(di) || !slides.validity.RowIsValid(si)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
@@ -1262,7 +1488,11 @@ void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			continue;
 		}
 		auto t = ts_data[ti];
-		auto bucket = BucketStart(s, t);
+		auto bucket = has_start ? AddOperator::Operation<timestamp_t, interval_t, timestamp_t>(
+		                              BucketStart(s, SubtractOperator::Operation<timestamp_t, interval_t, timestamp_t>(
+		                                                 t, start_offset)),
+		                              start_offset)
+		                        : BucketStart(s, t);
 		windows.clear();
 		for (int64_t k = 0; k < n; k++) {
 			auto start = SubtractOperator::Operation<timestamp_t, interval_t, timestamp_t>(
@@ -1408,8 +1638,6 @@ unique_ptr<FunctionData> ZoneIdBind(BindScalarFunctionInput &input) {
 }
 
 void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &bind_info = state.expr.Cast<BoundFunctionExpression>().BindInfo();
-	bool strict = bind_info && bind_info->Cast<ZoneIdBindData>().strict;
 	// Spark implicitly casts any atomic zone argument to STRING; the invalid id is then rejected at run time
 	Vector text(LogicalType::VARCHAR);
 	if (args.data[0].GetType().id() != LogicalTypeId::VARCHAR) {
@@ -1456,7 +1684,8 @@ void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 			break;
 		}
 		auto mapped = SparkNormalizeTimeZone(id);
-		if (mapped.empty() && strict && SparkZoneIdCaseMismatch(id)) {
+		if (mapped.empty() && SparkZoneIdCaseMismatch(id)) {
+			// java.time's ZoneId.of is case-sensitive: Spark raises at run time in both dialects
 			throw InvalidInputException("Unknown time-zone ID: %s", id);
 		}
 		return answer(mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped));
@@ -1506,12 +1735,23 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 		loader.RegisterFunction(info);
 	}
 	// Spark's range() table function: one BIGINT column named id (DuckDB's is named range); one macro per
-	// argument count (the tokenizer picks it), the optional 4th argument (numPartitions) is ignored
+	// argument count (the tokenizer picks it), the optional 4th argument (numPartitions) is ignored.
+	// A range of 2^63 elements or more is empty in Spark 3.5.10 (an emulated defect, known_differences.md:
+	// RangeExec's whole-stage codegen passes numElements.toLong, which wraps negative, so every partition gets no
+	// row; independent of the partitioning): the end becomes the start
+	auto wrapped_end = [](const string &start, const string &end, const string &step) {
+		auto diff = "(CAST(" + end + " AS HUGEINT) - CAST(" + start + " AS HUGEINT))";
+		return "CASE WHEN sign(" + diff + ") = sign(" + step + ") AND abs(" + diff +
+		       ") > CAST(9223372036854775807 AS HUGEINT) * abs(CAST(" + step + " AS HUGEINT)) THEN " + start +
+		       " ELSE " + end + " END";
+	};
+	string a = "system.spark.range_bound(a, 1)", b = "system.spark.range_bound(b, 2)",
+	       c = "system.spark.range_bound(c, 3)";
 	for (auto &def : vector<pair<string, string>> {
-	         {"spark_range_1(a)", "range(CAST(a AS BIGINT))"},
-	         {"spark_range_2(a, b)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT))"},
-	         {"spark_range_3(a, b, c)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT), CAST(c AS BIGINT))"},
-	         {"spark_range_4(a, b, c, d)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT), CAST(c AS BIGINT))"}}) {
+	         {"spark_range_1(a)", "range(system.spark.range_bound(a, 2))"},
+	         {"spark_range_2(a, b)", "range(" + a + ", " + wrapped_end(a, b, "1") + ")"},
+	         {"spark_range_3(a, b, c)", "range(" + a + ", " + wrapped_end(a, b, c) + ", " + c + ")"},
+	         {"spark_range_4(a, b, c, d)", "range(" + a + ", " + wrapped_end(a, b, c) + ", " + c + ")"}}) {
 		auto parser = Parser::GetBuiltinParser();
 		parser.ParseQuery("CREATE MACRO " + def.first + " AS TABLE SELECT range AS id FROM " + def.second);
 		auto &create = parser.statements[0]->Cast<CreateStatement>();
@@ -1535,11 +1775,16 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	                           AesDecryptKernel<true>);
 	try_decrypt.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, try_decrypt);
-	RegisterFallible(loader, ScalarFunction(Identifier("count_min_sketch_impl"),
-	                                       {LogicalType::LIST(LogicalType::ANY), LogicalType::DOUBLE, LogicalType::DOUBLE,
-	                                        LogicalType::INTEGER},
-	                                       blob, CountMinSketchKernel));
-	RegisterFallible(loader, ScalarFunction(Identifier("to_char_impl"), {varchar, varchar}, varchar, ToCharKernel));
+	// a NULL list (the aggregate's input over no rows, also where a correlated subquery matched none) is an empty sketch
+	ScalarFunction count_min_sketch_impl(Identifier("count_min_sketch_impl"),
+	                                     {LogicalType::LIST(LogicalType::ANY), LogicalType::DOUBLE, LogicalType::DOUBLE,
+	                                      LogicalType::INTEGER},
+	                                     blob, CountMinSketchKernel);
+	count_min_sketch_impl.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, count_min_sketch_impl);
+	ScalarFunction to_char_impl(Identifier("to_char_impl"), {varchar, varchar}, varchar, ToCharKernel);
+	to_char_impl.SetBindCallback(ToCharBind);
+	RegisterFallible(loader, to_char_impl);
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("to_number_impl"), {varchar, varchar}, varchar, ToNumberKernel<false>));
 	RegisterFallible(loader, 
@@ -1551,6 +1796,12 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	    ScalarFunction(Identifier("xpath_boolean"), {varchar, varchar}, LogicalType::BOOLEAN, XPathBooleanKernel));
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("xpath_number_impl"), {varchar, varchar}, LogicalType::DOUBLE, XPathNumberKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("xpath_int_impl"), {varchar, varchar}, LogicalType::INTEGER,
+	                                        XPathIntegralKernel<int32_t>));
+	RegisterFallible(loader, ScalarFunction(Identifier("xpath_long_impl"), {varchar, varchar}, LogicalType::BIGINT,
+	                                        XPathIntegralKernel<int64_t>));
+	RegisterFallible(loader, ScalarFunction(Identifier("xpath_short_impl"), {varchar, varchar}, LogicalType::SMALLINT,
+	                                        XPathIntegralKernel<int16_t>));
 	for (auto name : {"xpath", "xpath_string", "xpath_boolean"}) {
 		AddSparkOverride(name);
 	}
@@ -1568,6 +1819,11 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	                       LogicalType::LIST(window_type), SlidingWindowsKernel);
 	sliding.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, sliding);
+	ScalarFunction sliding_from(Identifier("sliding_windows_impl"),
+	                            {LogicalType::TIMESTAMP, LogicalType::INTERVAL, LogicalType::INTERVAL, LogicalType::INTERVAL},
+	                            LogicalType::LIST(window_type), SlidingWindowsKernel);
+	sliding_from.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, sliding_from);
 	loader.RegisterFunction(ScalarFunction(Identifier("width_bucket_value"),
 	                                       {LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::BIGINT},
 	                                       LogicalType::BIGINT, WidthBucketKernel));
@@ -1592,6 +1848,7 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 namespace duckdb {
 
 string FormatDatetimeValue(timestamp_t ts, const string &pattern);
+extern thread_local bool spark_legacy_year_of_era;
 string SparkScalarString(const Value &v);
 
 namespace {
@@ -1619,10 +1876,19 @@ void IntervalDivKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
-template <bool TRY>
+//! INTEGRAL: the divisor is an integral number (DivideYMInterval / DivideDTInterval.checkDivideOverflow: the minimum
+//! value divided by an integral -1 is INTERVAL_ARITHMETIC_OVERFLOW; other overflows have no class)
+template <bool TRY, bool INTEGRAL = false>
 void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<interval_t, double, interval_t>(
 	    args.data[0], args.data[1], result, args.size(), [](interval_t a, double n) -> optional<interval_t> {
+		    if (INTEGRAL && !TRY && n == -1 &&
+		        (IsYearMonth(a) ? a.months == NumericLimits<int32_t>::Minimum()
+		                        : __int128(a.days) * Interval::MICROS_PER_DAY + a.micros ==
+		                              __int128(NumericLimits<int64_t>::Minimum()))) {
+			    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being divided "
+			                                "by -1. Use 'try_divide' to tolerate overflow and return NULL instead.");
+		    }
 		    if (n == 0) {
 			    if (TRY) {
 				    return optional<interval_t>();
@@ -1639,24 +1905,42 @@ void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				    if (TRY) {
 					    return optional<interval_t>();
 				    }
-				    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being "
-				                                "divided by %s. Use 'try_divide' to tolerate overflow and return NULL "
-				                                "instead.",
-				                                Value::DOUBLE(n).ToString());
+				    // Spark: BigDecimal.intValueExact / longValueExact in DivideYMInterval / DivideDTInterval, an
+				    // ArithmeticException without an error class
+				    throw InvalidInputException("Overflow");
 			    }
 			    r.months = int32_t(months);
 			    r.days = 0;
 			    r.micros = 0;
 		    } else {
-			    double micros = std::round((double(a.days) * 86400e6 + double(a.micros)) / n);
+			    double micros;
+			    if (n == std::trunc(n) && std::fabs(n) < 9.0e15) {
+				    // an integral divisor: LongMath.divide(micros, n, HALF_UP), exact also past 2^53 microseconds
+				    __int128 total = __int128(a.days) * Interval::MICROS_PER_DAY + a.micros, divisor = __int128(n);
+				    __int128 quotient = total / divisor, remainder = total % divisor;
+				    __int128 abs_remainder = remainder < 0 ? -remainder : remainder;
+				    __int128 abs_divisor = divisor < 0 ? -divisor : divisor;
+				    if (2 * abs_remainder >= abs_divisor) {
+					    quotient += (total < 0) != (divisor < 0) ? -1 : 1;
+				    }
+				    if (quotient >= __int128(NumericLimits<int64_t>::Minimum()) &&
+				        quotient <= __int128(NumericLimits<int64_t>::Maximum())) {
+					    r.months = 0;
+					    r.days = 0;
+					    r.micros = int64_t(quotient);
+					    return r;
+				    }
+				    micros = std::numeric_limits<double>::infinity();
+			    } else {
+				    micros = std::round((double(a.days) * 86400e6 + double(a.micros)) / n);
+			    }
 			    if (!(micros >= -9.223372036854775808e18 && micros < 9.223372036854775808e18)) {
 				    if (TRY) {
 					    return optional<interval_t>();
 				    }
-				    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being "
-				                                "divided by %s. Use 'try_divide' to tolerate overflow and return NULL "
-				                                "instead.",
-				                                Value::DOUBLE(n).ToString());
+				    // Spark: BigDecimal.intValueExact / longValueExact in DivideYMInterval / DivideDTInterval, an
+				    // ArithmeticException without an error class
+				    throw InvalidInputException("Overflow");
 			    }
 			    r.months = 0;
 			    r.days = 0;
@@ -1931,7 +2215,7 @@ void AppendJson(string &out, const Value &v, const string &ts_format, const stri
 			if (!first) {
 				out += ',';
 			}
-			AppendJsonString(out, fields[i].first.GetIdentifierName());
+			AppendJsonString(out, SparkVisibleName(fields[i].first.GetIdentifierName()));
 			out += ':';
 			AppendJson(out, children[i], ts_format, date_format);
 			first = false;
@@ -2012,6 +2296,10 @@ void AppendJson(string &out, const Value &v, const string &ts_format, const stri
 		// a binary value is its base64 text
 		AppendJsonString(out, Blob::ToBase64(string_t(StringValue::Get(v))));
 		return;
+	case LogicalTypeId::INTERVAL:
+		// JacksonGenerator writes every interval as a JSON string: INTERVAL '05' HOUR, a CalendarInterval as 1 days
+		AppendJsonString(out, SparkScalarString(v));
+		return;
 	default:
 		out += SparkScalarString(v);
 	}
@@ -2060,7 +2348,7 @@ void ToJsonSimpleStruct(Vector &input, idx_t count, Vector &result) {
 	for (idx_t f = 0; f < fields.size(); f++) {
 		entries[f].ToUnifiedFormat(cf[f]);
 		string name;
-		AppendJsonString(name, fields[f].first.GetIdentifierName());
+		AppendJsonString(name, SparkVisibleName(fields[f].first.GetIdentifierName()));
 		name += ':';
 		names.push_back(std::move(name));
 	}
@@ -2113,7 +2401,39 @@ void ToJsonSimpleStruct(Vector &input, idx_t count, Vector &result) {
 	}
 }
 
-void ToJsonKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! to_json_impl's bind data: spark.sql.legacy.timeParserPolicy=LEGACY when the call was bound
+struct ToJsonData : public FunctionData {
+	explicit ToJsonData(bool legacy_p) : legacy(legacy_p) {
+	}
+	bool legacy;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<ToJsonData>(legacy);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return other.Cast<ToJsonData>().legacy == legacy;
+	}
+};
+
+unique_ptr<FunctionData> ToJsonBind(BindScalarFunctionInput &input) {
+	return make_uniq<ToJsonData>(
+	    StringUtil::CIEquals(SparkConfGet(input.GetClientContext(), "spark.sql.legacy.timeParserPolicy"), "LEGACY"));
+}
+
+void ToJsonKernelImpl(DataChunk &args, Vector &result);
+
+void ToJsonKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &bind = state.expr.Cast<BoundFunctionExpression>().BindInfo();
+	struct Restore {
+		bool previous;
+		~Restore() {
+			spark_legacy_year_of_era = previous;
+		}
+	} restore {spark_legacy_year_of_era};
+	spark_legacy_year_of_era = bind && bind->Cast<ToJsonData>().legacy;
+	ToJsonKernelImpl(args, result);
+}
+
+void ToJsonKernelImpl(DataChunk &args, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	bool keep_nulls = false;
 	if (args.size() > 0) {
@@ -2179,6 +2499,8 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 	                                       IntervalDivideKernel<false>));
 	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_divide"), {interval, LogicalType::DOUBLE}, interval,
 	                                       IntervalDivideKernel<true>));
+	RegisterFallible(loader, ScalarFunction(Identifier("interval_divide_integral"), {interval, LogicalType::DOUBLE},
+	                                       interval, IntervalDivideKernel<false, true>));
 	RegisterFallible(loader, ScalarFunction(Identifier("interval_multiply"), {interval, LogicalType::DOUBLE}, interval,
 	                                       IntervalMultiplyKernel<false>));
 	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_multiply"), {interval, LogicalType::DOUBLE},
@@ -2209,6 +2531,7 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 	RegisterFallible(loader, ScalarFunction(Identifier("interval_abs"), {interval}, interval, IntervalAbsKernel));
 	ScalarFunction to_json(Identifier("to_json_impl"), {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                       LogicalType::VARCHAR, ToJsonKernel);
+	to_json.SetBindCallback(ToJsonBind);
 	to_json.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, to_json);
 }
@@ -2231,11 +2554,13 @@ namespace {
 
 //! CHAR(n): blank-padded to n characters on write; longer values are an error like in Spark
 struct CharCastData : public BoundCastData {
-	explicit CharCastData(idx_t length_p) : length(length_p) {
+	explicit CharCastData(idx_t length_p, string prefix_p = string()) : length(length_p), prefix(std::move(prefix_p)) {
 	}
 	idx_t length;
+	//! put before the length error: an INSERT's write task wraps it (TASK_WRITE_FAILED)
+	string prefix;
 	unique_ptr<BoundCastData> Copy() const override {
-		return make_uniq<CharCastData>(length);
+		return make_uniq<CharCastData>(length, prefix);
 	}
 };
 
@@ -2251,6 +2576,7 @@ idx_t Utf8Chars(const string &s) {
 
 bool VarcharToChar(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	auto length = parameters.cast_data->Cast<CharCastData>().length;
+	auto &prefix = parameters.cast_data->Cast<CharCastData>().prefix;
 	UnaryExecutor::Execute<string_t, string_t>(source, result, count, [&](string_t s) {
 		auto str = s.GetString();
 		while (!str.empty() && str.back() == ' ' && Utf8Chars(str) > length) {
@@ -2258,7 +2584,7 @@ bool VarcharToChar(Vector &source, Vector &result, idx_t count, CastParameters &
 		}
 		auto chars = Utf8Chars(str);
 		if (chars > length) {
-			throw InvalidInputException("[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu",
+			throw InvalidInputException("%s[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu", prefix,
 			                            (unsigned long long)length);
 		}
 		str += string(length - chars, ' ');
@@ -2270,6 +2596,7 @@ bool VarcharToChar(Vector &source, Vector &result, idx_t count, CastParameters &
 //! VARCHAR(n): like CHAR(n) without the padding (trailing spaces beyond n are trimmed, longer values are an error)
 bool VarcharToSparkVarchar(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	auto length = parameters.cast_data->Cast<CharCastData>().length;
+	auto &prefix = parameters.cast_data->Cast<CharCastData>().prefix;
 	UnaryExecutor::Execute<string_t, string_t>(source, result, count, [&](string_t s) {
 		auto str = s.GetString();
 		if (Utf8Chars(str) <= length) {
@@ -2279,7 +2606,7 @@ bool VarcharToSparkVarchar(Vector &source, Vector &result, idx_t count, CastPara
 			str.pop_back();
 		}
 		if (Utf8Chars(str) > length) {
-			throw InvalidInputException("[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu",
+			throw InvalidInputException("%s[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu", prefix,
 			                            (unsigned long long)length);
 		}
 		return StringVector::AddString(result, str);
@@ -2294,6 +2621,22 @@ LogicalType SparkVarcharType(idx_t length) {
 	                                                                     "spark_varchar_" + to_string(length)));
 }
 
+//! The cast of a string to a CHAR(n) / VARCHAR(n) column's type whose length error starts with `prefix` (an INSERT's
+//! write task: TASK_WRITE_FAILED), or an invalid BoundCastInfo when `target` is neither
+bool SparkCharWriteCast(const LogicalType &target, const string &prefix, BoundCastInfo &out) {
+	if (target.id() != LogicalTypeId::VARCHAR || !target.HasAlias()) {
+		return false;
+	}
+	auto alias = target.GetAlias();
+	bool is_char = StringUtil::StartsWith(alias, "spark_char_");
+	if (!is_char && !StringUtil::StartsWith(alias, "spark_varchar_")) {
+		return false;
+	}
+	auto n = idx_t(std::stoull(alias.substr(is_char ? 11 : 14)));
+	out = BoundCastInfo(is_char ? VarcharToChar : VarcharToSparkVarchar, make_uniq<CharCastData>(n, prefix));
+	return true;
+}
+
 LogicalType SparkCharType(idx_t length) {
 	return LogicalType(LogicalTypeId::VARCHAR,
 	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_char_" + to_string(length)));
@@ -2301,16 +2644,28 @@ LogicalType SparkCharType(idx_t length) {
 
 namespace {
 
+unique_ptr<BaseStatistics> CharAsStringStatistics(CastStatisticsInput &input) {
+	return input.child_stats.ToUnique();
+}
+
+//! CHAR(n) / VARCHAR(n) read as a STRING: the value as it is, with its statistics (a filter on the column keeps its
+//! zonemap pruning)
+BoundCastInfo CharAsStringCast() {
+	BoundCastInfo info(DefaultCasts::ReinterpretCast);
+	info.SetStatisticsCallback(CharAsStringStatistics);
+	return info;
+}
+
 void RegisterCharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &char_type) {
 	casts.RegisterCastFunction(LogicalType::VARCHAR, char_type, BoundCastInfo(VarcharToChar, make_uniq<CharCastData>(n)),
 	                           1000);
-	casts.RegisterCastFunction(char_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+	casts.RegisterCastFunction(char_type, LogicalType::VARCHAR, CharAsStringCast(), 1);
 }
 
 void RegisterVarcharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &varchar_type) {
 	casts.RegisterCastFunction(LogicalType::VARCHAR, varchar_type,
 	                           BoundCastInfo(VarcharToSparkVarchar, make_uniq<CharCastData>(n)), 1000);
-	casts.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+	casts.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, CharAsStringCast(), 1);
 }
 
 //! the length modifier of spark_char(n) / spark_varchar(n)
@@ -2321,7 +2676,8 @@ idx_t CharLengthModifier(BindLogicalTypeInput &input, const char *name) {
 	}
 	auto length = input.modifiers[0].GetValue().GetValue<int64_t>();
 	if (length < 0 || length > NumericLimits<int32_t>::Maximum()) {
-		throw InvalidInputException("[INVALID_CHAR_LENGTH] %s length %lld is out of range", name, (long long)length);
+		// Spark's parser takes only a non-negative integer here: CHAR(-1) is a syntax error
+		throw InvalidInputException("[PARSE_SYNTAX_ERROR] %s length %lld is out of range", name, (long long)length);
 	}
 	return idx_t(length);
 }
@@ -2350,7 +2706,7 @@ LogicalType BindSparkChar(BindLogicalTypeInput &input) {
 	}
 	auto length = input.modifiers[0].GetValue().GetValue<int64_t>();
 	if (length < 0 || length > NumericLimits<int32_t>::Maximum()) {
-		throw InvalidInputException("[INVALID_CHAR_LENGTH] CHAR length %lld is out of range", (long long)length);
+		throw InvalidInputException("[PARSE_SYNTAX_ERROR] CHAR length %lld is out of range", (long long)length);
 	}
 	auto n = idx_t(length);
 	auto type = SparkCharType(n);
@@ -2418,12 +2774,16 @@ bool SparkIntervalRange(const LogicalType &type, int &start, int &end) {
 	return false;
 }
 
-string SparkIntervalTypeName(int start, int end) {
-	string name = string("interval ") + INTERVAL_FIELD_NAMES[start];
+string SparkIntervalRangeName(int start, int end) {
+	string name = INTERVAL_FIELD_NAMES[start];
 	if (end != start) {
 		name += string(" to ") + INTERVAL_FIELD_NAMES[end];
 	}
 	return name;
+}
+
+string SparkIntervalTypeName(int start, int end) {
+	return "interval " + SparkIntervalRangeName(start, end);
 }
 
 //! An interval alias -> JSON as the JSON extension's cast from INTERVAL writes it (a JSON string): DuckDB looks the cast
@@ -2449,6 +2809,117 @@ bool SparkRejectedAliasCast(Vector &source, Vector &result, idx_t count, CastPar
 	}
 	ConstantVector::SetNull(result, count_t(count));
 	return success;
+}
+
+//! A cast into an interval range alias (from INTERVAL, the calendar interval, another range or a string): the value is
+//! kept, but it must belong to the range's family, as a value of Spark's type always does (a day-time range has no
+//! months, a year-month range no days or microseconds). The dialect's own CAST(x AS INTERVAL <range>) truncates and
+//! never reaches this; these are the casts DuckDB inserts itself (an INSERT, COPY FROM, UPDATE, a DuckDB-dialect query
+//! over a table that stores the range). A value of the other family is a conversion error (NULL for TRY_CAST).
+template <bool YEAR_MONTH>
+static bool IntervalFamilyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	UnifiedVectorFormat format;
+	source.ToUnifiedFormat(count, format);
+	auto values = UnifiedVectorFormat::GetData<interval_t>(format);
+	auto foreign = [&](const interval_t &v) {
+		return YEAR_MONTH ? (v.days != 0 || v.micros != 0) : v.months != 0;
+	};
+	bool clean = true;
+	for (idx_t i = 0; i < count && clean; i++) {
+		auto index = format.sel->get_index(i);
+		clean = !format.validity.RowIsValid(index) || !foreign(values[index]);
+	}
+	if (clean) {
+		result.Reinterpret(source);
+		return true;
+	}
+	// a value of the other family: an error (TRY_CAST: NULL for that row)
+	bool success = true;
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<interval_t>(result);
+	auto &mask = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto index = format.sel->get_index(i);
+		if (!format.validity.RowIsValid(index)) {
+			mask.SetInvalid(i);
+			continue;
+		}
+		auto value = values[index];
+		if (foreign(value)) {
+			auto message = StringUtil::Format("Could not convert interval '%s' to %s: a %s interval has no %s",
+			                                  Interval::ToString(value), result.GetType().ToString(),
+			                                  YEAR_MONTH ? "year-month" : "day-time",
+			                                  YEAR_MONTH ? "days or seconds" : "months");
+			HandleCastError::AssignError(message, parameters);
+			success = false;
+			mask.SetInvalid(i);
+			continue;
+		}
+		out[i] = value;
+	}
+	return success;
+}
+
+//! VARCHAR -> interval range alias: the text as Spark reads it for the range (its own CAST to STRING writes the literal,
+//! INTERVAL '1' DAY), else DuckDB's interval text; then the family check. Unreadable text is a conversion error (NULL
+//! for TRY_CAST).
+static bool StringToIntervalFamilyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	int start, end;
+	SparkIntervalRange(result.GetType(), start, end);
+	bool year_month = end < 2;
+	UnifiedVectorFormat format;
+	source.ToUnifiedFormat(count, format);
+	auto strings = UnifiedVectorFormat::GetData<string_t>(format);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<interval_t>(result);
+	auto &mask = FlatVector::ValidityMutable(result);
+	bool success = true;
+	for (idx_t i = 0; i < count; i++) {
+		auto index = format.sel->get_index(i);
+		if (!format.validity.RowIsValid(index)) {
+			mask.SetInvalid(i);
+			continue;
+		}
+		auto text = strings[index].GetString();
+		interval_t value;
+		string message;
+		if (SparkParseIntervalRangeString(text, start, end, value) || Interval::FromString(text, value)) {
+			if (year_month ? (value.days != 0 || value.micros != 0) : value.months != 0) {
+				message = StringUtil::Format("Could not convert interval '%s' to %s: a %s interval has no %s",
+				                             Interval::ToString(value), result.GetType().ToString(),
+				                             year_month ? "year-month" : "day-time",
+				                             year_month ? "days or seconds" : "months");
+			}
+		} else {
+			message = StringUtil::Format("Could not convert string '%s' to %s", text, result.GetType().ToString());
+		}
+		if (!message.empty()) {
+			HandleCastError::AssignError(message, parameters);
+			success = false;
+			mask.SetInvalid(i);
+			continue;
+		}
+		out[i] = value;
+	}
+	return success;
+}
+
+static BoundCastInfo StringToIntervalFamilyBind(BindCastInput &, const LogicalType &, const LogicalType &) {
+	return BoundCastInfo(StringToIntervalFamilyCast);
+}
+
+static BoundCastInfo IntervalFamilyBind(BindCastInput &, const LogicalType &source, const LogicalType &target) {
+	return SparkIntervalAliasCastInfo(source, target);
+}
+
+BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &source, const LogicalType &target) {
+	int start, end, source_start, source_end;
+	if (!SparkIntervalRange(target, start, end) ||
+	    (SparkIntervalRange(source, source_start, source_end) && (source_end < 2) == (end < 2))) {
+		// not into a range, or from a range of the same family: the value always fits
+		return BoundCastInfo(DefaultCasts::ReinterpretCast);
+	}
+	return BoundCastInfo(end < 2 ? IntervalFamilyCast<true> : IntervalFamilyCast<false>);
 }
 
 //! The types SparkRejectedAliasCast is registered for: the types DuckDB has no cast from INTERVAL to (an implicit cast to one of
@@ -2493,10 +2964,14 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 			}
 			loader.RegisterCastFunction(type, LogicalType::JSON(), IntervalToJsonCast);
 			loader.RegisterCastFunction(type, LogicalType::INTERVAL, DefaultCasts::ReinterpretCast, 1);
-			loader.RegisterCastFunction(LogicalType::INTERVAL, type, DefaultCasts::ReinterpretCast, 1000);
+			// into a range: the value must belong to its family (IntervalFamilyBind); into the calendar interval: kept
+			loader.RegisterCastFunction(LogicalType::INTERVAL, type, IntervalFamilyBind, 1000);
+			if (!IsCalendarInterval(type)) {
+				loader.RegisterCastFunction(LogicalType::VARCHAR, type, StringToIntervalFamilyBind);
+			}
 			for (auto &other : types) {
 				if (other != type) {
-					loader.RegisterCastFunction(type, other, DefaultCasts::ReinterpretCast, 1000);
+					loader.RegisterCastFunction(type, other, IntervalFamilyBind, 1000);
 				}
 			}
 		}

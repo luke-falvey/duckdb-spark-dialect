@@ -16,6 +16,7 @@ Every run returns a Result. Result.status is one of:
 import datetime
 import multiprocessing as mp
 import os
+import resource
 import re
 import shutil
 import signal
@@ -129,6 +130,19 @@ class SparkOracle:
         if not hasattr(self, "replay"):
             self.replay = []
             self.restarts = 0
+            # settings applied with set_conf, applied again to the new session of a restart (a JVM killed by one
+            # statement must not leave the rest of a file recorded under the default settings)
+            self.conf = {}
+        for key, value in self.conf.items():
+            self.spark.conf.set(key, value)
+
+    def set_conf(self, key, value):
+        self.spark.conf.set(key, value)
+        self.conf[key] = value
+
+    def unset_conf(self, key):
+        self.spark.conf.unset(key)
+        self.conf.pop(key, None)
 
     DEAD_MARKERS = ("Connection refused", "Py4JNetworkError", "SparkContext was shut down",
                     "Cannot call methods on a stopped SparkContext", "Answer from Java side is empty",
@@ -609,7 +623,8 @@ def fetch_with_interval_parts(rel, types, con=None):
 
 
 #: statements that only read: binding them again cannot change any state
-READ_ONLY = re.compile(r"\s*\(*\s*(SELECT|WITH|VALUES|FROM)\b", re.I)
+#: statements that only read: queries, and DESCRIBE / SHOW, which DuckDB binds as a query over the catalog
+READ_ONLY = re.compile(r"\s*\(*\s*(SELECT|WITH|VALUES|FROM|DESC|DESCRIBE|SHOW)\b", re.I)
 
 
 class ApiInconsistency(Exception):
@@ -621,12 +636,32 @@ def bind_error_fallback(sql, stage, error, execute):
 
     The Python relation API (con.sql()) binds without DuckDB's rebind hook (ClientContextState::OnPlanningError), which
     spark_strict uses to report DuckDB's type errors as Spark's DATATYPE_MISMATCH; the CLI and execute() honour it. So
-    when con.sql() raises a BinderException at bind time for a read-only statement, the statement is run with
+    when con.sql() raises a BinderException, a NotImplementedException (DuckDB's "Cannot combine types" of a VALUES
+    list), a ConversionException ("Unimplemented type for cast") or a CatalogException (a table that does not exist:
+    Spark's TABLE_OR_VIEW_NOT_FOUND) at bind time for a read-only statement (a query, DESCRIBE or SHOW), the statement is run with
     `execute` and the error that raises is the one compared (whatever its type). If execute() succeeds instead, that is
     an API inconsistency: stage "api_inconsistency", a FAIL. Anything else is returned unchanged. Set
     DUCK_NO_EXECUTE_FALLBACK=1 to disable the fallback (to count the cases it changes).
+    A statement run without values for its parameter markers (SELECT ?, SELECT :p) is run with `execute` too, from either
+    stage: the relation API checks the values when it binds (?) or executes ($name), outside the hook that reports
+    Spark's UNBOUND_SQL_PARAMETER; DuckDB checks them before the statement binds, so the error is an analysis one.
     Returns (stage, error)."""
-    if (stage != "bind" or type(error).__name__ != "BinderException" or not READ_ONLY.match(sql)
+    def parameter_error(e):
+        text = str(e)
+        return (type(e).__name__ in ("InvalidInputException", "BinderException")
+                and ("Values were not provided for the following parameters" in text or "[UNBOUND_SQL_PARAMETER]" in text))
+
+    # (not for a statement already run with execute(): "multi")
+    if (stage in ("bind", "exec") and parameter_error(error) and READ_ONLY.match(sql)
+            and os.environ.get("DUCK_NO_EXECUTE_FALLBACK") != "1"):
+        try:
+            execute(sql)
+        except Exception as again:  # noqa: BLE001
+            return ("bind" if parameter_error(again) else stage), again
+        return "api_inconsistency", ApiInconsistency(f"con.sql() raised but execute() succeeded: {first_line(error)}")
+    if (stage != "bind" or type(error).__name__ not in ("BinderException", "NotImplementedException", "ConversionException",
+                                                       "CatalogException")
+            or not READ_ONLY.match(sql)
             or os.environ.get("DUCK_NO_EXECUTE_FALLBACK") == "1"):
         return stage, error
     try:
@@ -640,7 +675,7 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
     use_utc()
     os.chdir(workdir)
     import duckdb
-    from harness import duck_type_to_spark, normalize_typed
+    from harness import duck_internal_error, duck_type_to_spark, normalize_typed
 
     try:
         con = duckdb.connect(config={"allow_unsigned_extensions": "true",
@@ -703,10 +738,11 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
         except Exception as e:  # noqa: BLE001
             elapsed = time.perf_counter() - start
             stage, e = bind_error_fallback(sql, stage, e, con.execute)
-            text = first_line(e)
+            # (a Python MemoryError while the rows are converted has no message: name it)
+            text = first_line(e) or f"{type(e).__name__} (no message; stage {stage})"
             if isinstance(e, duckdb.InterruptException) or "INTERRUPT" in text.upper():
                 status = "timeout"
-            elif "INTERNAL" in text:
+            elif duck_internal_error(text, type(e).__name__):
                 status = "internal"
             else:
                 status = "error"
@@ -810,7 +846,9 @@ class DuckRunner:
         try:
             status, rows, error, types, elapsed, info = self._conn.recv()
         except (EOFError, ConnectionResetError):
-            self._proc.join(5)
+            # a worker that dumps core or is reaped by the OOM killer can take longer than a few seconds to exit;
+            # wait for it, so that the finding names the signal instead of "exit None"
+            self._proc.join(60)
             code = self._proc.exitcode
             sig = -code if code is not None and code < 0 else None
             name = signal.Signals(sig).name if sig else f"exit {code}"
@@ -839,7 +877,30 @@ class DuckRunner:
             r = self.run(sql)
             if not r.ok:
                 raise RuntimeError(f"duckdb setup failed: {sql[:200]}: {r.error}")
+            # (a statement run again, e.g. the fuzz tables re-created under a new time zone, moves to the end)
+            if sql in self.replay:
+                self.replay.remove(sql)
             self.replay.append(sql)
+
+    def set_setting(self, key, value):
+        """`SET key = value`, kept for a restart: the worker replays it in order with the setup statements (an
+        internal error restarts the worker; without it the queries after one ran under the default settings,
+        conf-fuzz seed 9164)."""
+        sql = f"SET {key} = {value}"
+        r = self.run(sql)
+        if r.ok:
+            self._forget_setting(key)
+            self.replay.append(sql)
+        return r
+
+    def reset_setting(self, key):
+        """`RESET key`: a restarted worker starts from the default, so the kept `SET key` is dropped."""
+        r = self.run(f"RESET {key}")
+        self._forget_setting(key)
+        return r
+
+    def _forget_setting(self, key):
+        self.replay = [sql for sql in self.replay if not re.fullmatch(rf"SET {re.escape(key)} = .*", sql, re.S)]
 
 
 # ----------------------------------------------------------------------------------------------
@@ -852,6 +913,30 @@ SANITIZER_MARKERS = ("ERROR: AddressSanitizer", "runtime error:", "ERROR: LeakSa
 def _abs_if_path(binary):
     binary = str(binary)
     return str(Path(binary).resolve()) if os.sep in binary or Path(binary).exists() else binary
+
+
+def process_group_rss(pgid):
+    """The resident set size, in bytes, of every process in a process group (Linux /proc; 0 where unavailable)."""
+    total = 0
+    page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as f:
+                stat = f.read().decode("ascii", "replace")
+        except OSError:
+            continue  # the process exited
+        # the command name is in parentheses and may hold spaces: the fields after it are space-separated
+        fields = stat[stat.rfind(")") + 2:].split()
+        # fields[0] is the state (field 3 of stat(5)): pgrp is field 5, rss (pages) field 24
+        if len(fields) > 21 and fields[2] == str(pgid):
+            total += int(fields[21]) * page
+    return total
 
 
 class ShellRunner:
@@ -873,6 +958,25 @@ class ShellRunner:
                         ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1",
                         UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
 
+    #: the main thread's stack (RLIMIT_STACK, KB) of the shell process. DuckDB bounds nesting with
+    #: max_expression_depth = 1000, a depth its binder reaches within the default 8 MB in a release build; an
+    #: AddressSanitizer build's frames are several times larger, so 500 nested NOTs overflowed the 8 MB stack in native
+    #: DuckDB and in the dialect alike (nightly 47979892028; with a 1 MB stack both crash past about 650 levels in a release
+    #: build). The sanitizer shell gets the stack that keeps DuckDB's own limit reachable; deeper input is still refused
+    #: by that limit, and an unbounded recursion still overflows and is reported.
+    stack_kb = 64 * 1024
+
+    def _preexec(self):
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+            want = self.stack_kb * 1024
+            if hard != resource.RLIM_INFINITY:
+                want = min(want, hard)
+            if soft != resource.RLIM_INFINITY and soft < want:
+                resource.setrlimit(resource.RLIMIT_STACK, (want, hard))
+        except (ValueError, OSError):
+            pass
+
     @staticmethod
     def _terminate(sql):
         sql = sql.rstrip()
@@ -884,6 +988,10 @@ class ShellRunner:
         if self.extension:
             lines.append(f"LOAD '{self.extension}';")
         lines.append("SET TimeZone = 'UTC';")
+        if self.memory_limit:
+            lines.append(f"SET memory_limit = '{self.memory_limit}';")
+        if self.max_temp_directory_size:
+            lines.append(f"SET max_temp_directory_size = '{self.max_temp_directory_size}';")
         if self.dialect:
             lines.append(f"SET current_dialect = '{self.dialect}';")
         for i, sql in enumerate(statements):
@@ -895,6 +1003,19 @@ class ShellRunner:
     # a statement can print without bound (a huge range(), repeat(), explode()); the shell's output goes to files in the
     # working directory instead of memory, and the shell is stopped once they grow past this many bytes
     max_output = 256 << 20
+    # ... or grow without bound in memory: a non-terminating recursive CTE (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL
+    # SELECT + 1 FROM r WHERE n < 3) ..., native DuckDB behaviour) grew ~14 MB/s in release and several times that
+    # under AddressSanitizer, until the runner itself was starved (nightly seed 9166, mutate-sanitizer). RLIMIT_AS is
+    # unusable with ASan's shadow memory, so the runner reads the process group's resident set from /proc and stops
+    # the batch past this many bytes, reported like a timeout (not a finding)
+    # (3 GB: a hosted runner has 7 GB, shared with the Python harness; repeat('a', 2147483646) peaks at 2.4 GB in release
+    # and finishes)
+    max_rss = 3 << 30
+    # DuckDB's own buffer limit in the shell (an ordinary error past it, which the shell pass does not report), and its
+    # spill limit: past memory_limit a recursive CTE's ColumnDataCollection spills to the temp directory instead
+    memory_limit = "2GB"
+    max_temp_directory_size = "2GB"
+    _rss_interval = 0.5
     # how much of each output the runner keeps as text: the start and the end (a sanitizer report is at the end)
     _EXCERPT = 1 << 20
 
@@ -909,16 +1030,21 @@ class ShellRunner:
             # -no-agent: the shell switches to an agent output format when AI_AGENT is set
             p = subprocess.Popen([self.binary, "-unsigned", "-no-agent", "-batch", "-noheader", "-csv", ":memory:"],
                                  stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, cwd=self.workdir, env=self.env,
-                                 start_new_session=True)
+                                 start_new_session=True, preexec_fn=self._preexec)
             feeder = threading.Thread(target=self._feed, args=(p, script), daemon=True)
             feeder.start()
             stopped = None
             deadline = time.monotonic() + limit
+            next_rss = time.monotonic() + self._rss_interval
             while p.poll() is None:
                 if time.monotonic() > deadline:
                     stopped = "batch timed out"
                 elif os.fstat(out_f.fileno()).st_size + os.fstat(err_f.fileno()).st_size > self.max_output:
                     stopped = f"batch output passed {self.max_output >> 20} MB"
+                elif self.max_rss and time.monotonic() >= next_rss:
+                    next_rss = time.monotonic() + self._rss_interval
+                    if process_group_rss(p.pid) > self.max_rss:
+                        stopped = f"batch passed {self.max_rss / (1 << 30):g} GB RSS"
                 if stopped:
                     # the whole process group, so nothing it started keeps writing to the output files
                     try:

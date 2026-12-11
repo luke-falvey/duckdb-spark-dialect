@@ -23,3 +23,10 @@
 {"suite": "parse_smoke", "time": "2026-11-09T18:12:10", "commit": "d04d95b", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
 {"suite": "parse_smoke", "time": "2026-11-09T18:12:24", "commit": "d04d95b", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
 {"suite": "parse_smoke", "time": "2026-11-09T18:12:36", "commit": "d04d95b", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
+{"suite": "parse_smoke", "time": "2026-12-06T20:23:38", "commit": "67bbdfc", "branch": "claude/parity-p1b-intervals", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "parse_smoke", "time": "2026-12-07T13:52:05", "commit": "9075cd9", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "parse_smoke", "time": "2026-12-07T13:52:18", "commit": "9075cd9", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "parse_smoke", "time": "2026-12-07T13:52:31", "commit": "9075cd9", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "parse_smoke", "time": "2026-12-07T13:52:44", "commit": "9075cd9", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "parse_smoke", "time": "2026-12-07T13:52:57", "commit": "9075cd9", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "parse_smoke", "time": "2026-12-07T13:53:10", "commit": "9075cd9", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}

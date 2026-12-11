@@ -1,32 +1,24 @@
 # Differences from Spark 3.5 that the fuzzers find and that are deliberately not fixed.
 # Each entry needs a reason and an example query that still reproduces it (test/fuzz/replay.py --known checks).
-# `signature` is a glob over the finding signature; the optional `sql` is a regular expression the query must contain.
+# `signature` is a glob over the finding signature; the optional `sql` is a regular expression the query must contain;
+# the optional `conf` table ({ "spark.sql.ansi.enabled" = "true" }) limits the entry to findings drawn under those settings
+# (--conf-fuzz), and replay.py --known runs its example under them; `spark_conf` is set in Spark alone while the
+# example replays (never used to match findings).
 
 [[difference]]
 signature = "*"
 sql = '-0\.0D'
-reason = """Spark's map(-0.0, 1, 0.0, 2) keeps one key (the zeros are the same key there); DuckDB rejects the duplicate.
+reason = """Spark's map(-0.0, 1, 0.0, 2) keeps two keys (java.util.HashMap uses Double.equals; live 3.5.10: map_keys is
+[-0.0, 0.0]); DuckDB's MAP compares keys with SQL equality, so the dialect raises DUPLICATED_MAP_KEY (upstream U10).
 array_distinct / array_union / array_except / array_intersect do tell -0.0 from 0.0 like Spark."""
 example = "SELECT map(-0.0D, 1, 0.0D, 2)"
 
 [[difference]]
 signature = "mismatch|*approx*|*"
-reason = """approx_percentile / percentile_approx / approx_count_distinct use different approximation algorithms
-(DuckDB's t-digest and HyperLogLog vs Spark's GK sketch and HLL++). The documented examples match; other inputs
-can differ within the approximation error."""
-example = "SELECT percentile_approx(col, array(0.5, 0.4, 0.1), 2) FROM VALUES (0), (1), (2), (10) AS tab(col)"
-
-[[difference]]
-signature = "mismatch|histogram_numeric|*"
-reason = "histogram_numeric is approximate; bin boundaries depend on the merge order of the algorithm."
-example = "SELECT histogram_numeric(col, 2) FROM VALUES (0), (1), (2), (10) AS tab(col)"
-
-[[difference]]
-signature = "mismatch|array_sort|*"
-reason = """array_sort with a comparator that is not a consistent total order: the result depends on the sort algorithm
-(Spark's TimSort vs the rank-based sort here, see README). Comparators of the recognized shapes are consistent
-total orders and match."""
-example = "SELECT array_sort(array(3, 1, 2, 7, 4), (l, r) -> -1)"
+reason = """approx_percentile / percentile_approx answer with the exact rank of the values; Spark's answer comes from its
+GK summary, which equals the exact rank only while 2 * (n - 1) < accuracy and depends on the partitioning beyond it
+(plan decision D5). approx_count_distinct is Spark's HyperLogLog++ over XxHash64 and matches."""
+example = "SELECT percentile_approx(id, 0.5, 10) FROM range(1000)"
 
 [[difference]]
 signature = "duck_error|Out of Range Error: Date out of range*"
@@ -36,27 +28,466 @@ Where both sides are evaluated and the value is out of range, both engines raise
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
 
 [[difference]]
-signature = "duck_error|Invalid Input Error: Map keys can not be NULL*"
-reason = """Spark raises NULL_MAP_KEY only when a map with a NULL key is materialized; when the optimizer removes the
-map (size(map(NULL, 1)) is folded to 1) the query succeeds. DuckDB always rejects the NULL key."""
-example = "SELECT size(map(CAST(NULL AS STRING), 1))"
+signature = "mismatch|levenshtein|null_vs_value"
+reason = """Spark 3.5.10 defect (plan-dependent, not a target): levenshtein(a, b, threshold) with a NULL threshold is NULL
+when Spark folds a literal NULL (Levenshtein is NullIntolerant, NullPropagation) and in generated code
+(genCodeWithThreshold null-checks it), but the interpreted eval (stringExpressions.scala:2201-2214) unboxes the NULL
+with asInstanceOf[Int] as 0, so where Spark evaluates rows without codegen (a VALUES inline table, ConvertToLocalRelation)
+the result is -1 (or 0 for equal strings). The dialect follows the codegen and literal answer, NULL (Spark expert,
+live 3.5.10)."""
+example = "SELECT levenshtein('kitten', 'sitting', x) FROM VALUES (CAST(NULL AS INT)), (2) AS t(x)"
 
-# ---- found by the type-aware fuzzers (plan E.3 - E.5: new column types, mixed kinds, types and phases compared) ----
+[[difference]]
+signature = "mismatch|regexp_*|*"
+sql = '[\U00010000-\U0010FFFF]'
+reason = """java.util.regex runs over UTF-16 chars: a character outside the BMP (an emoji) is two chars, and a pattern that
+matches the empty string matches between its surrogates too (regexp_count('😀', '(a|b)*') is 3 in Spark 3.5.10: before,
+between and after the two surrogates). The dialect's regex engine (RE2) works on code points and finds 2. Matching
+Java would need UTF-16 positions in the engine (owner decision D4: no second regex engine)."""
+example = "SELECT regexp_count('😀', '(a|b)*')"
 
 [[difference]]
 signature = "mismatch|*"
-sql = 'TIMESTAMP_NTZ>'
-reason = """TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3: the TIMESTAMPTZ remap was measured and not kept).
-A TIMESTAMP_NTZ value keeps its spark_timestamp_ntz alias type where the dialect produces it (literals, casts,
-to_timestamp_ntz, make_timestamp_ntz, columns, ...), but not inside a nested type built from a type string
-(ARRAY<TIMESTAMP_NTZ>, a from_json schema): there it is a TIMESTAMP, typed `timestamp` and, under a non-UTC session
-time zone, moved out of a DST gap like a TIMESTAMP."""
-example = "SELECT typeof(CAST(array('2024-03-10 02:30:00') AS ARRAY<TIMESTAMP_NTZ>))"
+sql = '(?i)(CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)|\bstring\(\s*(\w+\.)?bin\s*\))'
+reason = """A BINARY cast to STRING whose bytes are not valid UTF-8: Spark's UTF8String keeps the bytes, DuckDB's VARCHAR must
+be valid UTF-8, so the dialect replaces each malformed byte with U+FFFD and different malformed values become equal
+strings (comparisons, DISTINCT, GROUP BY, UNION / EXCEPT / INTERSECT, and string functions of the text), through
+CAST, TRY_CAST or string(bin) alike. hex, length,
+octet_length, bit_length, md5, sha1, sha2, crc32, base64, hash, xxhash64 and a cast back to BINARY of the cast read the
+original bytes and match Spark, also through CASE / IF / COALESCE branches, except in an argument that holds an IN /
+EXISTS subquery (bound once through invoke(lambda), whose body sees a reference). Upstream U25
+(docs/plans/spark-parity/upstream_drafts.md); README limitation."""
+example = "SELECT count(DISTINCT CAST(bin AS STRING)) FROM VALUES (X'FF'), (X'FE') AS t(bin)"
 
 [[difference]]
-signature = "strict_lenient|?DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES?*"
-reason = """spark_strict still accepts operand type combinations that Spark's analyzer rejects (a boolean compared with a
-number, a string divided by a number, ...): the generator now mixes kinds on purpose. The matrices C3 and C4 list every
-pair (xfail ids types-open-c3 / types-open-c4)."""
-example = "SELECT 1 <= true"
+signature = "mismatch|histogram_numeric|*"
+reason = """histogram_numeric depends on Spark's partition layout (plan decision D5, xfail id histogram-numeric-partitions):
+NumericHistogram.add merges an equal value into its bin within a partition, but merge() of partial histograms only trims
+when over nbins, so equal values read by different partitions stay separate bins (VALUES is split into
+min(rows, defaultParallelism) partitions). The dialect's bins are Spark's on local[1]."""
+example = "SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (1), (10) AS tab(col)"
 
+[[difference]]
+signature = "lenient*|*element_at|*"
+sql = '-2147483648'
+reason = """element_at / try_element_at with the index -2147483648 (Int.MinValue): a Spark 3.5 bug (ElementAt's bounds
+guard uses math.abs(index), which stays negative for Int.MinValue; fixed upstream as SPARK-57335, not in 3.5.10). Spark
+then fails with a raw java.lang.ArrayIndexOutOfBoundsException (no error class) whose text depends on the JVM: during
+analysis for array(...) literals (the length is the capacity of a Scala ArrayBuffer, 16 / 32 / ...), at run time with
+the length of the array or of a 4096-row Parquet batch, and an UnsafeArrayData input crashed the JVM (SIGSEGV). The
+lenient dialect answers like every other out-of-range index (NULL, INVALID_ARRAY_INDEX_IN_ELEMENT_AT under ANSI);
+spark_strict reproduces the unclassified error (decision D7, emulated_defects.md) but not the crash (Spark expert, live
+3.5.10), so only the lenient dialect's findings are this entry's. After repeated failures in one JVM the exception's
+message can be null (the JIT's fast throw), so the entry matches any message of these two functions for this index."""
+example = "SELECT element_at(array(1, 2, 3), -2147483648)"
+
+[[difference]]
+signature = "strict_reject|*ArrayIndexOutOfBoundsException*"
+sql = '(?i)element_at\s*\(.*-2147483648'
+reason = """The entry above, seen from spark_strict: element_at / try_element_at with the index -2147483648 over an array Spark
+holds as UnsafeArrayData (sequence(1, 1000), a column) makes Spark 3.5.10 read outside the array, since numElements + index
+overflows: the result is whatever memory is there (a NULL in args_sweep seed 9160) or a JVM crash (SIGSEGV in
+Unsafe_GetLong, twice in fresh local[1] sessions, live 3.5.10). Undefined and memory-dependent (decision D7), so the
+dialect keeps its deterministic error (spark_strict: the unclassified ArrayIndexOutOfBoundsException). The example is the
+literal-array form, which cannot crash the replaying JVM."""
+example = "SELECT element_at(array(1, 2, 3), -2147483648)"
+
+[[difference]]
+signature = "*|format_number|*"
+sql = "E0'"
+reason = """format_number with a malformed literal pattern that commits exponent notation before applyPattern throws
+('#,E0'): Spark swallows the first such IllegalArgumentException in a query (ConstantFolding throws while the formatted
+plan description is built; the second planning pass reuses the half-applied DecimalFormat) and prints the value in
+the leftover exponent state, '1234567.891E0'. The dialect emulates that swallow for every other malformed pattern
+(fresh DecimalFormat state), but raises Spark's 'Malformed pattern' error here. Owner-accepted residual (coordinator,
+2026-12-08)."""
+example = "SELECT format_number(1234567.891, '#,E0')"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?is)\b(avg|sum|mean)\s*\(.*\b(rollup|cube|grouping\s+sets)\b'
+reason = """A DOUBLE avg / sum under GROUPING SETS / ROLLUP / CUBE: DuckDB aggregates the finest groups and combines their
+exported states for the coarser sets, Spark's Expand aggregates each set from the rows; once a partial DOUBLE sum passes
+2^53 the rounding differs (engine plan difference, upstream draft U24). Only values near BIGINT's extremes or very large
+doubles reach it."""
+example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L), ('x', -9223372036854775808L), (NULL, 1L), ('y', -1L), ('x', 123456789012L) AS t(g, bi) GROUP BY ROLLUP(g)"
+
+[[difference]]
+signature = "mismatch|*avg|value:float"
+sql = '\b\d{16,}'
+reason = """Plan-dependent (D7). avg / try_avg of BIGINT values past 2^53 sum in DOUBLE, so the result depends on the
+order of the partial sums, which in Spark follows the partitioning. SELECT try_avg(col) FROM VALUES (MAX), (MIN), (3):
+Spark local[1] 1.0, Spark local[2] (the oracle) 0.0, DuckDB 1.0 (rows summed in order). On local[2] the partial sums
+are MAX and MIN + 3 = MIN in DOUBLE (live 3.5.10, 2026-12-09; args_sweep seed 9131). Spark's own answer changes with
+the core count, so DuckDB cannot follow it. Only literals of 16 or more digits reach it."""
+example = "SELECT try_avg ( col ) FROM VALUES ( 9223372036854775807L ) , ( -9223372036854775808L ) , ( 3 ) AS tab ( col )"
+
+[[difference]]
+signature = "mismatch|*avg*|value:float"
+sql = '(?i)\b(avg|mean|try_avg)\s*\('
+rel_tol = 1e-6
+reason = """The D7 entry above for a DOUBLE avg whose rows reach the INT range (the fuzz fixture's i holds -2147483648 and
+2147483647): Spark sums a DOUBLE avg without compensation per input partition and then merges the partial sums, so
+with a partial sum near 2^31 (one ulp is 4.8e-7) the low digits of the small values depend on the partition layout.
+avg(least(i, log1p(si))) over the fixture's t: Spark -0.19264578141494934, the dialect -0.192645784668108 (rows
+summed in order), a difference below one ulp of the partial sum; log1p itself agrees to the bit (fdlibm, NULL at or
+below -1; Spark expert, live 3.5.10; differential seed 9141). Bounded to a relative difference of 1e-6."""
+example = "SELECT avg(x) FROM VALUES (-2147483648D), (0.6931471805599453D), (2147483647D), (1.0986122886681096D), (-1.0D) AS t(x)"
+
+[[difference]]
+signature = "duck_error|*|Out of Range Error: Date out of range"
+sql = '2147483647|2147483648'
+reason = """A DATE whose day count is INT_MIN or +-INT_MAX (date_from_unix_date(-2147483648 / 2147483647), date_add /
+date_sub / dateadd / try_add whose wrapped day count lands there): Spark's DATE is any int; DuckDB reserves INT_MAX and
+-INT_MAX for its infinities and does not hold INT_MIN (owner decision U14). Wrapped results inside DuckDB's range match
+Spark (date_add_days / date_sub_days, also for date +/- int and try_add / try_subtract)."""
+example = "SELECT date_from_unix_date(-2147483648)"
+
+[[difference]]
+signature = "duck_error|timestamp_micros|Conversion Error: Timestamp microseconds out of range*"
+sql = '9223372036854775807'
+reason = """timestamp_micros(Long.MaxValue): Spark's instant of INT64_MAX microseconds is DuckDB's infinity
+(timestamp_t::infinity), which is not a value (timestamp-extreme-instants, docs/plans/spark-parity/engine_limits.md)."""
+example = "SELECT timestamp_micros(9223372036854775807L)"
+
+[[difference]]
+signature = "duck_error|*Conversion Error: Epoch seconds out of range*"
+sql = '(?i)\btimestamp_seconds\s*\('
+reason = """timestamp_seconds of a fractional (DOUBLE / DECIMAL) argument beyond the microsecond range:
+Spark computes (d * 1e6).toLong, which saturates to Long.MaxValue / Long.MinValue microseconds, so 1E300D, 9.3E18D,
+1.0E14D and -1E300D are the instants INT64_MAX / INT64_MIN; DuckDB's timestamp holds neither (they are its +/-infinity)
+and its epoch conversion raises (timestamp-extreme-instants, docs/plans/spark-parity/engine_limits.md; differential
+seed 9166 conf-fuzz #6: timestamp_seconds(abs(coalesce(a.bi, b.g))) over a string holding a huge number)."""
+example = "SELECT timestamp_seconds(1E300D)"
+
+[[difference]]
+signature = "lenient_runtime|*"
+sql = '(?is)\b(?:map_filter|filter|array_distinct|array_compact|map|named_struct|array|struct)\s*\(.*\)\s+IS\s+(?:NOT\s+)?NULL\b|\bcount\s*\(\s*(?:map_filter|filter|array_distinct|array_compact|map|named_struct|array|struct)\s*\('
+reason = """Plan-dependent, not a target (coordinator ruling, differential seed 9166 with the oracle keeping
+ConvertToLocalRelation): over an inline VALUES table or a view of one (the fuzz views), Spark 3.5.10's early
+ConvertToLocalRelation evaluates a Project / Filter row by row before NullPropagation, so `e IS [NOT] NULL` or
+count(e) of a constructor that is never NULL (map(...), map_filter / filter / array_distinct / array_compact of one,
+array / struct / named_struct) evaluates e and raises its error (NULL_MAP_KEY for map(IF(i > 0, NULL, i), 1)). Over a
+table NullPropagation folds the test first and nothing is evaluated; the dialect folds as over a table (round 41 /
+P7's 9166 nullability model). Recorded as lenient_runtime (Spark fails at run time, the dialect returns rows), which
+does not fail the gate."""
+example = "SELECT i FROM VALUES (1), (2) AS t(i) WHERE map_filter(map(IF(i > 0, NULL, i), 1), (k, v) -> v > 0) IS NOT NULL"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?is)\bWHERE\b(?:\s+false\s+OR\b)?(?:(?!\bOR\b).)*?\b(?:map_contains_key|array_contains)\s*\(.*\bmap\s*\((?!.*\)\s+OR\b(?!\s+false\s*(?:$|\)|\b(?:GROUP|ORDER|LIMIT|HAVING|UNION|EXCEPT|INTERSECT)\b)))'
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+reason = """Oracle setting, not a dialect defect (coordinator ruling, conf-fuzz seed 9164 #7): over a VALUES inline table
+or a view of one (the fuzz views), the dialect follows DEFAULT Spark 3.5.10, where ConvertToLocalRelation evaluates the
+filter row by row before InferFiltersFromConstraints runs, so a filter conjunct that builds map(...) with a NULL key
+raises NULL_MAP_KEY. The fuzz oracle excludes ConvertToLocalRelation in Spark alone (table semantics), and then Spark
+prepends the inferred isnotnull(a) of every attribute the conjunct reaches through NullIntolerant expressions
+(ArrayContains, which map_contains_key is; `Filter (isnotnull(vc) AND array_contains(map_keys(map(..)), vc))`) and drops
+the row whose lookup column is NULL before its map is built. Over tables the dialect now infers the same isnotnull
+guard before a fallible conjunct (fixed and tested in test/cases/conf_fuzz_9164.sql over parquet, and the earlier
+seeds 9019 / 9020 / 9132 / 9140 / 9143 / 9163 shapes no longer differ over a join); only the VALUES-based case remains.
+Not for a filter with a top-level OR: InferFiltersFromConstraints infers only from conjuncts (except `x OR false` /
+`false OR x`, which BooleanSimplification reduces to x first; conf-fuzz seed 9154)."""
+example = "SELECT id FROM VALUES (1, 'a', 'x'), (2, NULL, NULL) AS v(id, ch, vc) WHERE map_contains_key(map(0 || ch, true), vc)"
+
+
+[[difference]]
+signature = "duck_error|*DIVIDE_BY_ZERO*"
+sql = '''(?is)\bWHERE\b(?!.*\bOR\b).*(?:\bisnotnull\s*\(\s*\(*\s*[\w. ]+?\s*(?:\bdiv\b|/|%)\s*[\w. ]+?\s*\)*\s*[-+*]\s*[A-Za-z_][\w. ]*?\s*\)|\(\s*\(*\s*[\w. ]+?\s*(?:\bdiv\b|/|%)\s*[\w. ]+?\s*\)*\s*[-+*]\s*[A-Za-z_][\w. ]*?\s*\)\s*IS\s+NOT\s+NULL\b)'''
+conf = { "spark.sql.ansi.enabled" = "true" }
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+reason = """Plan-dependent (D7; conf-fuzz seed 9159, ANSI; coordinator ruling), the inferred-isnotnull mechanism of the
+NULL_MAP_KEY entry above: in `WHERE isnotnull(si div st.a - i)` every operand of the null-intolerant arithmetic is a
+constraint, so InferFiltersFromConstraints prepends isnotnull(i) (and of si, st.a); the row whose divisor is 0 has a NULL
+i and is dropped before the division runs, Spark returns the other rows and the dialect raises DIVIDE_BY_ZERO. Spark
+raises too in a projection (`SELECT isnotnull(si div st.a - i) FROM u`) and when no other nullable operand guards the
+division (`WHERE isnotnull(si div st.a)`), so the entry needs isnotnull (or IS NOT NULL) of a division combined with
+another column, in a filter without OR (Phase 8: original `isnotnull(((si div st.a) - i))`, the IS NOT NULL form
+behaves the same)."""
+example = "SELECT id FROM VALUES (1, 5, 0, CAST(NULL AS INT)), (2, 6, 2, 1), (3, 7, 1, 2) AS v(id, si, a, i) WHERE isnotnull(si div a - i)"
+[[difference]]
+signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
+sql = '(?i)DISTINCT'
+reason = """A DISTINCT aggregate over a map: Spark 3.5.10 fails to plan it (IllegalStateException, NormalizeFloatingNumbers)
+unless OptimizeOneRowPlan first drops the DISTINCT because the input has at most one row. Spark knows that after
+ConvertToLocalRelation has evaluated the filters over a VALUES table (VALUES of two rows WHERE x = 1 is one row; one
+filtered to no rows is an empty relation, which PropagateEmptyRelation removes before planning, even with GROUP BY);
+the dialect decides from the plan's shape (a one-row VALUES, no FROM, an ungrouped aggregate, projections and filters
+of those), so a VALUES of several rows filtered down to one or none still raises (Spark expert, live 3.5.10)."""
+example = "SELECT count(DISTINCT map(s, 1)) FROM VALUES (CAST(NULL AS STRING), 1), (NULL, 2) AS v(s, x) WHERE x = 1"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '''(?is)(\bWITH\b|\bFROM\s*\(\s*SELECT\b).*\bWHERE\b(?=.*\bOR\b).*\bmap_contains_key\s*\(\s*map\s*\('''
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+reason = """Plan-dependent, not emulated (ConvertToLocalRelation; conf fuzz seed 9123; p3b round-17 re-review, live 3.5.10):
+with the lookup key a CTE / derived column that folds to NULL (y = lpad(vc, 5, NULL)), Spark inlines y into the filter
+and NullPropagation folds map_contains_key(map(g, 1), y) to NULL, so the map is never built and `... OR id > 6` keeps
+the rows. Over a VALUES table with Spark's default rules, ConvertToLocalRelation evaluates the projection as written
+first and raises NULL_MAP_KEY for a NULL g; the dialect models that path (OverLocalRelation) and raises too. The fuzz
+oracle excludes ConvertToLocalRelation, so over the VALUES views t / u the two differ. Without OR the inferred-isnotnull
+entry above applies."""
+example = "WITH c AS (SELECT id, g, lpad(vc, 5, NULL) AS y FROM VALUES (1, 'a', 'x'), (7, CAST(NULL AS STRING), CAST(NULL AS STRING)) AS v(id, g, vc)) SELECT id FROM c WHERE map_contains_key(map(g, 1), y) OR id > 6"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)\b(var_pop|var_samp|variance|stddev_pop|stddev_samp|stddev|std|skewness|kurtosis|covar_pop|covar_samp|corr|regr_slope|regr_intercept|regr_r2|regr_sxx|regr_syy|regr_sxy)\s*\('
+rel_tol = 1e-7
+reason = """Not reproducible: the last bits of Spark 3.5.10's CentralMomentAgg / Covariance / PearsonCorrelation / regr_*
+depend on its partition layout. Spark applies updateExpressions row by row within each input partition and
+mergeExpressions across the partial buffers; the two round differently. A VALUES table is LocalTableScan =
+parallelize(rows, min(rows, parallelism)), so local[1] and local[2] give different results for the same query
+(var_pop of 2147483664, 2147483664, 2147483672, 2147483672, 2147483656, 2147483664, 2147483664: local[1]
+26.12244902111237, local[2] (the harness) 26.122448771989273, a Python model of the slices reproduces both to the
+bit). The dialect uses Spark's formulas but merges every row as a one-row state, which is Spark whenever no partition
+has more than one row (26.122449021112367 here); a DuckDB aggregate cannot see Spark's row-to-partition layout (it
+follows the global row position, joins and shuffles). Bounded to a relative difference of 1e-7, so a formula bug is
+not covered (moment_partition_layout.sql pins the cases that agree; coordinator decision, round 4). The signature
+is any mismatch: the rel_tol check already requires a numbers-only difference, and the difference label is taken
+from the rows in their returned order (a ROLLUP reads as null_vs_value; differential seed 9002)."""
+example = "SELECT var_pop(x) FROM VALUES (2147483664D), (2147483664D), (2147483672D), (2147483672D), (2147483656D), (2147483664D), (2147483664D) AS v(x)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?is)\b(var_pop|var_samp|variance|stddev_pop|stddev_samp|stddev|std|skewness|kurtosis|covar_pop|covar_samp|corr|regr_slope|regr_intercept|regr_r2|regr_sxx|regr_syy|regr_sxy)\s*\(.*\b\d{10,}\b'
+rel_tol = 1e-6
+reason = """The partition-layout entry above, for inputs of ten or more digits (2147483647 ^ x, a value near the INT range):
+the moments of values near 2^31 with a variance near 0.1 lose more digits to cancellation, so Spark's partial-buffer
+rounding moves the result by more than 1e-7. Live 3.5.10, var_samp(2147483647 ^ locate(ch, '%')) over the fuzz
+fixture's t: local[1] 0.10000001696684309, local[2] (the harness) 0.09999997439208919, local[4] 0.09999999690939011;
+the dialect 0.10000001696684307 (local[1]'s one-row merges). Bounded to 1e-6 and scoped to such literals, so the
+1e-7 bound above still holds elsewhere (differential seed 9133; coordinator ruling)."""
+example = "SELECT var_samp(2147483647 ^ x) FROM VALUES (0), (0), (1), (0), (0), (0), (0), (0), (0), (0) AS v(x)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '''(?is)\b(covar_pop|covar_samp|corr|regr_\w+)\s*\(.*(?<![\w.])\d{18,}'''
+input_abs_tol = 1e-12
+reason = """Plan-dependent (coordinator ruling, args sweep seeds 9146 / 9147): covariance / regression moments
+(covar_pop, covar_samp, corr, regr_*) over inputs of 18 or more digits (|v| >= 1e17) cancel catastrophically, so the
+result is rounding noise whose value follows Spark's partition layout, as for the moments entries above.
+regr_sxy(y, x) over (9223372036854775807L, 2), (2, 2), (2, 3), (2, 1): Spark local[1] 1024.0, local[2] (the harness)
+0.0, local[4] 512.0, the dialect 768.0, exact 0. covar_pop(c1, c2) over (-9223372036854775808L, 1), (2, 2), (3, 0):
+Spark local[1] 0.0, local[2] -0.3333333333333333, local[4] 0.0, the dialect 0.0. Spark's own answer changes with the
+core count. A relative bound on the result cannot hold (exact 0), so the tolerance is absolute and relative to the
+input scale: the difference is at most 1e-12 x the largest numeric literal of the query (compare.input_scale); inputs
+of ordinary magnitude are not in scope."""
+example = "SELECT regr_sxy(y, x) FROM VALUES (9223372036854775807L, 2), (2, 2), (2, 3), (2, 1) AS tab(y, x)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)\b(sin|cos|tan|cot|sec|csc)\s*\('
+reason = """Spark's Sin / Cos / Tan (and Cot / Sec / Csc, built on them) call java.lang.Math, which HotSpot replaces with
+CPU-specific intrinsics (x86_64: Intel LIBM stubs; aarch64: other stubs or fdlibm), so Spark's own results depend on the
+JVM and CPU. The dialect uses the C library; the two differ in the last ulp for about 0.1-0.4% of inputs (live 3.5.10 on Java 17: none of 20000 sin values, 36 cos, 83 tan). Every other
+math function Spark calls through StrictMath (or Math methods that delegate to it) is bit for bit fdlibm in the dialect
+(test/test_fdlibm.py)."""
+example = "SELECT CAST(cos(-7.466015348994606D) * 1e16D AS BIGINT) % 10 AS c, CAST(tan(1.4788237585620156D) * 1e14D AS BIGINT) % 10 AS t"
+
+[[difference]]
+signature = "mismatch|*concat*|*"
+sql = '(?i)CAST\s*\(\s*concat\s*\(.*\)\s*AS\s+STRING\s*\)\s*\|\|'
+reason = """Spark 3.5.10 defect (plan-dependent, not a target): CombineConcats (optimizer/expressions.scala:1129-1131)
+flattens Cast(Concat(children), StringType) inside another concat (||) into string concatenations of each child, a
+rule meant for binary concats; for an array concat it turns CAST(concat(array(0, 0), ai) AS STRING) || ch into
+'[0, 0][1, 2]ch' instead of '[0, 0, 1, 2]ch'. Over a VALUES table reached only through Project / Filter,
+ConvertToLocalRelation evaluates the projection before the rule runs and Spark gives the array concat; over a join or
+a file the rule runs. The dialect gives the array concat (differential seed 9003; Spark source)."""
+example = "SELECT CAST(concat(array(0, 0), a.ai) AS STRING) || a.ch FROM VALUES (array(1, 2), 'x') AS a(ai, ch) CROSS JOIN (SELECT 1) AS b"
+
+[[difference]]
+signature = "strict_lenient|?DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE? Cannot resolve*"
+sql = '(?is)(\b(coalesce|nvl2?|ifnull|if|elt|concat|upper|lower|case)\b|\|\|).*[-+]\s*INTERVAL\b|\bINTERVAL\b.*\+.*(\b(coalesce|nvl2?|ifnull|if|elt|concat|upper|lower|case)\b|\|\|)'
+reason = """A STRING operand of + / - with a day-time interval that Spark 3.5 resolves inside its type-coercion pass:
+ResolveBinaryArithmetic (which makes TimeAdd of a STRING and a day-time interval, the string read as a timestamp)
+only sees an Add whose children are resolved, and an operand such as coalesce(tn, ''), nvl(tn, ''),
+CASE ... tn ELSE '' END, if(true, '2020-01-01', 1), concat(i, '') or CAST(coalesce(tn, '') AS STRING) first
+resolves in the same CombinedTypeCoercionRule pass in which PromoteStrings casts a STRING operand of Add to DOUBLE;
+the next iteration makes TimeAdd(DOUBLE, ...) and analysis fails (UNEXPECTED_INPUT_TYPE, the operand shown as
+DOUBLE). A literal, a typed column, coalesce(s, ''), a coercion that inserts a time-zone cast (nvl(dt, '...'),
+concat(dt, '')), or a named function around the operand (upper(coalesce(tn, ''))) resolves at another point and
+is accepted (Spark expert, live 3.5.10; the predicate over analyzer iterations is in known_differences.md). ANSI
+mode has no such rejection. Both dialects read the string as a timestamp and add the interval: deterministic, but
+the rule depends on the analyzer's iteration timing, so spark_strict does not emulate it (coordinator ruling,
+rule D7 option c). A STRING with a year-month interval, and interval - STRING, are rejected in every shape, in
+both dialects too."""
+example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'2020-01-01 00:00:00') AS t(tn)"
+
+[[difference]]
+signature = "strict_lenient|?DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE? Cannot resolve*"
+sql = '(?is)[-+]\s*\(?\s*\b(coalesce|nvl|ifnull)\s*\(\s*NULL\b|\b(coalesce|nvl|ifnull)\s*\(\s*NULL\b[^()]*\)\s*\)?\s*[-+]'
+reason = """The same analyzer timing with a DATE or TIMESTAMP on the other side: a STRING minus a date (SubtractDates /
+SubtractTimestamps from ResolveBinaryArithmetic), or a date plus or minus a STRING (DateAdd / DateSub), where one
+operand is coalesce(NULL, x) / nvl(NULL, x), which resolves only in the type-coercion pass (the NULL's implicit
+cast), so PromoteStrings has already made the STRING a DOUBLE: g - coalesce(NULL, dt) and coalesce(NULL, g) - dt are
+UNEXPECTED_INPUT_TYPE in Spark, g - dt, g - coalesce(dt, dt) and g - CAST(dt AS DATE) are not (live 3.5.10, conf
+fuzz seed 9127). Both dialects subtract (or reject the date-first shapes with another class). Not emulated, as for
+the interval shape above (coordinator ruling, rule D7 option c)."""
+example = "SELECT g - coalesce(NULL, dt) FROM VALUES ('2024-01-05', DATE'2024-01-01') AS t(g, dt)"
+
+[[difference]]
+signature = "duck_error|*"
+sql = 'contains\s*\(\s*CASE WHEN arrays_overlap\s*\(\s*slice\s*\('
+reason = """Spark folds contains(CASE WHEN c THEN 'false' END, 'a,b0') to false before evaluating c, through
+PushFoldableIntoBranches, NullPropagation / ConstantFolding, ReplaceNullWithFalseInPredicate, SimplifyConditionals and
+PruneFilters (an empty relation: slice(array(1, 2, 3), 0, 2) never runs); the dialect evaluates the condition (Spark
+expert, live 3.5.10; seed 9022; coordinator ruling: not emulated)."""
+example = "SELECT id FROM range(3) WHERE contains(CASE WHEN arrays_overlap(slice(array(1, 2, 3), 0, 2), array(id)) THEN try_cast((100 IS NULL) AS STRING) END, ('a,b' || 0))"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?is)(\bcount\s*\(|\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b|\bis(not)?null\s*\().*\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\)|\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\).*\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b'
+reason = """A Spark 3.5.10 nullability defect: Cast(DATE -> TIMESTAMP / TIMESTAMP_NTZ).nullable is false (Cast.canNullSafeCast
+counts it as safe), but a day whose midnight's microseconds pass a LONG makes daysToMicros overflow: the CAST raises
+"long overflow" and TRY_CAST is NULL while it is declared non-nullable. The optimizer then trusts the declaration:
+count(try_cast(d AS TIMESTAMP)) becomes count(1) and counts the NULL row, and a constant try_cast(...) IS NULL folds to
+false (Spark expert reasoning, live 3.5.10: count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) over
+VALUES (123456789012L) is 1; the constant IS NULL is false; over a column IS NULL is true). Plan-shaped, so the dialect
+counts and tests the NULL it returns (0, true). Fuzz seed 9021; Spark-side note in upstream_drafts.md."""
+example = "SELECT count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) FROM VALUES (123456789012L) AS t(bi)"
+
+[[difference]]
+signature = "*|Binder Error: *Ambiguous reference to column name*"
+sql = '(?is)\bUSING\s*\([^)]*\).*\bJOIN\b.*\bUSING\s*\('
+reason = """A chained JOIN ... USING whose key several relations on the left expose: Spark (commonNaturalJoinProcessing)
+takes the first attribute of the left output with the key's name and keeps the others as ordinary columns; DuckDB's
+USING binding (bind_context.cpp) raises an ambiguous reference (spark_strict: AMBIGUOUS_REFERENCE). Deterministic in
+Spark; emulation deferred (DuckDB USING binding, post-sign-off engine item; known_differences.md)."""
+example = "SELECT * FROM (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) a JOIN (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) b USING (k) JOIN (SELECT * FROM VALUES (1, 10, 'x') AS t(id, k, v)) c USING (id)"
+
+[[difference]]
+signature = "duck_error|*CAST_OVERFLOW*"
+sql = '''(?is)\bisnull\s*\(\s*string\s*\('''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9123): string(x) of a non-nullable x (equal_null) is not
+nullable, so NullPropagation folds isnull(string(...)) to false and the overflowing ANSI cast inside is never evaluated;
+the dialect's string() binds through a form its nullability table does not read yet, so it computes the cast and raises
+CAST_OVERFLOW (post-sign-off; p3b)."""
+example = "SELECT x FROM (SELECT CAST('12345678901234567890' AS DECIMAL(38,0)) AS d, id AS x FROM range(2)) WHERE isnull(string(equal_null(CAST(d AS SMALLINT), x)))"
+
+[[difference]]
+signature = "duck_error|*INVALID_ARRAY_INDEX*"
+sql = '''(?is)<=>\s*nullif\s*\('''
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9126): nullif(a, b) is If(a = b, NULL, a); a foldable
+`c <=> If(p, NULL, 'lit')` has both branches foldable, so PushFoldableIntoBranches and SimplifyConditionals fold it to a
+constant and the subscript in p (ast[0] of an empty array) is never evaluated; the dialect evaluates it and raises
+INVALID_ARRAY_INDEX (post-sign-off; p3b)."""
+example = "SELECT id FROM (SELECT id, array_remove(array(CAST(id AS STRING)), CAST(id AS STRING)) AS ast FROM range(2)) WHERE chr(-2147483648) <=> nullif(' x ', ast[0])"
+
+[[difference]]
+signature = "duck_error|*_LEGACY_ERROR_TEMP_2043*"
+sql = '''(?is)\bWHERE\b.*\bnegative\s*\('''
+conf = { "spark.sql.ansi.enabled" = "true" }
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+reason = """Plan-dependent, not emulated (ANSI; conf fuzz seed 9129; p3b, live Spark 3.5.10): InferFiltersFromConstraints
+prepends isnotnull(...) of a filter's nullable columns, so `WHERE negative(ti) > d` drops the row whose d is NULL before
+negating its ti = -128; over a parquet table or a view the fuzzers query (ConvertToLocalRelation excluded) Spark returns
+rows, while Spark's local-relation path and the dialect evaluate negative(ti) and raise "- -128 caused overflow"."""
+example = "SELECT ti FROM VALUES (true, CAST(-128 AS TINYINT), CAST(NULL AS DECIMAL(10,2))), (false, CAST(1 AS TINYINT), CAST(-5 AS DECIMAL(10,2))) AS x(b, ti, d) WHERE negative(ti) > d"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?is)^\s*SELECT\s+(?:-?\d+(?:\.\d+)?[LDYS]?|true|false|NULL|'[^']*')(?:\s+AS\s+\w+)?(?:\s*,\s*(?:-?\d+(?:\.\d+)?[LDYS]?|true|false|NULL|'[^']*')(?:\s+AS\s+\w+)?)*(?:\s+FROM\s+(?:\w+|VALUES\b[^()]*\([^()]*\)[^()]*?)(?:\s+(?:AS\s+)?\w+(?:\([^()]*\))?)?)?\s+(?:INTERSECT|EXCEPT|MINUS)(?:\s+DISTINCT)?\s+SELECT\b'''
+reason = """Not reproducible in Spark: an error on the right side of INTERSECT / EXCEPT [DISTINCT] whose left side selects only
+literals depends on the right side's row order. Spark rewrites the operation to a LeftSemi (INTERSECT) or LeftAnti
+(EXCEPT, MINUS) join (the left side may also have no FROM); FoldablePropagation turns the join condition into one on the right side alone (1.0 <=> pow(...)),
+PushPredicateThroughJoin filters the right side with it and LimitPushDown adds LocalLimit 1 there, so the right side's
+scan stops at its first passing row and a failing row after it is never evaluated. LocalLimit 1 applies per partition,
+so the result depends on partitioning as well as row order: every partition of the right side (local[2]: two halves)
+must begin with a passing row, else Spark raises too. Phase 8 conf-fuzz seed 9148 (ANSI,
+round 17): `SELECT 1 AS c0 FROM t INTERSECT SELECT pow(CAST(ai[3] AS FLOAT), 0) AS c0 FROM u` is
+Join LeftSemi(OneRowRelation, LocalLimit 1 (Filter (1.0 <=> pow(...)) u)), Spark [[1.0]], the dialect
+INVALID_ARRAY_INDEX; differential seed 9141 the same for EXCEPT with a NULL map key (`SELECT false AS c0 FROM t EXCEPT
+SELECT map_contains_key(map(g, i), '' || bi) AS c0 FROM u`). Controls that raise in Spark too: a left side that is not
+constant (`SELECT id AS c0 FROM t INTERSECT ...`: no LocalLimit), and a constant no right row matches (`SELECT 2 ...`,
+`SELECT 1 INTERSECT SELECT CAST(ai[3] AS FLOAT) FROM u`: the scan reaches the failing row); likewise a partition whose
+failing row comes first: `SELECT 1 INTERSECT SELECT pow(ai[3], 0) FROM VALUES (array(1,2)), (array(1,2,3,4)),
+(array(1,2,3,4)), (array(1,2)) AS t(ai)` raises, the same VALUES with the 4-element rows first gives [[1.0]] (Phase 8,
+live 3.5.10, local[2]). The dialect evaluates every row of the right side. INTERSECT ALL / EXCEPT ALL are not rewritten this way."""
+example = "SELECT true AS c0 FROM VALUES (1) AS a(x) INTERSECT SELECT map_contains_key(map(g, 1), 'b') AS c0 FROM VALUES ('b'), ('b'), (CAST(NULL AS STRING)) AS b(g)"
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+
+[[difference]]
+signature = "*lenient*|*"
+sql = '(?i)\bto_csv\s*\('
+reason = """Spark 3.5.10 defect, codegen-dependent (decision D7): to_csv of a struct with ONE field whose value is NULL raises a
+NullPointerException in generated code (live: SELECT to_csv(named_struct('a', IF(id = 0, NULL, id))) FROM range(2)),
+while the interpreted path (a VALUES inline table, ConvertToLocalRelation) and a folded literal give NULL; a struct with
+two or more fields prints the NULL field as empty (',1'). The dialect follows the interpreted answer, NULL."""
+example = "SELECT to_csv(named_struct('a', IF(id = 0, NULL, id))) FROM range(2)"
+
+[[difference]]
+signature = "duck_error|*"
+sql = '''(?is)\b(AND|OR)\s*\(\s*(false|true)\s+(AND|OR)\b'''
+reason = """A parenthesized And / Or decided by its leading literal, after a column operand: Spark parses
+`id > 0 AND (false AND e)` as And(id > 0, And(false, e)) and its ConstantFolding evaluates the nested And whole, which
+stops at false, so e's fold error (an ANSI cast, NULL_MAP_KEY) is never raised; DuckDB flattens nested And / Or before
+the dialect sees the plan, and the unparenthesized `id > 0 AND false AND e` (And(And(id > 0, false), e)) folds e on its
+own and raises in Spark too, so the dialect raises for both (live 3.5.10; coordinator: not fixed)."""
+example = "SELECT id > 0 AND (false AND CAST('x' AS INT) = 1) FROM range(2)"
+conf = { "spark.sql.ansi.enabled" = "true" }
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '''(?is)\b(AND|OR)\s*\(\s*(false|true)\s+(AND|OR)\b.*\bmap\s*\('''
+reason = """The entry above without ANSI, for a map built from a NULL key: `id > 0 AND (false AND map(CAST(NULL AS INT),
+1)[1] = 1)` is false in Spark (ConstantFolding evaluates the nested And whole and never builds the map), the dialect
+raises NULL_MAP_KEY as DuckDB flattens nested And / Or first (live 3.5.10, default conf; coordinator: not fixed)."""
+example = "SELECT id > 0 AND (false AND map(CAST(NULL AS INT), 1)[1] = 1) FROM range(2)"
+
+[[difference]]
+signature = "mismatch|*"
+dst_fold = true
+conf = { "spark.sql.session.timeZone" = "America/Los_Angeles" }
+reason = """Owner decision (documented, not emulated; the redesign is a planned item): the dialect represents a Spark
+TIMESTAMP as the session wall clock (one naive DuckDB TIMESTAMP), so in a zone with daylight saving the two instants of
+the repeated fall-back hour share one value. Inside one expression the instant is kept (unix_seconds(timestamp_seconds(s))
+round-trips, CAST AS STRING agrees), but a value that comes out of the query, or passes an aggregate, DISTINCT, GROUP BY,
+a subquery column, a join key or a set operation, is the wall clock, which resolves to the earlier offset (and interval
+arithmetic adds to the wall clock: 01:30 PDT + 30 minutes is Spark's 01:00 PST, the dialect's 02:00 PST): Spark's
+2023-11-05 01:30 PST (09:30 UTC) is the dialect's 01:30 PDT (08:30 UTC). Covered only when every differing value is such a
+pair (compare.dst_fold_only: Spark's instant is the later of an ambiguous wall clock, the dialect's the earlier); a
+collapsed count or group is not. The fix is representing Spark TIMESTAMP as TIMESTAMP WITH TIME ZONE
+(docs: known_differences.md). Conf fuzz seed 9154-2: timestamp_seconds(hash(hash(id))), instant -576080137."""
+example = "SELECT timestamp_seconds(1699176600L) AS pst, timestamp_seconds(1699173000L) AS pdt, timestamp_seconds(-576080137L) AS t1951"
+
+[[difference]]
+signature = "mismatch|*"
+dst_fold = true
+conf = { "spark.sql.session.timeZone" = "Australia/Lord_Howe" }
+reason = """The DST fall-back entry above for Australia/Lord_Howe, whose fall-back hour is half an hour (02:00 LHDT back
+to 01:30 LHST): 2024-04-07 01:45 LHST (15:15 UTC) is the dialect's 01:45 LHDT (14:45 UTC). Same scope (dst_fold_only)."""
+example = "SELECT timestamp_seconds(1712416500L) AS lhst, timestamp_seconds(1712414700L) AS lhdt"
+
+[[difference]]
+signature = "mismatch|*|value:float"
+sql = '(?is)\bAS\s+FLOAT\s*\).*\b(?:UNION|EXCEPT|INTERSECT|MINUS)\b|\b(?:UNION|EXCEPT|INTERSECT|MINUS)\b.*\bAS\s+FLOAT\s*\)|\(\s*SELECT\b(?:(?!\)\s*(?:AS\s+)?\w+\s*(?:$|\bWHERE\b|\bJOIN\b|,)).)*\bAS\s+FLOAT\s*\)|\bWITH\b.*\bAS\s+FLOAT\s*\)|\bAS\s+FLOAT\s*\)\s*(?:[-+*/%]|AS\s+DOUBLE\b)|[-+*/%]\s*CAST\s*\((?:(?!\bCAST\b).)*?\bAS\s+FLOAT\s*\)'
+spark_conf = { "spark.sql.optimizer.excludedRules" = "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation" }
+reason = """Oracle setting, not a dialect defect (differential seed 9165): SimplifyCasts' nested-cast rule (SPARK-37922)
+drops the FLOAT rounding of Cast(Cast(int AS FLOAT) AS DOUBLE), and over a projection of a projection CollapseProject
+builds that nesting first (a set operation's DOUBLE widening over a CAST(... AS FLOAT) select list, a subquery's or a
+CTE's FLOAT column cast to DOUBLE above; within one expression, a FLOAT cast widened by arithmetic with a DOUBLE or
+cast to DOUBLE). Over a VALUES inline table or a view of one (the fuzz views), DEFAULT Spark
+3.5.10 has ConvertToLocalRelation evaluate the inner projection first, with the rounding (live: SELECT CAST(i AS FLOAT)
+FROM VALUES (2147483647) AS v(i) EXCEPT SELECT 0D is 2147483648.0), and the dialect follows it; the fuzz oracle excludes
+that rule in Spark alone (table semantics) and gets the exact value. Over tables the dialect collapses like Spark
+(test/cases/simplify_casts_collapse.sql, simplify_casts.sql)."""
+example = "SELECT CAST(~k + i AS FLOAT) FROM VALUES (2147483583, -1) AS v(i, k) EXCEPT SELECT 0D"
+
+[[difference]]
+signature = "duck_error|*ARITHMETIC_OVERFLOW] long overflow*"
+sql = '(?i)\bsum\s*\('
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Row-order / partition-layout dependent in Spark itself (D7; coordinator ruling, tables fixture conf seed
+9167; live 3.5.10): an ANSI sum of BIGINT adds with Math.addExact row by row within a partition, then merges the
+partition buffers, so a sum whose exact total fits but whose partial sum does not raises ARITHMETIC_OVERFLOW or not
+depending on the order rows arrive in: the same three rows succeed as a parquet table and overflow after
+REPARTITION(3); over local[2] VALUES (1L), (MIN), (-1L) overflows and VALUES (MIN), (-1L), (1L) does not. With
+DISTINCT the order is also the hash-distinct order (sum(DISTINCT least(bi, k)) over the fuzz views raises in Spark
+grouped by g, not over the parquet tables). The dialect checks every addition the same way in its own order; Spark
+succeeding means the exact total fits, so the dialect's overflow there is an order artefact. Covers only the dialect
+raising where Spark succeeds. Masking risk (accepted by the coordinator): Spark's BIGINT + / - / * raise the same
+"long overflow" message, which the dialect keeps, so a genuine over-raise elsewhere in a statement with sum( is
+covered too; the signature cannot tell where the overflow came from."""
+example = "SELECT sum(v) FROM VALUES (9223372036854775807L), (1L), (-1L) AS t(v)"

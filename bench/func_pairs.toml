@@ -725,3 +725,141 @@ spark = "SELECT * FROM dates WHERE dt BETWEEN DATE '2021-01-01' AND DATE '2021-0
 native = "SELECT * FROM dates WHERE dt BETWEEN DATE '2021-01-01' AND DATE '2021-01-31'"
 table = "dates"
 smoke = true
+
+# ---- phase 6: lazy elt, collect_set aggregate ----
+[[pair]]
+name = "elt_string"
+spark = "elt(length(s) % 3 + 1, s, s2, 'x')"
+native = "[s, s2, 'x'][length(s) % 3 + 1]"
+table = "strs"
+
+[[pair]]
+name = "group_collect_set_int"
+kind = "group"
+spark = "size(collect_set(i))"
+native = "len(list(DISTINCT i))"
+table = "ints"
+
+[[pair]]
+name = "collect_set_string"
+kind = "agg"
+spark = "size(collect_set(s))"
+native = "len(list(DISTINCT s))"
+table = "strs"
+
+[[pair]]
+name = "collect_set_int"
+kind = "agg"
+spark = "size(collect_set(i))"
+native = "len(list(DISTINCT i))"
+table = "ints"
+
+[[pair]]
+name = "collect_set_struct"
+kind = "agg"
+spark = "size(collect_set(named_struct('a', s)))"
+native = "len(list(DISTINCT {'a': s}))"
+table = "strs"
+
+[[pair]]
+name = "approx_count_distinct_int"
+kind = "agg"
+spark = "approx_count_distinct(i)"
+native = "approx_count_distinct(i)"
+table = "ints"
+
+[[pair]]
+name = "approx_count_distinct_string"
+kind = "agg"
+spark = "approx_count_distinct(s)"
+native = "approx_count_distinct(s)"
+table = "strs"
+
+[[pair]]
+name = "group_approx_count_distinct_int"
+kind = "group"
+spark = "approx_count_distinct(i)"
+native = "approx_count_distinct(i)"
+table = "ints"
+
+[[pair]]
+name = "percentile_approx_int"
+kind = "agg"
+spark = "percentile_approx(i, 0.5)"
+native = "quantile_disc(i, 0.5)"
+table = "ints"
+
+[[pair]]
+name = "percentile_approx_array"
+kind = "agg"
+spark = "percentile_approx(i, array(0.1, 0.5, 0.9))"
+native = "quantile_disc(i, [0.1, 0.5, 0.9])"
+table = "ints"
+
+[[pair]]
+name = "group_percentile_approx_int"
+kind = "group"
+spark = "percentile_approx(i, 0.5)"
+native = "quantile_disc(i, 0.5)"
+table = "ints"
+
+[[pair]]
+name = "histogram_numeric_int"
+kind = "agg"
+spark = "histogram_numeric(i % 100, 10)"
+native = "histogram(i % 100)"
+table = "ints"
+
+[[pair]]
+name = "format_number_double"
+spark = "format_number(x, 2)"
+native = "format('{:,.2f}', x)"
+table = "doubles"
+
+[[pair]]
+name = "rlike_column_pattern"
+spark = "s RLIKE CASE WHEN length(s) % 2 = 0 THEN 'a.c' ELSE 'b+' END"
+native = "regexp_matches(s, CASE WHEN length(s) % 2 = 0 THEN 'a.c' ELSE 'b+' END)"
+table = "strs"
+
+[[pair]]
+name = "rlike_column_pattern_repeated"
+spark = "s RLIKE CASE WHEN s2 = s THEN 'x' ELSE 'a.c' END"
+native = "regexp_matches(s, CASE WHEN s2 = s THEN 'x' ELSE 'a.c' END)"
+table = "strs"
+
+[[pair]]
+name = "min_max_double"
+kind = "agg"
+spark = "min(x) + max(x)"
+native = "min(x) + max(x)"
+table = "doubles"
+
+[[pair]]
+name = "group_max_double"
+kind = "query"
+spark = "SELECT CAST(y AS BIGINT) % 1000 AS g, max(x) FROM doubles GROUP BY 1"
+native = "SELECT CAST(y AS BIGINT) % 1000 AS g, max(x) FROM doubles GROUP BY 1"
+table = "doubles"
+
+[[pair]]
+name = "window_range_sum"
+kind = "query"
+spark = "SELECT sum(i) OVER (PARTITION BY j ORDER BY i RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM ints"
+native = "SELECT sum(i) OVER (PARTITION BY j ORDER BY i NULLS FIRST RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM ints"
+table = "ints"
+[[pair]]
+name = "translate_short"
+spark = "translate(s, 'abc', 'xy')"
+native = "translate(s, 'abc', 'xy')"
+table = "strs"
+[[pair]]
+name = "translate_long"
+spark = "translate(l, 'aeiou', 'AEIOU')"
+native = "translate(l, 'aeiou', 'AEIOU')"
+table = "strs"
+[[pair]]
+name = "translate_unicode"
+spark = "translate(u, 'é', 'e')"
+native = "translate(u, 'é', 'e')"
+table = "strs"
