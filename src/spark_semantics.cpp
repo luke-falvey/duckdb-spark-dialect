@@ -3554,6 +3554,14 @@ private:
 		if (!CallsArrayInsert(array_arg) || !ReadsColumn(array_arg)) {
 			return;
 		}
+		// (array_union / array_intersect / array_except / arrays_overlap are NullIntolerant: with a NULL literal other
+		// input NullPropagation makes the call NULL before the array is evaluated, so it keeps the macro, whose guard
+		// folds: arrays_overlap(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>)) is NULL, live 3.5.10; seed 9171)
+		if (!insert) {
+			if (IsNullLiteral(func.GetArguments()[1].GetExpression())) {
+				return;
+			}
+		}
 		// (the other arguments move into the lambda body, where DuckDB binds no subquery: such a call keeps the macro)
 		for (idx_t i = 1; i < func.GetArguments().size(); i++) {
 			if (ContainsParsedSubquery(func.GetArguments()[i].GetExpression())) {
