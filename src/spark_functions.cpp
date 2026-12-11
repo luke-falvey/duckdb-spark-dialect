@@ -21958,8 +21958,18 @@ static bool ContainsNullGuard(const Expression &expr) {
 	return found;
 }
 
-//! NullGuardExpression of an And / Or whose operands are guarded already
-static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<const Expression *> &eager) {
+//! NullGuardExpression of an And / Or whose operands are guarded already. `conditional`: inside an If / CaseWhen /
+//! Coalesce / NaNvl that is not foldable, where Spark's ConstantFolding leaves an operand whose folding fails unfolded
+//! (isConditionalBranch, optimizer/expressions.scala) and the And / Or reaches it only where the operands before it do
+//! not decide: count_if(NOT (isnan(id) AND '')) is 8 (count(if(x, null, NOT ...))), where a projection's
+//! NOT (isnan(id) AND '') raises at planning (live 3.5.10, fuzz seed 9172); a foldable operand that can raise is then
+//! guarded as any other
+static bool GuardableOperand(const Expression &expr, bool conditional) {
+	return (conditional || !expr.IsFoldable()) && expr.CanThrow() && !ContainsSubquery(expr);
+}
+
+static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<const Expression *> &eager,
+                             bool conditional = false) {
 	bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
 	auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
 	// And / Or evaluate their right side where the left side does not decide (false for AND, true for OR); a
@@ -21979,7 +21989,7 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 		bool guard_needed = false;
 		bool eager_needed = false;
 		for (idx_t i = j + 1; i < operands.size(); i++) {
-			guard_needed = guard_needed || GuardableArgument(*operands[i]);
+			guard_needed = guard_needed || GuardableOperand(*operands[i], conditional);
 			eager_needed = eager_needed || NeedsEagerArgument(*operands[i], operands, i, eager);
 		}
 		if (!guard_needed || eager_needed) {
@@ -21996,7 +22006,7 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 			}
 			rest = std::move(rest_conjunction);
 			// (its operands are guarded already inside: only the conjunction itself)
-			GuardConjunction(rest, eager);
+			GuardConjunction(rest, eager, conditional);
 		}
 		auto decided = make_uniq<BoundConstantExpression>(Value::BOOLEAN(!is_and));
 		unique_ptr<Expression> decision;
@@ -22033,7 +22043,7 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 	}
 	for (idx_t i = 1; i < operands.size(); i++) {
 		auto &operand = operands[i];
-		if (!GuardableArgument(*operand) || NeedsEagerArgument(*operand, operands, i, eager)) {
+		if (!GuardableOperand(*operand, conditional) || NeedsEagerArgument(*operand, operands, i, eager)) {
 			continue;
 		}
 		bool repeatable = true;
@@ -22066,16 +22076,22 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 }
 
 static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, const unordered_set<idx_t> &unsafe,
-                                const unordered_set<const Expression *> &eager, bool in_filter = false) {
+                                const unordered_set<const Expression *> &eager, bool in_filter = false,
+                                bool conditional = false) {
+	// (Spark's ConditionalExpression: If / CaseWhen / Coalesce / NaNvl, and what replaces nvl / nullif / nvl2 /
+	// count_if's NullIf; its every child, the condition too, is a conditional branch to ConstantFolding)
+	bool child_conditional =
+	    conditional || (!expr->IsFoldable() && (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	                                            expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE));
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		NullGuardExpression(child, restricted, unsafe, eager, in_filter);
+		NullGuardExpression(child, restricted, unsafe, eager, in_filter, child_conditional);
 	});
 	// (a filter's conjunctions too: a filter whose condition can raise is evaluated whole under the barrier
 	// (BarrierFallibleFilters), every operand on every row, so `vc IS NULL OR map_contains_key(map(vc, 1), 'x')` would
 	// build the map of a NULL key Spark's Or never reaches (seed 9140); not a join's, whose conjuncts may become keys)
 	if ((!restricted || in_filter) && (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
 	                                   expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR)) {
-		GuardConjunction(expr, eager);
+		GuardConjunction(expr, eager, conditional);
 		return;
 	}
 	vector<unique_ptr<Expression>> *children = nullptr;
