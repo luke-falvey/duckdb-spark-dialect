@@ -1,0 +1,27 @@
+-- A fallible CTE column Spark inlines (CollapseProject / filter pushdown) into a null-intolerant call is evaluated
+-- only where the call's earlier children are not NULL (nullSafeEval, left to right): contains(format_number(x, -1), y)
+-- never evaluates y, format_number of a negative scale being NULL (conf-fuzz seed 109178). A condition that can raise
+-- is evaluated by the use itself: where it raises for a row the use reaches, the query raises. Live 3.5.10 goldens.
+-- @matrix spark.sql.ansi.enabled=false,true
+
+-- @setup
+CREATE TABLE lnc (id INT, ti TINYINT, g STRING, s STRING, bi BIGINT) USING parquet;
+
+-- @setup
+INSERT INTO lnc VALUES (1, 0, 'a', '12', 5), (7, 1, NULL, 'x', 6), (8, NULL, 'b', NULL, NULL);
+
+WITH c AS (SELECT id, g, bi x, g / mod(ti + 1, 0) y FROM lnc) SELECT id FROM c WHERE contains(format_number(x, -1), y) OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, g, bi x, g / mod(ti + 1, 0) y FROM lnc) SELECT id FROM c WHERE contains(format_number(x, -1), y) ORDER BY id;
+
+WITH c AS (SELECT id, g, bi x, g / mod(ti + 1, 0) y FROM lnc) SELECT id, contains(format_number(x, -1), y) FROM c ORDER BY id;
+
+WITH c AS (SELECT id, g, bi x, g / mod(ti + 1, 0) y FROM lnc) SELECT id FROM c WHERE contains(CAST(NULLIF(x, x) AS STRING), y) OR id > 6 ORDER BY id;
+
+WITH c AS (SELECT id, g, bi x, g / mod(ti + 1, 0) y FROM lnc) SELECT id FROM c WHERE contains(CAST(x AS STRING), y) OR id > 100 ORDER BY id;
+
+WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc) SELECT id, contains(CAST(CAST(s AS INT) AS STRING), y) FROM c ORDER BY id;
+
+WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc) SELECT id, contains(CAST(CAST(s AS INT) AS STRING), y) FROM c WHERE id = 8 ORDER BY id;
+
+WITH c AS (SELECT id, s, g / mod(ti + 1, 0) y FROM lnc WHERE s IS NULL) SELECT id, contains(CAST(CAST(s AS INT) AS STRING), y) FROM c ORDER BY id;

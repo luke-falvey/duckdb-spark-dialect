@@ -21171,6 +21171,27 @@ static bool LazyBinaryOperator(const Expression &expr) {
 	                  StringUtil::StartsWith(kernel->key, "spark_remainder("));
 }
 
+//! A call Spark evaluates left to right up to its first NULL child (Binary/Ternary/...Expression's nullSafeEval): one
+//! NULL for a NULL argument, not division and remainder (DivModLike evaluates its right side first), nor the arithmetic
+//! kernel that stands for them, nor a higher-order function
+bool SparkLeftToRightNullIntolerant(const BoundFunctionExpression &func) {
+	static const unordered_set<string> RIGHT_FIRST = {"/", "//", "%", "divide", "div", "mod", "fmod", "remainder",
+	                                                  "pmod"};
+	auto name = func.Function().GetName().GetIdentifierName();
+	if (name == "spark_kernel" && func.BindInfo()) {
+		// a kernel's key starts with the name of the function it runs (spark_divide(...)->...)
+		auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
+		name = key.substr(0, key.find('('));
+	}
+	// (the decimal kernels too: try_divide(dl0, 0 % d) evaluates 0 % d where dl0 is NULL, live 3.5.10)
+	bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
+	                   StringUtil::StartsWith(name, "spark_remainder") ||
+	                   StringUtil::StartsWith(name, "spark_decimal_divide") ||
+	                   StringUtil::StartsWith(name, "spark_decimal_remainder") || name == "spark_kernel";
+	return func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
+	       !func.Function().HasBindLambdaCallback() && !right_first;
+}
+
 //! the conditions under which `target` (a node of `expr`) is evaluated; false when it is not found or under a lambda
 //! `conditional`: the path passes a CASE / COALESCE, whose later inputs Spark's subexpression elimination leaves alone
 //! (EquivalentExpressions.childrenToRecurse); a concat / AND / OR / binary operator's are counted and hoisted
@@ -21244,6 +21265,21 @@ static bool LazyConditions(const Expression &expr, const Expression *target, vec
 		conditions.push_back(LazyNullTest(*children[0], false));
 		if (LazyConditions(*children[1], target, conditions, conditional)) {
 			return true;
+		}
+		conditions.resize(size);
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().GetChildren().size() >= 2 &&
+	    SparkLeftToRightNullIntolerant(expr.Cast<BoundFunctionExpression>())) {
+		// another null-intolerant call: a child is evaluated where the ones before it are not NULL (contains(
+		// format_number(x, -1), y) never evaluates y; conf-fuzz seed 109178, live 3.5.10)
+		auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
+		for (auto &child : children) {
+			if (LazyConditions(*child, target, conditions, conditional)) {
+				return true;
+			}
+			conditions.push_back(LazyNullTest(*child, false));
 		}
 		conditions.resize(size);
 		return false;
@@ -21657,9 +21693,18 @@ static void LazyColumnsPlan(ClientContext &context, LogicalOperator &plan) {
 				ExprP guard;
 				for (auto &condition : conditions) {
 					auto over = LazyOverProducer(state, *condition, producer, routes[0]);
-					if (!over || SubtreeCanThrow(*over)) {
+					if (!over) {
 						lazy = false;
 						break;
+					}
+					if (SubtreeCanThrow(*over)) {
+						// a condition that can raise is one Spark evaluates before the column, at the use: where it raises
+						// for a row that reaches the use, the use raises it too; for a row that does not (a filter between
+						// them), it must not raise here: TRY, a failure counting as not reached (contains(format_number(x,
+						// -1), y) over a CTE column y; conf-fuzz seed 109178, live 3.5.10)
+						auto tried = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, LogicalType::BOOLEAN);
+						tried->GetChildrenMutable().push_back(std::move(over));
+						over = std::move(tried);
 					}
 					guard = guard ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(guard),
 					                                                    std::move(over))
@@ -22571,23 +22616,8 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		                  type != ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
 		                  func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING;
 		// any other call that is NULL for a NULL argument: Spark's Binary/Ternary/...Expression evaluates its children
-		// left to right up to the first NULL (nullSafeEval, nullSafeCodeGen); not division and remainder, which
-		// evaluate their right side first (DivModLike), nor the arithmetic kernel that stands for them
-		static const unordered_set<string> RIGHT_FIRST = {"/", "//", "%", "divide", "div", "mod", "fmod", "remainder",
-		                                                  "pmod"};
-		auto name = func.Function().GetName().GetIdentifierName();
-		if (name == "spark_kernel" && func.BindInfo()) {
-			// a kernel's key starts with the name of the function it runs (spark_divide(...)->...)
-			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
-			name = key.substr(0, key.find('('));
-		}
-		// (the decimal kernels too: try_divide(dl0, 0 % d) evaluates 0 % d where dl0 is NULL, live 3.5.10)
-		bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
-		                   StringUtil::StartsWith(name, "spark_remainder") ||
-		                   StringUtil::StartsWith(name, "spark_decimal_divide") ||
-		                   StringUtil::StartsWith(name, "spark_decimal_remainder") || name == "spark_kernel";
-		bool null_intolerant = func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
-		                       !func.Function().HasBindLambdaCallback() && !right_first;
+		// left to right up to the first NULL (nullSafeEval, nullSafeCodeGen)
+		bool null_intolerant = SparkLeftToRightNullIntolerant(func);
 		if (comparison || null_intolerant) {
 			children = &func.GetChildrenMutable();
 		}
