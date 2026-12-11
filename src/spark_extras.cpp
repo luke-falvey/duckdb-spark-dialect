@@ -2554,11 +2554,13 @@ namespace {
 
 //! CHAR(n): blank-padded to n characters on write; longer values are an error like in Spark
 struct CharCastData : public BoundCastData {
-	explicit CharCastData(idx_t length_p) : length(length_p) {
+	explicit CharCastData(idx_t length_p, string prefix_p = string()) : length(length_p), prefix(std::move(prefix_p)) {
 	}
 	idx_t length;
+	//! put before the length error: an INSERT's write task wraps it (TASK_WRITE_FAILED)
+	string prefix;
 	unique_ptr<BoundCastData> Copy() const override {
-		return make_uniq<CharCastData>(length);
+		return make_uniq<CharCastData>(length, prefix);
 	}
 };
 
@@ -2574,6 +2576,7 @@ idx_t Utf8Chars(const string &s) {
 
 bool VarcharToChar(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	auto length = parameters.cast_data->Cast<CharCastData>().length;
+	auto &prefix = parameters.cast_data->Cast<CharCastData>().prefix;
 	UnaryExecutor::Execute<string_t, string_t>(source, result, count, [&](string_t s) {
 		auto str = s.GetString();
 		while (!str.empty() && str.back() == ' ' && Utf8Chars(str) > length) {
@@ -2581,7 +2584,7 @@ bool VarcharToChar(Vector &source, Vector &result, idx_t count, CastParameters &
 		}
 		auto chars = Utf8Chars(str);
 		if (chars > length) {
-			throw InvalidInputException("[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu",
+			throw InvalidInputException("%s[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu", prefix,
 			                            (unsigned long long)length);
 		}
 		str += string(length - chars, ' ');
@@ -2593,6 +2596,7 @@ bool VarcharToChar(Vector &source, Vector &result, idx_t count, CastParameters &
 //! VARCHAR(n): like CHAR(n) without the padding (trailing spaces beyond n are trimmed, longer values are an error)
 bool VarcharToSparkVarchar(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	auto length = parameters.cast_data->Cast<CharCastData>().length;
+	auto &prefix = parameters.cast_data->Cast<CharCastData>().prefix;
 	UnaryExecutor::Execute<string_t, string_t>(source, result, count, [&](string_t s) {
 		auto str = s.GetString();
 		if (Utf8Chars(str) <= length) {
@@ -2602,7 +2606,7 @@ bool VarcharToSparkVarchar(Vector &source, Vector &result, idx_t count, CastPara
 			str.pop_back();
 		}
 		if (Utf8Chars(str) > length) {
-			throw InvalidInputException("[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu",
+			throw InvalidInputException("%s[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu", prefix,
 			                            (unsigned long long)length);
 		}
 		return StringVector::AddString(result, str);
@@ -2617,6 +2621,22 @@ LogicalType SparkVarcharType(idx_t length) {
 	                                                                     "spark_varchar_" + to_string(length)));
 }
 
+//! The cast of a string to a CHAR(n) / VARCHAR(n) column's type whose length error starts with `prefix` (an INSERT's
+//! write task: TASK_WRITE_FAILED), or an invalid BoundCastInfo when `target` is neither
+bool SparkCharWriteCast(const LogicalType &target, const string &prefix, BoundCastInfo &out) {
+	if (target.id() != LogicalTypeId::VARCHAR || !target.HasAlias()) {
+		return false;
+	}
+	auto alias = target.GetAlias();
+	bool is_char = StringUtil::StartsWith(alias, "spark_char_");
+	if (!is_char && !StringUtil::StartsWith(alias, "spark_varchar_")) {
+		return false;
+	}
+	auto n = idx_t(std::stoull(alias.substr(is_char ? 11 : 14)));
+	out = BoundCastInfo(is_char ? VarcharToChar : VarcharToSparkVarchar, make_uniq<CharCastData>(n, prefix));
+	return true;
+}
+
 LogicalType SparkCharType(idx_t length) {
 	return LogicalType(LogicalTypeId::VARCHAR,
 	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_char_" + to_string(length)));
@@ -2624,16 +2644,28 @@ LogicalType SparkCharType(idx_t length) {
 
 namespace {
 
+unique_ptr<BaseStatistics> CharAsStringStatistics(CastStatisticsInput &input) {
+	return input.child_stats.ToUnique();
+}
+
+//! CHAR(n) / VARCHAR(n) read as a STRING: the value as it is, with its statistics (a filter on the column keeps its
+//! zonemap pruning)
+BoundCastInfo CharAsStringCast() {
+	BoundCastInfo info(DefaultCasts::ReinterpretCast);
+	info.SetStatisticsCallback(CharAsStringStatistics);
+	return info;
+}
+
 void RegisterCharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &char_type) {
 	casts.RegisterCastFunction(LogicalType::VARCHAR, char_type, BoundCastInfo(VarcharToChar, make_uniq<CharCastData>(n)),
 	                           1000);
-	casts.RegisterCastFunction(char_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+	casts.RegisterCastFunction(char_type, LogicalType::VARCHAR, CharAsStringCast(), 1);
 }
 
 void RegisterVarcharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &varchar_type) {
 	casts.RegisterCastFunction(LogicalType::VARCHAR, varchar_type,
 	                           BoundCastInfo(VarcharToSparkVarchar, make_uniq<CharCastData>(n)), 1000);
-	casts.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+	casts.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, CharAsStringCast(), 1);
 }
 
 //! the length modifier of spark_char(n) / spark_varchar(n)
