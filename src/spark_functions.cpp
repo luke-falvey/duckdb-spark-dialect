@@ -18795,10 +18795,14 @@ static bool SparkNullLiteral(const Expression &e) {
 	return null_child;
 }
 
+static bool ConditionalForChildren(ClientContext &context, const Expression &expr, bool in_conditional);
+
+//! `in_conditional`: in a conditional's branch, where ConstantFolding defers a failure
 static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false,
-                                      bool local = false) {
+                                      bool local = false, bool in_conditional = false) {
+	bool child_conditional = ConditionalForChildren(context, *expr, in_conditional);
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		NullPropagationExpression(context, child, in_values, local);
+		NullPropagationExpression(context, child, in_values, local, child_conditional);
 	});
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable() &&
 	    (OrderedInCase(*expr) || SparkCallCase(context, *expr)) && FoldFails(context, *expr)) {
@@ -18931,6 +18935,39 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 				}
 				rest.push_back(std::move(child));
 			}
+			// a AND a / a OR a is a, and a AND (a OR x) / a OR (a AND x) is a, x never evaluated: CASE WHEN c THEN (b AND
+			// b) ELSE b END has equal values (tables conf-fuzz seed 109180). Compared as written: not k + 1 with 1 + k
+			auto absorbs = [&](const Expression &operand, const Expression &other) {
+				if (other.Equals(operand)) {
+					return true;
+				}
+				if (other.GetExpressionType() !=
+				    (is_and ? ExpressionType::CONJUNCTION_OR : ExpressionType::CONJUNCTION_AND)) {
+					return false;
+				}
+				for (auto &part : other.Cast<BoundConjunctionExpression>().GetChildren()) {
+					if (part->Equals(operand)) {
+						return true;
+					}
+				}
+				return false;
+			};
+			for (idx_t i = 0; i < rest.size(); i++) {
+				if (rest[i]->IsVolatile() || SparkIsNondeterministic(*rest[i]) || ContainsSubquery(*rest[i])) {
+					continue;
+				}
+				for (idx_t j = rest.size(); j-- > 0;) {
+					// (of two equal operands the first stays)
+					if (j == i || !absorbs(*rest[i], *rest[j]) || SparkIsNondeterministic(*rest[j]) ||
+					    ContainsSubquery(*rest[j])) {
+						continue;
+					}
+					rest.erase(rest.begin() + int64_t(j));
+					if (j < i) {
+						i--;
+					}
+				}
+			}
 			if (rest.empty()) {
 				auto alias = value->GetAlias();
 				value = make_uniq<BoundConstantExpression>(Value::BOOLEAN(is_and));
@@ -19012,13 +19049,16 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		// non-nullable l false / true, l never evaluated (isnotnull(pmod(id, i)) IS DISTINCT FROM NULL raises no
 		// DIVIDE_BY_ZERO; conf-fuzz seed 9166)
 		auto &children = expr->Cast<BoundFunctionExpression>().GetChildren();
-		auto null_literal = [](const Expression &e) {
+		// (a NULL literal, or what folds to one: array_remove(ai, NULL)[3] <=> element_at(array(1, 2, 3), 0) in a CASE's
+		// branch is false, the element never read; tables conf-fuzz seed 109183. Outside a conditional ConstantFolding
+		// folds the NULL and the element in the same pass, and raises)
+		auto null_literal = [&](const Expression &e) {
 			const Expression *inner = &e;
 			while (BoundCastExpression::IsCast(*inner)) {
 				inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
 			}
-			return inner->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-			       inner->Cast<BoundConstantExpression>().GetValue().IsNull();
+			return IsNullConstant(*inner) ||
+			       (in_conditional && (SparkNullLiteral(*inner) || NullLiteralThroughCasts(context, *inner)));
 		};
 		const Expression *other = null_literal(*children[1]) ? children[0].get()
 		                          : null_literal(*children[0]) ? children[1].get()
@@ -19224,18 +19264,42 @@ static bool FoldableAfterCut(const Expression &expr) {
 	return any_child ? result : expr.IsFoldable();
 }
 
+//! The array NullPropagation leaves of a COALESCE whose first argument that is no NULL literal is the array constructor
+//! (never NULL): coalesce(array('q'), ast)[5] is array('q')[5], NULL in a conditional's branch (conf-fuzz seed 209180).
+//! Not through a cast (nvl(array(), ast) casts its ARRAY<VOID>, unless legacy.createEmptyCollectionUsingStringType makes
+//! it a string array): SimplifyExtractValueOps does not see the constructor there, and Spark raises (live 3.5.10)
+static const Expression &CoalescedConstructor(const Expression &base) {
+	if (base.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
+		return base;
+	}
+	for (auto &child : base.Cast<BoundOperatorExpression>().GetChildren()) {
+		if (IsNullConstant(*child)) {
+			continue;
+		}
+		bool constructor = child->GetReturnType().id() == LogicalTypeId::LIST &&
+		                   (child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ||
+		                    (child->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		                     child->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+		                         "list_value"));
+		return constructor ? *child : base;
+	}
+	return base;
+}
+
 static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expression> &expr, bool conditional) {
 	if (conditional && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr->Cast<BoundFunctionExpression>();
 		if (func.Function().GetName().GetIdentifierName() == "list_extract" && func.GetChildren().size() == 2 &&
-		    func.GetChildren()[0]->IsFoldable() && !func.GetChildren()[0]->IsVolatile() &&
+		    CoalescedConstructor(*func.GetChildren()[0]).IsFoldable() &&
+		    !CoalescedConstructor(*func.GetChildren()[0]).IsVolatile() &&
 		    func.GetChildren()[1]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 			auto &index = func.GetChildren()[1]->Cast<BoundFunctionExpression>();
 			auto kernel = index.BindInfo() ? dynamic_cast<const SparkKernelData *>(index.BindInfo().get()) : nullptr;
 			Value list, position;
 			if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index") && !index.GetChildren().empty() &&
 			    index.GetChildren()[0]->IsFoldable() &&
-			    ExpressionExecutor::TryEvaluateScalar(context, *func.GetChildren()[0], list) && !list.IsNull() &&
+			    ExpressionExecutor::TryEvaluateScalar(context, CoalescedConstructor(*func.GetChildren()[0]), list) &&
+			    !list.IsNull() &&
 			    ExpressionExecutor::TryEvaluateScalar(context, *index.GetChildren()[0], position) &&
 			    !position.IsNull()) {
 				auto size = static_cast<int64_t>(ListValue::GetChildren(list).size());
@@ -23122,10 +23186,15 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 	if (deterministic && !ContainsSubquery(expr) && counts.Add(expr)) {
 		return;
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE &&
-	    expr.Cast<BoundCaseExpression>().ElseExpression()->GetExpressionType() != ExpressionType::COMPARE_IN) {
-		// (Spark's IN, bound as CASE WHEN x IS NULL ... WHEN x = item THEN true ... ELSE x IN (...), counts all its
-		// children: it is no conditional expression)
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// (Spark's IN, bound as CASE WHEN x IS NULL ... WHEN x = item THEN true ... ELSE x IN (...), is no conditional
+		// expression: all its children are counted, each once, so in the ELSE only. The item tests read the same
+		// children again: b AND 1 IN (id + st.a) keeps the sum guarded by b; conf-fuzz seed 209180)
+		auto &otherwise = expr.Cast<BoundCaseExpression>().ElseExpression();
+		if (otherwise->GetExpressionType() == ExpressionType::COMPARE_IN) {
+			CseCount(*otherwise, counts);
+			return;
+		}
 		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
 		if (!checks.empty()) {
 			CseCount(*checks[0].when_expr, counts);
