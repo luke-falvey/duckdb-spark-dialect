@@ -245,6 +245,23 @@ FORMS = {
     "window": ("window({}, '5 minutes').start", "TIMESTAMP '2021-01-01 00:07:30'"),
     "width_bucket": ("width_bucket({}, 0, 100, 10)", "57"),
     "width_bucket_bounds": ("width_bucket(5, 0, {}, 10)", "57"),
+    # array / map calls with a NULL literal input: the inputs Spark evaluates before it are bound once (10x per level
+    # for the set functions, 6x for map_concat, before round 50)
+    "array_union_null_right": ("array_union({}, CAST(NULL AS ARRAY<INT>))", "ai"),
+    "array_union_null_left": ("array_union(CAST(NULL AS ARRAY<INT>), {})", "ai"),
+    "array_union_insert_null": ("array_union(array_insert({}, 1, 1), CAST(NULL AS ARRAY<INT>))", "ai"),
+    "array_except_null_right": ("array_except({}, CAST(NULL AS ARRAY<INT>))", "ai"),
+    "array_intersect_null_right": ("array_intersect({}, CAST(NULL AS ARRAY<INT>))", "ai"),
+    "map_concat_null_last": ("map_concat({}, m, CAST(NULL AS MAP<INT, INT>))", "m"),
+    "map_concat_null_middle": ("map_concat(m, {}, CAST(NULL AS MAP<INT, INT>), m)", "m"),
+    "array_repeat_null": ("array_repeat(size({}), CAST(NULL AS INT))", "ai"),
+    "array_remove": ("array_remove({}, 1)", "ai"),
+    # (these copy a nested input 2 to 6 times per level, as before round 50: timed at the depth of FORM_DEPTHS)
+    "zip_with": ("zip_with({}, ai, (x, y) -> x + y)", "ai"),
+    "zip_with_null": ("zip_with({}, CAST(NULL AS ARRAY<INT>), (x, y) -> x)", "ai"),
+    "arrays_zip_null": ("transform(arrays_zip({}, CAST(NULL AS ARRAY<INT>)), x -> 1)", "ai"),
+    "map_zip_with_null": ("map_zip_with({}, CAST(NULL AS MAP<INT, INT>), (k, x, y) -> x)", "m"),
+    "map_concat": ("map_concat({}, m)", "m"),
     # And / Or chains whose operands can raise (ANSI casts of a column): the dialect guards each later operand by the
     # ones before it (NullGuardExpression), which copied the guarded operands, doubling per operand (2.3s at 12)
     "or_of_ands_ansi": ("({}) OR (CAST(s AS INT) > 1 AND CAST(s AS INT) < 9)", "CAST(s AS INT) > 0"),
@@ -262,7 +279,12 @@ FORMS = {
 }
 
 # Forms that need a session of their own: form -> (setup statements, the statement with {} for the expression)
+_ARRAYS = (("CREATE TABLE pb_a (ai ARRAY<INT>, m MAP<INT, INT>) USING parquet",), "SELECT {} FROM pb_a")
 FORM_SESSIONS = {
+    **{form: _ARRAYS for form in ("array_union_null_right", "array_union_null_left", "array_union_insert_null",
+                                  "array_except_null_right", "array_intersect_null_right", "map_concat_null_last",
+                                  "map_concat_null_middle", "array_repeat_null", "array_remove", "zip_with",
+                                  "zip_with_null", "arrays_zip_null", "map_zip_with_null", "map_concat")},
     "or_of_ands_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
     "and_of_ors_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
     "and_or_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
@@ -276,6 +298,11 @@ FORM_SESSIONS = {
     "isnull_or_and_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
                                   "SELECT 1 FROM pb_s WHERE {}"),
 }
+
+# Forms whose plan copies a nested input a few times per level: the depth they are timed at instead of --depth. A change
+# that adds a copy per level (zip_with took 33s at depth 8 with one) is over budget there
+FORM_DEPTHS = {"zip_with": 8, "zip_with_null": 8, "arrays_zip_null": 6, "map_zip_with_null": 5, "map_concat": 6,
+               "array_repeat_null": 8, "array_remove": 12}
 
 # Forms over budget today: form -> (stage, reason). Remove an entry when its fix lands (it is XPASS otherwise); a
 # known form that is slow in the other stage is SLOW.
@@ -312,7 +339,8 @@ def check_nested(forms, dialects, depth, budget, hard_timeout, extension=None, o
 
         try:
             for form, syntax_error in [(f, e) for f in forms for e in (False, True)]:
-                t = timer_for(form).measure(nested_sql(form, depth, syntax_error))
+                form_depth = min(depth, FORM_DEPTHS.get(form, depth))
+                t = timer_for(form).measure(nested_sql(form, form_depth, syntax_error))
                 slow = t.over(budget)
                 known = None if syntax_error else KNOWN_SLOW.get(form)
                 if syntax_error:

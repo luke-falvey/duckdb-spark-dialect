@@ -3511,6 +3511,46 @@ private:
 		return found;
 	}
 
+	//! A typed NULL literal (CAST(NULL AS ARRAY<INT>)), or an array call that reads no column whose array input is one:
+	//! NULL to Spark's ConstantFolding / NullPropagation (array_insert(CAST(NULL AS ARRAY<INT>), 1, 1))
+	static bool TypedNullArray(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::CONSTANT && IsNullLiteral(expr)) {
+			return true;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION || ReadsColumn(expr)) {
+			return false;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		auto &schema = func.GetQualifiedName().Schema().GetIdentifierName();
+		if ((!schema.empty() && !StringUtil::CIEquals(schema, SPARK_SCHEMA)) || func.Filter() || func.Distinct() ||
+		    func.GetArguments().empty()) {
+			return false;
+		}
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArguments();
+		if (name == "array_insert" || name == "array_remove" || name == "array_distinct") {
+			return TypedNullArray(args[0].GetExpression());
+		}
+		if ((name == "array_union" || name == "array_intersect" || name == "array_except") && args.size() == 2) {
+			return TypedNullArray(args[0].GetExpression()) || TypedNullArray(args[1].GetExpression());
+		}
+		return false;
+	}
+
+	//! A NULL literal, or a call that reads no column with one as an argument (at any depth)
+	static bool NullInputConstant(const ParsedExpression &expr) {
+		if (IsNullLiteral(expr)) {
+			return true;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION || ReadsColumn(expr)) {
+			return false;
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || NullInputConstant(child); });
+		return found;
+	}
+
 	//! Does `expr` call one of SharedArrayCalls (or the shared form a nested call became) anywhere?
 	static bool CallsArrayInsert(const ParsedExpression &expr) {
 		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
@@ -3539,12 +3579,50 @@ private:
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		bool insert = name == "array_insert";
 		auto &schema = func.GetQualifiedName().Schema().GetIdentifierName();
+		if (name == "array_remove" && (schema.empty() || StringUtil::CIEquals(schema, SPARK_SCHEMA)) &&
+		    func.GetArguments().size() == 2 && !func.GetArguments()[0].HasName() && !func.GetArguments()[1].HasName() &&
+		    !func.Filter() && !func.Distinct() && TypedNullArray(func.GetArguments()[0].GetExpression())) {
+			// (NullIntolerant: NULL before the value is evaluated)
+			auto alias = expr->GetAlias();
+			vector<ExprPtr> remove_args;
+			for (auto &arg : func.GetArgumentsMutable()) {
+				remove_args.push_back(std::move(arg.GetExpressionMutable()));
+			}
+			expr = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("array_remove_null")),
+			    std::move(remove_args));
+			expr->SetAlias(alias);
+			return;
+		}
 		if ((!schema.empty() && !StringUtil::CIEquals(schema, SPARK_SCHEMA)) || !SharedArrayCalls().count(name) ||
 		    func.GetArguments().size() != (insert ? 3 : 2) || func.Filter() || func.Distinct()) {
 			return;
 		}
 		for (auto &arg : func.GetArguments()) {
 			if (arg.HasName()) {
+				return;
+			}
+		}
+		// (a set function with a typed NULL literal input, or a constant array call over one, is NULL before the other
+		// input is evaluated (NullPropagation / ConstantFolding), except that over local data a right NULL still has the
+		// left input evaluated first: array_set_null binds the other input once (a nested call would be copied by the
+		// macro at every level))
+		if (!insert) {
+			auto &args0 = func.GetArguments()[0].GetExpression();
+			auto &args1 = func.GetArguments()[1].GetExpression();
+			idx_t null_pos = TypedNullArray(args1) ? 1 : TypedNullArray(args0) ? 0 : 2;
+			if (null_pos < 2) {
+				auto alias = expr->GetAlias();
+				auto &args = func.GetArgumentsMutable();
+				vector<ExprPtr> set_args;
+				set_args.push_back(std::move(args[1 - null_pos].GetExpressionMutable()));
+				set_args.push_back(std::move(args[null_pos].GetExpressionMutable()));
+				set_args.push_back(ConstantExpression::String(name));
+				set_args.push_back(ConstantExpression::Boolean(null_pos == 1));
+				expr = make_uniq<FunctionExpression>(
+				    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("array_set_null")),
+				    std::move(set_args));
+				expr->SetAlias(alias);
 				return;
 			}
 		}
@@ -3557,8 +3635,11 @@ private:
 		// (array_union / array_intersect / array_except / arrays_overlap are NullIntolerant: with a NULL literal other
 		// input NullPropagation makes the call NULL before the array is evaluated, so it keeps the macro, whose guard
 		// folds: arrays_overlap(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>)) is NULL, live 3.5.10; seed 9171)
+		// (also a call that reads no column over a NULL literal, which ConstantFolding makes one first:
+		// array_union(array_insert(ai, 0, 0), array_insert(CAST(NULL AS ARRAY<INT>), 1, 1)) is NULL, live 3.5.10; the
+		// macro's array_widen folds it)
 		if (!insert) {
-			if (IsNullLiteral(func.GetArguments()[1].GetExpression())) {
+			if (NullInputConstant(func.GetArguments()[1].GetExpression())) {
 				return;
 			}
 		}
