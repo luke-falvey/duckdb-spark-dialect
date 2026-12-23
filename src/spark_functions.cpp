@@ -23175,6 +23175,24 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CseCount(child, counts); });
 }
 
+//! Expression::CanThrow where the alias cast of a CHAR(n) / VARCHAR(n) column (a CseLeaf) raises nothing: vc || ti read
+//! twice is hoisted by Spark, but cannot raise
+static bool CseCanThrow(const Expression &expr) {
+	if (CseLeaf(expr)) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr.Cast<BoundFunctionExpression>().Function();
+		if (func.GetErrorMode() == FunctionErrors::CAN_THROW_RUNTIME_ERROR || func.HasBindLambdaCallback()) {
+			return expr.CanThrow();
+		}
+	}
+	bool can_throw = false;
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { can_throw = can_throw || CseCanThrow(child); });
+	return can_throw;
+}
+
 static bool MarkEager(const Expression &expr, CseCounts &counts,
                       unordered_set<const Expression *> &eager) {
 	bool holds = false;
@@ -23183,7 +23201,7 @@ static bool MarkEager(const Expression &expr, CseCounts &counts,
 	});
 	if (!holds && !CseLeaf(expr) && expr.CanThrow()) {
 		// (a repeated foldable subtree that folds is a literal to Spark, not hoisted)
-		holds = counts.CountOf(expr) >= 2 && !counts.FoldedLiteral(expr);
+		holds = counts.CountOf(expr) >= 2 && !counts.FoldedLiteral(expr) && CseCanThrow(expr);
 	}
 	if (holds) {
 		eager.insert(&expr);

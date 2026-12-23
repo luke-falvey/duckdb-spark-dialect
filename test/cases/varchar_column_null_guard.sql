@@ -17,3 +17,9 @@ SELECT id, rpad(st.b || if(b, NULL, g), 0, regexp_extract(ch || vc, '([a-z]+)', 
 SELECT id, contains(st.b || if(b, NULL, ch), regexp_extract(vc || ti, '([a-z]+)', 2)), vc || ti FROM vng WHERE b ORDER BY id;
 
 SELECT id, lpad(st.b, 0, regexp_extract(vc || ti, '([a-z]+)', 2)), sha1(vc) FROM vng WHERE b ORDER BY id;
+
+-- repeated and hoisted, but vc || ti itself cannot raise
+SELECT id, lpad(st.b || if(b, NULL, ch) || st.b, 0, regexp_extract(vc || ti, '([a-z]+)', 2)), vc || ti FROM vng WHERE b ORDER BY id;
+
+-- the failing call itself repeated: evaluated for every row
+SELECT id, lpad(st.b || if(b, NULL, ch), 0, regexp_extract(vc || ti, '([a-z]+)', 2)), regexp_extract(vc || ti, '([a-z]+)', 2) FROM vng WHERE b ORDER BY id;
