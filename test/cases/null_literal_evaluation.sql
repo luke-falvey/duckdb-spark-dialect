@@ -49,3 +49,12 @@ SELECT transform(array(1), x -> arrays_overlap(array_insert(a, 0, 0), CAST(NULL 
 SELECT id, array_union(array_insert(ai, 0, 0), array_insert(CAST(NULL AS ARRAY<INT>), 1, 1)) FROM nle ORDER BY id;
 
 SELECT id, array_except(array_insert(ai, 1, 9), array_insert(CAST(NULL AS ARRAY<INT>), 1, 1)), array_intersect(ai, array_insert(ai, 1, 1)) FROM nle ORDER BY id;
+
+-- several inputs before the NULL literal, left to right up to the first NULL one
+SELECT id, arrays_zip(ai, array_insert(array(1), 0, id), CAST(NULL AS ARRAY<INT>)) FROM nle WHERE ai IS NULL ORDER BY id;
+
+SELECT id, arrays_zip(ai, array_insert(array(1), 0, id), CAST(NULL AS ARRAY<INT>)) FROM nle WHERE ai IS NOT NULL ORDER BY id;
+
+SELECT id, map_concat(m, map_from_arrays(array_insert(array(s2), 0, 'a'), ai), CAST(NULL AS MAP<STRING, INT>)) FROM nle WHERE m IS NULL ORDER BY id;
+
+SELECT id, map_concat(m, map_from_arrays(array_insert(array(s2), 0, 'a'), ai), CAST(NULL AS MAP<STRING, INT>)) FROM nle WHERE m IS NOT NULL ORDER BY id;

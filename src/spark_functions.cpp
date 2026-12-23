@@ -22992,7 +22992,17 @@ static void CollectAggregateGroups(LogicalOperator &op, unordered_set<idx_t> &gr
 //! nullcol is NULL. Counted as Spark counts: leaves are not, a repeat is not descended into, a conditional only through
 //! the input it always evaluates (CASE's first condition, COALESCE's first argument), a higher-order function's
 //! arguments not at all. The result is the set of nodes that hold such a repeated subexpression that can raise.
+static bool IsCharVarcharType(const LogicalType &type);
+
 static bool CseLeaf(const Expression &expr) {
+	// (a CHAR(n) / VARCHAR(n) column read as VARCHAR, the dialect's cast that drops the alias: Spark reads the column as
+	// a string, no Cast; lpad(<NULL>, 0, regexp_extract(vc || ti, '([a-z]+)', 2)) next to sha1(vc) keeps its guard,
+	// tables seed 409180)
+	if (BoundCastExpression::IsCast(expr) && expr.GetReturnType().id() == LogicalTypeId::VARCHAR) {
+		auto &child = BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>());
+		return child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+		       IsCharVarcharType(child.GetReturnType());
+	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
 	case ExpressionClass::BOUND_CONSTANT:

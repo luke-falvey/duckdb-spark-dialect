@@ -3579,6 +3579,21 @@ private:
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		bool insert = name == "array_insert";
 		auto &schema = func.GetQualifiedName().Schema().GetIdentifierName();
+		if (name == "array_remove" && (schema.empty() || StringUtil::CIEquals(schema, SPARK_SCHEMA)) &&
+		    func.GetArguments().size() == 2 && !func.GetArguments()[0].HasName() && !func.GetArguments()[1].HasName() &&
+		    !func.Filter() && !func.Distinct() && TypedNullArray(func.GetArguments()[0].GetExpression())) {
+			// (NullIntolerant: NULL before the value is evaluated)
+			auto alias = expr->GetAlias();
+			vector<ExprPtr> remove_args;
+			for (auto &arg : func.GetArgumentsMutable()) {
+				remove_args.push_back(std::move(arg.GetExpressionMutable()));
+			}
+			expr = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("array_remove_null")),
+			    std::move(remove_args));
+			expr->SetAlias(alias);
+			return;
+		}
 		if ((!schema.empty() && !StringUtil::CIEquals(schema, SPARK_SCHEMA)) || !SharedArrayCalls().count(name) ||
 		    func.GetArguments().size() != (insert ? 3 : 2) || func.Filter() || func.Distinct()) {
 			return;
