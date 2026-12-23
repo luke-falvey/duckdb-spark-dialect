@@ -22,7 +22,7 @@ SELECT id, transform(array(1), y -> transform(sa, b -> b.k + y)), transform(sa, 
 
 SELECT id, aggregate(sa, 0, (acc, b) -> acc + coalesce(b.k, 0)), array_sort(transform(sa, b -> b.k), (b, t) -> b - t) FROM lpr b;
 
-SELECT id, map_filter(map('a', st), (a, b) -> b.k > 4) IS NULL AS e, zip_with(sa, sa, (b, t) -> b.k + t.k) FROM lpr b;
+SELECT id, map_filter(map('a', st), (a, b) -> b.k > 4) IS NULL AS e, zip_with(sa, sa, (b, t) -> b.k + t.k) AS z FROM lpr b;
 
 SELECT id FROM lpr b WHERE exists(sa, b -> b.k = 7);
 
