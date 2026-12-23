@@ -37122,6 +37122,19 @@ ExprP BindArraySetNull(FunctionBindExpressionInput &input) {
 	// (the semantic pass passes only a NULL literal or an array call whose array input is one, which is NULL before
 	// its other inputs are evaluated: Spark's ConstantFolding makes it a NULL literal, and so it is never evaluated)
 	auto &null_input = *input.children[1];
+	// (an input that is no array is refused before the NULL short-circuit: array_union(CAST(NULL AS INT), ' ') is
+	// BINARY_ARRAY_DIFF_TYPES, seed 9185; an untyped NULL is one the lenient dialect accepts as a NULL array)
+	auto input_type = ArgType(input, right ? 0 : 1), second_type = ArgType(input, right ? 1 : 0);
+	auto no_array = [](const LogicalType &type) {
+		return type.id() != LogicalTypeId::LIST && type.id() != LogicalTypeId::SQLNULL;
+	};
+	if (no_array(input_type) || no_array(second_type)) {
+		throw BinderException("[DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES] Cannot resolve \"%s\" due to data type "
+		                      "mismatch: Input to function `%s` should have been two \"ARRAY\" with same element "
+		                      "type, but it's [\"%s\", \"%s\"].",
+		                      function, function, StringUtil::Upper(SparkTypeName(input_type)),
+		                      StringUtil::Upper(SparkTypeName(second_type)));
+	}
 	FunctionBinder binder(input.context);
 	// (the element types checked as the macro's array_widen does: BINARY_ARRAY_DIFF_TYPES without a common one)
 	vector<ExprP> widen;
@@ -37130,6 +37143,9 @@ ExprP BindArraySetNull(FunctionBindExpressionInput &input) {
 	widen.push_back(make_uniq<BoundConstantExpression>(Value(function)));
 	auto other = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("array_widen"), std::move(widen));
 	auto type = function == "arrays_overlap" ? LogicalType::BOOLEAN : other->GetReturnType();
+	if (type.id() == LogicalTypeId::SQLNULL) {
+		type = null_input.GetReturnType();
+	}
 	if (type.id() != LogicalTypeId::BOOLEAN && type.id() != LogicalTypeId::LIST) {
 		throw InternalException("array_set_null: %s is not an array", other->ToString());
 	}

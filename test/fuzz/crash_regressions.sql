@@ -420,3 +420,13 @@ select sort_array(array(named_struct('a', interval 1 day), named_struct('a', int
 select array_max(array(array(timestamp_ntz'2020-01-01')));
 
 select cast(-9223372036854.775808 as interval second);
+
+-- ===== A set function's NULL short-circuit over an input that is no array (mutate seed 9185): a type error, no INTERNAL =====
+
+SELECT array_union(CAST(NULL AS INT), ' ');
+
+SELECT array_except(named_struct('a', 1), CAST(NULL AS ARRAY<INT>));
+
+SELECT array_intersect(CAST(NULL AS ARRAY<INT>), NULL);
+
+SELECT array_union((array(1), 0, 0), CAST(NULL AS ARRAY<INT>));
