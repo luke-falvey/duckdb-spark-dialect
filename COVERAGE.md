@@ -59,12 +59,16 @@ char_varchar_string_type.sql[ansi.enabled=true] PASS=51  LENIENT=0  PHASE=0  FAI
 coercion_contexts.sql                        PASS=53  LENIENT=25  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
 collect_set_aggregate.sql                    PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 column_names.sql                             PASS=84  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+combine_concats_array.sql[ansi.enabled=false] PASS=68  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+combine_concats_array.sql[ansi.enabled=true] PASS=68  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 common_types.sql                             PASS=63  LENIENT=5  PHASE=3  FAIL=0  XFAIL=0  XPASS=0
 concat_array_null_order.sql[ansi.enabled=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 concat_array_null_order.sql[ansi.enabled=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 condition_checks.sql                         PASS=8  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_branch_fold.sql[ansi.enabled=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_branch_fold.sql[ansi.enabled=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+conditional_operands_r50.sql[ansi.enabled=false] PASS=38  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+conditional_operands_r50.sql[ansi.enabled=true] PASS=38  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_predicates.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_predicates.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_views.sql                        PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -211,6 +215,8 @@ lag_array_insert_types.sql[ansi.enabled=false] PASS=24  LENIENT=8  PHASE=3  FAIL
 lag_array_insert_types.sql[ansi.enabled=true] PASS=31  LENIENT=2  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
 lag_lead_offset_types.sql[ansi.enabled=false] PASS=10  LENIENT=12  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 lag_lead_offset_types.sql[ansi.enabled=true] PASS=10  LENIENT=12  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
+lambda_parameter_relation_name.sql[ansi.enabled=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+lambda_parameter_relation_name.sql[ansi.enabled=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lambda_result_tuples.sql[ansi.enabled=false] PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lambda_result_tuples.sql[ansi.enabled=true]  PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 last_day_int_wrap.sql                        PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -265,6 +271,7 @@ null_fold_in_and_aggregate.sql[ansi.enabled=false] PASS=45  LENIENT=0  PHASE=0  
 null_fold_in_and_aggregate.sql[ansi.enabled=true] PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_input_fold_errors.sql                   PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_literal_comparisons.sql                 PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+null_literal_evaluation.sql                  PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_test_fold_rows.sql[ansi.enabled=false]  PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_test_fold_rows.sql[ansi.enabled=true]   PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_type_argument_coercion.sql[ansi.enabled=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -278,6 +285,10 @@ operators.sql                                PASS=106  LENIENT=0  PHASE=0  FAIL=
 or_chain_guards.sql[ansi.enabled=false]      PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 or_chain_guards.sql[ansi.enabled=true]       PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ordering_nested.sql                          PASS=57  LENIENT=17  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+outer_join_bare_condition.sql[ansi.enabled=false_charAsVarchar=false] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+outer_join_bare_condition.sql[ansi.enabled=false_charAsVarchar=true] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+outer_join_bare_condition.sql[ansi.enabled=true_charAsVarchar=false] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+outer_join_bare_condition.sql[ansi.enabled=true_charAsVarchar=true] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 pad_array_limit.sql                          PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 parse_order.sql                              PASS=129  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 parser_rules_p3c.sql                         PASS=56  LENIENT=10  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
@@ -529,6 +540,8 @@ simplified_branch_fold_error.sql[ansi.enabled=false] PASS=12  LENIENT=0  PHASE=0
 simplified_branch_fold_error.sql[ansi.enabled=true] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 simplify_casts.sql                           PASS=56  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 simplify_casts_collapse.sql                  PASS=57  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+size_map_conditionals.sql                    PASS=24  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+size_map_nothrow_operands.sql                PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 size_map_operands.sql                        PASS=39  LENIENT=0  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__ansi__array.sql                PASS=74  LENIENT=2  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__ansi__cast.sql                 PASS=95  LENIENT=9  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -897,8 +910,11 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 unknown_bound_statistics.sql                 PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 user_feedback.sql                            PASS=38  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 using_join_qualified.sql                     PASS=39  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+using_key_in_lambda.sql[ansi.enabled=false]  PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+using_key_in_lambda.sql[ansi.enabled=true]   PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=355  LENIENT=8  PHASE=1  FAIL=0  XFAIL=9  XPASS=0
+varchar_column_null_guard.sql                PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 view_ansi_setting.sql                        PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 view_guard_fold_errors.sql                   PASS=24  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 view_macro_fold_errors.sql                   PASS=24  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -907,7 +923,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=89001  LENIENT=6014  PHASE=1301  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=89391  LENIENT=6014  PHASE=1301  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -964,12 +980,16 @@ char_varchar_string_type.sql[ansi.enabled=true] PASS=51  LENIENT=0  PHASE=0  FAI
 coercion_contexts.sql                        PASS=80  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 collect_set_aggregate.sql                    PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 column_names.sql                             PASS=84  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+combine_concats_array.sql[ansi.enabled=false] PASS=68  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+combine_concats_array.sql[ansi.enabled=true] PASS=68  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 common_types.sql                             PASS=71  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 concat_array_null_order.sql[ansi.enabled=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 concat_array_null_order.sql[ansi.enabled=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 condition_checks.sql                         PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_branch_fold.sql[ansi.enabled=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_branch_fold.sql[ansi.enabled=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+conditional_operands_r50.sql[ansi.enabled=false] PASS=38  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+conditional_operands_r50.sql[ansi.enabled=true] PASS=38  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_predicates.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_predicates.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 conditional_views.sql                        PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1116,6 +1136,8 @@ lag_array_insert_types.sql[ansi.enabled=false] PASS=35  LENIENT=0  PHASE=0  FAIL
 lag_array_insert_types.sql[ansi.enabled=true] PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lag_lead_offset_types.sql[ansi.enabled=false] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lag_lead_offset_types.sql[ansi.enabled=true] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+lambda_parameter_relation_name.sql[ansi.enabled=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+lambda_parameter_relation_name.sql[ansi.enabled=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lambda_result_tuples.sql[ansi.enabled=false] PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 lambda_result_tuples.sql[ansi.enabled=true]  PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 last_day_int_wrap.sql                        PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1170,6 +1192,7 @@ null_fold_in_and_aggregate.sql[ansi.enabled=false] PASS=45  LENIENT=0  PHASE=0  
 null_fold_in_and_aggregate.sql[ansi.enabled=true] PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_input_fold_errors.sql                   PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_literal_comparisons.sql                 PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+null_literal_evaluation.sql                  PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_test_fold_rows.sql[ansi.enabled=false]  PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_test_fold_rows.sql[ansi.enabled=true]   PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 null_type_argument_coercion.sql[ansi.enabled=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1183,6 +1206,10 @@ operators.sql                                PASS=106  LENIENT=0  PHASE=0  FAIL=
 or_chain_guards.sql[ansi.enabled=false]      PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 or_chain_guards.sql[ansi.enabled=true]       PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ordering_nested.sql                          PASS=74  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+outer_join_bare_condition.sql[ansi.enabled=false_charAsVarchar=false] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+outer_join_bare_condition.sql[ansi.enabled=false_charAsVarchar=true] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+outer_join_bare_condition.sql[ansi.enabled=true_charAsVarchar=false] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+outer_join_bare_condition.sql[ansi.enabled=true_charAsVarchar=true] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 pad_array_limit.sql                          PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 parse_order.sql                              PASS=129  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 parser_rules_p3c.sql                         PASS=66  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
@@ -1434,6 +1461,8 @@ simplified_branch_fold_error.sql[ansi.enabled=false] PASS=12  LENIENT=0  PHASE=0
 simplified_branch_fold_error.sql[ansi.enabled=true] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 simplify_casts.sql                           PASS=56  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 simplify_casts_collapse.sql                  PASS=57  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+size_map_conditionals.sql                    PASS=24  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+size_map_nothrow_operands.sql                PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 size_map_operands.sql                        PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__ansi__array.sql                PASS=76  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__ansi__cast.sql                 PASS=104  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1802,8 +1831,11 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 unknown_bound_statistics.sql                 PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 user_feedback.sql                            PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 using_join_qualified.sql                     PASS=39  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+using_key_in_lambda.sql[ansi.enabled=false]  PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+using_key_in_lambda.sql[ansi.enabled=true]   PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=371  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+varchar_column_null_guard.sql                PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 view_ansi_setting.sql                        PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 view_guard_fold_errors.sql                   PASS=24  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 view_macro_fold_errors.sql                   PASS=24  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1812,7 +1844,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=96313  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=96703  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1832,13 +1864,13 @@ TOTAL                                        PASS=96313  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 51415 of 51417 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 51738 of 51740 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 42801 of 42817 compared cases (100.0%): every case where Spark and the dialect both raise an error; 1026 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 42868 of 42884 compared cases (100.0%): every case where Spark and the dialect both raise an error; 1028 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 42808 of 42817 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 42875 of 42884 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
