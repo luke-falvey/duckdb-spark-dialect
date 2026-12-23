@@ -2394,6 +2394,7 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	ScalarFunction name_matches(Identifier("spark_name_matches"), {varchar, varchar}, LogicalType::BOOLEAN,
 	                            NameMatchesFunction);
 	name_matches.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	name_matches.SetFallible(); // (no stack for a match over a 1 MB pattern: SparkRunRegexFallback; sign-off seed 9204)
 	loader.RegisterFunction(name_matches);
 	ScalarFunction db_props_text(Identifier("spark_meta_db_props_text"), {PropsType()}, varchar,
 	                             MetaDbPropsTextFunction);
