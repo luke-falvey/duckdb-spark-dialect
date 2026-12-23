@@ -430,3 +430,9 @@ SELECT array_except(named_struct('a', 1), CAST(NULL AS ARRAY<INT>));
 SELECT array_intersect(CAST(NULL AS ARRAY<INT>), NULL);
 
 SELECT array_union((array(1), 0, 0), CAST(NULL AS ARRAY<INT>));
+
+-- ===== A failed branch fold that only Spark folds (sanitizer sign-off seed 9204): NULL_MAP_KEY, no assertion =====
+
+SELECT id, if(true, map_contains_key(map(NULL, 1), 'a'), false) FROM range(0);
+
+SELECT id FROM range(0) WHERE if(true, map_contains_key(map(NULL, 1), 'a'), false);

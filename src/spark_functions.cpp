@@ -17230,12 +17230,25 @@ static bool IsFailedBranchFold(const Expression &expr) {
 	return entry != failed_branch_folds.end() && entry->second->Equals(expr);
 }
 
+//! ExpressionExecutor::TryEvaluateScalar for what Spark folds, also a FoldsOnlyForSpark expression (not foldable for
+//! DuckDB, whose debug build asserts IsFoldable unless told otherwise; sign-off seed 9204)
+static bool TryEvaluateSparkFold(ClientContext &context, const Expression &expr, Value &result) {
+	try {
+		result = ExpressionExecutor::EvaluateScalar(context, expr, true);
+		return true;
+	} catch (InternalException &) {
+		throw;
+	} catch (...) {
+		return false;
+	}
+}
+
 //! The maximal foldable parts of `expr` whose folding fails (ConstantFolding top-down: a foldable node is folded whole;
 //! the test RaiseFoldErrors evaluates a node whole by)
 static void MarkFailedBranchFolds(ClientContext &context, const Expression &expr) {
 	if (((expr.IsFoldable() && !expr.IsVolatile()) || FoldsOnlyForSpark(expr)) && !ContainsSubquery(expr)) {
 		Value value;
-		if (expr.CanThrow() && !ExpressionExecutor::TryEvaluateScalar(context, expr, value)) {
+		if (expr.CanThrow() && !TryEvaluateSparkFold(context, expr, value)) {
 			failed_branch_folds[&expr] = expr.Copy();
 		}
 		return;
@@ -17356,7 +17369,7 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 		}
 		RaiseFoldErrors(context, *child);
 		Value value;
-		if (leading && ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
+		if (leading && TryEvaluateSparkFold(context, *child, value) && !value.IsNull() &&
 		    value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() == is_or) {
 			decided = true;
 		}
