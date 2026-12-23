@@ -1691,7 +1691,10 @@ ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! NULL if any of the (copied) inputs is NULL, else result: Spark's higher-order and zip functions return NULL
-//! for a NULL array or map, where DuckDB's list functions treat it as empty
+//! for a NULL array or map, where DuckDB's list functions treat it as empty. They evaluate their inputs left to right
+//! and stop at the first NULL one: the inputs before it are still evaluated (spark_eval_discard), also where a NULL
+//! literal folds the guard (zip_with / arrays_zip(<failing>, CAST(NULL AS ARRAY<INT>)) raise, zip_with / arrays_zip(
+//! NULL, <failing>) are NULL; live 3.5.10)
 ExprPtr NullIfAnyNull(const vector<ExprPtr> &inputs, ExprPtr result) {
 	ExprPtr any_null;
 	for (auto &input : inputs) {
@@ -1703,12 +1706,34 @@ ExprPtr NullIfAnyNull(const vector<ExprPtr> &inputs, ExprPtr result) {
 	if (!any_null) {
 		return result;
 	}
+	ExprPtr null_result = ConstantExpression::Null();
+	if (inputs.size() > 1) {
+		// (which input is the first NULL one: the ones before it are evaluated)
+		auto first_null = make_uniq<CaseExpression>();
+		for (idx_t i = 0; i < inputs.size(); i++) {
+			CaseCheck check;
+			check.when_expr = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, inputs[i]->Copy());
+			if (i == 0) {
+				check.then_expr = ConstantExpression::Null();
+			} else {
+				vector<ExprPtr> args;
+				args.push_back(ConstantExpression::Null());
+				for (idx_t j = 0; j < i; j++) {
+					args.push_back(inputs[j]->Copy());
+				}
+				check.then_expr = SparkCall("spark_eval_discard", std::move(args));
+			}
+			first_null->CaseChecksMutable().push_back(std::move(check));
+		}
+		first_null->ElseMutable() = ConstantExpression::Null();
+		null_result = std::move(first_null);
+	}
 	auto guarded = make_uniq<CaseExpression>();
 	CaseCheck check;
 	// (tagged: the dialect's own guard, which Spark's SimplifyConditionals never sees: zip_with(NULL, ai, f) is NULL
 	// row by row, not a NULL literal)
 	check.when_expr = SparkCall("hof_null_guard", std::move(any_null));
-	check.then_expr = ConstantExpression::Null();
+	check.then_expr = std::move(null_result);
 	guarded->CaseChecksMutable().push_back(std::move(check));
 	guarded->ElseMutable() = std::move(result);
 	return std::move(guarded);
@@ -5534,9 +5559,11 @@ bool ArraysZipName(const CaseExpression &expr, string &out) {
 			return false;
 		}
 	}
-	auto &then = *expr.CaseChecks()[0].then_expr;
-	if (then.GetExpressionClass() != ExpressionClass::CONSTANT ||
-	    !then.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+	const ParsedExpression *then = expr.CaseChecks()[0].then_expr.get();
+	// (NullIfAnyNull's THEN: NULL, or with several inputs the CASE that evaluates the inputs before the first NULL)
+	bool null_then = then->GetExpressionClass() == ExpressionClass::CONSTANT &&
+	                 then->Cast<ConstantExpression>().GetLiteral().ToValue().IsNull();
+	if (!null_then && then->GetExpressionClass() != ExpressionClass::CASE) {
 		return false;
 	}
 	string text;
