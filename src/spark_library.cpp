@@ -3759,6 +3759,17 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		reg_fallible(std::move(raise_shared));
 	}
 	{
+		// spark_array_error(message, array): error(message) for a collection function's argument check (slice's
+		// start / length), the array an argument of its own so that the nullability model reads the array as Spark
+		// does (Slice is nullable only as its children are: count(slice(array(0, 2), 2, -1)) is count(1), CI seed
+		// 9175), not a len(array) the binder folds into the message. VOLATILE as error() is, for DuckDB only
+		ScalarFunction array_error(Identifier("spark_array_error"), {LogicalType::VARCHAR, LogicalType::ANY},
+		                           LogicalType::SQLNULL, RaiseSharedKernel);
+		array_error.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		array_error.SetVolatile();
+		reg_fallible(std::move(array_error));
+	}
+	{
 		ScalarFunction regex_column(Identifier("regex_column_match"),
 		                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT},
 		                            LogicalType::BOOLEAN, RegexColumnMatchKernel);
