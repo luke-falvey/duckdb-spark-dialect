@@ -18795,66 +18795,8 @@ static bool SparkNullLiteral(const Expression &e) {
 	return null_child;
 }
 
-static bool NullLiteralThroughCasts(ClientContext &context, const Expression &expr);
-
-//! NullPropagation of a set function in its shared form, invoke(lambda __spark_ia: array_union(__spark_ia, b), <array>)
-//! (spark_semantics.cpp ShareNestedArrayInsert), whose `b` reads a column that turned out to be a NULL literal (a
-//! subquery's CAST(NULL AS ARRAY<INT>) AS n): the NullIntolerant call is NULL and <array> is never evaluated, as the
-//! macro's own guard, array_pair(a, b) IS NULL OR b IS NULL, folds in a call that is not shared (live 3.5.10). Not
-//! array_insert, which evaluates its array first
-static bool SharedSetFunctionOverNull(ClientContext &context, const Expression &expr) {
-	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-		return false;
-	}
-	auto &func = expr.Cast<BoundFunctionExpression>();
-	auto &children = func.GetChildren();
-	if (func.Function().GetName().GetIdentifierName() != "invoke" || children.size() < 3 ||
-	    children[0]->GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
-		return false;
-	}
-	auto &lambda = children[0]->Cast<BoundLambdaExpression>();
-	auto &names = lambda.ParameterNames();
-	if (names.size() != 1 || !StringUtil::StartsWith(names[0].GetIdentifierName(), "__spark_ia") ||
-	    !lambda.LambdaExpr() || lambda.LambdaExpr()->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
-		return false;
-	}
-	// (the set functions' bodies: the guard, and arrays_overlap's true / NULL tests; array_insert's has more)
-	auto &checks = lambda.LambdaExpr()->Cast<BoundCaseExpression>().CaseChecks();
-	if (checks.empty() || checks.size() > 3 ||
-	    checks[0].when_expr->GetExpressionType() != ExpressionType::CONJUNCTION_OR) {
-		return false;
-	}
-	auto &tests = checks[0].when_expr->Cast<BoundConjunctionExpression>().GetChildren();
-	if (tests.size() != 2 || tests[1]->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL) {
-		return false;
-	}
-	auto right = tests[1]->Cast<BoundOperatorExpression>().GetChildren()[0]->Copy();
-	bool arguments = true;
-	std::function<void(unique_ptr<Expression> &)> substitute = [&](unique_ptr<Expression> &node) {
-		if (node->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-			// (one parameter: input 0 is the array, children[1], and the captures follow in order)
-			auto index = node->Cast<BoundReferenceExpression>().Index() + 1;
-			if (index < 2 || index >= children.size()) {
-				arguments = false;
-				return;
-			}
-			node = children[index]->Copy();
-			return;
-		}
-		ExpressionIterator::EnumerateChildren(*node, substitute);
-	};
-	substitute(right);
-	return arguments && (SparkNullLiteral(*right) || NullLiteralThroughCasts(context, *right));
-}
-
 static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false,
                                       bool local = false) {
-	if (!local && !in_values && SharedSetFunctionOverNull(context, *expr)) {
-		auto alias = expr->GetAlias();
-		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
-		expr->SetAlias(alias);
-		return;
-	}
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child, in_values, local);
 	});
@@ -29939,9 +29881,8 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 			null_argument = true;
 			break;
 		}
-		// (a VOLATILE argument too: array_insert's index-0 error() makes it one, and concat(array_insert(ai, 0, 0),
-		// CAST(NULL AS ARRAY<INT>)) raises, live 3.5.10)
-		if ((!arg->IsFoldable() || ContainsHigherOrderFunction(*arg)) && !ContainsSubquery(*arg)) {
+		if ((!arg->IsFoldable() || ContainsHigherOrderFunction(*arg)) && !arg->IsVolatile() &&
+		    !ContainsSubquery(*arg)) {
 			columns.push_back(arg->Copy());
 		}
 	}
