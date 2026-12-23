@@ -154,4 +154,5 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_to_string@@", SparkNullRule::CUSTOM, "Cast(_, StringType)"},
     {"invoke", SparkNullRule::CUSTOM, "the dialect's evaluate-once wrapper: its lambda over the arguments"},
     {"error", SparkNullRule::CUSTOM, "ArrayInsert's index-0 branch (the dialect's raise)"},
+    {"spark_array_error", SparkNullRule::CUSTOM, "Slice's start / length error (the dialect's raise): nullable as its array"},
 };
