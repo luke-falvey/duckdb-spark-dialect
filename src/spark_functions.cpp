@@ -30279,7 +30279,7 @@ static int64_t MapSizeOperands(const Expression &base, ClientContext &context, b
 		}
 		return list;
 	};
-	auto operand = [&](const Expression &item) {
+	std::function<bool(const Expression &)> operand = [&](const Expression &item) -> bool {
 		const Expression *e = &item;
 		while (true) {
 			if (e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
@@ -30298,6 +30298,25 @@ static int64_t MapSizeOperands(const Expression &base, ClientContext &context, b
 				// (if(false, k, i), CASE WHEN true THEN i ..., coalesce(1, k): SimplifyConditionals first)
 				e = branch;
 				continue;
+			}
+			// CreateArray, CreateNamedStruct and CreateMap are NoThrow: no side effect when their operands have none
+			// (size(map(s2, (i, k))), map(s2, array(i)), map(s2, map(k, i)) are 1 over a NULL s2, live 3.5.10; tables
+			// seeds 409183 / 109184)
+			const Expression *nested_keys = nullptr;
+			const Expression *nested_values = nullptr;
+			if (MapConstructorLists(context, *e, nested_keys, nested_values)) {
+				return operand(*unwrap(nested_keys)) && operand(*unwrap(nested_values));
+			}
+			if (e->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &name = e->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+				if (name == "list_value" || name == "struct_pack" || name == "row") {
+					for (auto &child : e->Cast<BoundFunctionExpression>().GetChildren()) {
+						if (!operand(*child)) {
+							return false;
+						}
+					}
+					return true;
+				}
 			}
 			auto input = SparkCastInput(*e, ansi);
 			if (!input) {
