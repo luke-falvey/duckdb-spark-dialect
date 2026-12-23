@@ -480,3 +480,32 @@ raising where Spark succeeds. Masking risk (accepted by the coordinator): Spark'
 "long overflow" message, which the dialect keeps, so a genuine over-raise elsewhere in a statement with sum( is
 covered too; the signature cannot tell where the overflow came from."""
 example = "SELECT sum(v) FROM VALUES (9223372036854775807L), (1L), (-1L) AS t(v)"
+
+[[difference]]
+signature = "duck_error|Binder Error: No function matches the given name and argument types*"
+sql = '(?i)\b[lr]pad\s*\('
+reason = """lpad / rpad with a padding operand (or, with a padding, a padded value) that is a column of another type than
+STRING / BINARY: Spark casts it to STRING implicitly (rpad('ab', 5, i) is 'ab111' for i = 1), the dialect casts only a
+constant there (rpad('ab', 5, 1) matches) and raises a bind error for a column. An error where Spark has a value, never
+a wrong value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109185). Write CAST(i AS STRING)."""
+example = "SELECT rpad('ab', 5, i) FROM VALUES (1) AS t(i)"
+
+[[difference]]
+signature = "duck_error|*CAST_INVALID_INPUT]*"
+sql = '(?i)\bright\s*\(.*,\s*-\s*\d+\s*\)'
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """right(x, n) is If(IsNull(x), NULL, If(n <= 0, '', substring(x, -n))) in Spark, so with a constant n <= 0 and an x
+that cannot be NULL (CAST(a <=> b AS STRING)) x is never evaluated and an ANSI cast error inside it is not raised; the
+dialect evaluates x and raises CAST_INVALID_INPUT. An error where Spark has a value, never a wrong value (sign-off rule:
+documented, not fixed; tables conf-fuzz seed 109185). Over a VALUES inline table both answer ''."""
+example = "SELECT right(CAST(concat('a', id) <=> 1 AS STRING), -1) FROM range(1)"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?is)\bsize\s*\(\s*map\s*\(.*\bif\s*\(.*\bJOIN\b'
+reason = """Plan-dependent (sign-off rule: documented, not fixed; conf-fuzz seed 209185): in the select list above a join Spark
+does not build a map that only size() reads, so size(map(k, 2)) is 1 for a NULL k (without the join it raises
+NULL_MAP_KEY). The dialect does the same, except when the select list also holds an if() whose constant condition folds
+to a struct field or column (`if(NULL, a.st.a, a.bi)`): there it builds the map and raises. An error where Spark has a
+value, never a wrong value."""
+example = "SELECT size(map(a.st.b, 2)) AS n, if(NULL, a.st.a, a.v) AS x FROM VALUES (1, named_struct('a', 1, 'b', 'x'), 5), (2, named_struct('a', 2, 'b', CAST(NULL AS STRING)), 6) AS a(k, st, v) JOIN VALUES (1), (2) AS b(k) ON a.k = b.k"

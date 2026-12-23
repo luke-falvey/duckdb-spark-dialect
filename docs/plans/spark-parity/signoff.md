@@ -327,6 +327,13 @@ cases) is documented as a narrow known difference. One more nightly (seed 9185) 
 seven sign-off seeds 9201-9207, judged by the same rule: a wrong result, crash or internal error fails sign-off.
 This rule decides what fails sign-off; where "Clean means" above is stricter, the rule applies.
 
+**Nightly seed 9185 (run 51432611951, on round 50's 51816991).** Clean: isolation-budget, mutate-sanitizer,
+sweep-differential. mutate-release: one internal error in the set functions' NULL short-circuit
+(`array_union(CAST(NULL AS INT), ' ')`), fixed in 8b626e5d with its queries in `crash_regressions.sql`. tables (seed
+109185) and conf-fuzz (seed 209185): three findings, each an error where Spark has a value, documented as known
+differences (lpad / rpad over a non-string column, `right(x, -1)` under ANSI, `size(map(..))` above a join next to a
+constant `if`). No wrong result.
+
 Landing is a merge train: each session pushes a gated head, and the coordinator merges it into the integration
 branch. CI on the integration merge is the gate.
 
