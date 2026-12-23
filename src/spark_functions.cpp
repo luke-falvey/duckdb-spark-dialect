@@ -11943,7 +11943,7 @@ bool IsErrorCall(const Expression &expr) {
 		return false;
 	}
 	auto &name = e->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-	return name == "error" || name == "raise_shared" || name == "spark_array_error";
+	return name == "error" || name == "raise_shared";
 }
 
 } // namespace
@@ -12365,11 +12365,6 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 			arguments.push_back(children[i].get());
 		}
 		return SparkNullable(*children[0]->Cast<BoundLambdaExpression>().LambdaExpr(), &arguments);
-	}
-	if (string(key) == "spark_array_error") {
-		// a collection function's argument check over its array (slice's start / length): Slice is nullable only as
-		// its array is (its other children are not NULL in this branch)
-		return children.size() != 2 || SparkNullable(*children[1], sources);
 	}
 	if (string(key) == "error" || string(key) == "raise_shared") {
 		// ArrayInsert's index-0 branch once its constant position is folded (the macro's ELSE): ArrayInsert is nullable
@@ -13784,7 +13779,7 @@ bool SparkIsNondeterministic(const Expression &expr) {
 		// seed 9132: CASE date_format(make_date(...), ...) WHEN a.ast[5] THEN a.bin ELSE a.bin END is a.bin)
 		auto &own_name = func.Function().GetName().GetIdentifierName();
 		own = (func.Function().GetStability() == FunctionStability::VOLATILE && own_name != "error" &&
-		       own_name != "spark_array_error" && !IsMapKeyCheckKernel(func)) ||
+		       !IsMapKeyCheckKernel(func)) ||
 		      own_name == "spark_nondeterministic_value" || own_name == "spark_nondeterministic_nullable";
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
@@ -17982,7 +17977,7 @@ static SparkFold SparkFoldChildren(ClientContext &context, const Expression &exp
 				return false;
 			}
 			auto &raise = plain->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-			return raise == "error" || raise == "raise_shared" || raise == "spark_array_error";
+			return raise == "error" || raise == "raise_shared";
 		};
 		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 			Value ignored;
