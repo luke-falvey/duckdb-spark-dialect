@@ -1424,9 +1424,11 @@ private:
 			UnpivotExcludeNulls(select.from_table);
 			TableRefs(*select.from_table, scope);
 			RelationAsColumn(select);
+			LambdaParameterFields(select);
 			AliasedJoinDuplicates(select);
 			UsingHiddenKeyReferences(select);
 			AliasFieldReferences(select);
+			LateralAliasConcats(select);
 			JoinKeysFirst(select);
 		}
 		IdentifierFieldsAsColumns(select);
@@ -2491,6 +2493,126 @@ private:
 		rewrite(select.having);
 	}
 
+	//! The parameters of the lambdas around an expression: a name that is one of them is no column there. (A lambda's
+	//! body is checked like the rest of the query: it is the user's, or holds arguments ShareNestedArrayInsert moved
+	//! into one.)
+	struct LambdaScopes {
+		vector<case_insensitive_set_t> params;
+
+		void Visit(LambdaExpression &lambda, const std::function<void(ExprPtr &)> &visit_body) {
+			case_insensitive_set_t names;
+			string error;
+			for (auto &param : lambda.ExtractColumnRefExpressions(error)) {
+				names.insert(param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			}
+			if (!error.empty() || !lambda.RightMutable()) {
+				return; // (the binder reports it)
+			}
+			params.push_back(std::move(names));
+			visit_body(lambda.RightMutable());
+			params.pop_back();
+		}
+		//! the reference reads a parameter (or a field of one)
+		bool Reads(const ColumnRefExpression &ref) const {
+			for (auto &names : params) {
+				if (names.count(ref.ColumnNames()[0].GetIdentifierName())) {
+					return true;
+				}
+			}
+			return false;
+		}
+	};
+
+	//! b -> b.k in a query with a relation b, or with a column b: the parameter wins in Spark (ResolveLambdaVariables), so
+	//! b.k is its field k; DuckDB reads the relation's column k, or a field of the column b. A parameter whose fields
+	//! the body reads gets a name no relation or column has (a generated column name shows no parameter's name).
+	void LambdaParameterFields(SelectNode &select) {
+		// the references to the parameter `name` below `expr`: is one b.field, or (`renamed` not empty) rename them
+		std::function<bool(ExprPtr &, const string &, const string &)> references =
+		    [&](ExprPtr &expr, const string &name, const string &renamed) {
+			    if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				    return false; // (a subquery does not see the parameters)
+			    }
+			    if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				    auto &parts = expr->Cast<ColumnRefExpression>().ColumnNamesMutable();
+				    if (!StringUtil::CIEquals(parts[0].GetIdentifierName(), name)) {
+					    return false;
+				    }
+				    if (!renamed.empty()) {
+					    parts[0] = Identifier(renamed);
+				    }
+				    return parts.size() > 1;
+			    }
+			    if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+				    auto &lambda = expr->Cast<LambdaExpression>();
+				    string error;
+				    for (auto &param : lambda.ExtractColumnRefExpressions(error)) {
+					    if (StringUtil::CIEquals(
+					            param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), name)) {
+						    return false; // (another parameter of that name)
+					    }
+				    }
+				    return references(lambda.RightMutable(), name, renamed);
+			    }
+			    bool found = false;
+			    ParsedExpressionIterator::EnumerateChildren(
+			        *expr, [&](ExprPtr &child) { found = references(child, name, renamed) || found; });
+			    return found;
+		    };
+		std::function<void(ExprPtr &)> visit = [&](ExprPtr &expr) {
+			if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+				auto &lambda = expr->Cast<LambdaExpression>();
+				visit(lambda.RightMutable());
+				string error;
+				case_insensitive_set_t names;
+				for (auto &param : lambda.ExtractColumnRefExpressions(error)) {
+					names.insert(param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+				}
+				if (!error.empty()) {
+					return; // (the binder reports it)
+				}
+				for (auto &name : names) {
+					if (StringUtil::StartsWith(name, "__") || !references(lambda.RightMutable(), name, "")) {
+						continue;
+					}
+					auto renamed = "__spark_lv_" + StringUtil::Lower(name);
+					references(lambda.LeftMutable(), name, renamed);
+					references(lambda.RightMutable(), name, renamed);
+				}
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child); });
+		};
+		std::function<void(TableRef &)> conditions = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::JOIN) {
+				auto &join = ref.Cast<JoinRef>();
+				visit(join.condition);
+				conditions(*join.left);
+				conditions(*join.right);
+			}
+		};
+		conditions(*select.from_table);
+		for (auto &item : select.select_list) {
+			visit(item);
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			visit(*clause);
+		}
+		for (auto &group : select.groups.group_expressions) {
+			visit(group);
+		}
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					visit(order.expression);
+				}
+			}
+		}
+	}
+
 	//! FROM a JOIN b USING (k): the join's output has one k, a's for an inner or left join (b's for a right join, a
 	//! coalesce of both for a full join); the other side's k is a hidden column. Spark resolves b.k against the output
 	//! first (AttributeSeq.resolve), and there it is the field k of a column named b when the output has one: with two
@@ -2547,12 +2669,19 @@ private:
 			}
 			return sides;
 		};
+		LambdaScopes scopes;
 		std::function<void(ExprPtr &)> visit = [&](ExprPtr &expr) {
-			if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY ||
-			    expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+			if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+				scopes.Visit(expr->Cast<LambdaExpression>(), visit);
 				return;
 			}
 			if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				if (scopes.Reads(expr->Cast<ColumnRefExpression>())) {
+					return;
+				}
 				auto &parts = expr->Cast<ColumnRefExpression>().ColumnNames();
 				if (parts.size() == 2 && hidden.count(parts[0].GetIdentifierName()) &&
 				    keys.count(parts[1].GetIdentifierName())) {
@@ -2593,11 +2722,45 @@ private:
 		}
 	}
 
+	//! Spark computes a lateral column alias in a projection below; DuckDB binds a copy of its expression in place. An
+	//! unqualified name in a concat() that is an earlier item's alias carries that name as its alias, which the bound
+	//! copy keeps: CombineConcats (spark_functions.cpp) does not see through it. (Harmless on a column of that name.)
+	static void LateralAliasConcats(SelectNode &select) {
+		case_insensitive_set_t earlier;
+		std::function<void(ExprPtr &, bool)> visit = [&](ExprPtr &expr, bool in_concat) {
+			auto cls = expr->GetExpressionClass();
+			if (cls == ExpressionClass::SUBQUERY || cls == ExpressionClass::LAMBDA) {
+				return;
+			}
+			if (cls == ExpressionClass::COLUMN_REF) {
+				auto &parts = expr->Cast<ColumnRefExpression>().ColumnNames();
+				if (in_concat && parts.size() == 1 && expr->GetAlias().empty() &&
+				    earlier.count(parts[0].GetIdentifierName())) {
+					expr->SetAlias(parts[0]);
+				}
+				return;
+			}
+			if (cls == ExpressionClass::FUNCTION) {
+				auto &name = expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+				in_concat = in_concat || StringUtil::CIEquals(name, "concat") || StringUtil::CIEquals(name, "concat_op");
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child, in_concat); });
+		};
+		for (auto &item : select.select_list) {
+			if (!earlier.empty() && item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				visit(item, false);
+			}
+			if (!item->GetAlias().empty() && item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				earlier.insert(item->GetAlias().GetIdentifierName());
+			}
+		}
+	}
+
 	//! `(a JOIN b) j` whose two sides both have a column c: Spark's j has two columns c, and an unqualified `c` or `j.c`
 	//! is AMBIGUOUS_REFERENCE (DuckDB reads the first). Checked in the select list, WHERE and the join conditions.
 	void AliasedJoinDuplicates(SelectNode &select) {
 		vector<pair<string, case_insensitive_set_t>> aliased;
-		vector<reference<ParsedExpression>> conditions;
+		vector<reference<unique_ptr<ParsedExpression>>> conditions;
 		std::function<void(TableRef &)> walk = [&](TableRef &ref) {
 			if (ref.type == TableReferenceType::SUBQUERY && !ref.alias.empty() && ref.column_name_alias.empty()) {
 				// (a JOIN b) j as the parser writes it: SELECT * FROM (a JOIN b) AS j
@@ -2629,7 +2792,7 @@ private:
 			}
 			auto &join = ref.Cast<JoinRef>();
 			if (join.condition) {
-				conditions.push_back(*join.condition);
+				conditions.push_back(join.condition);
 			}
 			if (!ref.alias.empty() && ref.column_name_alias.empty()) {
 				vector<string> names;
@@ -2656,12 +2819,20 @@ private:
 		if (aliased.empty()) {
 			return;
 		}
-		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
-			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY || expr.GetExpressionClass() == ExpressionClass::LAMBDA) {
+		LambdaScopes scopes;
+		std::function<void(ExprPtr &)> visit = [&](ExprPtr &expr) {
+			if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 				return;
 			}
-			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-				auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+			if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+				scopes.Visit(expr->Cast<LambdaExpression>(), visit);
+				return;
+			}
+			if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				if (scopes.Reads(expr->Cast<ColumnRefExpression>())) {
+					return;
+				}
+				auto &parts = expr->Cast<ColumnRefExpression>().ColumnNames();
 				for (auto &entry : aliased) {
 					bool ambiguous = (parts.size() == 1 && entry.second.count(parts[0].GetIdentifierName())) ||
 					                 (parts.size() == 2 && StringUtil::CIEquals(parts[0].GetIdentifierName(), entry.first) &&
@@ -2675,16 +2846,14 @@ private:
 				}
 				return;
 			}
-			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child); });
 		};
 		for (auto &condition : conditions) {
 			visit(condition.get());
 		}
-		if (select.where_clause) {
-			visit(*select.where_clause);
-		}
+		visit(select.where_clause);
 		for (auto &item : select.select_list) {
-			visit(*item);
+			visit(item);
 		}
 	}
 
@@ -5039,9 +5208,17 @@ private:
 		if (!HasCaseVariants(names)) {
 			return;
 		}
+		LambdaScopes scopes;
 		std::function<bool(ParsedExpression &)> visit = [&](ParsedExpression &expr) -> bool {
 			auto expression_class = expr.GetExpressionClass();
-			if (expression_class == ExpressionClass::SUBQUERY || expression_class == ExpressionClass::LAMBDA) {
+			if (expression_class == ExpressionClass::SUBQUERY) {
+				return false;
+			}
+			if (expression_class == ExpressionClass::LAMBDA) {
+				scopes.Visit(expr.Cast<LambdaExpression>(), [&](ExprPtr &body) { visit(*body); });
+				return false;
+			}
+			if (expression_class == ExpressionClass::COLUMN_REF && scopes.Reads(expr.Cast<ColumnRefExpression>())) {
 				return false;
 			}
 			if (expression_class != ExpressionClass::COLUMN_REF) {
@@ -5118,9 +5295,17 @@ private:
 		auto relation = RelationName(ref);
 		const bool sensitive = settings.case_sensitive;
 		// the reference's new name when it was rewritten, empty otherwise
+		LambdaScopes scopes;
 		std::function<string(ParsedExpression &)> visit = [&](ParsedExpression &expr) -> string {
 			auto expression_class = expr.GetExpressionClass();
-			if (expression_class == ExpressionClass::SUBQUERY || expression_class == ExpressionClass::LAMBDA) {
+			if (expression_class == ExpressionClass::SUBQUERY) {
+				return string();
+			}
+			if (expression_class == ExpressionClass::LAMBDA) {
+				scopes.Visit(expr.Cast<LambdaExpression>(), [&](ExprPtr &body) { visit(*body); });
+				return string();
+			}
+			if (expression_class == ExpressionClass::COLUMN_REF && scopes.Reads(expr.Cast<ColumnRefExpression>())) {
 				return string();
 			}
 			if (expression_class != ExpressionClass::COLUMN_REF) {
