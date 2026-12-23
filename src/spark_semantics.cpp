@@ -1424,6 +1424,7 @@ private:
 			UnpivotExcludeNulls(select.from_table);
 			TableRefs(*select.from_table, scope);
 			RelationAsColumn(select);
+			LambdaParameterFields(select);
 			AliasedJoinDuplicates(select);
 			UsingHiddenKeyReferences(select);
 			AliasFieldReferences(select);
@@ -2521,6 +2522,96 @@ private:
 			return false;
 		}
 	};
+
+	//! b -> b.k in a query with a relation b, or with a column b: the parameter wins in Spark (ResolveLambdaVariables), so
+	//! b.k is its field k; DuckDB reads the relation's column k, or a field of the column b. A parameter whose fields
+	//! the body reads gets a name no relation or column has (a generated column name shows no parameter's name).
+	void LambdaParameterFields(SelectNode &select) {
+		// the references to the parameter `name` below `expr`: is one b.field, or (`renamed` not empty) rename them
+		std::function<bool(ExprPtr &, const string &, const string &)> references =
+		    [&](ExprPtr &expr, const string &name, const string &renamed) {
+			    if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				    return false; // (a subquery does not see the parameters)
+			    }
+			    if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				    auto &parts = expr->Cast<ColumnRefExpression>().ColumnNamesMutable();
+				    if (!StringUtil::CIEquals(parts[0].GetIdentifierName(), name)) {
+					    return false;
+				    }
+				    if (!renamed.empty()) {
+					    parts[0] = Identifier(renamed);
+				    }
+				    return parts.size() > 1;
+			    }
+			    if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+				    auto &lambda = expr->Cast<LambdaExpression>();
+				    string error;
+				    for (auto &param : lambda.ExtractColumnRefExpressions(error)) {
+					    if (StringUtil::CIEquals(
+					            param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), name)) {
+						    return false; // (another parameter of that name)
+					    }
+				    }
+				    return references(lambda.RightMutable(), name, renamed);
+			    }
+			    bool found = false;
+			    ParsedExpressionIterator::EnumerateChildren(
+			        *expr, [&](ExprPtr &child) { found = references(child, name, renamed) || found; });
+			    return found;
+		    };
+		std::function<void(ExprPtr &)> visit = [&](ExprPtr &expr) {
+			if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+				auto &lambda = expr->Cast<LambdaExpression>();
+				visit(lambda.RightMutable());
+				string error;
+				case_insensitive_set_t names;
+				for (auto &param : lambda.ExtractColumnRefExpressions(error)) {
+					names.insert(param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+				}
+				if (!error.empty()) {
+					return; // (the binder reports it)
+				}
+				for (auto &name : names) {
+					if (StringUtil::StartsWith(name, "__") || !references(lambda.RightMutable(), name, "")) {
+						continue;
+					}
+					auto renamed = "__spark_lv_" + StringUtil::Lower(name);
+					references(lambda.LeftMutable(), name, renamed);
+					references(lambda.RightMutable(), name, renamed);
+				}
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child); });
+		};
+		std::function<void(TableRef &)> conditions = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::JOIN) {
+				auto &join = ref.Cast<JoinRef>();
+				visit(join.condition);
+				conditions(*join.left);
+				conditions(*join.right);
+			}
+		};
+		conditions(*select.from_table);
+		for (auto &item : select.select_list) {
+			visit(item);
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			visit(*clause);
+		}
+		for (auto &group : select.groups.group_expressions) {
+			visit(group);
+		}
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					visit(order.expression);
+				}
+			}
+		}
+	}
 
 	//! FROM a JOIN b USING (k): the join's output has one k, a's for an inner or left join (b's for a right join, a
 	//! coalesce of both for a full join); the other side's k is a hidden column. Spark resolves b.k against the output
