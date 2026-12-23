@@ -13785,8 +13785,12 @@ bool SparkIsNondeterministic(const Expression &expr) {
 		      own_name == "spark_nondeterministic_value" || own_name == "spark_nondeterministic_nullable";
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
-	} else if (expr.IsVolatile()) {
-		// another expression class that is volatile itself: volatile unless only its children make it so
+	} else if ((expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW ||
+	            expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) &&
+	           expr.IsVolatile()) {
+		// the other two classes that can be volatile themselves: volatile unless only their children make them so
+		// (every other class is volatile only through its children, which are visited below; asking it here walks the
+		// subtree again at each level of a nested CASE)
 		bool child_volatile = false;
 		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 			child_volatile = child_volatile || child.IsVolatile();
@@ -19906,8 +19910,17 @@ static void FalseCaseConditions(ClientContext &context, unique_ptr<Expression> &
 	// has its condition rewritten as any other; conf-fuzz seed 9153)
 	bool child_conditional = ConditionalForChildren(context, *expr, in_conditional);
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !(count_argument && CountIfCase(*expr))) {
-		bool simplify = !FoldFails(context, *expr);
 		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		// (FalseForNotInWithNull reads the flag only for AND / OR, a CASE and a NULL literal: the fold walks the whole
+		// subtree, so it is not asked at each level of a nested CASE whose conditions are none of them)
+		bool reads_simplify = false;
+		for (auto &check : case_expr.CaseChecks()) {
+			auto &when = UncastConstant(*check.when_expr);
+			reads_simplify = reads_simplify || when.GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+			                 when.GetExpressionType() == ExpressionType::CONJUNCTION_OR ||
+			                 when.GetExpressionClass() == ExpressionClass::BOUND_CASE || IsNullConstant(when);
+		}
+		bool simplify = reads_simplify && !FoldFails(context, *expr);
 		if (simplify && case_expr.CaseChecks().size() == 1 && case_expr.ElseExpression() &&
 		    SparkNullable(*case_expr.CaseChecks()[0].when_expr, nullptr)) {
 			// SimplifyConditionals: CASE WHEN c THEN true ELSE false END is c AND isnotnull(c) (THEN false ELSE true:
