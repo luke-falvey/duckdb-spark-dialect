@@ -245,6 +245,17 @@ FORMS = {
     "window": ("window({}, '5 minutes').start", "TIMESTAMP '2021-01-01 00:07:30'"),
     "width_bucket": ("width_bucket({}, 0, 100, 10)", "57"),
     "width_bucket_bounds": ("width_bucket(5, 0, {}, 10)", "57"),
+    # array / map calls with a NULL literal input: the inputs Spark evaluates before it are bound once (10x per level
+    # for the set functions, 6x for map_concat, before round 50)
+    "array_union_null_right": ("array_union({}, CAST(NULL AS ARRAY<INT>))", "ai"),
+    "array_union_null_left": ("array_union(CAST(NULL AS ARRAY<INT>), {})", "ai"),
+    "array_union_insert_null": ("array_union(array_insert({}, 1, 1), CAST(NULL AS ARRAY<INT>))", "ai"),
+    "array_except_null_right": ("array_except({}, CAST(NULL AS ARRAY<INT>))", "ai"),
+    "array_intersect_null_right": ("array_intersect({}, CAST(NULL AS ARRAY<INT>))", "ai"),
+    "map_concat_null_last": ("map_concat({}, m, CAST(NULL AS MAP<INT, INT>))", "m"),
+    "map_concat_null_middle": ("map_concat(m, {}, CAST(NULL AS MAP<INT, INT>), m)", "m"),
+    "array_repeat_null": ("array_repeat(size({}), CAST(NULL AS INT))", "ai"),
+    "array_remove": ("array_remove({}, 1)", "ai"),
     # And / Or chains whose operands can raise (ANSI casts of a column): the dialect guards each later operand by the
     # ones before it (NullGuardExpression), which copied the guarded operands, doubling per operand (2.3s at 12)
     "or_of_ands_ansi": ("({}) OR (CAST(s AS INT) > 1 AND CAST(s AS INT) < 9)", "CAST(s AS INT) > 0"),
@@ -262,7 +273,11 @@ FORMS = {
 }
 
 # Forms that need a session of their own: form -> (setup statements, the statement with {} for the expression)
+_ARRAYS = (("CREATE TABLE pb_a (ai ARRAY<INT>, m MAP<INT, INT>) USING parquet",), "SELECT {} FROM pb_a")
 FORM_SESSIONS = {
+    **{form: _ARRAYS for form in ("array_union_null_right", "array_union_null_left", "array_union_insert_null",
+                                  "array_except_null_right", "array_intersect_null_right", "map_concat_null_last",
+                                  "map_concat_null_middle", "array_repeat_null", "array_remove")},
     "or_of_ands_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
     "and_of_ors_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
     "and_or_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),

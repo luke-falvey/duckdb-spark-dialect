@@ -3511,6 +3511,32 @@ private:
 		return found;
 	}
 
+	//! A typed NULL literal (CAST(NULL AS ARRAY<INT>)), or an array call that reads no column whose array input is one:
+	//! NULL to Spark's ConstantFolding / NullPropagation (array_insert(CAST(NULL AS ARRAY<INT>), 1, 1))
+	static bool TypedNullArray(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::CONSTANT && IsNullLiteral(expr)) {
+			return true;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION || ReadsColumn(expr)) {
+			return false;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		auto &schema = func.GetQualifiedName().Schema().GetIdentifierName();
+		if ((!schema.empty() && !StringUtil::CIEquals(schema, SPARK_SCHEMA)) || func.Filter() || func.Distinct() ||
+		    func.GetArguments().empty()) {
+			return false;
+		}
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArguments();
+		if (name == "array_insert" || name == "array_remove" || name == "array_distinct") {
+			return TypedNullArray(args[0].GetExpression());
+		}
+		if ((name == "array_union" || name == "array_intersect" || name == "array_except") && args.size() == 2) {
+			return TypedNullArray(args[0].GetExpression()) || TypedNullArray(args[1].GetExpression());
+		}
+		return false;
+	}
+
 	//! A NULL literal, or a call that reads no column with one as an argument (at any depth)
 	static bool NullInputConstant(const ParsedExpression &expr) {
 		if (IsNullLiteral(expr)) {
@@ -3559,6 +3585,29 @@ private:
 		}
 		for (auto &arg : func.GetArguments()) {
 			if (arg.HasName()) {
+				return;
+			}
+		}
+		// (a set function with a typed NULL literal input, or a constant array call over one, is NULL before the other
+		// input is evaluated (NullPropagation / ConstantFolding), except that over local data a right NULL still has the
+		// left input evaluated first: array_set_null binds the other input once (a nested call would be copied by the
+		// macro at every level))
+		if (!insert) {
+			auto &args0 = func.GetArguments()[0].GetExpression();
+			auto &args1 = func.GetArguments()[1].GetExpression();
+			idx_t null_pos = TypedNullArray(args1) ? 1 : TypedNullArray(args0) ? 0 : 2;
+			if (null_pos < 2) {
+				auto alias = expr->GetAlias();
+				auto &args = func.GetArgumentsMutable();
+				vector<ExprPtr> set_args;
+				set_args.push_back(std::move(args[1 - null_pos].GetExpressionMutable()));
+				set_args.push_back(std::move(args[null_pos].GetExpressionMutable()));
+				set_args.push_back(ConstantExpression::String(name));
+				set_args.push_back(ConstantExpression::Boolean(null_pos == 1));
+				expr = make_uniq<FunctionExpression>(
+				    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("array_set_null")),
+				    std::move(set_args));
+				expr->SetAlias(alias);
 				return;
 			}
 		}
