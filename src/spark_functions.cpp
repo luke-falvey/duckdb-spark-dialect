@@ -8514,7 +8514,9 @@ ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
 
 ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	auto source = Normalize(e->GetReturnType());
-	if (source != target && !IsNull(source) && e->IsVolatile()) {
+	// (an array's string is one kernel, which reads it once: CombineConcats has to see it)
+	bool array_string = source.id() == LogicalTypeId::LIST && IsString(target);
+	if (source != target && !IsNull(source) && e->IsVolatile() && !array_string) {
 		// the checks below read the input twice (the converted value and the value the error names): a volatile input
 		// (rand(), nextval) is evaluated once, through invoke(a0 -> cast(a0), input)
 		auto ref = make_uniq<BoundReferenceExpression>(e->GetReturnType(), idx_t(0));
@@ -25012,17 +25014,24 @@ static void FloatUpCastPlan(UpCastState &state, LogicalOperator &op) {
 	}
 }
 
-//! The operand of the dialect's Cast(array AS STRING) (ToSparkString), or nullptr
-static ExprP *ArrayToStringOperand(Expression &expr) {
+//! The dialect's Cast(array AS STRING) (ToSparkString; a TRY_CAST's sits under a nullability tag), or nullptr
+static BoundFunctionExpression *ArrayToString(Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return nullptr;
 	}
 	auto &func = expr.Cast<BoundFunctionExpression>();
-	if (!StringUtil::StartsWith(func.Function().GetName().GetIdentifierName(), "spark_to_string@@") ||
-	    func.GetChildren().size() != 1 || func.GetChildren()[0]->GetReturnType().id() != LogicalTypeId::LIST) {
+	if (func.GetChildren().size() != 1 || func.Function().GetName().GetIdentifierName() != "spark_kernel" ||
+	    !func.BindInfo()) {
 		return nullptr;
 	}
-	return &func.GetChildrenMutable()[0];
+	auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
+	if (StringUtil::StartsWith(key, "spark_nullable_value")) {
+		return ArrayToString(*func.GetChildrenMutable()[0]);
+	}
+	return StringUtil::StartsWith(key, "spark_to_string@@") &&
+	               func.GetChildren()[0]->GetReturnType().id() == LogicalTypeId::LIST
+	           ? &func
+	           : nullptr;
 }
 
 //! `a || b` of two strings or two arrays, as BindConcat binds it
@@ -25061,8 +25070,8 @@ struct ConcatScope {
 static ExprP CombinedConcatString(ConcatState &state, const Expression &value, const BoundFunctionExpression *to_string,
                                   const ConcatScope &scope) {
 	// (the copy of a lateral column alias carries its name: Spark computes the alias in a projection below, which its own
-	// select item reads as well, so CollapseProject does not merge it)
-	if (!value.GetAlias().empty()) {
+	// select item reads as well, so CollapseProject does not merge it; LateralAliasConcats, spark_semantics.cpp)
+	if (!value.GetAlias().empty() && value.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 		return nullptr;
 	}
 	if (value.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
@@ -25090,8 +25099,8 @@ static ExprP CombinedConcatString(ConcatState &state, const Expression &value, c
 	}
 	if (!to_string) {
 		auto &expr = const_cast<Expression &>(value); // (read only)
-		auto array = ArrayToStringOperand(expr);
-		return array ? CombinedConcatString(state, **array, &value.Cast<BoundFunctionExpression>(), scope) : nullptr;
+		auto cast = ArrayToString(expr);
+		return cast ? CombinedConcatString(state, *cast->GetChildren()[0], cast, scope) : nullptr;
 	}
 	if (!IsConcatOf(value, LogicalTypeId::LIST)) {
 		return nullptr;
@@ -25108,7 +25117,7 @@ static ExprP CombinedConcatString(ConcatState &state, const Expression &value, c
 		if (!part) {
 			part = to_string->Copy();
 			part->ClearAlias();
-			*ArrayToStringOperand(*part) = item->Copy();
+			part->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] = item->Copy();
 		}
 		parts.push_back(std::move(part));
 	}
@@ -25149,7 +25158,10 @@ static LogicalProjection *FilteredProducer(UpCastState &state, LogicalOperator &
 	for (auto &ref : refs) {
 		idx_t column;
 		auto found = CollapsedProducer(state, child, ref, column, nullptr, true);
-		if (!found || (producer && producer != found)) {
+		if (!found) {
+			continue; // (a column every projection passes on)
+		}
+		if (producer && producer != found) {
 			return nullptr;
 		}
 		producer = found;
@@ -25199,35 +25211,27 @@ static void CombineConcatsPlan(ConcatState &state, LogicalOperator &op, LogicalO
 	// projection Spark puts below an Aggregate (its grouping expressions) or a Window (its inputs)
 	bool local = direct.child && PushOverLocalData(*direct.child);
 	auto rewrite = [&](ExprP &expr, const ConcatScope &scope) { CombineConcatsExpression(state, expr, scope); };
-	// the references of the expressions `computes` selects, plus one per other column read (a projection's attributes)
-	auto collapsing = [&](const vector<ExprP> &expressions, const std::function<bool(idx_t)> &computes,
-	                      const std::set<std::pair<idx_t, idx_t>> &attributes_p) {
-		auto scope = direct;
-		if (!direct.child) {
-			return scope;
-		}
-		auto attributes = attributes_p;
-		vector<ColumnBinding> refs;
-		for (idx_t i = 0; i < expressions.size(); i++) {
-			if (computes(i)) {
-				CollectColumnRefs(*expressions[i], refs);
-			} else {
-				AddReferencedColumns(*expressions[i], attributes);
-			}
-		}
-		for (auto &column : attributes) {
-			refs.emplace_back(TableIndex(column.first), ProjectionIndex(column.second));
-		}
-		scope.producer = CollapsingProducer(state.up_casts, *direct.child, refs);
-		return scope;
-	};
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_PROJECTION: {
 		auto &projection = op.Cast<LogicalProjection>();
 		auto computed = [&](idx_t i) {
 			return sort_only.count(std::make_pair(idx_t(projection.table_index.index), i)) == 0;
 		};
-		auto scope = collapsing(projection.expressions, computed, {});
+		// (a column only a sort key reads is one more attribute of Spark's projection)
+		std::set<std::pair<idx_t, idx_t>> attributes;
+		vector<ColumnBinding> refs;
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			if (computed(i)) {
+				CollectColumnRefs(*projection.expressions[i], refs);
+			} else {
+				AddReferencedColumns(*projection.expressions[i], attributes);
+			}
+		}
+		for (auto &column : attributes) {
+			refs.emplace_back(TableIndex(column.first), ProjectionIndex(column.second));
+		}
+		auto scope = direct;
+		scope.producer = direct.child ? CollapsingProducer(state.up_casts, *direct.child, refs) : nullptr;
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			if (!computed(i)) {
 				rewrite(projection.expressions[i], direct);
@@ -25240,12 +25244,17 @@ static void CombineConcatsPlan(ConcatState &state, LogicalOperator &op, LogicalO
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		if (!local) {
-			// (PullOutGroupingExpressions: a projection of the grouping expressions and the columns the aggregates read)
-			std::set<std::pair<idx_t, idx_t>> read;
-			for (auto &expr : aggregate.expressions) {
-				AddReferencedColumns(*expr, read);
+			// (PullOutGroupingExpressions: a projection of the grouping expressions. It merges with the one below whatever
+			// the aggregates and the plain grouping columns read of it: s || x, max(x) ... GROUP BY s || x flattens, GROUP
+			// BY s || x, x || 'b' does not; live 3.5.10)
+			vector<ColumnBinding> refs;
+			for (auto &group : aggregate.groups) {
+				if (group->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+					CollectColumnRefs(*group, refs);
+				}
 			}
-			auto scope = collapsing(aggregate.groups, [](idx_t) { return true; }, read);
+			auto scope = direct;
+			scope.producer = direct.child ? CollapsingProducer(state.up_casts, *direct.child, refs) : nullptr;
 			for (auto &group : aggregate.groups) {
 				rewrite(group, scope);
 			}
@@ -25279,8 +25288,7 @@ static void CombineConcatsPlan(ConcatState &state, LogicalOperator &op, LogicalO
 
 //! (a statement without an array cast to a string, almost every one, pays one walk)
 static bool HasConcatOfArrayString(Expression &expr) {
-	auto array = ArrayToStringOperand(expr);
-	if (array) {
+	if (ArrayToString(expr)) {
 		return true;
 	}
 	bool found = false;
@@ -30084,8 +30092,8 @@ static bool ConcatOfOneMatters(Expression &arg) {
 	if (arg.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 		return arg.GetReturnType() == LogicalType::VARCHAR && !arg.GetReturnType().HasAlias();
 	}
-	auto array = ArrayToStringOperand(arg);
-	return array && IsConcatOf(**array, LogicalTypeId::LIST);
+	auto to_string = ArrayToString(arg);
+	return to_string && IsConcatOf(*to_string->GetChildren()[0], LogicalTypeId::LIST);
 }
 
 ExprP BindConcat(FunctionBindExpressionInput &input) {

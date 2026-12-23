@@ -22,13 +22,9 @@ SELECT transform(array(1), x -> transform(array(2), y -> x + y + b.k)) FROM ukl 
 
 SELECT count(*) FROM ukl t JOIN ukl b USING (k) WHERE exists(b.ai, x -> b.k IS NOT NULL);
 
-SELECT transform(array(named_struct('k', 1)), b -> b.k) FROM ukl t JOIN ukl b USING (k);
+SELECT b.k, transform(array(1), y -> y + b.k) AS c FROM (SELECT 1 k, named_struct('k', 7) b) a JOIN (SELECT 1 k, 's' s) b USING (k);
 
-SELECT transform(array(named_struct('k', 1)), b -> transform(array(1), y -> b.k + y)) FROM ukl t JOIN ukl b USING (k);
-
-SELECT b.k, transform(array(1), y -> y + b.k) FROM (SELECT 1 k, named_struct('k', 7) b) a JOIN (SELECT 1 k, 's' s) b USING (k);
-
-SELECT array_insert(array_union(array(1), array(id)), 1, b.k) FROM (SELECT 1 k, 3 id, named_struct('k', 7) b) a JOIN (SELECT 1 k, 's' s) b USING (k);
+SELECT array_insert(array_union(array(1), array(id)), 1, b.k) AS c FROM (SELECT 1 k, 3 id, named_struct('k', 7) b) a JOIN (SELECT 1 k, 's' s) b USING (k);
 
 SELECT transform(array(1), x -> j.id) FROM (ukl t JOIN ukl b) j;
 

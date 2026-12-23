@@ -1427,6 +1427,7 @@ private:
 			AliasedJoinDuplicates(select);
 			UsingHiddenKeyReferences(select);
 			AliasFieldReferences(select);
+			LateralAliasConcats(select);
 			JoinKeysFirst(select);
 		}
 		IdentifierFieldsAsColumns(select);
@@ -2627,6 +2628,40 @@ private:
 		visit(select.having);
 		for (auto &group : select.groups.group_expressions) {
 			visit(group);
+		}
+	}
+
+	//! Spark computes a lateral column alias in a projection below; DuckDB binds a copy of its expression in place. An
+	//! unqualified name in a concat() that is an earlier item's alias carries that name as its alias, which the bound
+	//! copy keeps: CombineConcats (spark_functions.cpp) does not see through it. (Harmless on a column of that name.)
+	static void LateralAliasConcats(SelectNode &select) {
+		case_insensitive_set_t earlier;
+		std::function<void(ExprPtr &, bool)> visit = [&](ExprPtr &expr, bool in_concat) {
+			auto cls = expr->GetExpressionClass();
+			if (cls == ExpressionClass::SUBQUERY || cls == ExpressionClass::LAMBDA) {
+				return;
+			}
+			if (cls == ExpressionClass::COLUMN_REF) {
+				auto &parts = expr->Cast<ColumnRefExpression>().ColumnNames();
+				if (in_concat && parts.size() == 1 && expr->GetAlias().empty() &&
+				    earlier.count(parts[0].GetIdentifierName())) {
+					expr->SetAlias(parts[0]);
+				}
+				return;
+			}
+			if (cls == ExpressionClass::FUNCTION) {
+				auto &name = expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+				in_concat = in_concat || StringUtil::CIEquals(name, "concat") || StringUtil::CIEquals(name, "concat_op");
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child, in_concat); });
+		};
+		for (auto &item : select.select_list) {
+			if (!earlier.empty() && item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				visit(item, false);
+			}
+			if (!item->GetAlias().empty() && item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				earlier.insert(item->GetAlias().GetIdentifierName());
+			}
 		}
 	}
 

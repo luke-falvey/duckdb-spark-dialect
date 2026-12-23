@@ -117,6 +117,12 @@ SELECT s || x, count(*) FROM (SELECT id, s, CAST(ai || array(1) AS STRING) x FRO
 
 SELECT s || x, count(x) FROM (SELECT id, s, CAST(ai || array(1) AS STRING) x FROM cca) GROUP BY s || x;
 
+SELECT s || x, x FROM (SELECT id, s, CAST(ai || array(1) AS STRING) x FROM cca) GROUP BY s || x, x;
+
+SELECT s || x, x || 'b' FROM (SELECT id, s, CAST(ai || array(1) AS STRING) x FROM cca) GROUP BY s || x, x || 'b';
+
+SELECT g, count(x) FROM (SELECT s || x g, x FROM (SELECT id, s, CAST(ai || array(1) AS STRING) x FROM cca)) GROUP BY g;
+
 WITH c AS (SELECT id, s, CAST(ai || array(1) AS STRING) x FROM cca) SELECT a.id, a.s || a.x FROM c a JOIN c b ON a.id = b.id;
 
 SELECT id, s || r FROM (SELECT id, s, CAST(ai || array(rand()) AS STRING) r FROM cca) WHERE r LIKE '%][%';
