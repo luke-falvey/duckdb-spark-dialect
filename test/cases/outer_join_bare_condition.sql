@@ -25,5 +25,13 @@ SELECT size(map('k', b.st.a)) FROM ojb a RIGHT JOIN ojb b ON a.k = b.k AND b.b A
 
 SELECT map('k', b.st.a)['k'] FROM ojb a FULL JOIN ojb b ON a.k = b.k AND a.b;
 
+SELECT a.id, size(map('k', a.st.a)) FROM ojb a LEFT SEMI JOIN ojb b ON a.k = b.k AND a.b;
+
+SELECT a.id, size(map('k', a.st.a)) FROM ojb a LEFT ANTI JOIN ojb b ON a.k = b.k AND a.b;
+
+SELECT x.id FROM ojb x JOIN ojb y ON x.k = y.k WHERE x.id IN (SELECT z.id FROM ojb z WHERE z.k = y.k AND x.b) OR y.id > 2;
+
+SELECT a.id FROM ojb a JOIN (SELECT id FROM ojb x LEFT SEMI JOIN ojb y ON x.k = y.k AND x.b) b ON a.id = b.id WHERE EXISTS (SELECT 1 FROM ojb c WHERE c.k = a.k AND (a.b OR c.b));
+
 -- @setup
 DROP TABLE ojb;

@@ -20202,7 +20202,9 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 						    join.join_type == JoinType::ANTI) {
 							for (auto &condition : join.conditions) {
 								std::set<std::pair<idx_t, idx_t>> read;
-								AddReferencedColumns(condition.LeftReference().operator*(), read);
+								AddReferencedColumns(condition.IsComparison() ? *condition.LeftReference()
+								                                              : *condition.JoinExpressionReference(),
+								                     read);
 								for (auto &key : read) {
 									outer_sides(key);
 								}
@@ -20473,7 +20475,9 @@ static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pai
 			vector<pair<const LogicalOperator *, idx_t>> mark_sides;
 			for (auto &condition : join.conditions) {
 				std::set<std::pair<idx_t, idx_t>> read;
-				AddReferencedColumns(condition.LeftReference().operator*(), read);
+				AddReferencedColumns(condition.IsComparison() ? *condition.LeftReference()
+				                                              : *condition.JoinExpressionReference(),
+				                     read);
 				for (auto &key : read) {
 					auto found = early.sides.find(key);
 					if (found != early.sides.end()) {
