@@ -2544,6 +2544,14 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/common/extension_type_info.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/storage/object_cache.hpp"
 #include "duckdb/function/type_constructor.hpp"
 #include <mutex>
 #include <unordered_set>
@@ -2632,9 +2640,23 @@ static LogicalType CharVarcharType(const char *alias, idx_t length) {
 	return CharVarcharType(alias).WithExtensionInfo(std::move(info));
 }
 
-static int64_t CharVarcharLength(const LogicalType &type, const char *alias) {
-	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias() || type.GetAlias() != alias || !type.HasExtensionInfo()) {
+//! The n of the types that builds from before December 2026 stored in database files, a type per length (spark_char_5),
+//! or -1. They are read as what they are, see SparkRegisterStoredCharTypes
+static int64_t StoredCharVarcharLength(const LogicalType &type, const string &prefix) {
+	auto alias = type.GetAlias();
+	if (alias.size() <= prefix.size() || alias.size() > prefix.size() + 10 || !StringUtil::StartsWith(alias, prefix) ||
+	    alias.find_first_not_of("0123456789", prefix.size()) != string::npos) {
 		return -1;
+	}
+	return std::stoll(alias.substr(prefix.size()));
+}
+
+static int64_t CharVarcharLength(const LogicalType &type, const char *alias) {
+	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias()) {
+		return -1;
+	}
+	if (type.GetAlias() != alias || !type.HasExtensionInfo()) {
+		return StoredCharVarcharLength(type, string(alias) + "_");
 	}
 	auto &modifiers = type.GetExtensionInfo()->modifiers;
 	return modifiers.size() == 1 ? modifiers[0].value.GetValue<int64_t>() : -1;
@@ -2695,6 +2717,67 @@ BoundCastInfo StringToCharVarcharBind(BindCastInput &, const LogicalType &, cons
 	SparkCharWriteCast(target, string(), info);
 	return info;
 }
+
+//! The attached databases whose stored types SparkRegisterStoredCharTypes has looked at, of one DuckDB instance
+struct StoredCharTypes : public ObjectCacheEntry {
+	mutex lock;
+	unordered_set<idx_t> databases;
+	unordered_set<string> registered;
+
+	static string ObjectType() {
+		return "spark_stored_char_types";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx(); // never evicted
+	}
+};
+
+} // namespace
+
+//! Database files written by builds from before December 2026 have a type per length for CHAR(n) / VARCHAR(n) columns
+//! (spark_char_5). The casts of the lengths a file uses are registered when a statement first sees the file attached;
+//! all of them at load would slow down every lookup of a string's casts (see SparkCharType). The cast map changes here
+//! as it does when an extension is loaded, once per such file.
+void SparkRegisterStoredCharTypes(ClientContext &context) {
+	auto &db = DatabaseInstance::GetDatabase(context);
+	auto state = db.GetObjectCache().GetOrCreate<StoredCharTypes>(StoredCharTypes::ObjectType());
+	auto databases = DatabaseManager::Get(context).GetDatabases(context);
+	lock_guard<mutex> guard(state->lock);
+	for (auto &database : databases) {
+		if (state->databases.count(database->oid)) {
+			continue;
+		}
+		if (!database->IsSystem() && !database->IsTemporary() && database->GetCatalog().IsDuckCatalog()) {
+			auto collect = [&](const LogicalType &type) {
+				TypeVisitor::Contains(type, [&](const LogicalType &part) {
+					if (IsSparkCharVarchar(part) && !part.HasExtensionInfo() && state->registered.insert(part.GetAlias()).second) {
+						auto &casts = CastFunctionSet::Get(context);
+						casts.RegisterCastFunction(LogicalType::VARCHAR, part, StringToCharVarcharBind, 1000);
+						casts.RegisterCastFunction(part, LogicalType::VARCHAR, CharAsStringCast(), 1);
+					}
+					return false;
+				});
+			};
+			database->GetCatalog().Cast<DuckCatalog>().ScanSchemas([&](SchemaCatalogEntry &schema) {
+				schema.Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+					if (entry.type == CatalogType::TABLE_ENTRY) {
+						for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+							collect(column.Type());
+						}
+					}
+				});
+				schema.Scan(CatalogType::TYPE_ENTRY,
+				            [&](CatalogEntry &entry) { collect(entry.Cast<TypeCatalogEntry>().user_type); });
+			});
+		}
+		state->databases.insert(database->oid);
+	}
+}
+
+namespace {
 
 //! the length modifier of spark_char(n) / spark_varchar(n)
 idx_t CharLengthModifier(BindLogicalTypeInput &input, const char *name) {
@@ -3005,6 +3088,10 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 		loader.RegisterType(alias, any_length, bind);
 		loader.RegisterCastFunction(LogicalType::VARCHAR, any_length, StringToCharVarcharBind, 1000);
 		loader.RegisterCastFunction(any_length, LogicalType::VARCHAR, CharAsStringCast(), 1);
+		// the names of earlier builds in SQL text (EXPORT DATABASE writes the names of the stored types)
+		for (idx_t n = 0; n <= 255; n++) {
+			loader.RegisterType(string(alias) + "_" + to_string(n), CharVarcharType(alias, n));
+		}
 	};
 	register_char_varchar(SPARK_CHAR_ALIAS, BindSparkChar);
 	register_char_varchar(SPARK_VARCHAR_ALIAS, BindSparkVarchar);

@@ -2274,7 +2274,8 @@ static void TypeTextFunction(DataChunk &args, ExpressionState &state, Vector &re
 			name = "interval";
 		} else if (StringUtil::StartsWith(name, "spark_interval_")) {
 			name = "interval " + StringUtil::Replace(name.substr(15), "_", " ");
-		} else if (StringUtil::StartsWith(name, "spark_char(") || StringUtil::StartsWith(name, "spark_varchar(")) {
+		} else if (StringUtil::StartsWith(name, "spark_char(") || StringUtil::StartsWith(name, "spark_varchar(") ||
+		           StringUtil::StartsWith(name, "spark_char_") || StringUtil::StartsWith(name, "spark_varchar_")) {
 			name = "string";
 		}
 		result.SetValue(row, Value(name));

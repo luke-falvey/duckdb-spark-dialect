@@ -216,6 +216,8 @@ LogicalType SparkVarcharType(idx_t length);
 int64_t SparkCharLength(const LogicalType &type);
 int64_t SparkVarcharLength(const LogicalType &type);
 bool IsSparkCharVarchar(const LogicalType &type);
+//! the casts of the CHAR(n) / VARCHAR(n) columns in database files of earlier builds, before a statement is bound
+void SparkRegisterStoredCharTypes(ClientContext &context);
 
 //! Register the Spark function library in the `spark` schema.
 void RegisterSparkFunctions(ExtensionLoader &loader);
