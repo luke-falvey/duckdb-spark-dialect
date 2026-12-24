@@ -336,12 +336,11 @@ error is enough; D8).
 
 - `rand(seed)`, `randn`, `shuffle`, `TABLESAMPLE ... REPEATABLE`, `monotonically_increasing_id`,
   `spark_partition_id`, the element order of `collect_set`.
-- The last digits of `var_pop`, `var_samp`, `stddev`, `skewness` and `kurtosis`. The dialect's digits also differ
-  from Spark's single-partition value (planned).
+- The last digits of `var_pop`, `var_samp`, `stddev`, `skewness` and `kurtosis`. Those of
+  `skewness` and `kurtosis` can differ from Spark's over a single partition too (planned).
 - `histogram_numeric` bins, and `percentile_approx` beyond its exact range.
 - The order of `-0.0` / `0.0` ties in `ORDER BY` (D8).
-- Whether an overflowing decimal `sum` / `avg` is `ARITHMETIC_OVERFLOW` or `NUMERIC_VALUE_OUT_OF_RANGE`. Two
-  shapes where Spark is in fact deterministic are planned.
+- Whether an overflowing decimal `sum` / `avg` is `ARITHMETIC_OVERFLOW` or `NUMERIC_VALUE_OUT_OF_RANGE`.
 - `element_at(array, NULL)` under ANSI, and an `array_sort` comparator over a NULL element.
 - File sizes and `transient_lastDdlTime` in `DESCRIBE ... PARTITION` of file-based tables.
 - A map with a NULL or repeated key that Spark never builds, or builds only in some plans. A lookup in a map written in
@@ -373,7 +372,7 @@ join's `ON` clause, which the dialect runs with standard semantics.
 
 - `spark.sql.legacy.allowNegativeScaleOfDecimal=true` is rejected: DuckDB's DECIMAL has no negative scale (U15).
 - A `TIMESTAMP` at Spark's saturated extremes: INT64 microseconds is DuckDB's `infinity` (U14), and in a session zone
-  west of UTC the minimum has no wall clock. Two cases in a western zone are planned.
+  west of UTC the minimum has no wall clock.
 - Structs with duplicate field names, or an empty field name (`named_struct('a', 1, 'a', 2)`,
   `named_struct('', 1, 'b', 2)`): values, field access, `to_json`, `to_csv` and `typeof` follow Spark, but the
   result column's type keeps a placeholder field name (U13, U4).
@@ -390,14 +389,14 @@ join's `ON` clause, which the dialect runs with standard semantics.
   bytes, also when the cast is a branch of `CASE`, `IF` or `COALESCE` (not when that argument holds an `IN` / `EXISTS`
   subquery); comparisons, grouping, set operations and other string functions see the replacement characters (U25).
 
-**Column names.** Spark's generated names are reproduced (99.8% of the tested statements), except:
+**Column names.** Spark's generated names are reproduced (all but 2 of 51,773 tested statements), except:
 
 - Duplicate output names of a derived table are kept (`x`, `x`) except in one shape: a `LATERAL` join of subqueries
-  that repeat a name through `*` (`join-lateral.sql` 40, planned). A struct field with the empty name keeps a
+  that repeat a name through `*` (`join-lateral.sql` 40; upstream U12). A struct field with the empty name keeps a
   placeholder name in the result type (`struct(1 AS ``)`; upstream U4).
-- Names Spark derives from resolution: `outer(...)`, `lateralColumnAlias(...)`, implicit casts of columns (in
-  progress).
-- The remaining forms of `names-open` (in progress).
+- A lambda that reads a struct field (`transform(sa, v -> v.n.z)`, a two-parameter `zip_with` / `map_filter`), `b.k`
+  nested in an expression, a scalar subquery holding such a lambda, and one `IDENTIFIER()` form (`names-open`)
+  (planned).
 
 **Name resolution and error classes.**
 
@@ -405,16 +404,26 @@ join's `ON` clause, which the dialect runs with standard semantics.
   `AMBIGUOUS_REFERENCE` with `false`) in a relation's column list (`t(a, A)`), a subquery's or CTE's select list and
   across the relations of a join, but not in a table or a view (a stored view's columns are known only by binding),
   and `CREATE VIEW / TABLE` with them does not raise Spark's `COLUMN_ALREADY_EXISTS` under `false` (upstream U2).
-- An unknown function in a subquery of a query over a missing table: `spark_strict` reports
-  `UNRESOLVED_ROUTINE`, Spark `TABLE_OR_VIEW_NOT_FOUND` (planned).
-- `SELECT ?` / `SELECT :p` run without parameters: DuckDB's own missing-parameter error, not
-  `UNBOUND_SQL_PARAMETER`. `:p` is not parsed (planned).
-- A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs; Spark raises
-  `UNRESOLVED_COLUMN`. No test covers it yet.
+- `SELECT ?` / `SELECT :p` without parameters raise `UNBOUND_SQL_PARAMETER` in `spark_strict`; the lenient dialect has
+  DuckDB's missing-parameter error and does not parse `:p`.
 - `arr.f` of an array of structs (the array of each element's field) works for the columns of tables, views,
   subqueries, CTEs and `VALUES`. Of a correlated or `LATERAL` subquery's column it is still DuckDB's binder error
   (planned).
-- `spark_strict` error classes still differ from Spark's in 0.4% of the tested errors (in progress).
+- `spark_strict` error classes differ from Spark's in 16 of 42,884 tested cases.
+- Errors that depend on the shape of the query: rare combinations raise where Spark returns a value, or the reverse.
+  Those found have a Spark-checked example in [known_differences.toml](test/fuzz/known_differences.toml) or are listed
+  under "Residuals" in [signoff.md](docs/plans/spark-parity/signoff.md). The one most likely to be met: `lpad` / `rpad`
+  over a column that is not a string raises (planned); cast the column to `STRING`.
+
+**Wrong results that are known.** Three rare shapes return a value that differs from Spark's (planned):
+
+- ANSI: `array(a, b)[5]`, an index outside an array written in place, read by a string or date function inside
+  `coalesce` or `count` (`coalesce(upper(array(vc)[2]), g)`): Spark gives NULL, the dialect the next argument.
+- ANSI or `try_cast`: a `DECIMAL` of exactly 18 digits that the same expression computes, cast to an integer
+  (`CAST(CAST('9.99999999999999999' AS DECIMAL(18,17)) AS INT)`): Spark rounds through a double and gives 10, the
+  dialect 9.
+- `s || CAST(a || b AS STRING)` of arrays, when the cast sits in a subquery below a join or feeds a window function:
+  `'[1, 2]'` where Spark gives `'[1][2]'`.
 
 **Syntax and settings.**
 

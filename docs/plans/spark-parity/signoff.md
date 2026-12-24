@@ -4,6 +4,10 @@ Audit of every id left in `test/xfail.toml` against plan phase 8
 ([full-parity-then-performance.md](../full-parity-then-performance.md), sections 2 to 4). Written 2026-12-08 on the
 integration branch at `d6a1e7b` (740 cases, 41 ids). The two ids that phase 2c added at `014e391` were then audited the same way, and the counts below are those of the merged base (747 cases, 44 ids), DuckDB v2.0.1, pyspark 3.5.10 on OpenJDK 17.0.21.
 
+**Sign-off passed on 2026-12-24**, on `88c71e8d` (round 2 under "Nightly fuzz status"). The tables below are the audit
+of 2026-12-08, kept as the record of each ruling. At sign-off 26 ids with 201 cases were left, all accepted residuals:
+[scoreboard.md](scoreboard.md) counts them and [known_differences.md](known_differences.md) lists them.
+
 ## Method
 
 The audit ran six expert reviews, each from the cases (SQL and Spark's golden), not from the recorded ruling:
@@ -182,11 +186,9 @@ of them is an xfail entry, so a regression in them would not fail CI.
 | gap | source |
 |---|---|
 | spark_strict fails `rel.set_alias()` / `rel.join()` on relations from `con.table()` / `con.view()` (their SQL names no generated relation, so phase 4b's U22 recognition does not apply), and `describe()` / `to_table()` / `to_csv()` / `to_parquet()` (D9; the `con.sql()` and `from_df` cases now work and are tested) | this audit, re-checked on `0b725ff` |
-| A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs in both dialects. Spark 3.5.10 raises UNRESOLVED_COLUMN (checked live) | this audit |
 | A regex that needs the `std::regex` fallback (lookaround, backreferences) and is longer than 4,096 characters raises a PatternSyntaxException-style error; Spark evaluates it. Before this branch, such a pattern overflowed the stack in `split()` and `parse_url` (SIGSEGV; regression in `test/fuzz/crash_regressions.sql`). A long *subject* matched by the fallback is not bounded | this audit |
 | `parse_url` with a key that has regex metacharacters and is too large for RE2 (about 1 MB) raises `pattern too large`; Spark returns NULL. A plain key of any size works | this audit |
 | A map with both `0.0` and `-0.0` as keys: Spark keeps two keys (checked live: `map_keys` is `[-0.0, 0.0]`), the dialect raises `DUPLICATED_MAP_KEY` (U10). `known_differences.toml` said the opposite and is corrected | README, U10 |
-| `SET hivevar:x = v` stores the key `hivevar:x`; Spark stores `x`, so `${x}` substitutes and `SET hivevar:x` then reads `<undefined>` | this audit (live) |
 | `INSERT` into a `USING parquet` table: CTAS is not checked for ancient datetimes, and `LEGACY` rebase is not emulated | PR #39, README |
 | `decorrelateSubqueryLegacyIncorrectCountHandling.enabled`: three shapes the rewrite does not cover | PR #36 |
 | `quotedRegexColumnNames`: further gaps listed in `test/settings/inventory.toml` | PR #41 |
@@ -217,6 +219,9 @@ join into a subquery, and a window function's input read from a subquery column.
 
 **Errors, error classes, names and planning time.**
 
+- Planning time: `array_intersect(array(si, id), array_insert(ai, 2, pmod(pmod(st.a, 3L), st.a)))` plans in 1.2 to
+  1.7 s (over 4 s under ANSI); on 6 December it was 0.04 s. Each nested call multiplies the cost. First item for
+  Part 2.
 - A subquery NULL column next to a shared nested `array_insert` over-raises.
 - `concat(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>))` under-raises.
 - `concat(ai, NULL)` with an untyped NULL is accepted in spark_strict; Spark raises
@@ -296,7 +301,8 @@ What the final commit needs, so that the freeze takes minutes. Run on the frozen
 workflows only on the default branch (`main`), so the integration branch gets a nightly run only when it is
 dispatched by hand. Runs read through the REST API on 2026-12-08:
 
-- **Integration branch `claude/nifty-ride-i8o4v3`**: dispatched by hand since 2026-12-08 (nights 1 and 2 below; none clean yet).
+- **Integration branch `claude/nifty-ride-i8o4v3`**: dispatched by hand since 2026-12-08 (nights 1 and 2, and the
+  sign-off rounds, below).
 - **`main`**: the last 5 scheduled runs (2026-12-03 to 2026-12-07, all on `7864277`) failed, each in "Mutation
   fuzzing (release build)". Run 47831647149 found a SIGSEGV in `parse_url` with a 1 MB key. The `std::regex` compiler
   overflowed the stack; this is **fixed on this branch** with regression cases. The same run had 105 timeout
@@ -374,6 +380,15 @@ The other findings are an error where Spark has a value, or a missing analysis e
 (`sequence(NULL, NULL)`), 209203 (`count(map_filter(map(NULL, x), ..))`), 409206 (`size(map(to_timestamp(s), x))`
 above a join), 109206 (`CASE pmod(1, 0) WHEN NULL`),
 209206 (`power(NULL, mod(x, 0)) || tn`).
+
+**Sign-off round 2 (seeds 9201-9207, on 88c71e8d, runs 51486613867, 51486639526, 51486664340, 51486690814,
+51486719410, 51486746495, 51486772160, 2026-12-24).** Passed under the sign-off rule: no wrong result, no crash or
+internal error of the extension. 40 of the 42 fuzz jobs were clean. The two others leave their runs (9203, 9204) red:
+
+- 9203, mutate-release, reported as a crash: the Python test worker ran out of its memory limit while it received a
+  statement of 1 MB (`MemoryError` in `conn.recv()`, `test/engines.py`), before DuckDB saw it. Statements of that shape
+  give a syntax error in all three dialects, with and without the limit. The worker should report this as its own error.
+- 9204, tables: one statement over the 1 s planning budget, see "Residuals after round 50".
 
 Landing is a merge train: each session pushes a gated head, and the coordinator merges it into the integration
 branch. CI on the integration merge is the gate.

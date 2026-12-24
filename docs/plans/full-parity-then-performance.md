@@ -291,6 +291,11 @@ seven parallel `nightly.yml` runs with seven different seeds on the final commit
 consecutive nights (the freeze checklist is in [spark-parity/signoff.md](spark-parity/signoff.md)). README "Limitations" rewritten
 from the residual list. Tag the commit: Part 2 measures against it.
 
+**Gate result (2026-12-24): passed** on `88c71e8d`, second round, under the owner's sign-off rule of 2026-12-23 (wrong
+results, crashes and internal errors fail it). Seeds 9201 to 9207: runs 51486613867, 51486639526, 51486664340,
+51486690814, 51486719410, 51486746495, 51486772160. Two jobs were red without such a finding (a test worker out of
+memory, one statement over the planning budget); details in [spark-parity/signoff.md](spark-parity/signoff.md).
+
 ## 5. Part 2: performance
 
 Starts from the Part 1 tag. Method, noise rules and A/B tooling are those of
