@@ -8161,6 +8161,14 @@ unique_ptr<ParsedExpression> ArrayFieldReference(const ColumnRefExpression &ref,
 		auto &name = parts[i].GetIdentifierName();
 		return scope.relations.count(name) || scope.columns.count(name) || scope.ambiguous.count(name);
 	};
+	if (parts.size() == 2 && !known(0)) {
+		// <derived relation>.<column> crosses no array: no need to bind the relation to know its columns
+		for (auto &entry : scope.derived) {
+			if (!entry.first.empty() && StringUtil::CIEquals(entry.first, parts[0].GetIdentifierName())) {
+				return nullptr;
+			}
+		}
+	}
 	if (!scope.derived.empty() && !known(0) &&
 	    !(parts.size() >= 3 && scope.relations.count(parts[1].GetIdentifierName())) &&
 	    !const_cast<ArrayFieldScope &>(scope).LoadDerived()) {
