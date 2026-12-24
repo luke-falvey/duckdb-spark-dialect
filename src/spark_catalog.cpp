@@ -340,14 +340,13 @@ string SparkDatabaseName(const string &schema) {
 
 //! The catalog string of a column type, as Spark's DESCRIBE prints it (CHAR / VARCHAR keep their length)
 string SparkCatalogTypeName(const LogicalType &type) {
-	if (type.HasAlias()) {
-		auto alias = type.GetAlias();
-		if (StringUtil::StartsWith(alias, "spark_char_")) {
-			return "char(" + alias.substr(11) + ")";
-		}
-		if (StringUtil::StartsWith(alias, "spark_varchar_")) {
-			return "varchar(" + alias.substr(14) + ")";
-		}
+	auto length = SparkCharLength(type);
+	if (length >= 0) {
+		return "char(" + to_string(length) + ")";
+	}
+	length = SparkVarcharLength(type);
+	if (length >= 0) {
+		return "varchar(" + to_string(length) + ")";
 	}
 	return SparkTypeNameOf(type);
 }
@@ -1144,11 +1143,8 @@ static string EscapeSingleQuoted(const string &value) {
 
 //! DataType.sql: the type as Spark writes it in DDL (`INT`, `ARRAY<STRING>`, `STRUCT<a: INT>`, `CHAR(5)`)
 string SparkSqlTypeName(const LogicalType &type) {
-	if (type.HasAlias()) {
-		auto alias = type.GetAlias();
-		if (StringUtil::StartsWith(alias, "spark_char_") || StringUtil::StartsWith(alias, "spark_varchar_")) {
-			return StringUtil::Upper(SparkCatalogTypeName(type));
-		}
+	if (IsSparkCharVarchar(type)) {
+		return StringUtil::Upper(SparkCatalogTypeName(type));
 	}
 	switch (type.id()) {
 	case LogicalTypeId::LIST:
@@ -2278,7 +2274,7 @@ static void TypeTextFunction(DataChunk &args, ExpressionState &state, Vector &re
 			name = "interval";
 		} else if (StringUtil::StartsWith(name, "spark_interval_")) {
 			name = "interval " + StringUtil::Replace(name.substr(15), "_", " ");
-		} else if (StringUtil::StartsWith(name, "spark_char_") || StringUtil::StartsWith(name, "spark_varchar_")) {
+		} else if (StringUtil::StartsWith(name, "spark_char(") || StringUtil::StartsWith(name, "spark_varchar(")) {
 			name = "string";
 		}
 		result.SetValue(row, Value(name));

@@ -430,11 +430,9 @@ bool CombineNtzWithOther(LogicalTypeResolver &resolver, const LogicalType &left,
 	return ok;
 }
 
-//! a CHAR(n) / VARCHAR(n) column's type (spark_char_n / spark_varchar_n, a VARCHAR with that alias)
+//! a CHAR(n) / VARCHAR(n) column's type (SparkCharType / SparkVarcharType)
 bool IsCharVarcharColumnType(const LogicalType &type) {
-	return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
-	       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
-	        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+	return IsSparkCharVarchar(type);
 }
 
 //! Spark reads a CHAR(n) / VARCHAR(n) column as a StringType (the length is the attribute's metadata, for the

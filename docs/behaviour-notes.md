@@ -327,9 +327,10 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   IN list into comparisons first.
 - `STRUCT<>` (a struct type without fields) and `IDENTIFIER('``')` (a column with the empty name) are rejected: DuckDB
   has no empty STRUCT type and no zero-length identifiers.
-- `CHAR(n)` / `VARCHAR(n)` columns: the padding and length-check casts for `n` > 255 are added when such a type is
-  first used in a session; a database file that was created with one and is opened in a new session pads (and checks
-  lengths) again only after the type is used.
+- `CHAR(n)` / `VARCHAR(n)` columns are stored as `spark_char(n)` / `spark_varchar(n)`. Database files written by builds
+  from before 25 December 2026 have `spark_char_n` / `spark_varchar_n` instead, which this version reads as strings
+  without casts: string functions reject such a column and a write neither pads nor checks the length. Copy the table
+  with `CAST(c AS STRING)` into a new one.
 - Statements are rewritten at the token level in places (see the table above). Error positions point at the
   original text. Of the 1,019 errors that Spark's own SQL test inputs produce here, 2 name an internal function
   (`to_json_impl` and `mask_impl`, for arguments of a type they do not accept); `python test/fuzz/spark_corpus.py
