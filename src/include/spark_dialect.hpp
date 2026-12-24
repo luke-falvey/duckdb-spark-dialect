@@ -234,6 +234,7 @@ void RegisterSparkLibrary(ExtensionLoader &loader);
 void RegisterSparkDatetime(ExtensionLoader &loader);
 void RegisterSparkHashes(ExtensionLoader &loader);
 void RegisterSparkFormats(ExtensionLoader &loader);
+void RegisterSparkJsonPath(ExtensionLoader &loader);
 void RegisterSparkExtras(ExtensionLoader &loader);
 void RegisterSparkIntervals(ExtensionLoader &loader);
 void RegisterSparkCasts(ExtensionLoader &loader);

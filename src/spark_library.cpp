@@ -766,26 +766,6 @@ void InitCapKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-void JsonTuplePath(DataChunk &args, ExpressionState &, Vector &result) {
-	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t key) {
-		// DuckDB rejects $."" but accepts the empty member as a JSON Pointer.
-		// Keep nonempty names in quoted member syntax: /0 would also index arrays.
-		if (!key.GetSize()) {
-			return StringVector::AddString(result, "/");
-		}
-		string path = "$.\"";
-		for (idx_t i = 0; i < key.GetSize(); i++) {
-			char c = key.GetData()[i];
-			if (c == '"' || c == '\\') {
-				path += '\\';
-			}
-			path += c;
-		}
-		path += '"';
-		return StringVector::AddString(result, path);
-	});
-}
-
 void SoundexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
 		return StringVector::AddString(result, Soundex(s.GetString()));
@@ -3855,7 +3835,6 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		regex_column.SetFallible();
 		loader.RegisterFunction(std::move(regex_column));
 	}
-	reg(ScalarFunction(Identifier("json_tuple_path"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JsonTuplePath));
 	{
 		ScalarFunctionSet check_like(Identifier("check_like_pattern"));
 		for (idx_t arity = 1; arity <= 2; arity++) {
