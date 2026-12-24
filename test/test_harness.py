@@ -85,6 +85,9 @@ def test_char_varchar_are_string():
 def test_normalize_and_tolerance():
     assert harness.values_equal(normalize(1.0), normalize(1.0 + 1e-12))
     assert harness.values_equal(normalize(1), normalize(decimal.Decimal("1.00")))
+    # integers and decimals are exact, however large
+    assert not harness.values_equal(normalize(253402300799), normalize(253402300800))
+    assert not harness.values_equal(normalize(decimal.Decimal("3245874")), normalize(decimal.Decimal("3245873.999999999772983296")))
 
 
 def test_exact_mode():

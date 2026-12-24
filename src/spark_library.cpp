@@ -2351,32 +2351,94 @@ string JavaDoubleDigitsAsDecimal(double value);
 
 constexpr int32_t MAX_FORMAT_NUMBER_DIGITS = 100000000;
 
+//! format_number of a DOUBLE whose digits up to the last one printed fit a double exactly (|x| * 10^d < 10^15): the
+//! exact value rounded HALF_EVEN, from the product and its rounding error. Where Double.toString has at most d
+//! fraction digits (DecimalFormat pads those), it has at most 15 digits, is less than half a unit away and so is that
+//! rounding too. The sign is kept, also of a value that rounds to zero.
+bool FormatNumberDouble(double value, int32_t d, string_t &out, Vector &result) {
+	static const double POWERS[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14};
+	if (d < 0 || d > 14) {
+		return false;
+	}
+	auto magnitude = std::fabs(value);
+	auto scaled = magnitude * POWERS[d];
+	if (!(scaled < 1e15)) { // (NaN too)
+		return false;
+	}
+	auto error = std::fma(magnitude, POWERS[d], -scaled);
+	auto whole = std::floor(scaled);
+	auto digits = uint64_t(whole);
+	auto half = scaled - whole - 0.5; // (its sign is exact; the error, under half an ulp, only decides at 0)
+	if (half > 0 || (half == 0 && (error > 0 || (error == 0 && digits % 2 == 1)))) {
+		digits++;
+	}
+	char buffer[40];
+	auto end = buffer + sizeof(buffer);
+	auto pos = end;
+	for (int32_t i = 0; i < d; i++) {
+		*--pos = char('0' + digits % 10);
+		digits /= 10;
+	}
+	if (d > 0) {
+		*--pos = '.';
+	}
+	idx_t count = 0;
+	do {
+		if (count > 0 && count % 3 == 0) {
+			*--pos = ',';
+		}
+		*--pos = char('0' + digits % 10);
+		digits /= 10;
+		count++;
+	} while (digits > 0);
+	if (std::signbit(value)) {
+		*--pos = '-';
+	}
+	out = StringVector::AddString(result, pos, idx_t(end - pos));
+	return true;
+}
+
+optional<string_t> FormatNumberValue(string value, int32_t d, bool is_double, Vector &result) {
+	if (d < 0) {
+		return optional<string_t>();
+	}
+	if (d >= MAX_FORMAT_NUMBER_DIGITS) {
+		// Spark builds a pattern of d zeros and a result of d digits on the JVM heap: with a 2 GB driver 10^7 digits
+		// work and 10^8 fail (live 3.5.10). The limit depends on the heap; this is that one
+		throw InvalidInputException("java.lang.OutOfMemoryError: Java heap space");
+	}
+	if (is_double && value != "nan" && value != "-nan" && value != "inf" && value != "-inf") {
+		// DecimalFormat.format(double): at most 340 fraction digits, and the digits are Double.toString's (a float
+		// widened to double) padded with zeros; rounding inside them follows the exact value
+		// (format_number(2.675D, 2) = 2.67), which the exact decimal text gives
+		d = MinValue<int32_t>(d, 340);
+		auto shortest = JavaDoubleDigitsAsDecimal(std::strtod(value.c_str(), nullptr));
+		auto point = shortest.find('.');
+		int32_t shortest_frac = point == string::npos ? 0 : int32_t(shortest.size() - point - 1);
+		if (d >= shortest_frac) {
+			value = shortest;
+		}
+	}
+	return StringVector::AddString(result, FormatNumberString(value, d));
+}
+
 void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, int32_t, bool, string_t>(
-	    args.data[0], args.data[1], args.data[2], result, args.size(),
-	    [&](string_t value_p, int32_t d, bool is_double) -> optional<string_t> {
-		    if (d < 0) {
-			    return optional<string_t>();
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [&](string_t value, int32_t d, bool is_double) {
+		    return FormatNumberValue(value.GetString(), d, is_double, result);
+	    });
+}
+
+void FormatNumberDoubleKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<double, int32_t, string_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](double value, int32_t d) -> optional<string_t> {
+		    string_t out;
+		    if (FormatNumberDouble(value, d, out, result)) {
+			    return out;
 		    }
-		    if (d >= MAX_FORMAT_NUMBER_DIGITS) {
-			    // Spark builds a pattern of d zeros and a result of d digits on the JVM heap: with a 2 GB driver
-			    // 10^7 digits work and 10^8 fail (live 3.5.10). The limit depends on the heap; this is that one
-			    throw InvalidInputException("java.lang.OutOfMemoryError: Java heap space");
-		    }
-		    auto value = value_p.GetString();
-		    if (is_double && value != "nan" && value != "-nan" && value != "inf" && value != "-inf") {
-			    // DecimalFormat.format(double): at most 340 fraction digits, and the digits are Double.toString's
-			    // (a float widened to double) padded with zeros; rounding inside them follows the exact value
-			    // (format_number(2.675D, 2) = 2.67), which the exact decimal text gives
-			    d = MinValue<int32_t>(d, 340);
-			    auto shortest = JavaDoubleDigitsAsDecimal(std::strtod(value.c_str(), nullptr));
-			    auto point = shortest.find('.');
-			    int32_t shortest_frac = point == string::npos ? 0 : int32_t(shortest.size() - point - 1);
-			    if (d >= shortest_frac) {
-				    value = shortest;
-			    }
-		    }
-		    return StringVector::AddString(result, FormatNumberString(value, d));
+		    char buffer[512];
+		    snprintf(buffer, sizeof(buffer), "%.40f", value);
+		    return FormatNumberValue(buffer, d, true, result);
 	    });
 }
 
@@ -3974,6 +4036,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		reg(parse_url_key);
 	}
 	// (value as exact decimal text, digits or pattern, whether the value is a FLOAT / DOUBLE)
+	reg_fallible(ScalarFunction(Identifier("format_number_double"), {LogicalType::DOUBLE, LogicalType::INTEGER},
+	                            LogicalType::VARCHAR, FormatNumberDoubleKernel));
 	reg_fallible(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BOOLEAN},
 	                   LogicalType::VARCHAR, FormatNumberKernel));
 	reg_fallible(ScalarFunction(Identifier("format_number_impl"),

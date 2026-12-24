@@ -405,6 +405,8 @@ def values_equal(a, b):
         return b[1] == datetime.timedelta(days=30 * int(a[1])) and a[1] == int(a[1])
     if b[0] == "num" and a[0] == "interval":
         return values_equal(b, a)
+    if a[0] == "num" and b[0] == "num":
+        return False  # integers and decimals are exact (equal ones returned above)
     if a[0] in numeric and b[0] in numeric:
         fa, fb = float(a[1]), float(b[1])
         if fa == fb:
