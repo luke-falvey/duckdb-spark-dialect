@@ -19,3 +19,4 @@
 {"suite": "latency", "time": "2026-12-07T14:41:50", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
 {"suite": "latency", "time": "2026-12-07T14:41:55", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
 {"suite": "latency", "time": "2026-12-07T14:42:00", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-24T13:35:58", "commit": "061fa32d", "branch": "claude/nifty-ride-i8o4v3", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz", "nproc": 4}, "items": {}}
