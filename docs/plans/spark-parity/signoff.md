@@ -224,17 +224,14 @@ were added afterwards: `test/cases/combine_concats_join_window.sql`, `test/cases
   array_insert(ai, 2, pmod(pmod(st.a, 3L), st.a)))` (seed 9204: 1.2 to 1.7 s) was fixed after sign-off: `pmod` binds its
   operands once.
 - A subquery NULL column next to a shared nested `array_insert` over-raises.
-- `concat(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>))` under-raises.
-- `concat(ai, NULL)` with an untyped NULL is accepted in spark_strict; Spark raises
-  `DATATYPE_MISMATCH.DATA_DIFF_TYPES`.
 - Planning time: nested `array_repeat` costs about 2x per level (0.15 s at depth 8, was 0.01 s); nested
   `map_zip_with`, `arrays_zip` and `map_concat` cost 4-6x per level (unchanged).
-- spark_strict `transform(array(1), v -> v.k)` fails as in Spark but without the class
-  `INVALID_EXTRACT_BASE_FIELD_TYPE`.
-- `if(c, k + 1, 1 + k)`: Spark never evaluates `c`; the dialect does, and raises if `c` fails.
-- ANSI `some(b AND x)` and `some(b AND x AND k > 1)` with `x = id + st.a > 1` raise; Spark returns rows.
-- ANSI, inside a branch: `split('a,b', ',')[5]`, and `[5]` of `if(true, array(..), y)`, `if(NULL, y, array(..))` or
-  `nvl2(1, array(..), y)`, return NULL; Spark raises.
+- `scalarsubquery(...)` names a struct path of the enclosing query (`(SELECT st.a.b)`) without its column.
+
+Closed after sign-off (`test/cases/equal_branches_and_call_items.sql`, `test/cases/array_fields_outer_scope.sql`):
+`concat(ai, NULL)` in spark_strict, `concat(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>))`, the class of
+`transform(array(1), v -> v.k)`, `if(c, k + 1, 1 + k)` (equal canonicalized branches), ANSI `some(b AND x)`, the ANSI
+item of a folded call inside a branch (`split('a,b', ',')[5]`), and `arr.f` of a correlated or `LATERAL` column.
 
 **Open wrong value of sign-off seed 109204: closed afterwards.** Spark declares `array(vc)[2]` (an out-of-range literal
 item of the array constructor) not nullable under ANSI although it is NULL, so `coalesce(upper(array(vc)[2]), g)` is NULL

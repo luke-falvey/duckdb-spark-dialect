@@ -1712,6 +1712,11 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 			// ExtractValue.findField
 			return "[FIELD_NOT_FOUND] ";
 		}
+		if (StringUtil::StartsWith(message, "Cannot extract field '") &&
+		    StringUtil::Contains(message, "from expression \"__spark_lv_")) {
+			// ExtractValue of a value that is not complex (transform(array(1), v -> v.k))
+			return "[INVALID_EXTRACT_BASE_FIELD_TYPE] ";
+		}
 		if (StringUtil::StartsWith(message, "GROUP BY clause cannot contain window functions")) {
 			// CheckAnalysis checks the Aggregate's select list (MISSING_AGGREGATION, a column read outside an aggregate
 			// that is no grouping column) before the operator's window (UNSUPPORTED_EXPR_FOR_OPERATOR)
@@ -19611,6 +19616,200 @@ static bool SparkNullLiteral(const Expression &e) {
 
 static bool ConditionalForChildren(ClientContext &context, const Expression &expr, bool in_conditional);
 
+//! The operator of a call whose operands Spark's canonicalized form reorders (CommutativeExpression), or "": `flatten`
+//! where nested calls of it are one list of operands
+static string CommutativeOperator(const Expression &expr, bool &flatten) {
+	flatten = true;
+	switch (expr.GetExpressionType()) {
+	case ExpressionType::CONJUNCTION_AND:
+		return "and";
+	case ExpressionType::CONJUNCTION_OR:
+		return "or";
+	case ExpressionType::COMPARE_EQUAL:
+		flatten = false;
+		return "=";
+	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+		flatten = false;
+		return "<=>";
+	default:
+		break;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return string();
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto &name = func.Function().GetName().GetIdentifierName();
+	if (name != "spark_kernel") {
+		static const unordered_set<string> NAMES = {"&", "|", "xor", "greatest", "least"};
+		if (NAMES.count(name) || (IsFloating(expr.GetReturnType()) && (name == "+" || name == "*"))) {
+			return func.GetChildren().size() < 2 ? string() : name;
+		}
+		return string();
+	}
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	if (!kernel || func.GetChildren().size() != 2) {
+		return string();
+	}
+	if (StringUtil::StartsWith(kernel->key, "spark_decimal_add") ||
+	    StringUtil::StartsWith(kernel->key, "spark_decimal_multiply")) {
+		// (a reordered sum of three may have another decimal type, SPARK-40903: two operands only)
+		// (the operands' own types are compared with them, not in their order in the key)
+		flatten = false;
+		return kernel->key.substr(0, MinValue(kernel->key.find("@@"), kernel->key.find('(')));
+	}
+	if (!StringUtil::StartsWith(kernel->key, "spark_integral_op(") &&
+	    !StringUtil::StartsWith(kernel->key, "spark_integral_try_op(")) {
+		return string();
+	}
+	// (one name for +, - and *: told apart by the kernel's function, the end of its key)
+	static const unordered_set<string> COMMUTATIVE = [] {
+		unordered_set<string> result;
+		using raw_fn_t = void (*)(DataChunk &, ExpressionState &, Vector &);
+		auto add = [&](ScalarFunction function) {
+			auto callback = function.GetFunctionCallback();
+			result.insert(to_string(reinterpret_cast<uintptr_t>(*callback.target<raw_fn_t>())));
+		};
+		for (auto &type : {LogicalType::TINYINT, LogicalType::SMALLINT, LogicalType::INTEGER, LogicalType::BIGINT}) {
+			add(IntegralBinaryFunction<AddOp, WrapKernel>(type));
+			add(IntegralBinaryFunction<MulOp, WrapKernel>(type));
+			add(IntegralBinaryFunction<CheckedAddOp, AnsiKernel>(type));
+			add(IntegralBinaryFunction<CheckedMulOp, AnsiKernel>(type));
+			add(IntegralBinaryFunction<CheckedAddOp, CheckedKernel>(type));
+			add(IntegralBinaryFunction<CheckedMulOp, CheckedKernel>(type));
+		}
+		return result;
+	}();
+	return COMMUTATIVE.count(kernel->key.substr(kernel->key.rfind('@') + 1)) ? kernel->key : string();
+}
+
+//! A comparison, also under a NOT (canonicalized: NOT (a > b) is a <= b, a > b is b < a), as `type` over two operands
+static bool CanonicalComparison(const Expression &expr, ExpressionType &type, vector<const Expression *> &operands) {
+	auto comparison = &expr;
+	bool negated = false;
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		negated = true;
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { comparison = &child; });
+	}
+	type = comparison->GetExpressionType();
+	if (type != ExpressionType::COMPARE_LESSTHAN && type != ExpressionType::COMPARE_GREATERTHAN &&
+	    type != ExpressionType::COMPARE_LESSTHANOREQUALTO && type != ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+		return false;
+	}
+	ExpressionIterator::EnumerateChildren(*comparison, [&](const Expression &child) { operands.push_back(&child); });
+	if (operands.size() != 2) {
+		return false;
+	}
+	if (negated) {
+		type = NegateComparisonExpression(type);
+	}
+	if (type == ExpressionType::COMPARE_GREATERTHAN || type == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+		type = FlipComparisonExpression(type);
+		std::swap(operands[0], operands[1]);
+	}
+	return true;
+}
+
+//! Expression.semanticEquals: equal canonicalized forms, so k + 1 is 1 + k, a > b is b < a, x AND y is y AND x, nested
+//! anywhere. `budget` bounds the comparisons (two large expressions that differ: not equal, as before)
+static bool SparkSemanticEquals(const Expression &left, const Expression &right, idx_t &budget) {
+	if (left.Equals(right)) {
+		return true;
+	}
+	if (budget == 0 || left.GetReturnType() != right.GetReturnType()) {
+		return false;
+	}
+	budget--;
+	{
+		ExpressionType left_type, right_type;
+		vector<const Expression *> a, b;
+		if (CanonicalComparison(left, left_type, a) && CanonicalComparison(right, right_type, b)) {
+			return left_type == right_type && SparkSemanticEquals(*a[0], *b[0], budget) &&
+			       SparkSemanticEquals(*a[1], *b[1], budget);
+		}
+	}
+	if (left.GetExpressionClass() != right.GetExpressionClass() ||
+	    left.GetExpressionType() != right.GetExpressionType()) {
+		return false;
+	}
+	vector<const Expression *> left_children, right_children;
+	ExpressionIterator::EnumerateChildren(left, [&](const Expression &child) { left_children.push_back(&child); });
+	ExpressionIterator::EnumerateChildren(right, [&](const Expression &child) { right_children.push_back(&child); });
+	bool flatten = false, right_flatten = false;
+	auto op = CommutativeOperator(left, flatten);
+	if (!op.empty() && op == CommutativeOperator(right, right_flatten)) {
+		std::function<void(const Expression &, vector<const Expression *> &)> gather =
+		    [&](const Expression &e, vector<const Expression *> &operands) {
+			    bool ignored;
+			    if (flatten && CommutativeOperator(e, ignored) == op) {
+				    ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { gather(child, operands); });
+			    } else {
+				    operands.push_back(&e);
+			    }
+		    };
+		vector<const Expression *> a, b;
+		for (auto child : left_children) {
+			gather(*child, a);
+		}
+		for (auto child : right_children) {
+			gather(*child, b);
+		}
+		if (a.size() != b.size()) {
+			return false;
+		}
+		for (auto operand : a) {
+			bool found = false;
+			for (idx_t i = 0; i < b.size() && !found; i++) {
+				if (SparkSemanticEquals(*operand, *b[i], budget)) {
+					b.erase(b.begin() + int64_t(i));
+					found = true;
+				}
+			}
+			if (!found) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (left_children.empty() || left_children.size() != right_children.size()) {
+		return false;
+	}
+	if (left.GetExpressionType() == ExpressionType::COMPARE_IN) {
+		// In.canonicalized: the list in any order
+		if (!SparkSemanticEquals(*left_children[0], *right_children[0], budget)) {
+			return false;
+		}
+		for (idx_t i = 1; i < left_children.size(); i++) {
+			bool found = false;
+			for (idx_t j = 1; j < right_children.size() && !found; j++) {
+				if (right_children[j] && SparkSemanticEquals(*left_children[i], *right_children[j], budget)) {
+					right_children[j] = nullptr;
+					found = true;
+				}
+			}
+			if (!found) {
+				return false;
+			}
+		}
+		return true;
+	}
+	for (idx_t i = 0; i < left_children.size(); i++) {
+		if (!SparkSemanticEquals(*left_children[i], *right_children[i], budget)) {
+			return false;
+		}
+	}
+	// (the same node over them: compared over the same children)
+	auto copy = left.Copy();
+	idx_t index = 0;
+	ExpressionIterator::EnumerateChildren(
+	    *copy, [&](unique_ptr<Expression> &child) { child = right_children[index++]->Copy(); });
+	return copy->Equals(right);
+}
+
+static bool SparkSemanticEquals(const Expression &left, const Expression &right) {
+	idx_t budget = 1000;
+	return SparkSemanticEquals(left, right, budget);
+}
+
 //! `in_conditional`: in a conditional's branch, where ConstantFolding defers a failure
 static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr, bool in_values = false,
                                       bool local = false, bool in_conditional = false) {
@@ -19750,9 +19949,9 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 				rest.push_back(std::move(child));
 			}
 			// a AND a / a OR a is a, and a AND (a OR x) / a OR (a AND x) is a, x never evaluated: CASE WHEN c THEN (b AND
-			// b) ELSE b END has equal values (tables conf-fuzz seed 109180). Compared as written: not k + 1 with 1 + k
+			// b) ELSE b END has equal values (tables conf-fuzz seed 109180)
 			auto absorbs = [&](const Expression &operand, const Expression &other) {
-				if (other.Equals(operand)) {
+				if (SparkSemanticEquals(other, operand)) {
 					return true;
 				}
 				if (other.GetExpressionType() !=
@@ -19760,7 +19959,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 					return false;
 				}
 				for (auto &part : other.Cast<BoundConjunctionExpression>().GetChildren()) {
-					if (part->Equals(operand)) {
+					if (SparkSemanticEquals(*part, operand)) {
 						return true;
 					}
 				}
@@ -19837,13 +20036,16 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		};
 		for (auto &check : case_expr.CaseChecks()) {
 			same = same && !SparkIsNondeterministic(*check.when_expr) && !ContainsSubquery(*check.when_expr) &&
-			       (check.then_expr->Equals(*else_expr) || (else_null && folds_to_null(*check.then_expr)) ||
+			       (SparkSemanticEquals(*check.then_expr, *else_expr) || (else_null && folds_to_null(*check.then_expr)) ||
 			        same_constant(*check.then_expr));
 		}
 		if (same) {
 			auto alias = expr->GetAlias();
 			auto type = expr->GetReturnType();
-			expr = Expression::PreserveReturnType(type, std::move(case_expr.ElseMutable()));
+			// (an If keeps its true value, a CaseWhen its else value: f + g + 1 and 1 + g + f round differently)
+			bool keep_then = alias == SparkIfAlias() && checks.size() == 1 && !checks[0].then_expr->IsFoldable();
+			expr = Expression::PreserveReturnType(
+			    type, std::move(keep_then ? checks[0].then_expr : case_expr.ElseMutable()));
 			if (!alias.empty()) {
 				expr->SetAlias(alias);
 			}
@@ -20110,7 +20312,7 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 			auto &index = func.GetChildren()[1]->Cast<BoundFunctionExpression>();
 			auto kernel = index.BindInfo() ? dynamic_cast<const SparkKernelData *>(index.BindInfo().get()) : nullptr;
 			Value list, position;
-			if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index") && !index.GetChildren().empty() &&
+			if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index(") && !index.GetChildren().empty() &&
 			    index.GetChildren()[0]->IsFoldable() &&
 			    ExpressionExecutor::TryEvaluateScalar(context, CoalescedConstructor(*func.GetChildren()[0]), list) &&
 			    !list.IsNull() &&
@@ -30981,6 +31183,25 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	}
 	if (all_null) {
 		// Spark's concat of untyped NULLs is a STRING
+		// (raise_error(s) is a VOID value too, evaluated: the arguments before the first NULL literal are)
+		vector<ExprP> evaluated;
+		vector<LogicalType> evaluated_types;
+		for (idx_t i = 0; i < input.children.size(); i++) {
+			auto arg = Arg(input, i);
+			if (arg->IsFoldable() && !arg->IsVolatile()) {
+				break;
+			}
+			if (!SparkIsNondeterministic(*arg) && !ContainsSubquery(*arg)) {
+				evaluated_types.push_back(arg->GetReturnType());
+				evaluated.push_back(std::move(arg));
+			}
+		}
+		if (!evaluated.empty()) {
+			ScalarFunction null_fn(Identifier("spark_concat_null"), evaluated_types, LogicalType::VARCHAR,
+			                       ConcatNullKernel);
+			null_fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			return b.Kernel(null_fn, std::move(evaluated));
+		}
 		return b.Constant(Value(LogicalType::VARCHAR));
 	}
 	{
@@ -31000,7 +31221,9 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 				                      "the type \"%s\".",
 				                      (unsigned long long)(i + 1), StringUtil::Upper(SparkTypeName(type)));
 			}
-			if ((type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) && !arrays) {
+			// (strict: an untyped NULL is no array either, concat(ai, NULL); the lenient dialect takes it)
+			bool untyped = IsNull(type) && arrays && InStrictDialect(input.context);
+			if (((type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) && !arrays) || untyped) {
 				throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"concat\": input to "
 				                      "function concat should all be the same type.");
 			}
@@ -31096,8 +31319,9 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 			null_argument = true;
 			break;
 		}
-		if ((!arg->IsFoldable() || ContainsHigherOrderFunction(*arg)) && !arg->IsVolatile() &&
-		    !ContainsSubquery(*arg)) {
+		// (raise_error, volatile to DuckDB, is deterministic in Spark: concat(array_insert(ai, 0, 0), <NULL array>) raises)
+		if ((!arg->IsFoldable() || ContainsHigherOrderFunction(*arg)) &&
+		    (!arg->IsVolatile() || !SparkIsNondeterministic(*arg)) && !ContainsSubquery(*arg)) {
 			columns.push_back(arg->Copy());
 		}
 	}
@@ -32095,7 +32319,9 @@ void ResolveMapLookupMarkersPlan(LogicalOperator &op) {
 }
 
 //! `checked`: under ANSI an index out of bounds is INVALID_ARRAY_INDEX ([]); get() is NULL whatever the setting
-ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checked, bool simplify = true) {
+//! `binding`: while the user's subscript is bound (its base not folded yet)
+ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checked, bool simplify = true,
+                    bool binding = false) {
 	Builder b(context);
 	auto type = Normalize(base->GetReturnType());
 	Value value;
@@ -32158,7 +32384,23 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 			         int64_t(base->Cast<BoundFunctionExpression>().GetChildren().size()));
 			// any other index (a column too) with elements that are not nullable (arrayContainsNull is false)
 			not_nullable = not_nullable || IsListValueOfNonNullable(*base);
-			ScalarFunction check(Identifier("spark_ansi_index"), {LogicalType::BIGINT, LogicalType::BIGINT},
+			// (split('a,b', ',')[5] in a branch raises where array('a', 'b')[5] is NULL: only the array constructor is
+			// SimplifyExtractValueOps', and once folded both are a constant list: the check's name tells them apart)
+			// (a NULL-free conditional the user wrote may still become the constructor, if(true, array(1), ai)[5])
+			auto constructor_or_conditional = [&](const Expression &e) {
+				if (e.GetExpressionType() == ExpressionType::OPERATOR_COALESCE || IsNull(type) ||
+				    IsNull(ListType::GetChildType(type))) {
+					return true;
+				}
+				if (e.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+					return SparkUserConditional(context, e);
+				}
+				return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				       e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value";
+			};
+			bool call = binding && base->IsFoldable() && !base->IsVolatile() && !constructor_or_conditional(*base);
+			ScalarFunction check(Identifier(call ? "spark_ansi_index_of_call" : "spark_ansi_index"),
+			                     {LogicalType::BIGINT, LogicalType::BIGINT},
 			                     LogicalType::BIGINT, AnsiIndexKernel);
 			check.SetFallible();
 			auto checked = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
@@ -32313,7 +32555,7 @@ ExprP BindSubscriptImpl(FunctionBindExpressionInput &input, bool checked, bool s
 	auto base = Arg(input, 0);
 	auto index = Arg(input, 1);
 	return MarkAnalysisIndex(input.context, base_type, *index_copy,
-	                         SubscriptItem(input.context, std::move(base), std::move(index), checked, simplify));
+	                         SubscriptItem(input.context, std::move(base), std::move(index), checked, simplify, true));
 }
 
 bool IsNullKeyMapLookup(FunctionBindExpressionInput &input);

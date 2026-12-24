@@ -404,8 +404,8 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - `SELECT ?` / `SELECT :p` without parameters raise `UNBOUND_SQL_PARAMETER` in `spark_strict`; the lenient dialect has
   DuckDB's missing-parameter error and does not parse `:p`.
 - `arr.f` of an array of structs (the array of each element's field) works for the columns of tables, views,
-  subqueries, CTEs and `VALUES`. Of a correlated or `LATERAL` subquery's column it is still DuckDB's binder error
-  (planned).
+  subqueries, CTEs and `VALUES`, also read from a correlated or `LATERAL` subquery. Beside a table function in the same
+  `FROM` clause it is still DuckDB's binder error.
 - `spark_strict` error classes differ from Spark's in 16 of 42,884 tested cases.
 - Errors that depend on the shape of the query: rare combinations raise where Spark returns a value, or the reverse.
   Those found have a Spark-checked example in [known_differences.toml](test/fuzz/known_differences.toml) or are listed
