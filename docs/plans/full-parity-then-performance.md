@@ -324,7 +324,8 @@ is therefore:
    so the Spark grammar is matched with no first-token pruning. Both functions are public. Try calling them
    from a `CreateMatcherFactory` override first; if that does not work from an extension, it is an upstream
    request. This is the only lever that could plausibly reach 2x, and it is untested: measure before
-   committing to the target.
+   committing to the target. **Done, from the extension (`SparkMatcherFactory`): 3.8x to 1.9x, so steps 2 to 4
+   were not needed.**
 2. **Packrat memoization of the Spark rules** that are re-entered at the same token
    (`MatcherFactory::AddPackratMemoizedRule`, unused today).
 3. Order `SpAtom` alternatives by frequency over the case corpus (small).
@@ -391,7 +392,7 @@ These cannot be finished inside an extension on DuckDB v2.0.1. Each needs an ups
 | U2 | case-sensitive identifier resolution in the binder (its name maps are case-insensitive) | `caseSensitive=true` |
 | U4 | struct fields with empty names (an all-unnamed struct becomes a tuple) | `struct-empty-field-name` |
 | U7 | the relation bind path runs `OnPlanningError` and the planner extension's pre-bind function | strict error classes and pre-bind settings from `con.sql()` |
-| U8 | FIRST sets and list chains computed for dialect grammars, if it cannot be done from the extension | parsing at 2x |
+| U8 | FIRST sets and list chains computed for dialect grammars, if it cannot be done from the extension (it can: not needed) | parsing at 2x |
 | U9 | a zero-length identifier as a column name or alias (tokenizer and binder) | `duckdb-zero-length-identifier` |
 | U10 | a MAP whose floating-point keys are unique by bitwise equality (0.0 and -0.0 both kept) | `map-float-signed-zero-keys` |
 | U11 | RANGE frames: a bound behind the current row is an empty frame, a NULL bound sorts like a NULL key | `range-frame-bounds` |

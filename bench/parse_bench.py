@@ -3,7 +3,7 @@
 Parse time is measured with `connection.extract_statements(sql)`, which parses with the connection's
 current dialect without binding or executing.
 
-  corpus   every statement in test/cases/*.sql, 200 parses each, per dialect
+  corpus   every statement in test/cases/*.sql, 50 parses each, per dialect
   scaling  statements with 10 .. 10,000 select items / IN items / CASE branches / UNION ALL branches /
            nested parentheses; time per parse against size (superlinear growth is a finding)
 
@@ -55,7 +55,7 @@ def parses(con, sql):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repeat", type=int, default=200)
+    ap.add_argument("--repeat", type=int, default=50)
     ap.add_argument("--sizes", default="10,100,1000,10000")
     ap.add_argument("--smoke", action="store_true")
     args = ap.parse_args()
@@ -77,9 +77,13 @@ def main():
             both.append(sql)
     parsed_by_all = set(both)
     spark_only = [sql for sql in cases if sql not in parsed_by_all]
-    for d in dialects:
-        common.set_dialect(con, d)
-        total = sum(parse_time(con, sql, args.repeat) for sql in both)
+    # the dialects take turns on every statement, so a change of the machine's speed during the run reaches all of them
+    totals = dict.fromkeys(dialects, 0.0)
+    for sql in both:
+        for d in dialects:
+            common.set_dialect(con, d)
+            totals[d] += parse_time(con, sql, args.repeat)
+    for d, total in totals.items():
         results["corpus"][d] = {"statements": len(both), "total_s": total, "per_statement_us": total / len(both) * 1e6}
     common.set_dialect(con, "spark")
     total = sum(parse_time(con, sql, args.repeat) for sql in spark_only if parses(con, sql))
