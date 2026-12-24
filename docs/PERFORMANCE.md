@@ -10,27 +10,22 @@ end to end on TPC-H. The current numbers are in [PERFORMANCE_RESULTS.md](PERFORM
 Measured on the commit that last touched `src/` (see the JSON files in `bench/out/` and
 [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md)); every ratio is Spark dialect / native DuckDB on the same data.
 [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md) is the source for every ratio quoted in this repository. It was
-measured with `duckdb==2.0.0`; all of it is pending re-measurement on DuckDB v2.0.1 in phase P0 of
-[the plan](plans/full-parity-then-performance.md).
+measured on 24 December 2026 with `duckdb==2.0.1`.
 
 | measure | result | target |
 |---|---|---|
-| TPC-H SF1, geometric mean of the 22 queries (4 threads) | **1.10x** (`spark` 1.101x, `spark_strict` 1.098x in [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md), the source for this number; pending re-measurement on v2.0.1) | ≤ 1.10x |
-| TPC-H SF1, worst queries | Q01 2.1x (explained below), Q10 1.8x, all others ≤ 1.15x | ≤ 1.5x, Q01 ≤ 2.0x |
-| TPC-DS SF1, geometric mean of the 99 queries (4 threads) | **1.08x** (`spark_strict` 1.09x); all 99 run in both dialects | - |
-| TPC-DS SF1, worst queries | Q02 1.6x, Q44 1.46x; all others ≤ 1.42x | ≤ 1.5x |
-| Spark-shaped workloads (10, 2M rows) | geometric mean 1.11x (`spark_strict` 1.08x); worst JSON extract 1.47x, date bucketing 1.41x | - |
-| Parsing, case-file statements | 3.2x DuckDB's parser (~135 µs vs ~42 µs per statement; 2.85x on the smoke subset) | ≤ 2x (not met) |
+| TPC-H SF1, geometric mean of the 22 queries (4 threads) | **1.11x** (`spark_strict` 1.10x) | ≤ 1.05x (not met) |
+| TPC-H SF1, worst queries | Q01 1.45x (`spark_strict` 1.53x), all others ≤ 1.27x | Q01 ≤ 1.5x |
+| TPC-DS SF1, geometric mean of the 99 queries (4 threads) | **1.13x** (`spark_strict` 1.14x); all 99 run in both dialects | - |
+| TPC-DS SF1, worst queries | Q83 1.98x, Q02 1.57x (`spark_strict` 1.66x), Q06 1.52x; all others ≤ 1.51x | - |
+| Spark-shaped workloads (10, 2M rows) | geometric mean **1.05x** (`spark_strict` 1.03x); worst JSON extract 1.61x | - |
+| Parsing, case-file statements | 3.8x DuckDB's parser (181 µs vs 48 µs per statement; `spark_strict` 4.2x) | ≤ 2x (not met) |
 | Parse time vs statement size | linear for every shape up to 10,000 items | linear |
-| Functions / operators (104 pairs) | geometric mean **1.15x**; 15 pairs above 1.5x (listed in "Remaining work", mostly differences in what is compared) | ≤ 1.15x |
-| Tiny statements (`bench/latency_bench.py`) | 1.55x geometric mean; +25 to +355 µs per statement; `LOAD` 40 ms | - |
-| Threads / ANSI / memory | speed-up from 1 to 4 threads equal to native's; ANSI mode no measurable overhead; `memory_limit` 256 MB gives the same results | no regression |
-| Large inputs (`bench/scaling_bench.py`) | all finish or fail with an out-of-memory error; none crash or hang | no crash, bounded |
+| Functions / operators (125 pairs) | geometric mean **0.89x**; 26 pairs above 1.5x (see "Remaining work") | - |
+| Tiny statements (`bench/latency_bench.py`) | 2.06x geometric mean; +0.1 to +0.6 ms per statement; `LOAD` 10 ms | ≤ 1.3x (not met) |
 
-Not met: parsing (the PEG matcher working through the larger Spark expression grammar; see `docs/perf-log.md`), TPC-H
-Q01 (128-bit decimal sums) and Q10 (the aggregate pushed below the join costs more with Spark's exported states than
-with native's). The pair geomean sits at the target; the pairs above 1.5x compare a Spark semantic against a cheaper
-native function (see below).
+What remains of the end-to-end difference is mostly time before execution: over the 99 TPC-DS queries, parsing, binding
+and optimizing take about 2.5 ms more per query than native, spread over many small steps.
 
 ## Method
 
@@ -46,7 +41,7 @@ native function (see below).
   Q14 differ in the last digits for that reason; the Spark-dialect results are checked against Spark itself by
   `test/cases/tpch_small.sql`.
 - Parsing: `bench/parse_bench.py` times `connection.extract_statements()` (parse only) per dialect.
-- Machine for the numbers here: 4 vCPU cloud container, Python 3.13, `duckdb==2.0.0`, extension built
+- Machine for the numbers here: 4 vCPU cloud container, Python 3.13, `duckdb==2.0.1`, extension built
   `RelWithDebInfo` (see the JSON files in `bench/out/` for exact details).
 
 ## What the numbers led to
@@ -103,30 +98,26 @@ The suspects from the plan:
    `sum(decimal)` keeps an exact 128-bit state for Spark's `DECIMAL(p + 10, s)` result and is about 1.6x native
    (1.2x before). A TPC-H run (sf1, all threads) made during that work measured a geometric mean of 1.16x–1.18x
    (Spark dialects) against 1.12x–1.10x before, with the extra time in the grouped `sum` of decimals (Q09, Q10, Q13).
-   Those figures disagree with the current [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md), which is the source to
-   quote; phase P0 of [the plan](plans/full-parity-then-performance.md) re-measures it on v2.0.1.
+   Those figures are from before the later decimal work; [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md) has the
+   current ones.
 
 ## Q1
 
-Q1 is 2.0x - 2.5x native at SF1 (run-to-run spread; native Q1 is ~25 ms). Before the decimal kernels it was 2.5x - 3.3x. Execution itself is about 2.2x: Spark's decimal rules make `l_extendedprice * (1 - l_discount)` a `decimal(32,4)` (128-bit),
-where DuckDB keeps it in 64 bits, and the four sums over such products run on 128-bit values. Matching
-Spark's result types and overflow behaviour costs this; the dialect's own kernels are not the bottleneck.
+Q1 was 2.1x - 2.3x native. Spark's decimal rules make `l_extendedprice * (1 - l_discount)` a `decimal(32,4)` (128-bit),
+where DuckDB keeps it in 64 bits. The product now reads its operands at their own width and multiplies 64-bit values
+into 128 bits, without a per-row overflow check where 38 digits cannot be exceeded. What is left is the four sums on
+128-bit values and the three averages, which native derives from the sums it already has.
 
 ## Remaining work
 
 Backlog with status: `docs/perf-backlog.md`; measurements and dead ends: `docs/perf-log.md`.
 
-- **Parsing (3.2x).** About 90 µs more per statement. 95% of the time is in DuckDB's PEG matcher. The lambda is now
-  `SpOr ('->' SpExpression)?` (-23% on the smoke subset). The predicate alternatives (9 per operand, -10..14% when removed)
-  cannot be guarded cheaply: the PEG has no lookahead; factoring their common `NOT?` prefix is the next lever.
-- **Pairs above 1.5x** (in-memory tables, 1 thread): `to_timestamp_pattern` 2.2x and `date_format` 1.9x (Java pattern
-  semantics against `strptime` / `strftime`), `add_decimal_wide` 2.0x (`decimal(18,2) + decimal(38,10)`, the result
-  scale is lowered with HALF_UP; a one-kernel version was slower), `aggregate_sum` 1.9x (a lambda against native
-  `list_sum`), `get_json_object` 1.85x, `unix_timestamp` 1.8x, `split_comma` 1.8x, `cast_string_to_date` 1.8x, `floor` 1.7x
-  (a 4 ms operation; Spark returns BIGINT), `cast_string_to_int` 1.7x, `explode` 1.65x.
-- **TPC-H Q10** is 40% slower than with the aggregate left above the join (80 ms vs 117 ms single-threaded; native does
-  not care). Disabling the exported states for decimal sums would fix it and cost TPC-DS Q04 / Q11 / Q74.
-- **Tiny statements:** 73% of the time is parsing (`CASE WHEN` 1.9x, string functions 2.1x; 25 - 355 µs absolute).
+- **Parsing (3.8x).** About 130 µs more per statement, most of it in DuckDB's PEG matcher working through the larger
+  Spark expression grammar.
+- **Pairs above 1.5x** (in-memory tables, 1 thread): `histogram_numeric_int` 4.0x (compared with DuckDB's unrelated
+  exact `histogram`), `collect_set_struct` 2.4x, `aggregate_sum` 2.2x (a lambda against native `list_sum`),
+  `window_range_sum` 2.1x; all others are below 2x, many of them operations of a few milliseconds per million rows.
+- **Tiny statements (2.06x).** Spread over parsing, binding and the optimizer passes; no single item stands out.
 - **`array_sort` with a comparator** (O(n²) for comparators that are not the common `CASE WHEN` shape).
 - **Known differences:** see backlog 12 in `docs/perf-backlog.md` (`regexp_like(NULL, <invalid>)`, lookbehind in `split`,
   empty `named_struct` field names, `CAST(4.9E-324D AS STRING)`).
