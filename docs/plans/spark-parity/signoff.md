@@ -342,7 +342,7 @@ differences (lpad / rpad over a non-string column, `right(x, -1)` under ANSI, `s
 constant `if`). No wrong result.
 
 **Sign-off round 1 (seeds 9201-9207, on 131656e7, runs 51448980072, 51449007468, 51449035323, 51449063705,
-51449096893, 51449125813, 51449154971).** Failed. Two internal errors and seven wrong values, all fixed:
+51449096893, 51449125813, 51449154971).** Failed. Two internal errors and eight wrong values, all fixed:
 
 - `if(true, map_contains_key(map(NULL, 1), 'a'), false)`: an assertion of a debug build (9204, mutate-sanitizer).
 - `SHOW TABLES '<a pattern of about 1 MB>'` with little memory for a thread stack: an INTERNAL error (9204,
@@ -356,6 +356,8 @@ constant `if`). No wrong result.
   `test/cases/char_column_in_lambda.sql`.
 - `try_cast(<2^63 as FLOAT or DOUBLE> AS BIGINT)` was NULL; it is the largest BIGINT (209202).
   `test/cases/simplify_casts.sql`.
+- `NULL / <DECIMAL>` was a DECIMAL; it is a DOUBLE, so `string(if(c, NULL / 2.25, id))` is '1.0', not '1.000000'
+  (209207). `test/cases/null_type_argument_coercion.sql`.
 - `aggregate(<NULL array>, z, m, f)` applied `f`; it is NULL (found while checking 109206).
   `test/cases/char_column_in_lambda.sql`.
 - `'ABC' IN (repeat(s, 5), ch)`: a `CHAR` column in a list with an item that can fail was compared padded (409207).

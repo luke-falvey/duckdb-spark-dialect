@@ -42,3 +42,8 @@ SELECT bit_xor((SELECT NULL FROM range(2))) AS a FROM nta;
 
 -- the window form
 SELECT id, bit_or(NULL) OVER () AS a, bit_xor(array()[2]) OVER (ORDER BY id) AS b, bit_and(CAST(NULL AS BIGINT)) OVER () AS c FROM nta ORDER BY id;
+
+-- ===== an untyped NULL divided by a DECIMAL is a DOUBLE (Division runs before ImplicitTypeCasts), a DECIMAL divided by NULL is not (sign-off seed 209207) =====
+SELECT typeof(NULL / 2.25), typeof(NULL / d), typeof(try_divide(NULL, 2.25)), typeof(2.25 / NULL), typeof(d / NULL), typeof(NULL * 2.25) FROM VALUES (1, 1.5BD) AS t(id, d);
+
+SELECT string(if(NULL, NULL / 2.25, id)), string(coalesce(NULL / d, id)), string(if(id > 0, id, try_divide(NULL, d))) FROM VALUES (1, 1.5BD), (2147483647, 0BD) AS t(id, d);

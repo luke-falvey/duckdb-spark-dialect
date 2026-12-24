@@ -27391,7 +27391,12 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
 	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
-	NullDecimalOperand(input, left_decimal, right_decimal);
+	// TypeCoercion's Division: an untyped NULL divided by a DECIMAL is a DOUBLE division (ImplicitTypeCasts would make
+	// the NULL a DECIMAL, but runs later); a DECIMAL divided by NULL stays a DECIMAL one (live 3.5.10, seed 209207)
+	bool null_dividend = IsNull(ArgType(input, 0)) && IsDecimal(ArgType(input, 1));
+	if (!null_dividend) {
+		NullDecimalOperand(input, left_decimal, right_decimal);
+	}
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
 	// try_divide is TryEval(Divide): the operand types are checked when the call is analyzed, like `/`
@@ -27412,7 +27417,7 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	if (!TRY && AnsiEnabled(input.context) && IsNumeric(rt)) {
 		right = AnsiNonZero(b, std::move(right), left->Copy());
 	}
-	if ((IsDecimal(lt) || IsDecimal(rt)) && !IsFloating(lt) && !IsFloating(rt)) {
+	if (!null_dividend && (IsDecimal(lt) || IsDecimal(rt)) && !IsFloating(lt) && !IsFloating(rt)) {
 		auto result_type = DecimalDivideType(IsDecimal(lt) ? lt : left_decimal, IsDecimal(rt) ? rt : right_decimal,
 		                                     SparkConfBool(input.context, "spark.sql.decimalOperations.allowPrecisionLoss"));
 		auto left_type = IsDecimal(lt) ? lt : left_decimal;
