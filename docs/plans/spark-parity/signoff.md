@@ -219,9 +219,12 @@ join into a subquery, and a window function's input read from a subquery column.
 
 **Errors, error classes, names and planning time.**
 
-- Planning time: `array_intersect(array(si, id), array_insert(ai, 2, pmod(pmod(st.a, 3L), st.a)))` plans in 1.2 to
-  1.7 s (over 4 s under ANSI); on 6 December it was 0.04 s. Each nested call multiplies the cost. First item for
-  Part 2.
+- Planning time, per level of nesting: `array_insert` through its position about 70x (0.3 s at depth 2, 20 s at 3) and
+  through its value about 20x, `slice` through its start 10x, the right side of `array_intersect` / `array_except` 6x. `array_intersect(array(si, id),
+  array_insert(ai, 2, pmod(pmod(st.a, 3L), st.a)))` (seed 9204: 1.2 to 1.7 s) was fixed after sign-off: `pmod` binds its
+  operands once.
+- ANSI: `pmod(NULL, <FLOAT>)` and `pmod(<FLOAT>, NULL)` are DOUBLE, in Spark FLOAT. spark_strict
+  `pmod(<DECIMAL>, <integer>)` returns a value where Spark raises when remainder + divisor overflows the type.
 - A subquery NULL column next to a shared nested `array_insert` over-raises.
 - `concat(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>))` under-raises.
 - `concat(ai, NULL)` with an untyped NULL is accepted in spark_strict; Spark raises
@@ -256,7 +259,7 @@ that results match Spark on Java 17 bit for bit:
 |---|---|---|---|
 | `src/include/jdk_floating_decimal.hpp` | C++ translation of OpenJDK 17 `jdk/internal/math/FloatingDecimal.java` (`BinaryToASCIIBuffer.dtoa`, `getChars`); the `FDBigInteger.java` operations it needs are reimplemented on a fixed-size integer. Taken from `openjdk/jdk17u` master on 2026-12-08 (no tag pinned) | GPL v2 with the Classpath exception; both Oracle headers kept verbatim, licence text in `third_party/openjdk/LICENSE` | landed with the owner's approval (round 6) |
 | `src/include/spark_fdlibm_atan.hpp`, `src/include/spark_fdlibm_math.hpp`, `FdlibmCbrt` in `src/spark_functions.cpp` | fdlibm 5.3 (Sun Microsystems), what `java.lang.StrictMath` computes; written from fdlibm's algorithms and checked bit for bit against Java 17, not copied from OpenJDK | Sun's notice ("Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved."), kept in each file | landed (rounds 4 and 6) |
-| `JavaTimSort` in `src/spark_functions.cpp` (`array_sort` with a comparator, commit `51c0c9d1`) | described as a port of OpenJDK 17 `java.util.TimSort`; whether it was transcribed from `TimSort.java` (GPL v2 with the Classpath exception, Oracle and Google) or written from the published algorithm is not recorded, and it has no upstream header | open | **owner decision**: treat it as derived (add the OpenJDK headers and a notices entry, as for the dtoa port) or have it confirmed as written independently |
+| `JavaTimSort` in `src/include/jdk_timsort.hpp` (`array_sort` with a comparator) | C++ translation of OpenJDK 17 `java/util/TimSort.java`: compared on 2026-12-24, the methods, their names and the order of their steps are the same | GPL v2 with the Classpath exception; header kept verbatim, listed in the notices | done (owner's decision of 2026-12-24) |
 
 The reference data in `test/fdlibm/` (`fdlibm_reference.txt`, `dtoa_reference.txt`) is output of Java 17 and its
 generators are in the same directory. `NOTICE` names the Spark corpus statements (Apache License 2.0).
@@ -344,7 +347,7 @@ This rule decides what fails sign-off; where "Clean means" above is stricter, th
 sweep-differential. mutate-release: one internal error in the set functions' NULL short-circuit
 (`array_union(CAST(NULL AS INT), ' ')`), fixed in 8b626e5d with its queries in `crash_regressions.sql`. tables (seed
 109185) and conf-fuzz (seed 209185): three findings, each an error where Spark has a value, documented as known
-differences (lpad / rpad over a non-string column, `right(x, -1)` under ANSI, `size(map(..))` above a join next to a
+differences (lpad / rpad over a non-string column, fixed after sign-off, `right(x, -1)` under ANSI, `size(map(..))` above a join next to a
 constant `if`). No wrong result.
 
 **Sign-off round 1 (seeds 9201-9207, on 131656e7, runs 51448980072, 51449007468, 51449035323, 51449063705,
@@ -387,7 +390,8 @@ internal error of the extension. 40 of the 42 fuzz jobs were clean. The two othe
 
 - 9203, mutate-release, reported as a crash: the Python test worker ran out of its memory limit while it received a
   statement of 1 MB (`MemoryError` in `conn.recv()`, `test/engines.py`), before DuckDB saw it. Statements of that shape
-  give a syntax error in all three dialects, with and without the limit. The worker should report this as its own error.
+  give a syntax error in all three dialects, with and without the limit. Fixed after sign-off: the runner
+  retries such a statement in a fresh worker.
 - 9204, tables: one statement over the 1 s planning budget, see "Residuals after round 50".
 
 Landing is a merge train: each session pushes a gated head, and the coordinator merges it into the integration

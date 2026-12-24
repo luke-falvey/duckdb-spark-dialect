@@ -728,6 +728,21 @@ def test_bind_error_fallback():
         del os.environ["DUCK_NO_EXECUTE_FALLBACK"]
 
 
+def test_worker_out_of_memory_while_receiving_is_not_a_crash():
+    import engines
+    replies = [engines.Result("worker_oom", error="oom"), engines.Result("ok", rows=[[1]])]
+    runner = engines.DuckRunner.__new__(engines.DuckRunner)
+    runner._proc, runner.timeout, restarts = object(), 1.0, []
+    runner.restart = lambda: restarts.append(1)
+    runner._send = lambda *args: replies.pop(0)
+    assert runner.run("SELECT 1").status == "ok" and len(restarts) == 1
+    replies[:] = [engines.Result("worker_oom", error="oom"), engines.Result("worker_oom", error="oom")]
+    assert runner.run("SELECT 1").status == "error" and len(restarts) == 3
+    # a real crash of the engine still is one
+    replies[:] = [engines.Result("worker_oom", error="oom"), engines.Result("crash", error="worker died: SIGSEGV")]
+    assert runner.run("SELECT 1").status == "crash"
+
+
 def test_multi_insert_is_a_command():
     # Spark's multi-insert returns no rows, like any INSERT (DuckDB returns the count of its last INSERT)
     assert harness.is_command("FROM t INSERT INTO a SELECT x WHERE x = 1 INSERT INTO b SELECT x WHERE x = 2")

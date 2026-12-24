@@ -256,6 +256,9 @@ FORMS = {
     "map_concat_null_middle": ("map_concat(m, {}, CAST(NULL AS MAP<INT, INT>), m)", "m"),
     "array_repeat_null": ("array_repeat(size({}), CAST(NULL AS INT))", "ai"),
     "array_remove": ("array_remove({}, 1)", "ai"),
+    # the operands were bound ten times per level (sign-off seed 9204)
+    "pmod_dividend": ("pmod({}, 7)", "size(ai)"),
+    "pmod_divisor": ("pmod(7, {})", "size(ai)"),
     # (these copy a nested input 2 to 6 times per level, as before round 50: timed at the depth of FORM_DEPTHS)
     "zip_with": ("zip_with({}, ai, (x, y) -> x + y)", "ai"),
     "zip_with_null": ("zip_with({}, CAST(NULL AS ARRAY<INT>), (x, y) -> x)", "ai"),
@@ -285,6 +288,8 @@ FORM_SESSIONS = {
                                   "array_except_null_right", "array_intersect_null_right", "map_concat_null_last",
                                   "map_concat_null_middle", "array_repeat_null", "array_remove", "zip_with",
                                   "zip_with_null", "arrays_zip_null", "map_zip_with_null", "map_concat")},
+    "pmod_dividend": _ARRAYS,
+    "pmod_divisor": _ARRAYS,
     "or_of_ands_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
     "and_of_ors_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"), "SELECT 1 FROM pb_s WHERE {}"),
     "and_or_nested_ansi": (("SET spark.sql.ansi.enabled = true", "CREATE TABLE pb_s (s STRING) USING parquet"),
