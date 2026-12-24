@@ -3511,6 +3511,21 @@ scalar_function_t NarrowFrom(const LogicalType &target) {
 	}
 }
 
+//! The whole units (seconds, milliseconds) of a timestamp's microseconds since the epoch, rounded down or toward zero.
+//! Whole numbers all the way: a DOUBLE of seconds rounds .999999 up from the year 2242 on
+template <int64_t MICROS, bool TOWARD_ZERO>
+void InstantUnitsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<timestamp_t, int64_t>(args.data[0], result, args.size(), [](timestamp_t t) {
+		return t.value / MICROS - (!TOWARD_ZERO && t.value % MICROS < 0 ? 1 : 0);
+	});
+}
+
+//! instant_seconds(t): CAST(t AS BIGINT), unix_seconds
+ScalarFunction InstantSecondsFunction(const LogicalType &type) {
+	return ScalarFunction(Identifier("instant_seconds"), {type}, LogicalType::BIGINT,
+	                      InstantUnitsKernel<Interval::MICROS_PER_SEC, false>);
+}
+
 ScalarFunction NarrowFunction(const LogicalType &source, const LogicalType &target) {
 	scalar_function_t fn;
 	switch (source.id()) {
@@ -6068,7 +6083,12 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall, bool session_value =
 			    auto name = ConstantVector::GetData<string_t>(args.data[1])[0].GetString();
 			    utc = name == "UTC" || name == "Etc/UTC" || name == "GMT";
 		    }
-		    if (!utc) {
+		    if (utc) {
+			    UnaryExecutor::Execute<timestamp_t, timestamp_t>(args.data[0], out, args.size(),
+			                                                     [](timestamp_t wall) { return wall; });
+			    return;
+		    }
+		    {
 			    // one table per zone for the whole process; ICU is only asked for the chunks of time the rows reach
 			    auto count = args.size();
 			    UnifiedVectorFormat wall_data, zone_data;
@@ -6110,14 +6130,7 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall, bool session_value =
 				    executor.ExecuteExpression(rows, part);
 				    ExecuteEarlierOverlap(state.GetContext(), *expression, rows, part);
 			    });
-			    return;
 		    }
-		    ExpressionExecutor executor(state.GetContext(), *utc_expression);
-		    executor.ExecuteExpression(args, out);
-		    if (utc) {
-			    return;
-		    }
-		    ExecuteEarlierOverlap(state.GetContext(), *expression, args, out);
 	    });
 	function.SetFallible();
 	return b.Kernel(function, b.Cast(std::move(wall), LogicalType::TIMESTAMP), b.Cast(std::move(zone), LogicalType::VARCHAR));
@@ -6760,6 +6773,29 @@ bool IsCharVarcharAliasType(const LogicalType &type) {
 	        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
 }
 
+//! Spark: Decimal(d) is BigDecimal(Double.toString(d)) (a FLOAT widened to DOUBLE first), changed to the target's
+//! precision with HALF_UP; NaN / infinity / too wide are NULL. Not the double's binary expansion:
+//! CAST(128.92D AS DECIMAL(30, 15)) is 128.920000000000000, so to_char(128.92D, '999.99') fits (P8, conf-fuzz seed
+//! 9131; live 3.5.10)
+ExprP FloatingToDecimal(Builder &b, ExprP e, const LogicalType &target) {
+	auto scale = int32_t(DecimalType::GetScale(target));
+	auto wide = LogicalType::DECIMAL(38, uint8_t(scale));
+	ScalarFunction convert(Identifier("spark_double_decimal@@" + to_string(scale)), {LogicalType::DOUBLE}, wide,
+	                       [scale](DataChunk &args, ExpressionState &, Vector &result) {
+		                       UnaryExecutor::Execute<double, hugeint_t>(
+		                           args.data[0], result, args.size(), [&](double value) -> optional<hugeint_t> {
+			                           hugeint_t unscaled;
+			                           if (!SparkDoubleToUnscaled(value, scale, unscaled)) {
+				                           return optional<hugeint_t>();
+			                           }
+			                           return unscaled;
+		                           });
+	                       });
+	auto wide_value = b.Kernel(convert, InternalDoubleCast(b.context, std::move(e), false));
+	// to the target width: the same scale, NULL when it does not fit
+	return target == wide ? std::move(wide_value) : b.Cast(std::move(wide_value), target, true);
+}
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -6827,8 +6863,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			if (source.id() == LogicalTypeId::TIMESTAMP) {
 				e = WallToInstant(b, std::move(e));
 			}
-			auto seconds = b.Call("floor", b.Call("epoch", std::move(e)));
-			auto as_long = b.Cast(std::move(seconds), LogicalType::BIGINT, true);
+			// (whole microseconds: a DOUBLE of seconds rounds .999999 up from the year 2242 on)
+			auto seconds = InstantSecondsFunction(e->GetReturnType().id()); // (an instant after WallToInstant)
+			auto as_long = b.Kernel(seconds, std::move(e));
 			if (target.id() == LogicalTypeId::BIGINT) {
 				return as_long;
 			}
@@ -6854,26 +6891,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (IsDecimal(target)) {
 		if (IsFloating(source)) {
-			// Spark: Decimal(d) is BigDecimal(Double.toString(d)) (a FLOAT widened to DOUBLE first), changed to the
-			// target's precision with HALF_UP; NaN / infinity / too wide are NULL. Not the double's binary expansion:
-			// CAST(128.92D AS DECIMAL(30, 15)) is 128.920000000000000, so to_char(128.92D, '999.99') fits (P8,
-			// conf-fuzz seed 9131; live 3.5.10)
-			auto scale = int32_t(DecimalType::GetScale(target));
-			auto wide = LogicalType::DECIMAL(38, uint8_t(scale));
-			ScalarFunction convert(Identifier("spark_double_decimal@@" + to_string(scale)), {LogicalType::DOUBLE}, wide,
-			                       [scale](DataChunk &args, ExpressionState &, Vector &result) {
-				                       UnaryExecutor::Execute<double, hugeint_t>(
-				                           args.data[0], result, args.size(), [&](double value) -> optional<hugeint_t> {
-					                           hugeint_t unscaled;
-					                           if (!SparkDoubleToUnscaled(value, scale, unscaled)) {
-						                           return optional<hugeint_t>();
-					                           }
-					                           return unscaled;
-				                           });
-			                       });
-			auto wide_value = b.Kernel(convert, InternalDoubleCast(b.context, std::move(e), false));
-			// to the target width: the same scale, NULL when it does not fit
-			return target == wide ? std::move(wide_value) : b.Cast(std::move(wide_value), target, true);
+			return FloatingToDecimal(b, std::move(e), target);
 		}
 		if (IsString(source)) {
 			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
@@ -9340,7 +9358,8 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	} else if (IsIntegral(target) && IsDecimal(source)) {
 		value = b.Call("trunc", std::move(value));
 	}
-	value = b.Cast(std::move(value), target, true);
+	value = IsDecimal(target) && IsFloating(source) ? FloatingToDecimal(b, std::move(value), target)
+	                                                : b.Cast(std::move(value), target, true);
 	auto message = StringUtil::Format(
 	    "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to insert a value of \"%s\" type into the \"%s\" type column %s due to "
 	    "an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead.",
@@ -35490,6 +35509,29 @@ ExprP BindInternalDouble(FunctionBindExpressionInput &input) {
 	return InternalDoubleCast(input.context, Arg(input, 0), false);
 }
 
+//! format_number_value(x, d): format_number, by the type of x (a FLOAT / DOUBLE or not) and of d (digits or a pattern)
+ExprP BindFormatNumber(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "format_number_value", 2, 2);
+	Builder b(input.context);
+	auto x = Arg(input, 0);
+	auto d = Arg(input, 1);
+	bool floating = IsFloating(x->GetReturnType());
+	if (floating) {
+		x = InternalDoubleCast(input.context, std::move(x), false);
+		if (IsIntegral(d->GetReturnType())) {
+			return b.Spark("format_number_double", std::move(x), std::move(d));
+		}
+		x = b.Spark("double_to_decimal_string", std::move(x));
+	} else {
+		x = b.Cast(std::move(x), LogicalType::VARCHAR);
+	}
+	vector<ExprP> args;
+	args.push_back(std::move(x));
+	args.push_back(std::move(d));
+	args.push_back(b.Constant(Value::BOOLEAN(floating)));
+	return b.Spark("format_number_impl", std::move(args));
+}
+
 //! value, tagged as an expression Spark never folds (a higher-order function, or a class whose foldable is false even
 //! over literals, such as MapConcat): ContainsHigherOrderFunction reads the tag, so neither NullPropagation nor
 //! ConstantFolding emulation folds through it
@@ -39027,6 +39069,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"hof_result", BindHofResult},
 	    {"struct_star", BindStructStar},
 	    {"internal_double", BindInternalDouble},
+	    {"format_number_value", BindFormatNumber},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
 	    {"pad_text_or_binary", BindPadTextOrBinary},
@@ -39155,6 +39198,14 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		DispatcherBinds()[entry.first] = entry.second;
 		RegisterFallible(loader, Dispatcher(entry.first, ClassifiedBind));
 		AddSparkOverride(entry.first);
+	}
+	for (auto &type : {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP_TZ}) {
+		// unix_timestamp divides the Long: -0.5 seconds is 0
+		loader.RegisterFunction(InstantSecondsFunction(type));
+		loader.RegisterFunction(ScalarFunction(Identifier("instant_seconds_trunc"), {type}, LogicalType::BIGINT,
+		                                       InstantUnitsKernel<Interval::MICROS_PER_SEC, true>));
+		loader.RegisterFunction(ScalarFunction(Identifier("instant_millis"), {type}, LogicalType::BIGINT,
+		                                       InstantUnitsKernel<Interval::MICROS_PER_MSEC, false>));
 	}
 	RegisterFallible(loader, Dispatcher("__spark_bind_error", BindSparkBindError));
 	RegisterFallible(loader, Dispatcher("__spark_identifier", BindSparkIdentifier));

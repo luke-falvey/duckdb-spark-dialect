@@ -8,6 +8,9 @@
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
+#include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
 #include "duckdb/catalog/default/default_functions.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -90,7 +93,7 @@ const SparkMacro SPARK_MACROS[] = {
                    "WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) "
                    "ELSE " S "spark_nullable_value(split_part(" S "as_string(s), d, i)) END)"},
     {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
-    {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(" S "internal_double(x)) ELSE CAST(x AS VARCHAR) END, d, typeof(x) IN ('FLOAT', 'DOUBLE'))"},
+    {"format_number", "(x, d) AS " S "format_number_value(x, d)"},
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     // a NULL string is NULL also for n <= 0
@@ -233,8 +236,8 @@ const SparkMacro SPARK_MACROS[] = {
                        "WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), __l_x) - INTERVAL 30 MINUTE) = __l_x THEN timezone(current_setting('TimeZone'), __l_x) - INTERVAL 30 MINUTE ELSE timezone(current_setting('TimeZone'), __l_x) END))[1] END"},
     {"epoch_seconds_wall", "(n) AS CAST(timezone('UTC', " S "epoch_seconds_wrap(n)) AS TIMESTAMP)"},
     {"unix_timestamp", "() AS CAST(floor(epoch(now())) AS BIGINT), "
-                       "(t) AS CAST(floor(epoch(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1), current_setting('TimeZone'), " S "as_string(t)) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)) AS BIGINT), "
-                       "(t, f) AS CAST(floor(epoch(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_with_format(t, f, CAST(NULL AS TIMESTAMP), 1), current_setting('TimeZone'), t) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)) AS BIGINT)"},
+                       "(t) AS " S "instant_seconds_trunc(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1), current_setting('TimeZone'), " S "as_string(t)) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END), "
+                       "(t, f) AS " S "instant_seconds_trunc(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_with_format(t, f, CAST(NULL AS TIMESTAMP), 1), current_setting('TimeZone'), t) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)"},
     {"to_unix_timestamp", "(t) AS " S "unix_timestamp(t), (t, f) AS " S "unix_timestamp(t, f)"},
     {"add_months", "(d, n) AS " S "date_plus_interval(" S "as_date(d), to_months(CAST(n AS INTEGER)))"},
     {"date_add", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
@@ -246,8 +249,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"date_diff", "(e, s) AS " S "int_wrap(" S "as_date(e) - " S "as_date(s))"},
     {"date_from_unix_date", "(n) AS DATE '1970-01-01' + CAST(n AS INTEGER)"},
     {"unix_date", "(d) AS CAST(" S "as_date(d) - DATE '1970-01-01' AS INTEGER)"},
-    {"unix_seconds", "(t) AS CAST(floor(epoch(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_seconds'))))) AS BIGINT)"},
-    {"unix_millis", "(t) AS CAST(floor(epoch_us(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_millis')))) / 1000) AS BIGINT)"},
+    {"unix_seconds", "(t) AS " S "instant_seconds(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_seconds'))))"},
+    {"unix_millis", "(t) AS " S "instant_millis(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_millis'))))"},
     {"unix_micros", "(t) AS epoch_us(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_micros'))))"},
     {"timestamp_seconds", "(n) AS " S "instant_wall(" S "seconds_exact(n))"},
     {"timestamp_millis", "(n) AS " S "instant_wall(" S "millis_exact(n))"},
@@ -625,42 +628,134 @@ unique_ptr<ParsedExpression> ExpandSparkMacroAggregate(const string &lower_name,
 	return nullptr;
 }
 
-void RegisterSparkMacros(ExtensionLoader &loader) {
-	for (auto &macro : SPARK_MACROS) {
-		DefaultMacro default_macro {SPARK_SCHEMA, macro.name, macro.definition};
+namespace {
+
+struct MacroEntry {
+	const SparkMacro *macro;
+	//! The `<name>__sq` macro, for a call with an argument that contains a subquery (see SubqueryMacroName)
+	bool subquery_variant;
+};
+
+//! The overloads of a definition, `(parameters) AS body, (parameters) AS body`: the bodies
+vector<string> MacroBodies(const string &definition) {
+	vector<string> overloads(1);
+	idx_t depth = 0;
+	char quote = 0;
+	for (auto c : definition) {
+		if (quote) {
+			quote = c == quote ? 0 : quote;
+		} else if (c == '\'' || c == '"') {
+			quote = c;
+		} else if (c == '(' || c == '[' || c == '{') {
+			depth++;
+		} else if (c == ')' || c == ']' || c == '}') {
+			depth--;
+		} else if (c == ',' && depth == 0) {
+			overloads.emplace_back();
+			continue;
+		}
+		overloads.back() += c;
+	}
+	return overloads;
+}
+
+//! Every macro of the schema by its name. Which macros have a subquery variant is read off their text: parsing the
+//! definitions is most of the time of a LOAD, so each one is parsed when it is first looked up. Built once
+//! (thread-safe static initialisation) and only read afterwards.
+const unordered_map<string, MacroEntry> &MacroEntries() {
+	static const auto entries = [] {
+		unordered_map<string, MacroEntry> result;
+		for (auto &macro : SPARK_MACROS) {
+			bool variant = true;
+			for (auto &body : MacroBodies(macro.definition)) {
+				variant = variant && NeedsSubqueryVariant(body);
+			}
+			result[macro.name] = MacroEntry {&macro, false};
+			if (variant) {
+				// (known to NeedsSubqueryVariant for the macros below it)
+				AddSubqueryMacro(macro.name);
+				result[string(macro.name) + SUBQUERY_MACRO_SUFFIX] = MacroEntry {&macro, true};
+			}
+		}
+		return result;
+	}();
+	return entries;
+}
+
+//! DuckDB rejects a subquery inside a lambda, and these macros use their arguments inside one. The variant passes the
+//! arguments through invoke(), which evaluates them outside the lambda
+string SubqueryVariantDefinition(const CreateMacroInfo &info, const char *name) {
+	string result;
+	for (auto &function : info.macros) {
+		auto &scalar = function->Cast<ScalarMacroFunction>();
+		auto body = scalar.expression->ToString();
+		if (!NeedsSubqueryVariant(body)) {
+			throw InternalException("spark dialect: macro %s needs no subquery variant", name);
+		}
+		string names;
+		for (auto &parameter : scalar.parameters) {
+			names += (names.empty() ? "" : ", ") + parameter->ToString();
+		}
+		result += string(result.empty() ? "" : ", ") + "(" + names + ") AS invoke(lambda " + names + ": " + body +
+		          (names.empty() ? "" : ", ") + names + ")";
+	}
+	return result;
+}
+
+//! Creates the macros of the `spark` schema when they are looked up, as DuckDB creates its own
+class SparkMacroGenerator : public DefaultGenerator {
+public:
+	SparkMacroGenerator(Catalog &catalog, SchemaCatalogEntry &schema, Identifier extension_name)
+	    : DefaultGenerator(catalog), schema(schema), extension_name(std::move(extension_name)) {
+	}
+
+	unique_ptr<CatalogEntry> CreateDefaultEntry(CatalogTransaction transaction, const Identifier &entry_name) override {
+		auto name = StringUtil::Lower(entry_name.GetIdentifierName());
+		auto found = MacroEntries().find(name);
+		if (found == MacroEntries().end()) {
+			return nullptr;
+		}
+		auto &macro = *found->second.macro;
 		unique_ptr<CreateMacroInfo> info;
 		try {
-			info = DefaultFunctionGenerator::CreateInternalMacroInfo(default_macro);
+			info = DefaultFunctionGenerator::CreateInternalMacroInfo({SPARK_SCHEMA, macro.name, macro.definition});
+			if (found->second.subquery_variant) {
+				auto definition = SubqueryVariantDefinition(*info, macro.name);
+				info = DefaultFunctionGenerator::CreateInternalMacroInfo({SPARK_SCHEMA, name.c_str(), definition.c_str()});
+			}
 		} catch (std::exception &ex) {
-			throw InternalException("spark dialect: failed to parse macro %s: %s", macro.name, ex.what());
+			throw InternalException("spark dialect: failed to parse macro %s: %s", name, ex.what());
 		}
-		// DuckDB rejects a subquery inside a lambda, and these macros use their arguments inside one. The call
-		// with an argument that contains a subquery (see SubqueryMacroName) goes to a variant that passes the
-		// arguments through invoke(), which evaluates them outside the lambda
-		string variant_definition;
-		for (auto &function : info->macros) {
-			if (function->type != MacroType::SCALAR_MACRO || !NeedsSubqueryVariant(function->Cast<ScalarMacroFunction>().expression->ToString())) {
-				variant_definition.clear();
-				break;
-			}
-			auto &scalar = function->Cast<ScalarMacroFunction>();
-			string names;
-			for (auto &parameter : scalar.parameters) {
-				names += (names.empty() ? "" : ", ") + parameter->ToString();
-			}
-			variant_definition += string(variant_definition.empty() ? "" : ", ") + "(" + names + ") AS invoke(lambda " +
-			                      names + ": " + scalar.expression->ToString() + (names.empty() ? "" : ", ") + names + ")";
-		}
-		loader.RegisterFunction(*info);
-		AddSparkOverride(macro.name);
-		if (!variant_definition.empty()) {
-			string variant_name = string(macro.name) + SUBQUERY_MACRO_SUFFIX;
-			DefaultMacro variant {SPARK_SCHEMA, variant_name.c_str(), variant_definition.c_str()};
-			auto variant_info = DefaultFunctionGenerator::CreateInternalMacroInfo(variant);
-			loader.RegisterFunction(*variant_info);
-			AddSubqueryMacro(macro.name);
-		}
+		info->extension_name = extension_name;
+		return MacroCatalogEntry::Create(catalog, schema, *info);
 	}
+
+	vector<Identifier> GetDefaultEntries() override {
+		vector<Identifier> result;
+		for (auto &entry : MacroEntries()) {
+			result.emplace_back(entry.first);
+		}
+		return result;
+	}
+
+private:
+	SchemaCatalogEntry &schema;
+	Identifier extension_name;
+};
+
+} // namespace
+
+void RegisterSparkMacros(ExtensionLoader &loader) {
+	MacroEntries();
+	for (auto &macro : SPARK_MACROS) {
+		AddSparkOverride(macro.name);
+	}
+	auto &db = loader.GetDatabaseInstance();
+	auto &catalog = Catalog::GetSystemCatalog(db);
+	auto &schema = catalog.GetSchema(CatalogTransaction::GetSystemTransaction(db), Identifier(SPARK_SCHEMA));
+	schema.Cast<DuckSchemaEntry>()
+	    .GetCatalogSet(CatalogType::MACRO_ENTRY)
+	    .SetDefaultGenerator(make_uniq<SparkMacroGenerator>(catalog, schema, loader.GetRegisteredExtensionName()));
 }
 
 } // namespace duckdb

@@ -96,6 +96,11 @@ def main():
     # statements that write files (COPY, EXPORT DATABASE, ...) must not write into the repository
     os.chdir(scratch_dir("spark-golden-"))
     spark = SparkOracle()
+    java = spark.spark.sparkContext._jvm.java.lang.System.getProperty("java.version")
+    if java.split(".")[0] != "17":
+        # e.g. CAST(4.611686018427388E18D AS STRING): JDK 19 changed Double.toString
+        print(f"WARNING: recording with Java {java}; the expected results are those of Java 17 (set JAVA_HOME)",
+              file=sys.stderr)
     for file in files:
         directives = file_directives(file)
         for combo in matrix_combinations(directives["matrix"]):

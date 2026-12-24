@@ -1924,7 +1924,169 @@ struct CompiledPattern {
 	//! java.text.SimpleDateFormat (LEGACY, and EXCEPTION's check)
 	vector<PatternToken> legacy_tokens;
 	string legacy_error;
+	//! a pattern of fixed-width numbers (see FixedPattern)
+	bool fixed = false;
+	idx_t fixed_length = 0;
 };
+
+//! Whether the pattern is yyyy, MM and dd, then HH, mm, ss and S.. (up to 6) in that order as far as given, separated by
+//! literals without digits or adjacent: each field has one width and one position, so text of the pattern's length
+//! is read, and a year of 4 digits is written, digit by digit (almost every pattern in use). Everything else, and any
+//! text such a read does not accept, takes the general parser, which also knows why it fails.
+bool FixedPattern(const vector<PatternToken> &tokens, idx_t &length) {
+	static const char TIME[] = "HmsS";
+	idx_t time = 0;
+	bool year = false, month = false, day = false;
+	length = 0;
+	for (idx_t i = 0; i < tokens.size(); i++) {
+		auto &t = tokens[i];
+		if (t.letter == 0) {
+			for (auto c : t.literal) {
+				if (StringUtil::CharacterIsDigit(c)) {
+					return false;
+				}
+			}
+			length += t.literal.size();
+			continue;
+		}
+		bool ok;
+		if (t.letter == 'y') {
+			ok = !year && t.count == 4;
+			year = true;
+		} else if (t.letter == 'M') {
+			ok = !month && t.count == 2;
+			month = true;
+		} else if (t.letter == 'd') {
+			ok = !day && t.count == 2;
+			day = true;
+		} else if (t.letter == 'S') {
+			// (after a literal: next to a number its digits would be the number's)
+			ok = time == 3 && t.count <= 6 && tokens[i - 1].letter == 0 && !tokens[i - 1].literal.empty();
+			time++;
+		} else {
+			ok = time < 3 && t.letter == TIME[time] && t.count == 2;
+			time++;
+		}
+		if (!ok) {
+			return false;
+		}
+		length += t.count;
+	}
+	return year && month && day;
+}
+
+bool ParseFixed(string_t text, const CompiledPattern &p, timestamp_t &result) {
+	if (text.GetSize() != p.fixed_length) {
+		return false;
+	}
+	auto data = text.GetData();
+	int64_t year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, micros = 0;
+	for (auto &t : p.tokens) {
+		if (t.letter == 0) {
+			if (memcmp(data, t.literal.data(), t.literal.size()) != 0) {
+				return false;
+			}
+			data += t.literal.size();
+			continue;
+		}
+		int64_t value = 0;
+		for (idx_t i = 0; i < t.count; i++) {
+			auto digit = uint8_t(data[i] - '0');
+			if (digit > 9) {
+				return false;
+			}
+			value = value * 10 + digit;
+		}
+		data += t.count;
+		switch (t.letter) {
+		case 'y':
+			year = value;
+			break;
+		case 'M':
+			month = value;
+			break;
+		case 'd':
+			day = value;
+			break;
+		case 'H':
+			hour = value;
+			break;
+		case 'm':
+			minute = value;
+			break;
+		case 's':
+			second = value;
+			break;
+		default:
+			for (idx_t i = t.count; i < 6; i++) {
+				value *= 10;
+			}
+			micros = value;
+			break;
+		}
+	}
+	date_t date;
+	if (year < 1 || hour > 23 || minute > 59 || second > 59 ||
+	    !Date::TryFromDate(int32_t(year), int32_t(month), int32_t(day), date)) {
+		return false;
+	}
+	result = timestamp_t(int64_t(date.days) * Interval::MICROS_PER_DAY + hour * Interval::MICROS_PER_HOUR +
+	                     minute * Interval::MICROS_PER_MINUTE + second * Interval::MICROS_PER_SEC + micros);
+	return true;
+}
+
+//! writes fixed_length bytes; false (nothing written) for a year that does not have 4 digits
+bool FormatFixed(timestamp_t ts, const CompiledPattern &p, char *data) {
+	date_t date;
+	dtime_t time;
+	Timestamp::Convert(ts, date, time);
+	int32_t year, month, day, hour, minute, second, micros;
+	Date::Convert(date, year, month, day);
+	if (year < 1 || year > 9999) {
+		return false;
+	}
+	Time::Convert(time, hour, minute, second, micros);
+	for (auto &t : p.tokens) {
+		if (t.letter == 0) {
+			memcpy(data, t.literal.data(), t.literal.size());
+			data += t.literal.size();
+			continue;
+		}
+		int32_t value;
+		switch (t.letter) {
+		case 'y':
+			value = year;
+			break;
+		case 'M':
+			value = month;
+			break;
+		case 'd':
+			value = day;
+			break;
+		case 'H':
+			value = hour;
+			break;
+		case 'm':
+			value = minute;
+			break;
+		case 's':
+			value = second;
+			break;
+		default:
+			value = micros;
+			for (idx_t i = t.count; i < 6; i++) {
+				value /= 10;
+			}
+			break;
+		}
+		for (idx_t i = t.count; i > 0; i--) {
+			data[i - 1] = char('0' + value % 10);
+			value /= 10;
+		}
+		data += t.count;
+	}
+	return true;
+}
 
 const CompiledPattern &CachedPattern(const string_t &fmt) {
 	static thread_local CompiledPattern compiled;
@@ -1938,6 +2100,8 @@ const CompiledPattern &CachedPattern(const string_t &fmt) {
 		compiled.parse_error = NewPatternError(compiled.pattern, true);
 		compiled.legacy_error.clear();
 		compiled.legacy_tokens = ParseLegacyPattern(compiled.pattern, compiled.legacy_error);
+		compiled.fixed = compiled.format_error.empty() && compiled.parse_error.empty() &&
+		                 FixedPattern(compiled.tokens, compiled.fixed_length);
 		valid = true;
 	}
 	return compiled;
@@ -2003,9 +2167,17 @@ void FormatDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &resul
 		    if (ts == timestamp_t::infinity() || ts == timestamp_t::ninfinity()) {
 			    return optional<string_t>();
 		    }
+		    auto &pattern = CachedPattern(fmt);
+		    if (pattern.fixed && policy != TimeParserPolicy::LEGACY) {
+			    auto text = StringVector::EmptyString(result, pattern.fixed_length);
+			    if (FormatFixed(ts, pattern, text.GetDataWriteable())) {
+				    text.Finalize();
+				    return text;
+			    }
+		    }
 		    static thread_local string out;
 		    out.clear();
-		    FormatWithPolicy(ts, CachedPattern(fmt), policy, out);
+		    FormatWithPolicy(ts, pattern, policy, out);
 		    return StringVector::AddString(result, out);
 	    });
 }
@@ -2080,7 +2252,7 @@ struct ParseDatetimeOptions {
 	}
 };
 
-bool ParseDatetimeText(ParseDatetimeOptions &o, const string &text, string_t fmt, timestamp_t &ts) {
+bool ParseDatetimeText(ParseDatetimeOptions &o, string_t input, string_t fmt, timestamp_t &ts) {
 	auto policy = o.policy;
 	auto flags = o.flags;
 	auto ansi = o.ansi;
@@ -2109,6 +2281,10 @@ bool ParseDatetimeText(ParseDatetimeOptions &o, const string &text, string_t fmt
 		return false;
 	}
 	auto &p = *pp;
+	if (p.fixed && policy != TimeParserPolicy::LEGACY && ParseFixed(input, p, ts)) {
+		return true;
+	}
+	auto text = input.GetString();
 	string zone_text;
 	if (policy == TimeParserPolicy::LEGACY) {
 		if (ParseLegacyTimestamp(text, p.legacy_tokens, ts, lenient, zone_mode)) {
@@ -2166,7 +2342,7 @@ void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result
 	BinaryExecutor::Execute<string_t, string_t, timestamp_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t input, string_t fmt) -> optional<timestamp_t> {
 		    timestamp_t ts;
-		    if (ParseDatetimeText(options, input.GetString(), fmt, ts)) {
+		    if (ParseDatetimeText(options, input, fmt, ts)) {
 			    return ts;
 		    }
 		    return optional<timestamp_t>();
@@ -2533,7 +2709,7 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 bool SparkParseDatetimeText(ClientContext &context, const string &text, const string &pattern, int32_t flags,
                             timestamp_t &result) {
 	ParseDatetimeOptions options(context, flags);
-	return ParseDatetimeText(options, text, string_t(pattern), result);
+	return ParseDatetimeText(options, string_t(text), string_t(pattern), result);
 }
 
 bool SparkLegacyPatternRejected(ClientContext &context, const string &pattern) {
@@ -2555,7 +2731,7 @@ SparkDatetimeTextParser::~SparkDatetimeTextParser() {
 }
 
 bool SparkDatetimeTextParser::Parse(const string &text, const string &pattern, timestamp_t &result) {
-	return ParseDatetimeText(state->options, text, string_t(pattern), result);
+	return ParseDatetimeText(state->options, string_t(text), string_t(pattern), result);
 }
 
 //! A region zone id Java's ZoneId.of knows (exact spelling, e.g. America/New_York)
