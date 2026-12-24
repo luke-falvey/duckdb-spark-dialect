@@ -542,10 +542,11 @@ example = "SELECT array_union(array(id), CASE id WHEN (-CAST(id - 2147483648 AS 
 
 [[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?is)\bcount\s*\(\s*(?:map_keys\s*\(\s*)?map\s*\(\s*NULL\b'
+sql = '(?is)\bcount\s*\(\s*(?:map_\w+\s*\(\s*)?map\s*\(\s*NULL\b'
 reason = """count() of a map built with a literal NULL key: the map can never be NULL, so Spark counts the rows without
 building it; the dialect raises NULL_MAP_KEY (it already counts without building for a key that is a column). An error
-where Spark has a value, never a wrong value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109204)."""
+where Spark has a value, never a wrong value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109204, conf-fuzz
+seed 209203)."""
 example = "SELECT count(map(NULL, id)) FROM range(3) GROUP BY id % 2"
 
 [[difference]]
@@ -572,3 +573,30 @@ NULL, under ANSI: Spark drops the number that can never match (UnwrapCastInBinar
 NULL without evaluating the cast; the dialect evaluates the cast and raises. An error where Spark has a value, never a
 wrong value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109203)."""
 example = "SELECT CAST(concat('a', id) AS TINYINT) IN (2147483648, NULL) FROM range(1)"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?is)\bsize\s*\(\s*map\s*\(.*\b(?:to_timestamp|AS\s+TIMESTAMP)\b.*\bJOIN\b'
+reason = """Plan-dependent, like the entry for size(map(..)) next to an if(): in the select list above a join Spark does not
+build a map that only size() reads, so its size is 1 for a NULL key. The dialect does the same for a key that is a
+column or a cast to DATE, but builds the map and raises when the key is a string cast to TIMESTAMP. An error where Spark
+has a value, never a wrong value (sign-off rule: documented, not fixed; tables seed 409206)."""
+example = "SELECT size(map(to_timestamp(b.s), a.id)) FROM VALUES (1), (2) AS a(id) JOIN VALUES (0, 'x'), (1, CAST(NULL AS STRING)) AS b(id, s) ON a.id = b.id + 1"
+
+[[difference]]
+signature = "duck_error|*DIVIDE_BY_ZERO*"
+sql = '(?is)\bCASE\b(?:(?!\bWHEN\b).)*(?:\bpmod\b|\bmod\b|%|/|\bdiv\b).*\bWHEN\b'
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Evaluation order under ANSI: CASE <value that divides by zero> WHEN <NULL> THEN ..: Spark's comparison of the
+two tests the nullable side first and never evaluates the division; the dialect evaluates it and raises. An error where
+Spark has a value, never a wrong value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109206)."""
+example = "SELECT CASE pmod(1, id) WHEN nullif(id, id) THEN id ELSE NULL END FROM range(1)"
+
+[[difference]]
+signature = "duck_error|*DIVIDE_BY_ZERO*"
+sql = '(?is)\bpow(?:er)?\s*\(.*,.*(?:\bp?mod\s*\(|%|/|\bdiv\b).*\|\|'
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """Evaluation order under ANSI: power(<NULL>, mod(x, 0)) is NULL, the division never evaluated, in both engines;
+but concatenated with a TIMESTAMP_NTZ column (power(..) || tn) the dialect evaluates the division and raises. An error
+where Spark has a value, never a wrong value (sign-off rule: documented, not fixed; conf-fuzz seed 209206)."""
+example = "SELECT power(try_cast(s AS DECIMAL(10,2)), mod(d, f)) || tn FROM VALUES ('x', 1BD, 0D, TIMESTAMP_NTZ '2024-01-01 00:00:00'), ('2', 1BD, 3D, NULL) AS t(s, d, f, tn)"

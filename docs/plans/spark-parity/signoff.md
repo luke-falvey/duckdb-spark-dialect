@@ -342,7 +342,7 @@ differences (lpad / rpad over a non-string column, `right(x, -1)` under ANSI, `s
 constant `if`). No wrong result.
 
 **Sign-off round 1 (seeds 9201-9207, on 131656e7, runs 51448980072, 51449007468, 51449035323, 51449063705,
-51449096893, 51449125813, 51449154971).** Failed. Two internal errors and two wrong values, all fixed:
+51449096893, 51449125813, 51449154971).** Failed. Two internal errors and seven wrong values, all fixed:
 
 - `if(true, map_contains_key(map(NULL, 1), 'a'), false)`: an assertion of a debug build (9204, mutate-sanitizer).
 - `SHOW TABLES '<a pattern of about 1 MB>'` with little memory for a thread stack: an INTERNAL error (9204,
@@ -351,12 +351,27 @@ constant `if`). No wrong result.
   the ANSI remainder (109201, 409203). `test/cases/simplify_casts.sql`.
 - ANSI `coalesce(CAST(array(2, bi)[5] AS BOOLEAN), x)` gave `x` instead of NULL (109204).
   `test/cases/extract_value_ops.sql`; see "Open wrong value" above for what is left.
+- A `CHAR(n)` column of a stored table compared inside a lambda body was not padded, so `transform(ai, x -> ch = 'ab')`
+  was false and `array_distinct(CASE ch WHEN 'ab' THEN ai END)` was `[]` (109206; a regression of December).
+  `test/cases/char_column_in_lambda.sql`.
+- `try_cast(<2^63 as FLOAT or DOUBLE> AS BIGINT)` was NULL; it is the largest BIGINT (209202).
+  `test/cases/simplify_casts.sql`.
+- `aggregate(<NULL array>, z, m, f)` applied `f`; it is NULL (found while checking 109206).
+  `test/cases/char_column_in_lambda.sql`.
+- `'ABC' IN (repeat(s, 5), ch)`: a `CHAR` column in a list with an item that can fail was compared padded (409207).
+  `test/cases/char_column_in_lambda.sql`.
+- A checked cast (ANSI or `try_cast`) of a `DECIMAL` of more than 18 digits to `INT` or less goes through a double in
+  Spark, so -0.999999999999999999919 is -1; the dialect gave 0 (209206). `test/cases/simplify_casts.sql`. Left: an
+  18-digit value just computed (not stored) also goes through a double in Spark, `CAST(CAST('9.99999999999999999' AS
+  DECIMAL(18,17)) AS INT)` is 10, here 9.
 
 The other findings are an error where Spark has a value, or a missing analysis error, and are documented in
 `test/fuzz/known_differences.toml`: seeds 9204 and 409205 (`regexp_extract` group index), 109205 and 209201 (items of
 `array()`), 109201 (`CASE` in `array_union`; `right(.., 0)`), 109204 (`count(map(NULL, x))`), 109203
 (`count` of a CASE of maps with a NULL key; `CAST(s AS TINYINT) IN (<out of range>, NULL)`), 309202
-(`sequence(NULL, NULL)`).
+(`sequence(NULL, NULL)`), 209203 (`count(map_filter(map(NULL, x), ..))`), 409206 (`size(map(to_timestamp(s), x))`
+above a join), 109206 (`CASE pmod(1, 0) WHEN NULL`),
+209206 (`power(NULL, mod(x, 0)) || tn`).
 
 Landing is a merge train: each session pushes a gated head, and the coordinator merges it into the integration
 branch. CI on the integration merge is the gate.

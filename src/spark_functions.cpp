@@ -8520,6 +8520,33 @@ void CheckSparkCast(ClientContext &context, const LogicalType &source, const Log
 //! are converted element by element with the same rules
 ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
 
+//! A FLOAT / DOUBLE as a BIGINT (Cast.castToLong's exact form, ANSI and TRY), NULL when it does not fit. Spark compares
+//! in floating point: Long.MaxValue rounds to 2^63, which the JVM then converts to Long.MaxValue. Never cast that
+//! boundary to an int64_t in C++.
+static ExprP FloatToLongExact(Builder &b, ExprP e) {
+	return b.Kernel(ScalarFunction(Identifier("spark_fp_to_long_exact"), {LogicalType::DOUBLE}, LogicalType::BIGINT,
+	                               +[](DataChunk &args, ExpressionState &, Vector &out) {
+		                               UnaryExecutor::Execute<double, int64_t>(
+		                                   args.data[0], out, args.size(), [](double v) -> optional<int64_t> {
+			                                   const double bound = 0x1p63;
+			                                   if (!(v >= -bound && v <= bound)) {
+				                                   return {};
+			                                   }
+			                                   return v == bound ? NumericLimits<int64_t>::Maximum()
+			                                                     : static_cast<int64_t>(v);
+		                                   });
+	                               }),
+	                InternalDoubleCast(b.context, std::move(e), false));
+}
+
+//! A FLOAT / DOUBLE / DECIMAL without its fraction, for the checked (ANSI and TRY) cast to an integral type. A DECIMAL of
+//! more than 18 digits goes through a DOUBLE unless the target is BIGINT (Decimal.roundToNumeric; roundToLong is exact),
+//! so -0.999999999999999999919 is -1 and 127.99999999999999999999 overflows a TINYINT (live 3.5.10, seed 209206)
+static ExprP FractionDropped(Builder &b, ExprP e, const LogicalType &source, const LogicalType &target) {
+	bool exact = IsDecimal(source) && (target.id() == LogicalTypeId::BIGINT || DecimalType::GetWidth(source) <= 18);
+	return b.Call("trunc", exact ? std::move(e) : InternalDoubleCast(b.context, std::move(e), false));
+}
+
 ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (auto item = CastSparkNullItem(b.context, *e, target)) {
 		return item;
@@ -8567,22 +8594,11 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 			// overflow (and NaN) is an error naming the value; fractions are dropped
 			auto copy = e->Copy();
 			if (IsFloating(source) && target.id() == LogicalTypeId::BIGINT) {
-				// Spark compares in floating point: Long.MaxValue rounds to 2^63, which the JVM
-				// then converts to Long.MaxValue. Never cast that boundary to an int64_t in C++.
-				auto checked = b.Kernel(ScalarFunction(Identifier("spark_fp_to_long_exact"), {LogicalType::DOUBLE},
-				                                    LogicalType::BIGINT, +[](DataChunk &args, ExpressionState &, Vector &out) {
-					UnaryExecutor::Execute<double, int64_t>(args.data[0], out, args.size(), [](double v) -> optional<int64_t> {
-						const double bound = 0x1p63;
-						if (!(v >= -bound && v <= bound)) {
-							return {};
-						}
-						return v == bound ? NumericLimits<int64_t>::Maximum() : static_cast<int64_t>(v);
-					});
-				}), InternalDoubleCast(b.context, std::move(e), false));
+				auto checked = FloatToLongExact(b, std::move(e));
 				return RaiseCastError(b, std::move(checked), std::move(copy), SparkCastError::OVERFLOW);
 			}
 			if (!IsIntegral(source)) {
-				e = b.Call("trunc", IsDecimal(source) ? std::move(e) : InternalDoubleCast(b.context, std::move(e), false));
+				e = FractionDropped(b, std::move(e), source, target);
 			}
 			return RaiseCastError(b, b.Cast(std::move(e), target, true), std::move(copy), SparkCastError::OVERFLOW);
 		}
@@ -11404,6 +11420,10 @@ int64_t CharLength(const LogicalType &type) {
 //! CHAR metadata only for a column or an alias of one, so ApplyCharTypePadding leaves these alone
 static thread_local const column_binding_set_t *char_computed_columns = nullptr;
 
+//! (CharComparisonPadding, in a lambda body) by BoundReferenceExpression index: whether the value is a captured CHAR
+//! column, not a lambda parameter
+static thread_local const vector<bool> *char_lambda_columns = nullptr;
+
 bool SparkIsConditionalMark(const Expression &expr);
 
 //! A CHAR column under the cast DuckDB put on it for a comparison (CHAR(n) to the other side's CHAR(m) is a
@@ -11412,6 +11432,12 @@ Expression *CharColumnOperand(Expression &expr) {
 	Expression *operand = &expr;
 	if (BoundCastExpression::IsCast(*operand)) {
 		operand = BoundCastExpression::ChildMutable(operand->Cast<BoundFunctionExpression>()).get();
+	}
+	if (operand->GetExpressionClass() == ExpressionClass::BOUND_REF && CharLength(operand->GetReturnType()) >= 0 &&
+	    char_lambda_columns) {
+		// in a lambda body: a captured column is the column
+		auto index = operand->Cast<BoundReferenceExpression>().Index();
+		return index < char_lambda_columns->size() && (*char_lambda_columns)[index] ? operand : nullptr;
 	}
 	if (operand->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF || CharLength(operand->GetReturnType()) < 0) {
 		return nullptr;
@@ -11546,6 +11572,40 @@ void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_
 
 void CharComparisonPadding(ClientContext &context, ExprP &expr) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CharComparisonPadding(context, child); });
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// a lambda body is in the function's bind data: transform(ai, x -> ch = 'ab'), and the macros that read their
+		// argument in a lambda (array_distinct(CASE ch WHEN 'ab' THEN ai END); sign-off seed 109206). Its references
+		// are the lambda's own parameters, then the function's arguments after the list (the captures)
+		auto &func = expr->Cast<BoundFunctionExpression>();
+		auto lambda = func.BindInfo() ? dynamic_cast<ListLambdaBindData *>(func.BindInfoMutable().get()) : nullptr;
+		if (lambda && lambda->lambda_expr) {
+			auto reduce = func.Function().GetName().GetIdentifierName() == "list_reduce" ||
+			              func.Function().GetName().GetIdentifierName() == "reduce" ||
+			              func.Function().GetName().GetIdentifierName() == "array_reduce";
+			vector<bool> columns(idx_t(lambda->has_index) + (reduce ? 2 : 1), false);
+			auto &children = func.GetChildrenMutable();
+			idx_t skip = idx_t(lambda->has_initial); // (list_reduce's initial value is no reference of the body)
+			for (idx_t i = 1; i < children.size(); i++) {
+				if (children[i]->GetReturnType().id() == LogicalTypeId::LAMBDA) {
+					continue;
+				}
+				if (skip > 0) {
+					skip--;
+				} else {
+					columns.push_back(CharLength(children[i]->GetReturnType()) >= 0 && CharColumnOperand(*children[i]));
+				}
+			}
+			auto saved = char_lambda_columns;
+			char_lambda_columns = &columns;
+			try {
+				CharComparisonPadding(context, lambda->lambda_expr);
+			} catch (...) {
+				char_lambda_columns = saved;
+				throw;
+			}
+			char_lambda_columns = saved;
+		}
+	}
 	vector<ExprP *> operands;
 	if (BoundComparisonExpression::IsComparison(*expr) && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &cmp = expr->Cast<BoundFunctionExpression>();
@@ -32007,8 +32067,11 @@ ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in, ClientContext &context) 
 	for (idx_t i = 1; i < children.size(); i++) {
 		BoundCaseCheck check;
 		auto value = char_column ? CharValueAsText(context, char_column->Copy()) : children[0]->Copy();
+		// (a CHAR column among the items too: 'ABC' IN (repeat(s, 5), ch) is false for 'ABC  ', sign-off seed 409207)
+		auto item_column = all_foldable ? nullptr : CharColumnOperand(*children[i]);
+		auto item = item_column ? CharValueAsText(context, item_column->Copy()) : children[i]->Copy();
 		check.when_expr =
-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(value), children[i]->Copy());
+		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(value), std::move(item));
 		check.then_expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 		ordered->CaseChecksMutable().push_back(std::move(check));
 	}
@@ -37725,9 +37788,12 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 		// a day whose microseconds pass a LONG: NULL (the CAST raises "long overflow")
 		return b.Cast(std::move(e), target, true);
 	}
+	if (target.id() == LogicalTypeId::BIGINT && IsFloating(source)) {
+		return FloatToLongExact(b, std::move(e));
+	}
 	if (IsIntegral(target) && IsNumeric(source) && source != target) {
 		if (!IsIntegral(source)) {
-			e = b.Call("trunc", IsDecimal(source) ? std::move(e) : InternalDoubleCast(b.context, std::move(e), false));
+			e = FractionDropped(b, std::move(e), source, target);
 		}
 		return b.Cast(std::move(e), target, true);
 	}

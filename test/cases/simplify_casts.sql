@@ -150,3 +150,19 @@ SELECT i FROM scp WHERE CAST(CAST(i AS FLOAT) AS BIGINT) = i;
 SELECT CAST(i AS FLOAT) % 7, pmod(CAST(i AS FLOAT), 7), 7 % CAST(i AS FLOAT) FROM scp;
 
 SELECT CAST(i AS FLOAT) % 7D, CAST(i AS FLOAT) % CAST(3 AS FLOAT) FROM scp;
+
+-- ===== try_cast of a float at 2^63 to BIGINT is the largest BIGINT, as the ANSI CAST (sign-off seed 209202) =====
+SELECT try_cast(CAST(bi AS FLOAT) AS BIGINT), try_cast(CAST(bi AS DOUBLE) AS BIGINT) FROM VALUES (9223372036854775807L), (-9223372036854775808L), (2147483647L) AS t(bi) ORDER BY 1;
+
+SELECT try_cast(d AS BIGINT) FROM VALUES (9223372036854775808D), (9.3E18D), (-9223372036854775808D), (-9.3E18D), (CAST('NaN' AS DOUBLE)), (-1.9D) AS t(d) ORDER BY 1;
+
+-- ===== a checked cast of a DECIMAL to INT or less: more than 18 digits go through a DOUBLE (Decimal.roundToNumeric), BIGINT is exact (sign-off seed 209206) =====
+-- @setup
+CREATE TABLE scd (id INT, wide DECIMAL(38,23), narrow DECIMAL(18,17)) USING parquet;
+
+-- @setup
+INSERT INTO scd VALUES (1, -0.999999999999999999919, 9.99999999999999999), (2, 127.99999999999999999999, -0.99999999999999999), (3, 2147483646.99999999999999999, 5), (4, NULL, NULL);
+
+SELECT id, try_cast(wide AS TINYINT), try_cast(wide AS SMALLINT), try_cast(wide AS INT), try_cast(wide AS BIGINT) FROM scd ORDER BY id;
+
+SELECT id, CAST(wide AS INT), CAST(wide AS BIGINT), CAST(narrow AS INT), try_cast(narrow AS INT) FROM scd ORDER BY id;

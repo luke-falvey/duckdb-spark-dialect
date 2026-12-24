@@ -397,10 +397,11 @@ const SparkMacro SPARK_MACROS[] = {
     {"get", "(a, i) AS " S "get_value(a, i)"},
     {"exists", "(a, f) AS " S "exists_result(list_transform(a, f), " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists'))"},
     {"forall", "(a, f) AS " S "forall_result(list_transform(a, f), true)"},
+    // (a NULL array is NULL, the finish lambda not applied: ArrayAggregate.eval)
     {"aggregate", "(a, z, m) AS " S "merge_type_check(list_reduce(a, m, z), z, 'aggregate'), "
-               "(a, z, m, f) AS list_transform([" S "merge_type_check(list_reduce(a, m, z), z, 'aggregate')], f)[1]"},
+               "(a, z, m, f) AS CASE WHEN a IS NULL THEN NULL ELSE list_transform([" S "merge_type_check(list_reduce(a, m, z), z, 'aggregate')], f)[1] END"},
     {"reduce", "(a, z, m) AS " S "merge_type_check(list_reduce(a, m, z), z, 'reduce'), "
-               "(a, z, m, f) AS list_transform([" S "merge_type_check(list_reduce(a, m, z), z, 'reduce')], f)[1]"},
+               "(a, z, m, f) AS CASE WHEN a IS NULL THEN NULL ELSE list_transform([" S "merge_type_check(list_reduce(a, m, z), z, 'reduce')], f)[1] END"},
     // a NULL key is NULL (Spark's ArrayContains over the keys), also for an empty map
     // the map is evaluated before the lookup (ArrayContains): a NULL map never evaluates it (map_contains_key_value)
     {"map_contains_key", "(m, k) AS " S "map_contains_key_value(m, k)"},
