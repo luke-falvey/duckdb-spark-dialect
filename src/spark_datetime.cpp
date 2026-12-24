@@ -1924,16 +1924,20 @@ struct CompiledPattern {
 	//! java.text.SimpleDateFormat (LEGACY, and EXCEPTION's check)
 	vector<PatternToken> legacy_tokens;
 	string legacy_error;
-	//! a pattern of fixed-width numbers (see FixedPattern)
+	//! a fixed pattern with a field of the time of day
+	bool fixed_time = false;
+	//! a pattern of fixed-width numbers (see FixedPattern): for reading, for writing
 	bool fixed = false;
+	bool fixed_format = false;
 	idx_t fixed_length = 0;
 };
 
 //! Whether the pattern is yyyy, MM and dd, then HH, mm, ss and S.. (up to 6) in that order as far as given, separated by
 //! literals without digits or adjacent: each field has one width and one position, so text of the pattern's length
 //! is read, and a year of 4 digits is written, digit by digit (almost every pattern in use). Everything else, and any
-//! text such a read does not accept, takes the general parser, which also knows why it fails.
-bool FixedPattern(const vector<PatternToken> &tokens, idx_t &length) {
+//! text such a read does not accept, takes the general parser, which also knows why it fails. A date is read only when
+//! the pattern is `complete` (yyyy, MM and dd); any part of it can be written.
+bool FixedPattern(const vector<PatternToken> &tokens, idx_t &length, bool &complete) {
 	static const char TIME[] = "HmsS";
 	idx_t time = 0;
 	bool year = false, month = false, day = false;
@@ -1972,7 +1976,8 @@ bool FixedPattern(const vector<PatternToken> &tokens, idx_t &length) {
 		}
 		length += t.count;
 	}
-	return year && month && day;
+	complete = year && month && day;
+	return true;
 }
 
 bool ParseFixed(string_t text, const CompiledPattern &p, timestamp_t &result) {
@@ -2037,15 +2042,32 @@ bool ParseFixed(string_t text, const CompiledPattern &p, timestamp_t &result) {
 
 //! writes fixed_length bytes; false (nothing written) for a year that does not have 4 digits
 bool FormatFixed(timestamp_t ts, const CompiledPattern &p, char *data) {
-	date_t date;
-	dtime_t time;
-	Timestamp::Convert(ts, date, time);
-	int32_t year, month, day, hour, minute, second, micros;
-	Date::Convert(date, year, month, day);
-	if (year < 1 || year > 9999) {
+	// the days before 0001-01-01 and after 9999-12-31 have no 4-digit year (nor have the infinities)
+	constexpr int64_t FIRST_DAY = -719162, LAST_DAY = 2932896;
+	if (ts.value < FIRST_DAY * Interval::MICROS_PER_DAY || ts.value >= (LAST_DAY + 1) * Interval::MICROS_PER_DAY) {
 		return false;
 	}
-	Time::Convert(time, hour, minute, second, micros);
+	auto since_first = uint64_t(ts.value - FIRST_DAY * Interval::MICROS_PER_DAY);
+	auto days = uint32_t(since_first / uint64_t(Interval::MICROS_PER_DAY));
+	// the proleptic Gregorian date of `days` after 0001-01-01, in years that start in March (day 306 of year 0)
+	uint32_t z = days + 306;
+	uint32_t era = z / 146097;
+	uint32_t day_of_era = z % 146097;
+	uint32_t year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+	uint32_t day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+	uint32_t march_month = (5 * day_of_year + 2) / 153;
+	int32_t day = int32_t(day_of_year - (153 * march_month + 2) / 5 + 1);
+	int32_t month = int32_t(march_month < 10 ? march_month + 3 : march_month - 9);
+	int32_t year = int32_t(year_of_era + era * 400 + (month <= 2 ? 1 : 0));
+	int32_t hour = 0, minute = 0, second = 0, micros = 0;
+	if (p.fixed_time) {
+		auto rest = since_first % uint64_t(Interval::MICROS_PER_DAY);
+		micros = int32_t(rest % 1000000);
+		auto seconds = uint32_t(rest / 1000000);
+		hour = int32_t(seconds / 3600);
+		minute = int32_t(seconds / 60 % 60);
+		second = int32_t(seconds % 60);
+	}
 	for (auto &t : p.tokens) {
 		if (t.letter == 0) {
 			memcpy(data, t.literal.data(), t.literal.size());
@@ -2100,8 +2122,14 @@ const CompiledPattern &CachedPattern(const string_t &fmt) {
 		compiled.parse_error = NewPatternError(compiled.pattern, true);
 		compiled.legacy_error.clear();
 		compiled.legacy_tokens = ParseLegacyPattern(compiled.pattern, compiled.legacy_error);
-		compiled.fixed = compiled.format_error.empty() && compiled.parse_error.empty() &&
-		                 FixedPattern(compiled.tokens, compiled.fixed_length);
+		bool complete = false;
+		compiled.fixed_format = compiled.format_error.empty() && compiled.parse_error.empty() &&
+		                        FixedPattern(compiled.tokens, compiled.fixed_length, complete);
+		compiled.fixed = compiled.fixed_format && complete;
+		compiled.fixed_time = false;
+		for (auto &token : compiled.tokens) {
+			compiled.fixed_time |= token.letter != 0 && token.letter != 'y' && token.letter != 'M' && token.letter != 'd';
+		}
 		valid = true;
 	}
 	return compiled;
@@ -2168,7 +2196,7 @@ void FormatDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &resul
 			    return optional<string_t>();
 		    }
 		    auto &pattern = CachedPattern(fmt);
-		    if (pattern.fixed && policy != TimeParserPolicy::LEGACY) {
+		    if (pattern.fixed_format && policy != TimeParserPolicy::LEGACY) {
 			    auto text = StringVector::EmptyString(result, pattern.fixed_length);
 			    if (FormatFixed(ts, pattern, text.GetDataWriteable())) {
 				    text.Finalize();
