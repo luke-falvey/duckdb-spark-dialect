@@ -26,6 +26,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterSparkDatetime(loader);
 	RegisterSparkHashes(loader);
 	RegisterSparkFormats(loader);
+	RegisterSparkJsonPath(loader);
 	RegisterSparkExtras(loader);
 	RegisterSparkIntervals(loader);
 	RegisterSparkCasts(loader);
