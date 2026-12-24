@@ -252,6 +252,12 @@ jobs:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: python test/interval_storage_check.py
 
+      - name: Storage of CHAR(n) and VARCHAR(n) columns
+        if: matrix.group == 'base' && matrix.dialect == 'spark'
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/char_storage_check.py
+
       - name: Settings and error classes through the Python relation API (plan U7)
         if: matrix.group == 'base' && matrix.dialect == 'spark'
         env:

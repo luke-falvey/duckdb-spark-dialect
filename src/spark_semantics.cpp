@@ -8524,6 +8524,7 @@ void CollectUserConditionalsInStatement(SQLStatement &statement, unordered_map<i
 } // namespace
 
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
+	SparkRegisterStoredCharTypes(input.context);
 	SemanticSettings settings;
 	if (!ProbingUnusedCtes()) {
 		// (a probe of unreferenced CTEs binds the statement's own nodes: the locations stay)

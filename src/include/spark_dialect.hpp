@@ -206,6 +206,19 @@ inline void RegisterFallible(ExtensionLoader &loader, ScalarFunction function) {
 	loader.RegisterFunction(std::move(function));
 }
 
+//! The types of CHAR(n) and VARCHAR(n) columns: a VARCHAR with the alias spark_char / spark_varchar and n as its modifier.
+//! Two types of one alias are equal when their modifiers are, and one without modifiers equals them all, so a single
+//! registration of a cast serves every length (DuckDB's cast map hashes a type by its id: an entry per length would be
+//! compared with at every lookup of a VARCHAR's casts, that is for every string argument of every overload)
+LogicalType SparkCharType(idx_t length);
+LogicalType SparkVarcharType(idx_t length);
+//! the n of a CHAR(n) / VARCHAR(n) column's type, or -1 for every other type
+int64_t SparkCharLength(const LogicalType &type);
+int64_t SparkVarcharLength(const LogicalType &type);
+bool IsSparkCharVarchar(const LogicalType &type);
+//! the casts of the CHAR(n) / VARCHAR(n) columns in database files of earlier builds, before a statement is bound
+void SparkRegisterStoredCharTypes(ClientContext &context);
+
 //! Register the Spark function library in the `spark` schema.
 void RegisterSparkFunctions(ExtensionLoader &loader);
 void RegisterSparkMacros(ExtensionLoader &loader);

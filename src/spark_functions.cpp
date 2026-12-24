@@ -122,7 +122,6 @@ namespace duckdb {
 
 bool SparkIsAggregateName(const string &name);
 
-LogicalType SparkCharType(idx_t length);
 bool SparkCharWriteCast(const LogicalType &target, const string &prefix, BoundCastInfo &out);
 
 using spark::ClassifySparkType;
@@ -6766,11 +6765,9 @@ static bool SparkDoubleToUnscaled(double value, int32_t scale, hugeint_t &out) {
 
 ExprP VarcharRelabel(ExprP expr, const LogicalType &type);
 
-//! A CHAR(n) / VARCHAR(n) column's type (spark_char_n / spark_varchar_n): a VARCHAR with that alias
+//! A CHAR(n) / VARCHAR(n) column's type (SparkCharType / SparkVarcharType)
 bool IsCharVarcharAliasType(const LogicalType &type) {
-	return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
-	       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
-	        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+	return IsSparkCharVarchar(type);
 }
 
 //! Spark: Decimal(d) is BigDecimal(Double.toString(d)) (a FLOAT widened to DOUBLE first), changed to the target's
@@ -11427,12 +11424,9 @@ void IntervalAliasCastPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { IntervalAliasCast(*expr); });
 }
 
-//! The n of a CHAR(n) column's type (spark_char_n), or -1
+//! The n of a CHAR(n) column's type, or -1
 int64_t CharLength(const LogicalType &type) {
-	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias() || !StringUtil::StartsWith(type.GetAlias(), "spark_char_")) {
-		return -1;
-	}
-	return std::stoll(type.GetAlias().substr(11));
+	return SparkCharLength(type);
 }
 
 //! (CharComparisonPlan) the columns of a projection, an aggregate or a window that hold a computed value, not a column
@@ -11478,7 +11472,7 @@ static unique_ptr<BaseStatistics> VarcharRelabelStatistics(CastStatisticsInput &
 	return input.child_stats.ToUnique();
 }
 
-//! A VARCHAR given another VARCHAR alias (spark_char_n, spark_varchar_n, plain): a reinterpretation that keeps the
+//! A VARCHAR given another VARCHAR alias (CHAR(n), VARCHAR(n), plain): a reinterpretation that keeps the
 //! value's statistics and cannot fail (a bare ReinterpretCast has no statistics callback, which drops a CASE's
 //! statistics, and an aliased cast counts as fallible for filter pushdown and expression reordering)
 ExprP VarcharRelabel(ExprP expr, const LogicalType &type) {
@@ -11681,9 +11675,7 @@ void PadCharOperands(ClientContext &context, vector<ExprP *> &operands, bool in_
 			auto &cast = operand->Cast<BoundFunctionExpression>();
 			auto &child = BoundCastExpression::ChildMutable(cast);
 			auto &child_type = child->GetReturnType();
-			if (child_type.id() != LogicalTypeId::VARCHAR || !child_type.HasAlias() || CharColumnOperand(*operand) ||
-			    !(StringUtil::StartsWith(child_type.GetAlias(), "spark_char_") ||
-			      StringUtil::StartsWith(child_type.GetAlias(), "spark_varchar_"))) {
+			if (!IsSparkCharVarchar(child_type) || CharColumnOperand(*operand)) {
 				continue;
 			}
 			operand = CharValueAsText(context, std::move(child));
@@ -11739,9 +11731,7 @@ void CharVarcharAsString(ExprP &expr) {
 		return;
 	}
 	auto &type = expr->GetReturnType();
-	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias() ||
-	    !(StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
-	      StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"))) {
+	if (!IsSparkCharVarchar(type)) {
 		return;
 	}
 	auto &child = BoundCastExpression::ChildMutable(expr->Cast<BoundFunctionExpression>());
@@ -25572,11 +25562,9 @@ static void CombineConcats(ClientContext &context, LogicalOperator &plan) {
 	}
 }
 
-//! A CHAR(n) / VARCHAR(n) column's type (spark_char_n / spark_varchar_n): a VARCHAR with that alias
+//! A CHAR(n) / VARCHAR(n) column's type (SparkCharType / SparkVarcharType)
 static bool IsCharVarcharType(const LogicalType &type) {
-	return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
-	       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
-	        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+	return IsSparkCharVarchar(type);
 }
 
 //! A CASE (also Spark's If, coalesce's and nvl's CASE) whose branches are a CHAR(n) / VARCHAR(n) column and another
@@ -30385,9 +30373,7 @@ ExprP MapConstructorLookup(Builder &b, const Expression &base, const Expression 
 		// to STRING the map's constructor gives it) is compared as it is read (padded), the lookup key unpadded
 		// (map(ch, 0)[''] misses ch = '', read '     '; local tables fuzz seed 9172, live 3.5.10)
 		auto is_char_type = [](const LogicalType &type) {
-			return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
-			       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
-			        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+			return IsSparkCharVarchar(type);
 		};
 		if (is_char_type(k->GetReturnType())) {
 			k = CharValueAsText(b.context, std::move(k));
@@ -31100,8 +31086,7 @@ static bool SizeOperandAttribute(LogicalOperator &projection, const BoundColumnR
 		if (node->type == LogicalOperatorType::LOGICAL_GET) {
 			// (the scan's CHAR(n) padding Project, collapsed into a projection that reads the column once)
 			auto &type = ref.GetReturnType();
-			bool char_n = type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
-			              StringUtil::StartsWith(type.GetAlias(), "spark_char_");
+			bool char_n = SparkCharLength(type) >= 0;
 			return !(char_n && count == 1);
 		}
 		return true;
@@ -31782,10 +31767,7 @@ void CastToCommonType(Builder &b, vector<ExprP> &args, bool in_list = false) {
 		pad_chars = args[i]->IsFoldable();
 	}
 	for (auto &arg : args) {
-		if (common.id() == LogicalTypeId::VARCHAR && !common.HasAlias() && arg->GetReturnType().id() == LogicalTypeId::VARCHAR &&
-		    arg->GetReturnType().HasAlias() &&
-		    (StringUtil::StartsWith(arg->GetReturnType().GetAlias(), "spark_char_") ||
-		     StringUtil::StartsWith(arg->GetReturnType().GetAlias(), "spark_varchar_"))) {
+		if (common.id() == LogicalTypeId::VARCHAR && !common.HasAlias() && IsSparkCharVarchar(arg->GetReturnType())) {
 			// a CHAR(n) / VARCHAR(n) column read as the common STRING (SparkCast keeps a VARCHAR's alias, and coalesce
 			// would take it as the result type and length-check the other arguments)
 			arg = VarcharRelabel(std::move(arg), common);
@@ -32371,9 +32353,7 @@ ExprP BindArray(FunctionBindExpressionInput &input) {
 	for (auto &arg : args) {
 		// (Spark's CreateArray of a CHAR(n) / VARCHAR(n) column is an ARRAY<STRING>: array_join(array(ch), '-'))
 		auto &type = arg->GetReturnType();
-		if (type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
-		    (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
-		     StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"))) {
+		if (IsSparkCharVarchar(type)) {
 			arg = VarcharRelabel(std::move(arg), LogicalType::VARCHAR);
 		}
 	}
@@ -35265,9 +35245,7 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		// a CHAR(n) / VARCHAR(n) column is a string in an expression: with another, different string type the wider
 		// type is STRING (coalesce(vc, s), nvl(ch, s); MatchesCharVarcharWithString in spark_types.cpp)
 		auto char_type = [](const LogicalType &type) {
-			return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() &&
-			       (StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
-			        StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"));
+			return IsSparkCharVarchar(type);
 		};
 		auto string = [](const LogicalType &type) {
 			return type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::STRING_LITERAL;
