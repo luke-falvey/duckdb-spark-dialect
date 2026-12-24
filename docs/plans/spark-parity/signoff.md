@@ -232,6 +232,13 @@ join into a subquery, and a window function's input read from a subquery column.
 - ANSI, inside a branch: `split('a,b', ',')[5]`, and `[5]` of `if(true, array(..), y)`, `if(NULL, y, array(..))` or
   `nvl2(1, array(..), y)`, return NULL; Spark raises.
 
+**Open wrong value (ANSI only, found while fixing sign-off seed 109204).** Spark declares `array(vc)[2]` (an
+out-of-range literal item of the array constructor) not nullable although it is NULL, so `coalesce(upper(array(vc)[2]), g)`
+is NULL and `count(upper(array(vc)[2]))` counts every row. The dialect does the same for the item itself, a cast of it,
+arithmetic and comparisons, but not when a string or date function reads it (`upper`, `lower`, `length`, `trim`, `concat`,
+`reverse`, `substr`, `ascii`, `LIKE`, `year`) or beside a scalar subquery (`array(2, bi)[5] + (SELECT 1)`): there `coalesce` gives its next argument and `count` gives 0. Not a known
+difference: a nightly that finds it fails.
+
 **Dropped from scope:** `slice` count, division operand order, `INTERSECT` scoping, higher-order-function hoisting,
 the remaining phase 4b leftovers.
 
@@ -333,6 +340,23 @@ sweep-differential. mutate-release: one internal error in the set functions' NUL
 109185) and conf-fuzz (seed 209185): three findings, each an error where Spark has a value, documented as known
 differences (lpad / rpad over a non-string column, `right(x, -1)` under ANSI, `size(map(..))` above a join next to a
 constant `if`). No wrong result.
+
+**Sign-off round 1 (seeds 9201-9207, on 131656e7, runs 51448980072, 51449007468, 51449035323, 51449063705,
+51449096893, 51449125813, 51449154971).** Failed. Two internal errors and two wrong values, all fixed:
+
+- `if(true, map_contains_key(map(NULL, 1), 'a'), false)`: an assertion of a debug build (9204, mutate-sanitizer).
+- `SHOW TABLES '<a pattern of about 1 MB>'` with little memory for a thread stack: an INTERNAL error (9204,
+  mutate-release).
+- A FLOAT cast of an integer column lost its rounding inside a second cast, `CAST(CAST(i AS FLOAT) AS INT)`, and in
+  the ANSI remainder (109201, 409203). `test/cases/simplify_casts.sql`.
+- ANSI `coalesce(CAST(array(2, bi)[5] AS BOOLEAN), x)` gave `x` instead of NULL (109204).
+  `test/cases/extract_value_ops.sql`; see "Open wrong value" above for what is left.
+
+The other findings are an error where Spark has a value, or a missing analysis error, and are documented in
+`test/fuzz/known_differences.toml`: seeds 9204 and 409205 (`regexp_extract` group index), 109205 and 209201 (items of
+`array()`), 109201 (`CASE` in `array_union`; `right(.., 0)`), 109204 (`count(map(NULL, x))`), 109203
+(`count` of a CASE of maps with a NULL key; `CAST(s AS TINYINT) IN (<out of range>, NULL)`), 309202
+(`sequence(NULL, NULL)`).
 
 Landing is a merge train: each session pushes a gated head, and the coordinator merges it into the integration
 branch. CI on the integration merge is the gate.

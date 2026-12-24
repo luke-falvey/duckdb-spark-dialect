@@ -492,12 +492,12 @@ example = "SELECT rpad('ab', 5, i) FROM VALUES (1) AS t(i)"
 
 [[difference]]
 signature = "duck_error|*CAST_INVALID_INPUT]*"
-sql = '(?i)\bright\s*\(.*,\s*-\s*\d+\s*\)'
+sql = '(?i)\bright\s*\(.*,\s*(?:-\s*\d+|0)\s*\)'
 conf = { "spark.sql.ansi.enabled" = "true" }
 reason = """right(x, n) is If(IsNull(x), NULL, If(n <= 0, '', substring(x, -n))) in Spark, so with a constant n <= 0 and an x
 that cannot be NULL (CAST(a <=> b AS STRING)) x is never evaluated and an ANSI cast error inside it is not raised; the
 dialect evaluates x and raises CAST_INVALID_INPUT. An error where Spark has a value, never a wrong value (sign-off rule:
-documented, not fixed; tables conf-fuzz seed 109185). Over a VALUES inline table both answer ''."""
+documented, not fixed; tables conf-fuzz seeds 109185, 109201). Over a VALUES inline table both answer ''."""
 example = "SELECT right(CAST(concat('a', id) <=> 1 AS STRING), -1) FROM range(1)"
 
 [[difference]]
@@ -509,3 +509,66 @@ NULL_MAP_KEY). The dialect does the same, except when the select list also holds
 to a struct field or column (`if(NULL, a.st.a, a.bi)`): there it builds the map and raises. An error where Spark has a
 value, never a wrong value."""
 example = "SELECT size(map(a.st.b, 2)) AS n, if(NULL, a.st.a, a.v) AS x FROM VALUES (1, named_struct('a', 1, 'b', 'x'), 5), (2, named_struct('a', 2, 'b', CAST(NULL AS STRING)), 6) AS a(k, st, v) JOIN VALUES (1), (2) AS b(k) ON a.k = b.k"
+
+[[difference]]
+signature = "duck_error|*REGEX_GROUP_INDEX?*"
+sql = '(?is)\bregexp_extract\s*\(.*,\s*-?\s*\d+\s*\)'
+reason = """Evaluation order: a regexp_extract whose group index is out of range, as the right operand of a null-intolerant
+call whose left operand is NULL. Spark's generated code tests the left operand first and never evaluates the regexp
+(endswith(NULL, regexp_extract(..)), array_remove(nullif(a, a), regexp_extract(..))); the dialect evaluates both and
+raises. An error where Spark has a value, never a wrong value (sign-off rule: documented, not fixed; differential seed
+9204, tables seed 409205)."""
+example = "SELECT if(endswith(split(CAST(id AS STRING), ',')[3], regexp_extract('0', '', 3)), 1, 2) FROM range(1)"
+
+[[difference]]
+signature = "duck_error|*INVALID_ARRAY_INDEX?*"
+sql = '(?is)\barray\s*\(\s*(?:NULL)?\s*\)\s*\[\s*\d+\s*\]'
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """An item of array() or array(NULL) at a literal index under ANSI, inside another expression (~array()[2],
+concat(array(NULL)[3], s)): Spark never evaluates the item (SimplifyExtractValueOps makes it NULL), the dialect raises
+INVALID_ARRAY_INDEX. An error where Spark has a value, never a wrong value (sign-off rule: documented, not fixed;
+conf-fuzz seed 209201, tables conf-fuzz seed 109205)."""
+example = "SELECT ~array()[2] FROM range(1)"
+
+[[difference]]
+signature = "duck_error|*ARITHMETIC_OVERFLOW?*overflow*"
+sql = '(?is)\barray_(?:union|except|intersect)\s*\(.*\bCASE\b.*\bWHEN\s*\(\s*-'
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """A CASE whose branches are all the same value, as an input of a set function under ANSI: Spark drops the CASE
+with its condition (SimplifyConditionals), so an overflow in the condition (-i for the smallest INT) is never raised; the
+dialect does the same for a CASE on its own but not inside array_union. An error where Spark has a value, never a wrong
+value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109201)."""
+example = "SELECT array_union(array(id), CASE id WHEN (-CAST(id - 2147483648 AS INT)) THEN array(id) ELSE array(id) END) FROM range(1)"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?is)\bcount\s*\(\s*(?:map_keys\s*\(\s*)?map\s*\(\s*NULL\b'
+reason = """count() of a map built with a literal NULL key: the map can never be NULL, so Spark counts the rows without
+building it; the dialect raises NULL_MAP_KEY (it already counts without building for a key that is a column). An error
+where Spark has a value, never a wrong value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109204)."""
+example = "SELECT count(map(NULL, id)) FROM range(3) GROUP BY id % 2"
+
+[[difference]]
+signature = "strict_lenient|*SEQUENCE_WRONG_INPUT_TYPES*"
+sql = '(?i)\bsequence\s*\(\s*NULL\s*,\s*NULL\s*\)'
+reason = """sequence(NULL, NULL) with two untyped NULLs is an analysis error in Spark; spark_strict returns NULL, as the
+lenient dialect does. A missing error, never a wrong value (sign-off rule: documented, not fixed; sweep seed 309202)."""
+example = "SELECT sequence(NULL, NULL)"
+
+[[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = '(?is)\bcount\s*\(\s*CASE\b.*\bmap\s*\(\s*array\s*\(\s*NULL\s*\)\s*\[\s*\d+\s*\]'
+reason = """count() of a CASE whose branches are all maps, one built with a NULL key (map(array(NULL)[3], v)): the CASE can
+never be NULL, so Spark counts the rows without building a map; the dialect raises NULL_MAP_KEY. An error where Spark
+has a value, never a wrong value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109203)."""
+example = "SELECT count(CASE WHEN id > 0 THEN map(array(NULL)[3], id) ELSE map(id, id) END) FROM range(3) GROUP BY id % 2"
+
+[[difference]]
+signature = "duck_error|*CAST_INVALID_INPUT]*"
+sql = '(?is)\bAS\s+(?:TINYINT|SMALLINT|INT|BIGINT)\s*\).*\bIN\s*\(.*-?\d{5,}.*\bNULL\b.*\)'
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """A CAST of a malformed string to a small integer type in an IN list of a number outside that type's range and a
+NULL, under ANSI: Spark drops the number that can never match (UnwrapCastInBinaryComparison), leaving IN (NULL), which is
+NULL without evaluating the cast; the dialect evaluates the cast and raises. An error where Spark has a value, never a
+wrong value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109203)."""
+example = "SELECT CAST(concat('a', id) AS TINYINT) IN (2147483648, NULL) FROM range(1)"

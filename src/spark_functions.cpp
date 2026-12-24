@@ -202,6 +202,8 @@ bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 //! alias, so that the SimplifyCasts emulation (FloatUpCastPlan) leaves Cast(Cast(int, FLOAT), DOUBLE) alone
 static constexpr const char *SPARK_INTERNAL_CAST = "__spark_internal_cast";
 
+//! CAST(f AS INT / DECIMAL / TIMESTAMP) of a FLOAT reads it as a DOUBLE with this cast: untagged, CAST(CAST(i AS FLOAT)
+//! AS INT) lost the FLOAT rounding over a table (sign-off seed 109201).
 //! (only a cast made here: an expression that is DOUBLE already, a user's CAST(... AS DOUBLE) included, is returned as it
 //! is, untagged)
 unique_ptr<Expression> InternalDoubleCast(ClientContext &context, unique_ptr<Expression> expr, bool try_cast) {
@@ -4553,6 +4555,9 @@ string SparkDecimalString(const Value &value, bool plain) {
 
 namespace {
 
+unique_ptr<Expression> CastSparkNullItem(ClientContext &context, const Expression &expr, const LogicalType &target);
+static bool IsSparkNullItem(const Expression &e);
+
 //! Bytes as UTF-8 text, each malformed sequence replaced by U+FFFD (like Java's new String(bytes, UTF_8))
 string Utf8Lossy(const string &bytes) {
 	string out;
@@ -6759,6 +6764,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
 		return IsNtzType(target) ? std::move(e) : b.OperandCast(std::move(e), target);
 	}
+	if (auto item = CastSparkNullItem(b.context, *e, target)) {
+		return item;
+	}
 	auto source = Normalize(e->GetReturnType());
 	if (source == target) {
 		return e;
@@ -6787,7 +6795,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			return b.Kernel(StringToIntegralFunction(target), std::move(e));
 		}
 		if (IsFloating(source)) {
-			return b.Kernel(DoubleToIntegralFunction(target), b.Cast(std::move(e), LogicalType::DOUBLE));
+			return b.Kernel(DoubleToIntegralFunction(target), InternalDoubleCast(b.context, std::move(e), false));
 		}
 		if (IsIntegral(source)) {
 			if (IntegralRank(source) <= IntegralRank(target)) {
@@ -6862,7 +6870,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 					                           return unscaled;
 				                           });
 			                       });
-			auto wide_value = b.Kernel(convert, b.Cast(std::move(e), LogicalType::DOUBLE));
+			auto wide_value = b.Kernel(convert, InternalDoubleCast(b.context, std::move(e), false));
 			// to the target width: the same scale, NULL when it does not fit
 			return target == wide ? std::move(wide_value) : b.Cast(std::move(wide_value), target, true);
 		}
@@ -6986,7 +6994,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		if (IsFloating(source) || IsDecimal(source)) {
 			// Spark's doubleToTimestamp / decimalToTimestamp: NaN and infinities are NULL, a double saturates, a
 			// decimal keeps the low 64 bits of its microseconds
-			auto input = IsFloating(source) ? b.Cast(std::move(e), LogicalType::DOUBLE) : std::move(e);
+			auto input = IsFloating(source) ? InternalDoubleCast(b.context, std::move(e), false) : std::move(e);
 			auto input_type = input->GetReturnType();
 			auto instant = b.Kernel(ScalarFunction(Identifier("spark_number_to_instant"), {input_type},
 			                                       LogicalType::TIMESTAMP_TZ, NumberToInstantKernel),
@@ -8513,6 +8521,9 @@ void CheckSparkCast(ClientContext &context, const LogicalType &source, const Log
 ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
 
 ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
+	if (auto item = CastSparkNullItem(b.context, *e, target)) {
+		return item;
+	}
 	auto source = Normalize(e->GetReturnType());
 	// (an array's string is one kernel, which reads it once: CombineConcats has to see it)
 	bool array_string = source.id() == LogicalTypeId::LIST && IsString(target);
@@ -8567,11 +8578,11 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 						}
 						return v == bound ? NumericLimits<int64_t>::Maximum() : static_cast<int64_t>(v);
 					});
-				}), b.Cast(std::move(e), LogicalType::DOUBLE));
+				}), InternalDoubleCast(b.context, std::move(e), false));
 				return RaiseCastError(b, std::move(checked), std::move(copy), SparkCastError::OVERFLOW);
 			}
 			if (!IsIntegral(source)) {
-				e = b.Call("trunc", b.Cast(std::move(e), IsDecimal(source) ? source : LogicalType::DOUBLE));
+				e = b.Call("trunc", IsDecimal(source) ? std::move(e) : InternalDoubleCast(b.context, std::move(e), false));
 			}
 			return RaiseCastError(b, b.Cast(std::move(e), target, true), std::move(copy), SparkCastError::OVERFLOW);
 		}
@@ -8676,7 +8687,7 @@ ExprP BindCastValue(FunctionBindExpressionInput &input) {
 		}
 	}
 	auto result = BindCastValueInner(input);
-	if (result->IsFoldable() && IsIntegral(target)) {
+	if (result->IsFoldable() && IsIntegral(target) && !IsSparkNullItem(*result)) {
 		// a cast is not a literal for Spark's decimal precision rules (CAST(1 AS INT) counts as DECIMAL(10,0)):
 		// keep it from looking like one; the optimizer folds it later
 		Builder b(input.context);
@@ -9308,7 +9319,7 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	}
 	ExprP value = std::move(e);
 	if (IsIntegral(target) && IsFloating(source)) {
-		value = b.Call("trunc", b.Cast(std::move(value), LogicalType::DOUBLE));
+		value = b.Call("trunc", InternalDoubleCast(b.context, std::move(value), false));
 	} else if (IsIntegral(target) && IsDecimal(source)) {
 		value = b.Call("trunc", std::move(value));
 	}
@@ -12403,6 +12414,19 @@ bool SparkNullableCall(const BoundFunctionExpression &func, const SparkNullabili
 
 } // namespace
 
+//! The cast of an ANSI out-of-range item (spark_null_item, declared not nullable): an item of the target type, still
+//! declared not nullable unless Cast.forceNullable; nullptr for any other expression
+unique_ptr<Expression> CastSparkNullItem(ClientContext &context, const Expression &expr, const LogicalType &target) {
+	auto source = Normalize(expr.GetReturnType());
+	if (source == target || !IsSparkNullItem(expr) || SparkModelForceNullable(source, target)) {
+		return nullptr;
+	}
+	ScalarFunction tag(Identifier("spark_null_item"), {target}, target, NullItemKernel);
+	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	Builder b(context);
+	return b.Kernel(tag, make_uniq<BoundConstantExpression>(Value(target)));
+}
+
 bool SparkNullable(const Expression &expr, const vector<const Expression *> *sources) {
 	switch (expr.GetExpressionType()) {
 	case ExpressionType::COMPARE_NOT_DISTINCT_FROM: // EqualNullSafe (<=>, equal_null)
@@ -12579,7 +12603,7 @@ static bool NonNullableOverColumns(const Expression &expr, const NonNullColumns 
 bool SparkIsNondeterministic(const Expression &expr);
 bool IsSparkNondeterministic(const Expression &e);
 
-static bool IsSparkNullItem(const Expression &e);
+static bool NonNullableOverNullItem(ClientContext &context, const Expression &expr);
 
 void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_row,
                                   const NonNullColumns *nonnull = nullptr, bool window_local = true) {
@@ -12624,23 +12648,7 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		// nullable). Not count(DISTINCT ...) over one row: NullPropagation's count rewrite is for a plain count only
 		bool distinct = expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
 		                expr->Cast<BoundAggregateExpression>().IsDistinct();
-		bool has_item = false;
-		auto read = (*children)[0]->Copy();
-		std::function<void(ExprP &)> stand_in_items = [&](ExprP &e) {
-			if (IsSparkNullItem(*e)) {
-				auto type = e->GetReturnType();
-				ScalarFunction tag(Identifier("spark_not_null_item"), {type}, type, NullItemKernel);
-				tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-				tag.SetFallible();
-				Builder b(context);
-				e = b.Kernel(tag, std::move(e));
-				has_item = true;
-				return;
-			}
-			ExpressionIterator::EnumerateChildren(*e, [&](ExprP &child) { stand_in_items(child); });
-		};
-		stand_in_items(read);
-		if (!distinct && has_item && NonNullableExpression(*read)) {
+		if (!distinct && NonNullableOverNullItem(context, *(*children)[0])) {
 			auto type = (*children)[0]->GetReturnType();
 			auto value = NonNullStandIn(type);
 			if (!value.IsNull()) {
@@ -12980,6 +12988,37 @@ static bool IsSparkNullItem(const Expression &e) {
 	auto &f = e.Cast<BoundFunctionExpression>();
 	auto kernel = f.BindInfo() ? dynamic_cast<const SparkKernelData *>(f.BindInfo().get()) : nullptr;
 	return kernel && StringUtil::StartsWith(kernel->key, "spark_null_item(");
+}
+
+//! Whether Spark declares `expr` not nullable because of an ANSI out-of-range item in it (see IsSparkNullItem): `expr`
+//! read with each such item under the type-free not-nullable tag
+static bool NonNullableOverNullItem(ClientContext &context, const Expression &expr) {
+	// (looked for first: a subquery, whose value is nullable, cannot be copied)
+	bool has_item = false, has_subquery = false;
+	std::function<void(const Expression &)> find = [&](const Expression &e) {
+		has_item = has_item || IsSparkNullItem(e);
+		has_subquery = has_subquery || e.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { find(child); });
+	};
+	find(expr);
+	if (!has_item || has_subquery) {
+		return false;
+	}
+	auto read = expr.Copy();
+	std::function<void(ExprP &)> stand_in_items = [&](ExprP &e) {
+		if (IsSparkNullItem(*e)) {
+			auto type = e->GetReturnType();
+			ScalarFunction tag(Identifier("spark_not_null_item"), {type}, type, NullItemKernel);
+			tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			tag.SetFallible();
+			Builder b(context);
+			e = b.Kernel(tag, std::move(e));
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*e, [&](ExprP &child) { stand_in_items(child); });
+	};
+	stand_in_items(read);
+	return NonNullableExpression(*read);
 }
 
 //! The columns Spark declares not nullable from the plan's shape: a VALUES column whose every row is a non-nullable
@@ -26386,7 +26425,7 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 			                            std::move(number));
 		}
 		return KeepIntervalRange(b.Spark(CHECKED ? "try_interval_multiply" : "interval_multiply", std::move(interval),
-		                                 b.Cast(std::move(number), LogicalType::DOUBLE)),
+		                                 InternalDoubleCast(b.context, std::move(number), false)),
 		                         interval_type, true);
 	}
 	bool float_with_integer = (lt.id() == LogicalTypeId::FLOAT && IsIntegral(rt)) ||
@@ -27546,11 +27585,16 @@ ExprP BindRemainderImpl(FunctionBindExpressionInput &input) {
 			left = b.Cast(std::move(left), LogicalType::FLOAT);
 			right = b.Cast(std::move(right), LogicalType::FLOAT);
 		}
-		// (the kernel's own DOUBLE widening, no Cast in Spark's plan: SimplifyCasts never sees it)
+		// (a FLOAT remainder's DOUBLE widening is the kernel's own, no Cast in Spark's plan: SimplifyCasts never sees
+		// it; a DOUBLE remainder's operands are Spark's Casts, which it collapses: under ANSI CAST(i AS FLOAT) % 7 is
+		// exact)
+		auto as_double = [&](ExprP operand) {
+			return stays_float ? InternalDoubleCast(input.context, std::move(operand), false)
+			                   : b.Cast(std::move(operand), LogicalType::DOUBLE);
+		};
 		auto result = b.Kernel(ScalarFunction(Identifier("spark_remainder"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 		                                      LogicalType::DOUBLE, DoubleRemainderKernel),
-		                       InternalDoubleCast(input.context, std::move(left), false),
-		                       InternalDoubleCast(input.context, std::move(right), false));
+		                       as_double(std::move(left)), as_double(std::move(right)));
 		return stays_float ? b.Cast(std::move(result), LogicalType::FLOAT) : std::move(result);
 	}
 	// integers mixed with decimals; anything else (intervals, ...) is a type error as in Spark
@@ -28984,7 +29028,7 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 		// Spark truncates the microseconds of a fraction ((d * 1e6).toLong); DuckDB's to_timestamp rounds them, so pass
 		// the truncated whole microseconds (to_timestamp's rounding gives them back exactly)
 		// a NaN or infinite value is NULL (SecondsToTimestamp: d.isNaN || d.isInfinite)
-		auto as_double = b.Cast(std::move(value), LogicalType::DOUBLE);
+		auto as_double = InternalDoubleCast(b.context, std::move(value), false);
 		auto finite = b.Call("isfinite", as_double->Copy());
 		auto micros = b.Call("trunc", b.Op("*", std::move(as_double), b.Constant(Value::DOUBLE(1000000.0))));
 		auto instant = b.Call("to_timestamp", b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0))));
@@ -32397,6 +32441,15 @@ ExprP BindCoalesceValue(FunctionBindExpressionInput &input) {
 		D11SameTypeInputs(input.context, types, "coalesce");
 	}
 	CastToCommonType(b, args);
+	// NullPropagation cuts a Coalesce after its first argument that is not nullable, before SimplifyExtractValueOps makes
+	// an ANSI out-of-range item of the array constructor NULL: coalesce(array(2, bi)[5], id) is NULL (sign-off seed
+	// 109204, live 3.5.10)
+	for (idx_t i = 0; i + 1 < args.size(); i++) {
+		if (NonNullableOverNullItem(input.context, *args[i])) {
+			args.resize(i + 1);
+			break;
+		}
+	}
 	return b.Coalesce(std::move(args));
 }
 
@@ -35639,6 +35692,10 @@ ExprP BindNullTestOperand(FunctionBindExpressionInput &input) {
 			return MarkNotNullable(b, func.GetChildren()[0]->Copy());
 		}
 	}
+	if (NonNullableOverNullItem(input.context, *value)) {
+		// CAST(array(k, ti)[3] AS INT) IS NULL, array(k, ti)[3] + 1 IS NULL: false too
+		return b.Constant(Value::BOOLEAN(true));
+	}
 	if (VoidItemOutOfRange(*value)) {
 		// an item of array() / array(NULL) at a literal index out of range under ANSI: not nullable, so the user's
 		// IS [NOT] NULL folds without evaluating it (seed 9132: WHERE array(NULL)[2] IS NULL is false)
@@ -37670,7 +37727,7 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 	}
 	if (IsIntegral(target) && IsNumeric(source) && source != target) {
 		if (!IsIntegral(source)) {
-			e = b.Call("trunc", b.Cast(std::move(e), IsDecimal(source) ? source : LogicalType::DOUBLE));
+			e = b.Call("trunc", IsDecimal(source) ? std::move(e) : InternalDoubleCast(b.context, std::move(e), false));
 		}
 		return b.Cast(std::move(e), target, true);
 	}

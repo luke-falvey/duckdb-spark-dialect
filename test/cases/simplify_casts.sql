@@ -134,3 +134,19 @@ SELECT format_number(CAST(CAST(i AS FLOAT) AS DOUBLE), 1) FROM scp;
 SELECT regr_avgy(CAST(i AS FLOAT), 1), regr_avgx(1, CAST(i AS FLOAT)), regr_avgx(1, CAST(bi AS FLOAT)) FROM scp;
 
 SELECT regr_avgx(1, CAST(i AS FLOAT)) OVER () FROM scp;
+
+-- ===== the FLOAT cast to an integer, DECIMAL or TIMESTAMP: no up-cast, the rounding stays (sign-off seed 109201) =====
+SELECT CAST(CAST(i AS FLOAT) AS INT), CAST(CAST(i AS FLOAT) AS BIGINT), CAST(CAST(i AS FLOAT) AS DECIMAL(20,2)) FROM scp;
+
+SELECT CAST(CAST(CAST(i - 100 AS FLOAT) AS TIMESTAMP) AS BIGINT), unix_seconds(timestamp_seconds(CAST(i - 100 AS FLOAT))) FROM scp;
+
+SELECT try_cast(CAST(i AS FLOAT) AS SMALLINT), try_cast(CAST(i - 100 AS FLOAT) AS INT) FROM scp;
+
+SELECT INTERVAL 1 SECOND * CAST(i AS FLOAT) = INTERVAL 1 SECOND * i FROM scp;
+
+SELECT i FROM scp WHERE CAST(CAST(i AS FLOAT) AS BIGINT) = i;
+
+-- ===== FLOAT % integer is a FLOAT, under ANSI a DOUBLE whose operands are Casts: exact there =====
+SELECT CAST(i AS FLOAT) % 7, pmod(CAST(i AS FLOAT), 7), 7 % CAST(i AS FLOAT) FROM scp;
+
+SELECT CAST(i AS FLOAT) % 7D, CAST(i AS FLOAT) % CAST(3 AS FLOAT) FROM scp;
