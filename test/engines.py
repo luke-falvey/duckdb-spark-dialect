@@ -701,7 +701,11 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
         return
 
     while True:
-        msg = conn.recv()
+        try:
+            msg = conn.recv()
+        except MemoryError:
+            # the statement never reached DuckDB (a 1 MB statement in a worker near its limit, nightly seed 9203)
+            os._exit(WORKER_RECEIVE_OOM)
         if msg is None:
             return
         sql, timeout, want_rows = msg
@@ -755,6 +759,10 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
         conn.send(reply)
         if reply[0] == "internal":
             return  # the database is invalidated after an internal error
+
+
+#: exit code of a worker whose Python side had no memory left to receive a statement
+WORKER_RECEIVE_OOM = 86
 
 
 class DuckRunner:
@@ -850,6 +858,8 @@ class DuckRunner:
             # wait for it, so that the finding names the signal instead of "exit None"
             self._proc.join(60)
             code = self._proc.exitcode
+            if code == WORKER_RECEIVE_OOM:
+                return Result("worker_oom", error="the test worker ran out of memory receiving the statement")
             sig = -code if code is not None and code < 0 else None
             name = signal.Signals(sig).name if sig else f"exit {code}"
             return Result("crash", error=f"worker died: {name}")
@@ -863,6 +873,13 @@ class DuckRunner:
         if self._proc is None:
             self._start()
         r = self._send(sql, timeout or self.timeout, want_rows)
+        if r.status == "worker_oom":
+            # not a finding: DuckDB has not seen the statement. A fresh worker has its whole allowance
+            self.restart()
+            r = self._send(sql, timeout or self.timeout, want_rows)
+            if r.status == "worker_oom":
+                self.restart()
+                r = Result("error", error=r.error)
         if r.status in ("crash", "timeout", "internal"):
             # crash: the process is gone; internal: the database is invalidated;
             # timeout: the interrupt may not have been honoured

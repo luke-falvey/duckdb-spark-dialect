@@ -412,8 +412,7 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - `spark_strict` error classes differ from Spark's in 16 of 42,884 tested cases.
 - Errors that depend on the shape of the query: rare combinations raise where Spark returns a value, or the reverse.
   Those found have a Spark-checked example in [known_differences.toml](test/fuzz/known_differences.toml) or are listed
-  under "Residuals" in [signoff.md](docs/plans/spark-parity/signoff.md). The one most likely to be met: `lpad` / `rpad`
-  over a column that is not a string raises (planned); cast the column to `STRING`.
+  under "Residuals" in [signoff.md](docs/plans/spark-parity/signoff.md).
 
 **Wrong results that are known.** Three rare shapes return a value that differs from Spark's (planned):
 
