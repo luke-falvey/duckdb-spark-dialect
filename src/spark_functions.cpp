@@ -26732,37 +26732,95 @@ bool WideProductRound(hugeint_t a, hugeint_t b, int drop, hugeint_t limit, hugei
 #endif
 }
 
+inline __int128 To128(hugeint_t v) {
+	// shifted as unsigned: a left shift of a negative upper half is undefined
+	return static_cast<__int128>((static_cast<unsigned __int128>(uint64_t(v.upper)) << 64) | v.lower);
+}
+inline __int128 To128(int16_t v) { return v; }
+inline __int128 To128(int32_t v) { return v; }
+inline __int128 To128(int64_t v) { return v; }
+
 template <class OUT>
+inline OUT From128(__int128 v) {
+	return OUT(int64_t(v));
+}
+template <>
+inline hugeint_t From128<hugeint_t>(__int128 v) {
+	hugeint_t r;
+	r.lower = uint64_t(v);
+	r.upper = int64_t(v >> 64);
+	return r;
+}
+
+//! whether every stored value of a flat or constant vector fits 64 bits (a NULL row's value counts too: the caller's
+//! general path is then taken)
+template <class T>
+bool AllFit64(Vector &input, idx_t count) {
+	if constexpr (!std::is_same<T, hugeint_t>::value) {
+		return true;
+	} else {
+		if (input.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+			count = MinValue<idx_t>(count, 1);
+		} else if (input.GetVectorType() != VectorType::FLAT_VECTOR) {
+			return false;
+		}
+		UnifiedVectorFormat format;
+		input.ToUnifiedFormat(count, format);
+		auto data = UnifiedVectorFormat::GetData<hugeint_t>(format);
+		uint64_t wide = 0;
+		for (idx_t i = 0; i < count; i++) {
+			// (the upper word of a 64-bit value repeats its sign)
+			wide |= uint64_t(data[i].upper) ^ uint64_t(int64_t(data[i].lower) >> 63);
+		}
+		return wide == 0;
+	}
+}
+
+template <class A, class B, class OUT>
 void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, hugeint_t divisor, hugeint_t limit,
                            int drop, const string &overflow) {
 	bool small_divisor = divisor < hugeint_t(NumericLimits<int64_t>::Maximum());
 	int64_t divisor64 = small_divisor ? Hugeint::Cast<int64_t>(divisor) : 0;
-	bool small_limit = limit < hugeint_t(NumericLimits<int64_t>::Maximum());
-	int64_t limit64 = small_limit ? Hugeint::Cast<int64_t>(limit) : 0;
 	const hugeint_t int64_max(NumericLimits<int64_t>::Maximum());
 	const hugeint_t int64_min(NumericLimits<int64_t>::Minimum());
-	BinaryExecutor::Execute<hugeint_t, hugeint_t, OUT>(
-	    args.data[0], args.data[1], result, args.size(), [&](hugeint_t a, hugeint_t b) -> optional<OUT> {
-		    // fast path: both operands and the product fit in 64 bits (the common case)
-		    if (small_divisor && a < int64_max && a > int64_min && b < int64_max && b > int64_min) {
-			    int64_t product;
-			    if (TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(Hugeint::Cast<int64_t>(a),
-			                                                                   Hugeint::Cast<int64_t>(b), product) &&
-			        product != NumericLimits<int64_t>::Minimum()) {
-				    int64_t q = product;
-				    if (divisor64 > 1) {
-					    q = product / divisor64;
-					    int64_t r = product % divisor64;
-					    if ((r < 0 ? -r : r) >= divisor64 - (r < 0 ? -r : r)) {
-						    q += product < 0 ? -1 : 1;
-					    }
+	auto wide_divisor = To128(divisor), wide_limit = To128(limit);
+	bool round = divisor > hugeint_t(1);
+	auto in64 = [](__int128 v) { return v == int64_t(v); };
+	// no digit to drop and a 38-digit result: the product of two 64-bit values (below 2^126) always fits
+	if constexpr (std::is_same<OUT, hugeint_t>::value) {
+		if (drop == 0 && limit == Hugeint::POWERS_OF_TEN[38] && AllFit64<A>(args.data[0], args.size()) &&
+		    AllFit64<B>(args.data[1], args.size())) {
+			BinaryExecutor::Execute<A, B, hugeint_t>(args.data[0], args.data[1], result, args.size(), [](A x, B y) {
+				return From128<hugeint_t>(__int128(int64_t(To128(x))) * int64_t(To128(y)));
+			});
+			return;
+		}
+	}
+	BinaryExecutor::Execute<A, B, OUT>(
+	    args.data[0], args.data[1], result, args.size(), [&](A in_a, B in_b) -> optional<OUT> {
+		    // fast path: both operands fit in 64 bits (the common case), so the 128-bit product is exact
+		    if (drop <= 38 && in64(To128(in_a)) && in64(To128(in_b))) {
+			    auto product = __int128(int64_t(To128(in_a))) * int64_t(To128(in_b));
+			    if (round) {
+				    if (small_divisor && in64(product)) {
+					    auto value = int64_t(product);
+					    int64_t q = value / divisor64;
+					    int64_t r = value - q * divisor64;
+					    r = r < 0 ? -r : r;
+					    product = q + (r >= divisor64 - r ? (value < 0 ? -1 : 1) : 0);
+				    } else {
+					    auto q = product / wide_divisor;
+					    auto r = product - q * wide_divisor;
+					    r = r < 0 ? -r : r;
+					    product = q + (r >= wide_divisor - r ? (product < 0 ? -1 : 1) : 0);
 				    }
-				    if (small_limit && (q >= limit64 || q <= -limit64)) {
-					    return DecimalOverflow<OUT>(overflow);
-				    }
-				    return OUT(q);
 			    }
+			    if (product >= wide_limit || product <= -wide_limit) {
+				    return DecimalOverflow<OUT>(overflow);
+			    }
+			    return From128<OUT>(product);
 		    }
+		    hugeint_t a(in_a), b(in_b);
 		    hugeint_t value;
 		    if (drop > 38 || !Hugeint::TryMultiply(a, b, value)) {
 			    hugeint_t rounded;
@@ -26789,6 +26847,25 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 	    });
 }
 
+template <class A, class B>
+scalar_function_t DecimalMultiplyFor(PhysicalType out, hugeint_t divisor, hugeint_t limit, int drop,
+                                     const string &overflow) {
+	auto with = [&](void (*kernel)(DataChunk &, ExpressionState &, Vector &, hugeint_t, hugeint_t, int,
+	                               const string &)) -> scalar_function_t {
+		return [=](DataChunk &a, ExpressionState &st, Vector &r) { kernel(a, st, r, divisor, limit, drop, overflow); };
+	};
+	switch (out) {
+	case PhysicalType::INT16:
+		return with(DecimalMultiplyKernel<A, B, int16_t>);
+	case PhysicalType::INT32:
+		return with(DecimalMultiplyKernel<A, B, int32_t>);
+	case PhysicalType::INT64:
+		return with(DecimalMultiplyKernel<A, B, int64_t>);
+	default:
+		return with(DecimalMultiplyKernel<A, B, hugeint_t>);
+	}
+}
+
 ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target,
                                const string &overflow) {
 	int drop = s1 + s2 - DecimalType::GetScale(target);
@@ -26796,23 +26873,22 @@ ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int 
 	// through the 256-bit rounding of WideProductRound
 	auto divisor = drop <= 38 ? Hugeint::POWERS_OF_TEN[drop] : NumericLimits<hugeint_t>::Maximum();
 	auto limit = Hugeint::POWERS_OF_TEN[DecimalType::GetWidth(target)];
-	scalar_function_t fn;
-	switch (target.InternalType()) {
-	case PhysicalType::INT16:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int16_t>(a, st, r, divisor, limit, drop, overflow); };
-		break;
-	case PhysicalType::INT32:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int32_t>(a, st, r, divisor, limit, drop, overflow); };
-		break;
-	case PhysicalType::INT64:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int64_t>(a, st, r, divisor, limit, drop, overflow); };
-		break;
-	default:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<hugeint_t>(a, st, r, divisor, limit, drop, overflow); };
-		break;
-	}
-	auto lt = LogicalType::DECIMAL(38, uint8_t(s1));
-	auto rt = LogicalType::DECIMAL(38, uint8_t(s2));
+	// an operand already at its scale is read as it is (16 and 32 bits: as 64), any other as 128 bits
+	auto operand = [](ExprP &e, int s) {
+		auto &type = e->GetReturnType();
+		if (type.id() != LogicalTypeId::DECIMAL || type.HasAlias() || DecimalType::GetScale(type) != s) {
+			return LogicalType::DECIMAL(38, uint8_t(s));
+		}
+		bool small = type.InternalType() == PhysicalType::INT16 || type.InternalType() == PhysicalType::INT32;
+		return small ? LogicalType::DECIMAL(18, uint8_t(s)) : type;
+	};
+	auto lt = operand(left, s1), rt = operand(right, s2);
+	bool narrow_left = lt.InternalType() == PhysicalType::INT64, narrow_right = rt.InternalType() == PhysicalType::INT64;
+	auto out = target.InternalType();
+	auto fn = narrow_left ? (narrow_right ? DecimalMultiplyFor<int64_t, int64_t>(out, divisor, limit, drop, overflow)
+	                                      : DecimalMultiplyFor<int64_t, hugeint_t>(out, divisor, limit, drop, overflow))
+	                      : (narrow_right ? DecimalMultiplyFor<hugeint_t, int64_t>(out, divisor, limit, drop, overflow)
+	                                      : DecimalMultiplyFor<hugeint_t, hugeint_t>(out, divisor, limit, drop, overflow));
 	ScalarFunction multiply(Identifier("spark_decimal_multiply@@" + to_string(s1) + "_" + to_string(s2) +
 	                                   (overflow.empty() ? "" : "@@ansi")),
 	                        {lt, rt}, target, fn);
@@ -26900,26 +26976,6 @@ ExprP SparkExactDecimalMultiply(Builder &b, ExprP left, const LogicalType &lt, E
 	                b.Cast(std::move(left), lt), b.Cast(std::move(right), rt));
 }
 
-inline __int128 To128(hugeint_t v) {
-	// shifted as unsigned: a left shift of a negative upper half is undefined
-	return static_cast<__int128>((static_cast<unsigned __int128>(uint64_t(v.upper)) << 64) | v.lower);
-}
-inline __int128 To128(int16_t v) { return v; }
-inline __int128 To128(int32_t v) { return v; }
-inline __int128 To128(int64_t v) { return v; }
-
-template <class OUT>
-inline OUT From128(__int128 v) {
-	return OUT(int64_t(v));
-}
-template <>
-inline hugeint_t From128<hugeint_t>(__int128 v) {
-	hugeint_t r;
-	r.lower = uint64_t(v);
-	r.upper = int64_t(v >> 64);
-	return r;
-}
-
 //! Decimal + / - whose exact result fits the result type (precision <= 38): align the scales by multiplying with
 //! powers of ten and add the stored integers. Nothing can overflow or need rounding.
 template <class A, class B, class OUT, bool SUBTRACT>
@@ -26975,6 +27031,7 @@ scalar_function_t ExactAddSubDispatch(PhysicalType left, PhysicalType right, Phy
 //! Decimal + / - whose exact result can exceed 38 digits: the exact sum rounded HALF_UP to the result's scale, NULL
 //! when it does not fit (or an operand does not fit 128 bits at that scale). Each operand is split at the result
 //! scale into a quotient and a remainder, so nothing is scaled beyond the operands' own digits.
+template <class A, class B>
 void WideDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result, int s1, int s2, int scale,
                              idx_t precision, bool subtract, const string &overflow) {
 	auto limit = To128(Hugeint::POWERS_OF_TEN[precision]);
@@ -26990,8 +27047,26 @@ void WideDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result,
 		r = (v % d) * To128(Hugeint::POWERS_OF_TEN[fine - s]);
 		return true;
 	};
-	BinaryExecutor::Execute<hugeint_t, hugeint_t, hugeint_t>(
-	    args.data[0], args.data[1], result, args.size(), [&](hugeint_t a, hugeint_t b) -> optional<hugeint_t> {
+	// operands whose sum at the finest scale fits 64 bits (almost all values) need no 128-bit division
+	constexpr int64_t SMALL = int64_t(1) << 61;
+	bool narrow = fine - scale <= 18 && fine - s1 <= 18 && fine - s2 <= 18 && limit > SMALL;
+	int64_t scale_a = narrow ? int64_t(To128(Hugeint::POWERS_OF_TEN[fine - s1])) : 1;
+	int64_t scale_b = narrow ? int64_t(To128(Hugeint::POWERS_OF_TEN[fine - s2])) : 1;
+	int64_t max_a = narrow ? SMALL / scale_a : -1, max_b = narrow ? SMALL / scale_b : -1;
+	int64_t small_unit = narrow ? int64_t(unit) : 1;
+	auto fits = [](__int128 v, int64_t max) { return v <= max && v >= -__int128(max); };
+	BinaryExecutor::Execute<A, B, hugeint_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](A a, B b) -> optional<hugeint_t> {
+		    if (narrow && fits(To128(a), max_a) && fits(To128(b), max_b)) {
+			    auto x = int64_t(To128(a)) * scale_a, y = int64_t(To128(b)) * scale_b;
+			    auto sum = subtract ? x - y : x + y;
+			    auto rounded = sum / small_unit;
+			    auto rest = sum - rounded * small_unit;
+			    if ((rest < 0 ? -rest : rest) * 2 >= small_unit) {
+				    rounded += sum < 0 ? -1 : 1;
+			    }
+			    return hugeint_t(rounded);
+		    }
 		    __int128 qa, ra, qb, rb;
 		    if (!split(To128(a), s1, qa, ra) || !split(To128(b), s2, qb, rb)) {
 			    return DecimalOverflow<hugeint_t>(overflow);
@@ -27022,18 +27097,54 @@ void WideDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result,
 	    });
 }
 
+using WideDecimalAddSub = void (*)(DataChunk &, ExpressionState &, Vector &, int, int, int, idx_t, bool, const string &);
+
+template <class A>
+WideDecimalAddSub WideDecimalAddSubFor(PhysicalType right) {
+	switch (right) {
+	case PhysicalType::INT16:
+		return WideDecimalAddSubKernel<A, int16_t>;
+	case PhysicalType::INT32:
+		return WideDecimalAddSubKernel<A, int32_t>;
+	case PhysicalType::INT64:
+		return WideDecimalAddSubKernel<A, int64_t>;
+	default:
+		return WideDecimalAddSubKernel<A, hugeint_t>;
+	}
+}
+
+WideDecimalAddSub WideDecimalAddSubFor(PhysicalType left, PhysicalType right) {
+	switch (left) {
+	case PhysicalType::INT16:
+		return WideDecimalAddSubFor<int16_t>(right);
+	case PhysicalType::INT32:
+		return WideDecimalAddSubFor<int32_t>(right);
+	case PhysicalType::INT64:
+		return WideDecimalAddSubFor<int64_t>(right);
+	default:
+		return WideDecimalAddSubFor<hugeint_t>(right);
+	}
+}
+
 ExprP SparkWideDecimalAddSub(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target,
                              bool subtract, const string &overflow) {
 	auto scale = int(DecimalType::GetScale(target));
 	auto precision = idx_t(DecimalType::GetWidth(target));
-	auto wide_left = LogicalType::DECIMAL(38, uint8_t(s1)), wide_right = LogicalType::DECIMAL(38, uint8_t(s2));
+	// an operand already at its scale is read at its own width
+	auto operand = [](const LogicalType &type, int s) {
+		return type.id() == LogicalTypeId::DECIMAL && !type.HasAlias() && DecimalType::GetScale(type) == s
+		           ? type
+		           : LogicalType::DECIMAL(38, uint8_t(s));
+	};
+	auto wide_left = operand(left->GetReturnType(), s1), wide_right = operand(right->GetReturnType(), s2);
+	auto kernel = WideDecimalAddSubFor(wide_left.InternalType(), wide_right.InternalType());
 	auto wide_target = LogicalType::DECIMAL(38, uint8_t(scale));
 	// distinct names: equal-looking expressions are deduplicated by name and arguments
 	auto name = string(subtract ? "spark_decimal_subtract_wide@@" : "spark_decimal_add_wide@@") + to_string(precision) +
 	            (overflow.empty() ? "" : "@@ansi");
 	ScalarFunction add(Identifier(name), {wide_left, wide_right}, wide_target,
 	                   [=](DataChunk &args, ExpressionState &state, Vector &out) {
-		                   WideDecimalAddSubKernel(args, state, out, s1, s2, scale, precision, subtract, overflow);
+		                   kernel(args, state, out, s1, s2, scale, precision, subtract, overflow);
 	                   });
 	if (!overflow.empty()) {
 		add.SetFallible();

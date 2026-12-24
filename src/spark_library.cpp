@@ -4,6 +4,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "mbedtls_wrapper.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -2059,13 +2060,17 @@ constexpr uint64_t Sha512::K[80];
 void Sha2Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, int32_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t s, int32_t bits) -> optional<string_t> {
+		    if (bits == 0 || bits == 256) {
+			    char hash[duckdb_mbedtls::MbedTlsWrapper::SHA256_HASH_LENGTH_BYTES];
+			    duckdb_mbedtls::MbedTlsWrapper::ComputeSha256Hash(s.GetData(), s.GetSize(), hash);
+			    auto text = StringVector::EmptyString(result, 2 * sizeof(hash));
+			    duckdb_mbedtls::MbedTlsWrapper::ToBase16(hash, text.GetDataWriteable(), sizeof(hash));
+			    text.Finalize();
+			    return text;
+		    }
 		    auto msg = s.GetString();
 		    string out;
 		    switch (bits) {
-		    case 0:
-		    case 256:
-			    out = Sha256::Hash(msg, false);
-			    break;
 		    case 224:
 			    out = Sha256::Hash(msg, true);
 			    break;

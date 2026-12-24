@@ -166,14 +166,31 @@ def write_results(name, results, history=True):
 HISTORY_DIR = BENCH_DIR / "history"
 
 
+def flat_numbers(node, path=()):
+    """(dotted path, number) of every number in nested dicts and lists; a list entry with a name goes by that name."""
+    if isinstance(node, bool):
+        return
+    if isinstance(node, (int, float)):
+        yield ".".join(path), round(node, 6)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            yield from flat_numbers(value, path + (str(key),))
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            name = value.get("name", i) if isinstance(value, dict) else i
+            yield from flat_numbers(value, path + (str(name),))
+
+
 def append_history(suite, mach, results):
     """One JSON line per run in bench/history/<suite>.jsonl: commit, branch, machine, and per-item medians and ratios."""
     HISTORY_DIR.mkdir(exist_ok=True)
     items = {}
     if not isinstance(results, list):
+        # latency and parse: nested dicts; every number becomes one item, named by its path
+        items = {path: {"value": value} for path, value in flat_numbers(results)}
         results = []
     for r in results:
-        name = r.get("name") or r.get("query") or r.get("case")
+        name = r.get("name") or r.get("query") or r.get("case") or r.get("workload")
         if isinstance(name, int):
             name = f"q{name:02d}"
         if name is None:

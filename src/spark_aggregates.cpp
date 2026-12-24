@@ -460,6 +460,17 @@ struct DecimalSumState {
 	bool overflow;
 };
 
+//! 128-bit inputs never use `small`; a smaller exported state also keeps DuckDB's choice of a join's build side the
+//! same as for its own sum (TPC-H Q10)
+struct DecimalWideSumState {
+	static constexpr const char *STATE_NAMES[] = {"value", "is_set", "overflow"};
+	using STATE_TYPE = StructStateType<hugeint_t, bool, bool>;
+
+	hugeint_t value;
+	bool is_set;
+	bool overflow;
+};
+
 //! Moves a 64-bit partial sum into the 128-bit one (sign-extended, branch-free carry); 128 bits cannot overflow from
 //! 64-bit additions (that would take 2^64 spills).
 inline void SpillSmall(hugeint_t &sum, int64_t small) {
@@ -946,7 +957,10 @@ AggregateFunction MakeDecimalAvgWidth(const LogicalType &input, const LogicalTyp
 	using Impl = typename std::conditional<IS_SUM, DecimalSumOperation<IN, OUT, ANSI, SUMW, EXACT>,
 	                                       DecimalAvgOperation<IN, OUT, ANSI, SUMW, EXACT>>::type;
 	using State = typename std::conditional<
-	    IS_SUM, typename std::conditional<EXACT, DecimalExactSumState, DecimalSumState>::type,
+	    IS_SUM,
+	    typename std::conditional<
+	        EXACT, DecimalExactSumState,
+	        typename std::conditional<std::is_same<IN, hugeint_t>::value, DecimalWideSumState, DecimalSumState>::type>::type,
 	    typename std::conditional<EXACT, DecimalExactAvgState, DecimalAvgState>::type>::type;
 	auto function = MakeDecimal<State, IN, OUT, Impl>(input, result);
 	if (ANSI) {
@@ -3054,7 +3068,8 @@ void CollectSetFinalize(Vector &states, AggregateFinalizeInputData &, Vector &re
 }
 
 inline string_t WriteCollectSetEntry(Vector &child, const string_t &value) {
-	return StringVector::AddStringOrBlob(child, value);
+	// (a string of at most 12 bytes is stored in place)
+	return value.IsInlined() ? value : StringVector::AddStringOrBlob(child, value);
 }
 template <class T>
 inline T WriteCollectSetEntry(Vector &, const T &value) {
