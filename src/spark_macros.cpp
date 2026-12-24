@@ -39,7 +39,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"rlike", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'rlike')"},
     {"regexp", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
     {"regexp_like", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
-    {"json_tuple_field", "(j, k) AS " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(" S "strict_no_interval(j, 'json_tuple', 0, 'NON_STRING_TYPE')) AS JSON)), " S "json_tuple_path('' || " S "strict_no_interval(k, 'json_tuple', 1, 'NON_STRING_TYPE'))))"},
+    {"json_tuple_field", "(j, k) AS " S "spark_json_value(json_extract(TRY_CAST(" S "spark_json_controls(" S "strict_no_interval(j, 'json_tuple', 0, 'NON_STRING_TYPE')) AS JSON), " S "json_tuple_path('' || " S "strict_no_interval(k, 'json_tuple', 1, 'NON_STRING_TYPE'))))"},
 
     // ---- conditional / null handling ----
     {"nvl", "(a, b) AS " S "coalesce_value(a, b)"},
@@ -407,9 +407,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
     // ---- json ----
-    {"get_json_object", "(j, p) AS " S "spark_call_mark(CASE WHEN NOT (j IS NOT NULL) THEN NULL WHEN NOT starts_with(" S "spark_push_barrier(p), '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY(CAST(" S "spark_json_controls(j) AS JSON)), p)) END)"},
-    {"json_array_length", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'ARRAY' THEN CAST(json_array_length(TRY(CAST(" S "spark_json_controls(j) AS JSON))) AS INTEGER) END"},
-    {"json_object_keys", "(j) AS CASE WHEN json_type(TRY(CAST(" S "spark_json_controls(j) AS JSON))) = 'OBJECT' THEN json_keys(TRY(CAST(" S "spark_json_controls(j) AS JSON))) END"},
+    {"get_json_object", "(j, p) AS " S "spark_call_mark(CASE WHEN NOT (j IS NOT NULL) THEN NULL WHEN NOT starts_with(" S "spark_push_barrier(p), '$') THEN NULL ELSE " S "spark_json_value(json_extract(TRY_CAST(" S "spark_json_controls(j) AS JSON), p)) END)"},
+    {"json_array_length", "(j) AS CASE WHEN json_type(TRY_CAST(" S "spark_json_controls(j) AS JSON)) = 'ARRAY' THEN CAST(json_array_length(TRY_CAST(" S "spark_json_controls(j) AS JSON)) AS INTEGER) END"},
+    {"json_object_keys", "(j) AS CASE WHEN json_type(TRY_CAST(" S "spark_json_controls(j) AS JSON)) = 'OBJECT' THEN json_keys(TRY_CAST(" S "spark_json_controls(j) AS JSON)) END"},
 
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},

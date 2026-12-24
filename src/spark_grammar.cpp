@@ -3055,14 +3055,13 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			                      NumericCast<int32_t>(args.size()));
 		}
 		vector<pair<string, ExprPtr>> fields;
-		bool has_subquery = ContainsSubquery(*args[0]);
 		for (auto &arg : args) {
 			// JsonTuple: every argument must be a string (json_tuple_arg checks the bound type)
 			arg = SparkCall("json_tuple_arg", std::move(arg));
 		}
 		for (idx_t i = 1; i < args.size(); i++) {
 			fields.emplace_back("c" + to_string(i - 1),
-			                    SparkCall(has_subquery ? string("json_tuple_field") + SUBQUERY_MACRO_SUFFIX : "json_tuple_field", args[0]->Copy(), std::move(args[i])));
+			                    SparkCall("json_tuple_field", args[0]->Copy(), std::move(args[i])));
 		}
 		vector<ExprPtr> rows;
 		rows.push_back(StructPack(std::move(fields)));
@@ -3674,6 +3673,25 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	return RewriteFunction(std::move(expr));
 }
 
+//! The list json_tuple becomes: list_value(struct_pack(c0 := json_tuple_field(...), ...))
+bool IsJsonTupleRow(const FunctionExpression &list) {
+	const ParsedExpression *expr = &list;
+	for (auto name : {"list_value", "struct_pack", "json_tuple_field"}) {
+		if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto &function = expr->Cast<FunctionExpression>();
+		if (!StringUtil::StartsWith(StringUtil::Lower(function.FunctionName().GetIdentifierName()), name)) {
+			return false;
+		}
+		if (function.GetArguments().empty()) {
+			return false;
+		}
+		expr = &function.GetArguments()[0].GetExpression();
+	}
+	return true;
+}
+
 //! Names the output columns of a Spark generator (explode / posexplode, ...) after the aliases of the select item
 //! (comma separated). DuckDB's unnest of a struct names its columns by the struct fields and ignores the alias.
 bool RenameGeneratorColumns(ParsedExpression &expr, const string &aliases) {
@@ -3687,6 +3705,13 @@ bool RenameGeneratorColumns(ParsedExpression &expr, const string &aliases) {
 	}
 	auto &generator = unnest.GetArgumentsMutable()[0].GetExpressionMutable()->Cast<FunctionExpression>();
 	auto generator_name = StringUtil::Lower(generator.FunctionName().GetIdentifierName());
+	if (IsJsonTupleRow(generator)) {
+		vector<ExprPtr> inline_args;
+		inline_args.push_back(std::move(unnest.GetArgumentsMutable()[0].GetExpressionMutable()));
+		inline_args.push_back(ConstantExpression::String(aliases));
+		unnest.GetArgumentsMutable()[0].GetExpressionMutable() = SparkCall("inline_as_rows", std::move(inline_args));
+		return true;
+	}
 	if (generator_name != "explode_rows" && generator_name != "explode_outer_rows" &&
 	    generator_name != "posexplode_rows" && generator_name != "posexplode_outer_rows" &&
 	    generator_name != "inline_rows" && generator_name != "inline_outer_rows") {

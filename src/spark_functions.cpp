@@ -38727,6 +38727,22 @@ unique_ptr<BaseStatistics> DateAddDaysStatistics(ClientContext &, FunctionStatis
 //! trunc(date, fmt): Spark's TruncDate, computed on the DATE's calendar fields (DuckDB's date_trunc goes through
 //! TIMESTAMP, whose range ends near year 290308). YEAR / YYYY / YY, QUARTER, MONTH / MM / MON and WEEK (the Monday);
 //! any other unit is NULL.
+enum class TruncDateUnit : uint8_t { YEAR, QUARTER, MONTH, WEEK, UNKNOWN };
+
+TruncDateUnit ParseTruncDateUnit(const string_t &text) {
+	auto unit = StringUtil::Upper(text.GetString());
+	if (unit == "WEEK") {
+		return TruncDateUnit::WEEK;
+	}
+	if (unit == "YEAR" || unit == "YYYY" || unit == "YY") {
+		return TruncDateUnit::YEAR;
+	}
+	if (unit == "QUARTER") {
+		return TruncDateUnit::QUARTER;
+	}
+	return unit == "MONTH" || unit == "MM" || unit == "MON" ? TruncDateUnit::MONTH : TruncDateUnit::UNKNOWN;
+}
+
 void TruncDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	UnifiedVectorFormat dates, units;
@@ -38737,6 +38753,9 @@ void TruncDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<date_t>(result);
 	auto &validity = FlatVector::ValidityMutable(result);
+	// the unit is almost always one literal: read it again only when the row's unit is another entry
+	idx_t unit_index = DConstants::INVALID_INDEX;
+	auto unit = TruncDateUnit::UNKNOWN;
 	for (idx_t i = 0; i < count; i++) {
 		auto di = dates.sel->get_index(i), ui = units.sel->get_index(i);
 		if (!dates.validity.RowIsValid(di) || !units.validity.RowIsValid(ui) || !date_data[di].IsFinite()) {
@@ -38744,20 +38763,24 @@ void TruncDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			continue;
 		}
 		auto date = date_data[di];
-		auto unit = StringUtil::Upper(unit_data[ui].GetString());
-		if (unit == "WEEK") {
+		if (ui != unit_index) {
+			unit = ParseTruncDateUnit(unit_data[ui]);
+			unit_index = ui;
+		}
+		if (unit == TruncDateUnit::UNKNOWN) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		if (unit == TruncDateUnit::WEEK) {
 			out[i] = date_t(date.days - (Date::ExtractISODayOfTheWeek(date) - 1));
 			continue;
 		}
 		int32_t year, month, day;
 		Date::Convert(date, year, month, day);
-		if (unit == "YEAR" || unit == "YYYY" || unit == "YY") {
+		if (unit == TruncDateUnit::YEAR) {
 			month = 1;
-		} else if (unit == "QUARTER") {
+		} else if (unit == TruncDateUnit::QUARTER) {
 			month = (month - 1) / 3 * 3 + 1;
-		} else if (!(unit == "MONTH" || unit == "MM" || unit == "MON")) {
-			validity.SetInvalid(i);
-			continue;
 		}
 		out[i] = Date::FromDate(year, month, 1);
 	}
