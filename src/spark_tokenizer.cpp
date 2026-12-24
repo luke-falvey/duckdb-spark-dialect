@@ -821,6 +821,11 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
 		StorePendingState(behavior.sql);
 	}
+	// a rewrite that edited a token's text or type in place left the class of the original, which rules are skipped by
+	for (auto &token : behavior.tokens) {
+		token.token_class = ComputeMatcherTokenClass(token.type, token.text);
+		token.ResetLiteralInfo();
+	}
 	if (debug_tokens) {
 		string joined;
 		for (auto &token : behavior.tokens) {
@@ -839,20 +844,27 @@ namespace {
 using Tokens = vector<MatcherToken>;
 
 //! An unquoted word: a keyword or a plain identifier
-bool IsWord(const MatcherToken &t) {
+inline bool IsWord(const MatcherToken &t) {
 	if (t.type == TokenType::KEYWORD) {
 		return true;
 	}
 	return t.type == TokenType::IDENTIFIER && !t.text.empty() && t.text[0] != '"' && t.text[0] != '`';
 }
 
-bool IsWord(const MatcherToken &t, const char *word) {
+inline bool IsWord(const MatcherToken &t, const char *word) {
+	// nearly every call fails on the first letter (compared without its case bit)
+	if ((t.text[0] ^ word[0]) & ~0x20) {
+		return false;
+	}
 	// compared in place: CIEquals(string, const char *) would build a string for `word` on every call (hot: every
 	// statement's token rewrites ask it millions of times over a corpus)
 	return IsWord(t) && StringUtil::CIEquals(t.text.c_str(), t.text.size(), word, strlen(word));
 }
 
-bool IsOp(const MatcherToken &t, const char *op) {
+inline bool IsOp(const MatcherToken &t, const char *op) {
+	if (t.text[0] != op[0]) {
+		return false;
+	}
 	// note: DuckDB's tokenizer types a lone '.' as a number
 	return (t.type == TokenType::OPERATOR || t.type == TokenType::TERMINATOR ||
 	        (t.type == TokenType::NUMBER_LITERAL && t.text == ".")) &&
@@ -864,11 +876,11 @@ bool IsEnd(const MatcherToken &t) {
 	       t.type == TokenType::END_OF_INPUT_AUTOCOMPLETE;
 }
 
-bool WordAt(const Tokens &ts, idx_t i, const char *word) {
+inline bool WordAt(const Tokens &ts, idx_t i, const char *word) {
 	return i < ts.size() && IsWord(ts[i], word);
 }
 
-bool OpAt(const Tokens &ts, idx_t i, const char *op) {
+inline bool OpAt(const Tokens &ts, idx_t i, const char *op) {
 	return i < ts.size() && IsOp(ts[i], op);
 }
 

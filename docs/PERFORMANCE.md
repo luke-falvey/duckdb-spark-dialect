@@ -14,18 +14,18 @@ measured on 24 December 2026 with `duckdb==2.0.1`.
 
 | measure | result | target |
 |---|---|---|
-| TPC-H SF1, geometric mean of the 22 queries (4 threads) | **1.11x** (`spark_strict` 1.10x) | ≤ 1.05x (not met) |
-| TPC-H SF1, worst queries | Q01 1.45x (`spark_strict` 1.53x), all others ≤ 1.27x | Q01 ≤ 1.5x |
-| TPC-DS SF1, geometric mean of the 99 queries (4 threads) | **1.13x** (`spark_strict` 1.14x); all 99 run in both dialects | - |
-| TPC-DS SF1, worst queries | Q83 1.98x, Q02 1.57x (`spark_strict` 1.66x), Q06 1.52x; all others ≤ 1.51x | - |
-| Spark-shaped workloads (10, 2M rows) | geometric mean **1.05x** (`spark_strict` 1.03x); worst JSON extract 1.61x | - |
-| Parsing, case-file statements | 3.8x DuckDB's parser (181 µs vs 48 µs per statement; `spark_strict` 4.2x) | ≤ 2x (not met) |
+| TPC-H SF1, geometric mean of the 22 queries (4 threads) | **1.10x** (`spark_strict` 1.10x) | ≤ 1.05x (not met) |
+| TPC-H SF1, worst queries | Q01 1.52x (`spark_strict` 1.55x), all others ≤ 1.31x | Q01 ≤ 1.5x (just missed) |
+| TPC-DS SF1, geometric mean of the 99 queries (4 threads) | **1.10x** (`spark_strict` 1.11x); all 99 run in both dialects | - |
+| TPC-DS SF1, worst queries | Q83 1.84x, Q02 1.79x; all others ≤ 1.43x (`spark_strict` 1.54x) | - |
+| Spark-shaped workloads (10, 2M rows) | geometric mean **1.01x** (`spark_strict` 1.01x); worst JSON extract 1.58x | - |
+| Parsing, case-file statements | **1.9x** DuckDB's parser (103 µs vs 54 µs per statement; `spark_strict` 2.04x) | ≤ 2x (met; `spark_strict` just missed) |
 | Parse time vs statement size | linear for every shape up to 10,000 items | linear |
 | Functions / operators (125 pairs) | geometric mean **0.89x**; 26 pairs above 1.5x (see "Remaining work") | - |
-| Tiny statements (`bench/latency_bench.py`) | 2.06x geometric mean; +0.1 to +0.6 ms per statement; `LOAD` 10 ms | ≤ 1.3x (not met) |
+| Tiny statements (`bench/latency_bench.py`) | 1.88x geometric mean; +0.1 to +0.6 ms per statement; `LOAD` 10 ms | ≤ 1.3x (not met) |
 
 What remains of the end-to-end difference is mostly time before execution: over the 99 TPC-DS queries, parsing, binding
-and optimizing take about 2.5 ms more per query than native, spread over many small steps.
+and optimizing take about 1.7 ms more per query than native, spread over many small steps.
 
 ## Method
 
@@ -51,6 +51,7 @@ suspected; those were the biggest.
 
 | finding | before | after | change |
 |---|---|---|---|
+| Parsing tried every rule of the Spark grammars at every token: DuckDB computes the FIRST sets (the tokens a rule can start with) of its own grammar only | 3.8x | 1.9x | the dialects' matcher factory computes them (`SparkMatcherFactory`); the token rewrites compare a word's first letter first |
 | Parsing read `/proc/self/maps` on every statement: the nesting guard (added by this work to stop stack overflows) called `pthread_getattr_np`, which parses that file on the main thread | 9.2x | 3.3x | stack size looked up once per thread |
 | `decimal(18,2) + decimal(38,10)`: Spark's result type `decimal(38,9)` lowers the scale, and DuckDB's `TRY_CAST` for that is ~300 ms per million rows | 54x | 2.2x | own rescale kernel (HALF_UP, NULL on overflow, 64-bit fast path) |
 | Decimal products wider than 38 digits of operand precision went through DOUBLE (slow and inexact) | - | exact | 128-bit multiply kernel with a 64-bit fast path |
@@ -112,12 +113,11 @@ into 128 bits, without a per-row overflow check where 38 digits cannot be exceed
 
 Backlog with status: `docs/perf-backlog.md`; measurements and dead ends: `docs/perf-log.md`.
 
-- **Parsing (3.8x).** About 130 µs more per statement, most of it in DuckDB's PEG matcher working through the larger
-  Spark expression grammar.
+- **Parsing (1.9x).** About 50 µs more per statement, spread over the matcher, the transforms and the token rewrites.
 - **Pairs above 1.5x** (in-memory tables, 1 thread): `histogram_numeric_int` 4.0x (compared with DuckDB's unrelated
   exact `histogram`), `collect_set_struct` 2.4x, `aggregate_sum` 2.2x (a lambda against native `list_sum`),
   `window_range_sum` 2.1x; all others are below 2x, many of them operations of a few milliseconds per million rows.
-- **Tiny statements (2.06x).** Spread over parsing, binding and the optimizer passes; no single item stands out.
+- **Tiny statements (1.88x).** Spread over parsing, binding and the optimizer passes; no single item stands out.
 - **`array_sort` with a comparator** (O(n²) for comparators that are not the common `CASE WHEN` shape).
 - **Known differences:** see backlog 12 in `docs/perf-backlog.md` (`regexp_like(NULL, <invalid>)`, lookbehind in `split`,
   empty `named_struct` field names, `CAST(4.9E-324D AS STRING)`).
