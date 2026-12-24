@@ -24,7 +24,6 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 #include <mutex>
-#include <regex>
 #include <unordered_map>
 
 namespace duckdb {
@@ -94,6 +93,12 @@ public:
 	//! while the query of a view is bound: the settings the view captured when it was created (innermost view last;
 	//! null: the view reads the current settings, spark.sql.legacy.useCurrentConfigsForView)
 	vector<unique_ptr<unordered_map<string, string>>> view_settings;
+	//! per entry of view_settings: a stored plan (spark.sql.legacy.storeAnalyzedPlanForView), no level of
+	//! spark.sql.view.maxNestedViewDepth
+	vector<bool> view_stored;
+	//! the statement being bound creates a view: the first spark_view_settings it binds is that view's own wrapper, which
+	//! is no nesting level (spark.sql.view.maxNestedViewDepth)
+	bool creating_view = false;
 
 	//! what the binding of a statement depends on besides its text and the catalog
 	idx_t BindGeneration(ClientContext &context) {
@@ -130,6 +135,8 @@ public:
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			view_settings.clear();
+			view_stored.clear();
+			creating_view = false;
 		}
 		rebind_source.reset();
 		auto &statements = ClientData::Get(context).prepared_statements;
@@ -228,6 +235,78 @@ vector<string> SplitValues(const char *values) {
 	return StringUtil::Split(values, '|');
 }
 
+//! Hand scans of the value formats (no std::regex: it recursed once per character, and a 1 MB SET value
+//! overflowed the stack)
+bool ScanDigits(const string &v, idx_t &i) {
+	auto start = i;
+	while (i < v.size() && v[i] >= '0' && v[i] <= '9') {
+		i++;
+	}
+	return i > start;
+}
+
+//! [+-]?[0-9]+
+bool IsIntegerText(const string &v) {
+	idx_t i = 0;
+	if (i < v.size() && (v[i] == '+' || v[i] == '-')) {
+		i++;
+	}
+	return ScanDigits(v, i) && i == v.size();
+}
+
+//! [+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?
+bool IsDoubleText(const string &v) {
+	idx_t i = 0;
+	if (i < v.size() && (v[i] == '+' || v[i] == '-')) {
+		i++;
+	}
+	if (ScanDigits(v, i)) {
+		if (i < v.size() && v[i] == '.') {
+			i++;
+			ScanDigits(v, i);
+		}
+	} else {
+		if (i >= v.size() || v[i] != '.') {
+			return false;
+		}
+		i++;
+		if (!ScanDigits(v, i)) {
+			return false;
+		}
+	}
+	if (i < v.size() && (v[i] == 'e' || v[i] == 'E')) {
+		i++;
+		if (i < v.size() && (v[i] == '+' || v[i] == '-')) {
+			i++;
+		}
+		if (!ScanDigits(v, i)) {
+			return false;
+		}
+	}
+	return i == v.size();
+}
+
+//! -?[0-9]+(suffix)? with the suffix one of `suffixes`, case-insensitive
+bool IsUnitText(const string &v, std::initializer_list<const char *> suffixes) {
+	idx_t i = 0;
+	if (i < v.size() && v[i] == '-') {
+		i++;
+	}
+	if (!ScanDigits(v, i)) {
+		return false;
+	}
+	if (i == v.size()) {
+		return true;
+	}
+	auto rest = StringUtil::Lower(v.substr(i));
+	for (auto suffix : suffixes) {
+		if (rest == suffix) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! Spark's validation of a value for a registered setting (ConfigEntry value converters)
 void Validate(const ConfEntry &entry, const string &raw) {
 	auto value = Trim(raw);
@@ -240,22 +319,19 @@ void Validate(const ConfEntry &entry, const string &raw) {
 		break;
 	}
 	case ConfKind::INTEGER: {
-		static const std::regex number("[+-]?[0-9]+");
-		if (!std::regex_match(value, number)) {
+		if (!IsIntegerText(value)) {
 			throw InvalidInputException("%s should be int, but was %s", entry.key, raw);
 		}
 		break;
 	}
 	case ConfKind::DOUBLE: {
-		static const std::regex number("[+-]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][+-]?[0-9]+)?");
-		if (!std::regex_match(value, number)) {
+		if (!IsDoubleText(value)) {
 			throw InvalidInputException("%s should be double, but was %s", entry.key, raw);
 		}
 		break;
 	}
 	case ConfKind::BYTES: {
-		static const std::regex size("-?[0-9]+(b|k|kb|m|mb|g|gb|t|tb|p|pb)?", std::regex::icase);
-		if (!std::regex_match(value, size)) {
+		if (!IsUnitText(value, {"b", "k", "kb", "m", "mb", "g", "gb", "t", "tb", "p", "pb"})) {
 			throw InvalidInputException("Size must be specified as bytes (b), kibibytes (k), mebibytes (m), gibibytes "
 			                            "(g), tebibytes (t), or pebibytes(p). E.g. 50b, 100k, or 250m. Failed to parse "
 			                            "byte string: %s",
@@ -264,8 +340,7 @@ void Validate(const ConfEntry &entry, const string &raw) {
 		break;
 	}
 	case ConfKind::TIME: {
-		static const std::regex time("-?[0-9]+(us|ms|s|m|min|h|d)?", std::regex::icase);
-		if (!std::regex_match(value, time)) {
+		if (!IsUnitText(value, {"us", "ms", "s", "m", "min", "h", "d"})) {
 			throw InvalidInputException("Time must be specified as seconds (s), milliseconds (ms), microseconds (us), "
 			                            "minutes (m or min), hour (h), or day (d). E.g. 50s, 100ms, or 250us. Failed to "
 			                            "parse time string: %s",
@@ -488,11 +563,43 @@ void SparkConfCheck(const string &key, const string &value, ClientContext *conte
 			                            zone);
 		}
 	}
+	if (key == "spark.sql.view.maxNestedViewDepth" && std::stoll(Trim(value)) <= 0) {
+		// Spark's checkValue (no error class)
+		throw InvalidInputException("'%s' in spark.sql.view.maxNestedViewDepth is invalid. The maximum depth of a view "
+		                            "reference in a nested view must be positive.",
+		                            Trim(value));
+	}
 	bool rejected = entry.status == ConfStatus::REJECTED && !IsDefault(entry, value);
 	bool partial = entry.status == ConfStatus::PARTIAL && !IsDefault(entry, value) && !IsEmulatedValue(entry, value);
 	if (rejected || partial) {
-		throw InvalidInputException("[UNSUPPORTED_FEATURE.SET_CONF] spark_dialect does not emulate %s = %s", key, value);
+		throw InvalidInputException("[SPARK_DIALECT_UNSUPPORTED_CONF] spark_dialect does not emulate %s = %s (a class of the dialect, not of Spark: Spark accepts this SET; SQLSTATE 0A000)", key, value);
 	}
+}
+
+//! A key written with ${...} (SET ${k} = v, RESET ${k}): Spark substitutes the whole statement's text before parsing
+//! it (SparkSqlParser.parse), so the key is the substituted text, which must then be a key SetCommand accepts
+//! (SparkSqlAstBuilder.visitSetConfiguration: [a-zA-Z_\d\\.:]+), or INVALID_SET_SYNTAX
+string SparkSubstitutedConfKey(ClientContext &context, const string &key, bool reset) {
+	if (key.find("${") == string::npos) {
+		return key;
+	}
+	auto substituted = SparkSubstituteVariables(context, key);
+	StringUtil::Trim(substituted);
+	bool valid = !substituted.empty();
+	for (auto c : substituted) {
+		valid = valid && (isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == ':' || c == '\\');
+	}
+	if (!valid && reset) {
+		// (ResetCommand: SparkSqlAstBuilder.visitResetConfiguration)
+		throw ParserException("[_LEGACY_ERROR_TEMP_0043] Expected format is 'RESET' or 'RESET key'. If you want to "
+		                      "include special characters in key, please use quotes, e.g., RESET `key`.");
+	}
+	if (!valid) {
+		throw ParserException("[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want "
+		                      "to include special characters in key, or include semicolon in value, please use "
+		                      "backquotes, e.g., SET `key`=`value`.");
+	}
+	return substituted;
 }
 
 namespace {
@@ -501,7 +608,12 @@ void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t key_p, string_t value_p) {
-		    auto key = key_p.GetString();
+		    auto key = SparkSubstitutedConfKey(context, key_p.GetString(), false);
+		    if (StringUtil::StartsWith(key, "hivevar:") && key.size() > 8 && key.find('=') == string::npos) {
+			    // SET hivevar:name = value sets `name` (SetCommand.VariableName: `hivevar:([^=]+)`, so a key with '='
+			    // stays as written); ${name} then reads it. Reading SET hivevar:name shows the unset key, like Spark.
+			    key = key.substr(8);
+		    }
 		    auto value = SparkSubstituteVariables(context, value_p.GetString());
 		    auto &conf = State(context);
 		    CheckCoreKey(context, key);
@@ -518,7 +630,7 @@ void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t key_p) {
-		auto key = key_p.GetString();
+		auto key = SparkSubstitutedConfKey(context, key_p.GetString(), false);
 		auto &conf = State(context);
 		{
 			std::lock_guard<std::mutex> guard(conf.lock);
@@ -541,24 +653,94 @@ void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 //! reference that does not resolve (an unknown prefix or an unset variable) stays as written, and a value
 //! is substituted in turn. ${system:...} (JVM properties) is not emulated: Spark substitutes it, here it stays as
 //! written. Only when spark.sql.variable.substitute is true (the default).
+//! One match of Spark's VariableSubstitution pattern \$\{(?:(\w+?):)?(\S+?)\}, found by a linear scan (std::regex
+//! recursed once per character of the statement: a 1 MB statement overflowed the stack)
+struct VariableReference {
+	idx_t begin = 0, end = 0; //! [begin, end) of the whole ${...}
+	bool has_prefix = false;
+	string prefix, name;
+};
+
+class VariableReferenceScanner {
+public:
+	explicit VariableReferenceScanner(const string &text_p) : text(text_p) {
+	}
+	//! the leftmost match starting at or after `from`
+	bool Next(idx_t from, VariableReference &out) {
+		for (auto start = text.find("${", from); start != string::npos; start = text.find("${", start + 1)) {
+			idx_t body = start + 2;
+			// the optional prefix group first: a run of word characters followed by ':'
+			idx_t word_end = body;
+			while (word_end < text.size() && IsWord(text[word_end])) {
+				word_end++;
+			}
+			idx_t close;
+			if (word_end > body && word_end < text.size() && text[word_end] == ':' && ShortestName(word_end + 1, close)) {
+				out.has_prefix = true;
+				out.prefix = text.substr(body, word_end - body);
+				out.name = text.substr(word_end + 1, close - word_end - 1);
+			} else if (ShortestName(body, close)) {
+				out.has_prefix = false;
+				out.prefix.clear();
+				out.name = text.substr(body, close - body);
+			} else {
+				continue;
+			}
+			out.begin = start;
+			out.end = close + 1;
+			return true;
+		}
+		return false;
+	}
+
+private:
+	const string &text;
+	//! stop[i]: the first position >= i holding '}' or a blank (text.size() if none), built on first use
+	vector<idx_t> stop;
+
+	static bool IsWord(char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+	}
+	static bool IsBlank(char c) {
+		return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+	}
+	//! (\S+?)\}: at least one non-blank character from `at`, then the first '}' with no blank before it
+	bool ShortestName(idx_t at, idx_t &close) {
+		if (at >= text.size() || IsBlank(text[at])) {
+			return false;
+		}
+		if (stop.empty()) {
+			stop.resize(text.size() + 1);
+			stop[text.size()] = text.size();
+			for (idx_t i = text.size(); i > 0; i--) {
+				char c = text[i - 1];
+				stop[i - 1] = (c == '}' || IsBlank(c)) ? i - 1 : stop[i];
+			}
+		}
+		close = stop[at + 1];
+		return close < text.size() && text[close] == '}';
+	}
+};
+
 string SubstituteVariables(ClientContext &context, const string &input, vector<string> &used) {
-	static const std::regex reference("\\$\\{(?:(\\w+?):)?(\\S+?)\\}");
 	string result;
-	auto begin = input.cbegin();
-	for (std::sregex_iterator it(input.begin(), input.end(), reference), end; it != end; ++it) {
-		auto &match = *it;
-		result.append(begin, match[0].first);
-		begin = match[0].second;
-		auto prefix = match[1].matched ? match[1].str() : string();
-		auto name = match[2].str();
-		auto ref = match[1].matched ? prefix + ":" + name : name;
+	idx_t begin = 0;
+	VariableReferenceScanner scanner(input);
+	VariableReference match;
+	while (scanner.Next(begin, match)) {
+		result.append(input, begin, match.begin - begin);
+		begin = match.end;
+		auto whole = input.substr(match.begin, match.end - match.begin);
+		auto prefix = match.prefix;
+		auto name = match.name;
+		auto ref = match.has_prefix ? prefix + ":" + name : name;
 		for (auto &seen : used) {
 			if (seen == ref) {
 				throw InvalidInputException("Circular reference in %s: %s", input, ref);
 			}
 		}
-		string replacement = match[0].str();
-		if (!match[1].matched || prefix == "spark" || prefix == "sparkconf" || prefix == "hivevar" || prefix == "hiveconf") {
+		string replacement = whole;
+		if (!match.has_prefix || prefix == "spark" || prefix == "sparkconf" || prefix == "hivevar" || prefix == "hiveconf") {
 			if (auto message = SubstituteErrorOf(name)) {
 				auto &conf = State(context);
 				std::lock_guard<std::mutex> guard(conf.lock);
@@ -584,14 +766,14 @@ string SubstituteVariables(ClientContext &context, const string &input, vector<s
 			result += replacement;
 			continue;
 		}
-		if (replacement != match[0].str()) {
+		if (replacement != whole) {
 			used.push_back(ref);
 			replacement = SubstituteVariables(context, replacement, used);
 			used.pop_back();
 		}
 		result += replacement;
 	}
-	result.append(begin, input.cend());
+	result.append(input, begin, string::npos);
 	return result;
 }
 
@@ -663,7 +845,7 @@ void SessionTimeZoneKernel(DataChunk &args, ExpressionState &state, Vector &resu
 void ConfResetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t key_p) {
-		auto key = key_p.GetString();
+		auto key = SparkSubstitutedConfKey(context, key_p.GetString(), true);
 		auto &registry = Registry();
 		auto found = registry.find(key);
 		if (found != registry.end() &&
@@ -752,6 +934,18 @@ string SparkConfGet(ClientContext &context, const string &key) {
 	return found == registry.end() ? string() : string(found->second->default_value);
 }
 
+string SparkConfGetSession(ClientContext &context, const string &key) {
+	auto &conf = State(context);
+	{
+		std::lock_guard<std::mutex> guard(conf.lock);
+		auto it = conf.values.find(key);
+		if (it != conf.values.end()) {
+			return Trim(it->second);
+		}
+	}
+	return SparkConfGetDefault(key);
+}
+
 string SparkSubstituteVariables(ClientContext &context, const string &input) {
 	// a `$\{` the literal's escape produced (see SparkUnescape) is no reference: it becomes `${` again
 	auto restore = [](string text) {
@@ -814,7 +1008,7 @@ string CaptureSettings(ClientContext &context, bool temporary) {
 
 unique_ptr<unordered_map<string, string>> ParseCapturedSettings(const string &text, bool &temporary) {
 	auto result = make_uniq<unordered_map<string, string>>();
-	temporary = !text.empty() && text[0] == 'T';
+	temporary = !text.empty() && (text[0] == 'T' || text[0] == 'S');
 	idx_t pos = 1;
 	auto next = [&](string &out) {
 		auto colon = text.find(':', pos);
@@ -865,6 +1059,25 @@ unique_ptr<FunctionData> ViewSettingsBind(BindScalarFunctionInput &input) {
 		}
 	}
 	conf.view_settings.push_back(std::move(captured));
+	conf.view_stored.push_back(!text.empty() && text[0] == 'S');
+	// spark.sql.view.maxNestedViewDepth: the session's value when the statement is analyzed (Spark never captures it
+	// in a view); the outermost view is at depth 1
+	auto limit_it = conf.values.find("spark.sql.view.maxNestedViewDepth");
+	auto limit = std::stoll(limit_it == conf.values.end() ? SparkConfGetDefault("spark.sql.view.maxNestedViewDepth")
+	                                                      : Trim(limit_it->second));
+	idx_t depth = 0;
+	for (auto stored_level : conf.view_stored) {
+		depth += stored_level ? 0 : 1;
+	}
+	depth -= conf.creating_view && depth > 0 && !conf.view_stored.front() ? 1 : 0;
+	if (!conf.view_stored.back() && int64_t(depth) > limit) {
+		conf.view_settings.clear();
+		conf.view_stored.clear();
+		throw BinderException("[_LEGACY_ERROR_TEMP_1009] The depth of view exceeds the maximum view resolution depth "
+		                      "(%lld): view nesting depth %llu. Analysis is aborted to avoid errors. Increase the value "
+		                      "of spark.sql.view.maxNestedViewDepth to work around this.",
+		                      limit, depth);
+	}
 	return make_uniq<ViewSettingsData>();
 }
 
@@ -874,12 +1087,21 @@ unique_ptr<FunctionData> ViewSettingsEndBind(BindScalarFunctionInput &input) {
 	std::lock_guard<std::mutex> guard(conf.lock);
 	if (!conf.view_settings.empty()) {
 		conf.view_settings.pop_back();
+		conf.view_stored.pop_back();
 	}
 	return make_uniq<ViewSettingsData>();
 }
 
 unique_ptr<Expression> TrueBindExpression(FunctionBindExpressionInput &) {
 	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+}
+
+//! spark_view_settings('...') binds to TRUE under SparkViewSettingsRowAlias, an alias starting with a control
+//! character, so the optimizer can tell a view's settings row from a user's (SELECT true)
+unique_ptr<Expression> ViewSettingsBindExpression(FunctionBindExpressionInput &) {
+	auto result = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+	result->SetAlias(Identifier(SparkViewSettingsRowAlias()));
+	return std::move(result);
 }
 
 void TrueKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -893,10 +1115,12 @@ string SparkConfCaptureForView(ClientContext &context, bool temporary) {
 	return CaptureSettings(context, temporary);
 }
 
-void SparkConfClearViewSettings(ClientContext &context) {
+void SparkConfClearViewSettings(ClientContext &context, bool creating_view) {
 	auto &conf = State(context);
 	std::lock_guard<std::mutex> guard(conf.lock);
 	conf.view_settings.clear();
+	conf.view_stored.clear();
+	conf.creating_view = creating_view;
 }
 
 void RegisterSparkConf(ExtensionLoader &loader) {
@@ -926,15 +1150,25 @@ void RegisterSparkConf(ExtensionLoader &loader) {
 	loader.RegisterFunction(substitute);
 	ScalarFunction view_settings(Identifier("spark_view_settings"), {varchar}, LogicalType::BOOLEAN, TrueKernel,
 	                             ViewSettingsBind);
-	view_settings.SetBindExpressionCallback(TrueBindExpression);
+	view_settings.SetBindExpressionCallback(ViewSettingsBindExpression);
 	loader.RegisterFunction(view_settings);
 	ScalarFunction view_settings_end(Identifier("spark_view_settings_end"), {}, LogicalType::BOOLEAN, TrueKernel,
 	                                 ViewSettingsEndBind);
 	view_settings_end.SetBindExpressionCallback(TrueBindExpression);
 	loader.RegisterFunction(view_settings_end);
+	// CONSISTENT_WITHIN_QUERY (as DuckDB's current_setting): one value per query, read when the query is planned (a
+	// prepared statement is bound again at every execution) and not VOLATILE, so that a filter over a column computed
+	// from it (date_format(ts, 'yyyy')) is pushed below the projection as Spark pushes it (a fallible column beside it
+	// is evaluated only for the rows that pass, fuzz seed 9172)
 	ScalarFunction zone(Identifier("spark_session_timezone"), {}, varchar, SessionTimeZoneKernel);
-	zone.SetVolatile();
+	zone.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	loader.RegisterFunction(zone);
+	// spark_session_timezone_after(x): the zone read when it runs, after `x` is computed (SET TIME ZONE LOCAL reads the
+	// zone its own FROM subquery has just reset; a plan-time fold would read the zone before the reset)
+	ScalarFunction zone_after(Identifier("spark_session_timezone_after"), {varchar}, varchar, SessionTimeZoneKernel);
+	zone_after.SetVolatile();
+	zone_after.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	loader.RegisterFunction(zone_after);
 	child_list_t<LogicalType> fields;
 	fields.emplace_back(Identifier("key"), varchar);
 	fields.emplace_back(Identifier("value"), varchar);

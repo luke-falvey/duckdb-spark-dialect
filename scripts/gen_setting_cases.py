@@ -37,12 +37,12 @@ def main():
                  "-- the witness from docs/plans/spark-parity/conf_witnesses.json, then test/settings/extra/" + short(key) + ".sql.",
                  f"-- @matrix {key}={','.join(values)}"]
         requires = {}
-        for w in witnesses[key]:
+        for w in witnesses.get(key, []):
             requires.update(w.get("requires") or {})
         for k, v in requires.items():
             lines.append(f"-- @config {k}={v}")
         lines.append("")
-        for w in witnesses[key]:
+        for w in witnesses.get(key, []):
             statements = list(w["statements"])
             for sql in statements[:-1]:
                 if sql in seen_setup:

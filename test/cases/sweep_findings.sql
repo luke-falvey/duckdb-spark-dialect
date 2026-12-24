@@ -68,3 +68,73 @@ SELECT str_to_map('', ',', ':');
 SELECT map_keys(str_to_map('x=1;y', ';', '=')), map_values(str_to_map('x=1;y', ';', '='));
 
 SELECT str_to_map('k:v', ',', ':')['k'], str_to_map('k', ',', ':')['k'];
+
+-- ===== named_struct repeating a field name: values, to_json / to_csv / typeof, AMBIGUOUS_REFERENCE_TO_FIELDS on access =====
+
+SELECT named_struct('a', 1, 'a', 2).a;
+
+SELECT named_struct('a', 1, 'A', 2).a;
+
+SELECT named_struct('a', 1, 'a', 2).A;
+
+SELECT to_json(named_struct('a', 1, 'A', 2));
+
+SELECT typeof(named_struct('a', 1, 'a', 2));
+
+SELECT cast(named_struct('a', 1, 'a', 2) AS string);
+
+SELECT named_struct('a', 1, 'a', 2) = named_struct('a', 1, 'a', 2);
+
+SELECT to_csv(named_struct('a', 1, 'A', 2));
+
+SELECT inline(array(named_struct('a', 1, 'a', 2)));
+
+SELECT s.* FROM (SELECT named_struct('a', 1, 'a', 2) AS s);
+
+SELECT s.b FROM (SELECT named_struct('a', 1, 'a', 2, 'b', 3) AS s);
+
+SELECT to_csv(named_struct('a', 1, 'a', 2));
+
+-- ===== named_struct field names: any foldable STRING built-in (Expression.foldable), not a RuntimeReplaceable one =====
+
+SELECT named_struct(lower('A'), 1);
+
+SELECT named_struct(concat('a', 'b'), 1);
+
+SELECT named_struct('a' || 'b', 1);
+
+SELECT named_struct(substr('abc', 1, 1), 1, trim(' x '), 2);
+
+SELECT named_struct(format_string('%s', 'q'), 1);
+
+SELECT named_struct(upper(cast(1 AS string)), 1);
+
+SELECT named_struct(coalesce(NULL, 'b'), 1);
+
+SELECT named_struct(named_struct('x', 'a').x, 1);
+
+SELECT named_struct(ifnull(NULL, 'x'), 1);
+
+SELECT named_struct(nvl('a', 'b'), 1);
+
+SELECT named_struct(nvl2(1, 'a', 'b'), 1);
+
+SELECT named_struct(nullif('a', 'b'), 1);
+
+SELECT named_struct(left('abc', 1), 1);
+
+SELECT named_struct(uuid(), 1);
+
+SELECT named_struct((SELECT 'a'), 1);
+
+SELECT named_struct(lower(NULL), 1);
+
+-- ===== regexp_replace: the position must be foldable (RegExpReplace.checkInputDataTypes, NON_FOLDABLE_INPUT; args_sweep
+-- seed 9122). A column or a scalar subquery is rejected, a constant expression is not. The lenient dialect accepts it =====
+SELECT regexp_replace('100-200', '(\\d+)', 'num', x) FROM VALUES (-128Y), (2), (NULL), (-128Y) AS t(x);
+
+SELECT regexp_replace('100-200', '(\\d+)', 'num', (SELECT 2));
+
+SELECT regexp_replace('100-200', '(\\d+)', 'num', 1 + 1);
+
+SELECT regexp_replace(s, '(\\d+)', 'num', 2) FROM VALUES ('100-200') AS t(s);

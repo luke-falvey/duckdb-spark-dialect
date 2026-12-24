@@ -9,8 +9,8 @@ Locale = J.java.util.Locale.US
 ZoneId = J.java.time.ZoneId
 TextStyle = J.java.time.format.TextStyle
 Instant = J.java.time.Instant
-ids = sorted(str(i) for i in ZoneId.getAvailableZoneIds())
-ids = [i for i in ids if not i.startswith("SystemV/")]
+all_ids = set(str(i) for i in ZoneId.getAvailableZoneIds())
+ids = sorted(i for i in all_ids if not i.startswith("SystemV/"))
 jan = Instant.parse("2024-01-15T12:00:00Z")
 jul = Instant.parse("2024-07-15T12:00:00Z")
 fmt_short = J.java.time.format.DateTimeFormatter.ofPattern("z", Locale)
@@ -72,6 +72,11 @@ with open(sys.argv[1], "w") as f:
     f.write("static const ZoneNameRow ZONE_NAME_ROWS[] = {\n")
     for r in rows:
         f.write("    {%s, %d, %s, %s, %s, %s},\n" % (q(r[0]), r[1], q(r[2]), q(r[3]), q(r[4]), q(r[5])))
+    f.write("};\n")
+    f.write("// ZoneId.of region ids omitted from the display-name table; validation only.\n")
+    f.write("static const char *const ZONE_VALIDATION_ONLY_IDS[] = {\n")
+    for i in sorted(all_ids.difference(ids)):
+        f.write("    %s,\n" % q(i))
     f.write("};\n")
     f.write("// display name -> zone id, as java.time's \"z\" parser resolves it; styles 1 = z, zz, zzz and 2 = zzzz\n")
     f.write("static const ZoneNameParse ZONE_NAME_PARSE[] = {\n")

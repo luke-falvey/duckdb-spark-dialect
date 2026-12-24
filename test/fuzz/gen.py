@@ -25,6 +25,8 @@ COLUMNS = [  # name, kind, Spark type
     ("iym", "ival", "INTERVAL YEAR TO MONTH"), ("ids", "ival", "INTERVAL DAY TO SECOND"), ("aai", "arr_a", "ARRAY<ARRAY<INT>>"),
 ]
 
+# empty collections are typed: under spark.sql.legacy.createEmptyCollectionUsingStringType=true (--conf-fuzz) an
+# untyped array() is ARRAY<STRING>, which an inline table cannot combine with the column's other rows
 VALUES = {
     "k": ["1", "1", "2", "2", "3", "NULL", "4", "1", "2", "5", "NULL", "3"],
     "ti": ["0", "1", "-1", "127", "-128", "NULL", "5", "100", "-7", "3", "2", "1"],
@@ -54,13 +56,13 @@ VALUES = {
            "TIMESTAMP '2023-03-15 08:00:00'", "TIMESTAMP '9999-12-31 23:59:59'", "TIMESTAMP '2024-01-01 00:00:01'",
            "TIMESTAMP '2001-09-09 01:46:40'", "TIMESTAMP '2024-06-30 23:00:00'", "TIMESTAMP '2023-03-15 08:00:00'",
            "TIMESTAMP '1999-12-31 23:59:59.5'"],
-    "ai": ["array()", "array(1, 2, 3)", "array(NULL)", "NULL", "array(3, 1, 2, 1)", "array(-1, 0, NULL, 5)",
+    "ai": ["CAST(array() AS ARRAY<INT>)", "array(1, 2, 3)", "array(NULL)", "NULL", "array(3, 1, 2, 1)", "array(-1, 0, NULL, 5)",
            "array(2147483647, -2147483648)", "array(7)", "array(1, 1)", "array(10, 20, 30, 40)", "array(0)",
            "array(1, 2, 3)"],
-    "ast": ["array()", "array('a', 'b')", "array(NULL, 'x')", "NULL", "array('b', 'a', 'b')", "array('')",
+    "ast": ["CAST(array() AS ARRAY<STRING>)", "array('a', 'b')", "array(NULL, 'x')", "NULL", "array('b', 'a', 'b')", "array('')",
             "array('é', 'Z', 'a')", "array('1', '10', '2')", "array('x')", "array('a', NULL)", "array('c')",
             "array('a', 'b')"],
-    "m": ["map()", "map('a', 1)", "map('a', NULL, 'b', 2)", "NULL", "map('x', -1, 'y', 0)", "map('', 0)",
+    "m": ["CAST(map() AS MAP<STRING,INT>)", "map('a', 1)", "map('a', NULL, 'b', 2)", "NULL", "map('x', -1, 'y', 0)", "map('', 0)",
           "map('a', 1, 'b', 2, 'c', 3)", "map('k', 2147483647)", "map('z', 5)", "map('a', 2)", "map('b', 1)",
           "map('a', 1)"],
     "st": ["named_struct('a', 1, 'b', 'x')", "named_struct('a', NULL, 'b', NULL)", "NULL",
@@ -80,13 +82,19 @@ VALUES = {
     "ids": ["INTERVAL '1 02:03:04' DAY TO SECOND", "INTERVAL '0 00:00:00' DAY TO SECOND", "NULL", "INTERVAL '-1 00:00:01.5' DAY TO SECOND",
             "INTERVAL '10 10:10:10' DAY TO SECOND", "INTERVAL '0 00:00:01' DAY TO SECOND", "INTERVAL '2 03:04:05' DAY TO SECOND", "NULL",
             "INTERVAL '5 05:05:05' DAY TO SECOND", "INTERVAL '1 00:00:00' DAY TO SECOND", "INTERVAL '0 23:59:59' DAY TO SECOND", "INTERVAL '3 03:03:03' DAY TO SECOND"],
-    "aai": ["array()", "array(array(1), array(2, 3))", "array(NULL)", "NULL", "array(array(), array(NULL))", "array(array(1, 2))",
+    "aai": ["slice(array(array(0)), 1, 0)", "array(array(1), array(2, 3))", "array(NULL)", "NULL", "array(CAST(array() AS ARRAY<INT>), array(NULL))", "array(array(1, 2))",
             "array(array(3, 1, 2))", "array(NULL, array(1))", "array(array(0))", "array(array(1), array(1))", "array(array(-1))", "array(array(7, 8, 9))"],
 }
 
 
 def setup_statements():
-    """CREATE TEMPORARY VIEW statements for the fuzz tables t (12 rows) and u (8 rows)."""
+    """CREATE TEMPORARY VIEW statements for the fuzz tables t (12 rows) and u (8 rows).
+
+    Every column but id is nullable, as in a table: Spark's ResolveInlineTables marks a VALUES column that holds no
+    NULL as not nullable, and NullPropagation then rewrites count(<that column's expression>) to count(1), so an
+    argument that raises is never evaluated (phase 3b, seed 9017). Each VALUES therefore ends with an all-NULL row
+    that `WHERE c0 IS NOT NULL` removes again: the rows are unchanged, and the filter's constraint makes only id
+    not nullable."""
     stmts = []
     for name, nrows, shift in (("t", 12, 0), ("u", 8, 5)):
         rows = []
@@ -96,10 +104,11 @@ def setup_statements():
                 vs = VALUES[col]
                 vals.append(vs[(r + shift) % len(vs)])
             rows.append("(" + ", ".join(vals) + ")")
+        rows.append("(" + ", ".join(["NULL"] * len(COLUMNS)) + ")")
         raw = ", ".join(f"c{j}" for j in range(len(COLUMNS)))
         casts = ", ".join(f"CAST(c{j} AS {typ}) AS {col}" for j, (col, _, typ) in enumerate(COLUMNS))
         stmts.append(f"CREATE OR REPLACE TEMPORARY VIEW {name} AS SELECT {casts} FROM VALUES "
-                     + ", ".join(rows) + f" AS v({raw})")
+                     + ", ".join(rows) + f" AS v({raw}) WHERE c0 IS NOT NULL")
     return stmts
 
 
@@ -122,7 +131,8 @@ cbrt:num:num degrees:num:num radians:num:num hypot:num:num,num signum:num:num mo
 greatest:num:num,num least:num:num,num try_add:num:num,num try_divide:num:num,num try_multiply:num:num,num
 try_subtract:num:num,num rint:num:num expm1:num:num log1p:num:num months_between:num:ts,ts positive:num:num
 negative:num:num div0_dummy:num:num
-upper:str:str lower:str:str initcap:str:str trim:str:str ltrim:str:str rtrim:str:str reverse:str:str
+upper:str:str lower:str:str initcap:str:str trim:str:str ltrim:str:str rtrim:str:str trim:str:str,str ltrim:str:str,str
+rtrim:str:str,str reverse:str:str
 concat:str:str,str concat_ws:str:',',str,str substr:str:str,small,small substring:str:str,small left:str:str,small
 right:str:str,small lpad:str:str,small,str rpad:str:str,small,str repeat:str:str,small replace:str:str,str,str
 translate:str:str,str,str regexp_replace:str:str,'[a-c]',str regexp_extract:str:str,'([a-z]+)',small

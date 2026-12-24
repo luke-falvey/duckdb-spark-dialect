@@ -1951,5 +1951,25 @@
    "rows": "[[('num', Decimal('5'))]]"
   },
   "differs": false
+ },
+ {
+  "key": "spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled",
+  "value": "true",
+  "requires": {},
+  "statements": [
+   "SELECT a, (SELECT count(*) FROM VALUES (1), (1) r(c) WHERE l.a = r.c GROUP BY c) AS n FROM VALUES (1), (2) l(a) ORDER BY a"
+  ],
+  "differs": true,
+  "set_error": null,
+  "spark_default": {
+   "ok": true,
+   "schema": "struct<a:int,n:bigint>",
+   "rows": "[[('num', Decimal('1')), ('num', Decimal('2'))], [('num', Decimal('2')), None]]"
+  },
+  "spark_flipped": {
+   "ok": true,
+   "schema": "struct<a:int,n:bigint>",
+   "rows": "[[('num', Decimal('1')), ('num', Decimal('2'))], [('num', Decimal('2')), ('num', Decimal('0'))]]"
+  }
  }
 ]

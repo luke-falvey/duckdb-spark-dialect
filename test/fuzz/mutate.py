@@ -33,6 +33,52 @@ WORKER_PRELUDE = ["SET autoinstall_known_extensions = false", "SET autoload_know
 
 # ---- mutators ------------------------------------------------------------------------------------
 
+# A mutated literal can turn range(a, b) into billions of rows (range(-2147483648, 60000), range(1e308D)): a timeout by
+# construction that spends the budget and the runner's memory. The row count is capped; the start, with its overflow
+# edge, is kept and the end moves.
+RANGE_CALL = re.compile(r"\brange\s*\(\s*([^(),]+?)\s*(?:,\s*([^(),]+?)\s*)?(?:,\s*([^(),]+?)\s*)?\)", re.I)
+RANGE_ROWS = 10 ** 6
+
+
+def _number(text):
+    text = text.strip().rstrip("LlDdYySsBb")
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+
+def _rows(start, end, inc):
+    """(end - start) / inc without float overflow: a mutated literal can have hundreds of digits (night of seed 9130:
+    OverflowError in the sanitizer pass). Integers divide exactly; a float quotient that overflows is infinite."""
+    if not any(isinstance(v, float) for v in (start, end, inc)):
+        return (end - start) // inc
+    try:
+        return (end - start) / inc
+    except OverflowError:
+        return float("inf")
+
+
+def cap_range(sql):
+    def repl(m):
+        a, b, step = m.group(1), m.group(2), m.group(3)
+        if b is None:
+            n = _number(a)
+            return f"range({RANGE_ROWS})" if n is not None and abs(n) > RANGE_ROWS else m.group(0)
+        start, end, inc = _number(a), _number(b), _number(step) if step else 1
+        if None in (start, end, inc) or inc == 0 or _rows(start, end, inc) <= RANGE_ROWS:
+            return m.group(0)
+        if isinstance(start, float) or isinstance(inc, float):
+            return m.group(0) if abs(start) <= RANGE_ROWS else f"range({RANGE_ROWS})"
+        capped = start + RANGE_ROWS * inc
+        capped = max(-(1 << 63), min((1 << 63) - 1, capped))
+        return f"range({a}, {capped}" + (f", {step})" if step else ")")
+    return RANGE_CALL.sub(repl, sql)
+
+
 class Mutator:
     def __init__(self, rng, seeds):
         self.rng = rng
@@ -185,7 +231,7 @@ class Mutator:
             for _ in range(self.rng.randint(1, 2)):
                 sql = self.c_mutate(sql)
                 names.append("char")
-            return sql, names, 0
+            return cap_range(sql), names, 0
         toks = lex(seed)
         names = []
         total = sum(w for _, w in self.TOKEN_MUTATORS)
@@ -197,7 +243,7 @@ class Mutator:
                     break
             toks = getattr(self, name)(toks)
             names.append(name)
-        return unlex(toks), names, 0
+        return cap_range(unlex(toks)), names, 0
 
 
 # ---- running -------------------------------------------------------------------------------------
@@ -260,6 +306,33 @@ def fuzz_worker(job, args, seeds, setups, out_dir):
     return findings, counts
 
 
+def reduce_batch(shell, statements, status, max_runs=40):
+    """The statements a shell failure needs, when it depends on earlier statements of its batch: chunks of the
+    statements before the last one are dropped while the reduced batch still fails with the same status (a simple
+    delta debugging pass, at most max_runs shell runs). The artifacts that hold the full batch cannot be read from
+    every environment, so the reduced input is what the summary shows."""
+    keep = list(statements)
+    runs = 0
+    chunk = max(1, (len(keep) - 1) // 2)
+    while chunk >= 1 and runs < max_runs and len(keep) > 1:
+        i = 0
+        changed = False
+        while i < len(keep) - 1 and runs < max_runs:
+            trial = keep[:i] + keep[i + chunk:] if i + chunk < len(keep) else keep[:i] + keep[-1:]
+            if len(trial) == len(keep):
+                break
+            runs += 1
+            s2, _, _ = shell.run_batch(trial)
+            if s2 == status:
+                keep = trial
+                changed = True
+            else:
+                i += chunk
+        if not changed:
+            chunk //= 2
+    return keep
+
+
 def shell_pass(args, seeds, out_dir):
     """Run mutated inputs in batches through a sanitizer-built shell."""
     rng = random.Random(args.seed)
@@ -283,12 +356,15 @@ def shell_pass(args, seeds, out_dir):
                 continue
             # confirm on the single statement
             culprit = batch[index] if index is not None and index < len(batch) else None
+            sql = None
             if culprit is not None:
                 s2, _, d2 = shell.run_batch([culprit])
                 if s2 == "ok":
-                    culprit, s2, d2 = None, status, detail  # depends on earlier statements
+                    # depends on earlier statements: reduce the batch up to the culprit
+                    culprit, s2, d2 = None, status, detail
+                    sql = ";\n".join(reduce_batch(shell, batch[: (index or 0) + 1], status))
             rec = {"kind": status if status != "sanitizer" else "crash", "dialect": dialect, "runner": "shell",
-                   "sql": culprit or ";\n".join(batch[: (index or 0) + 1]), "seed": args.seed,
+                   "sql": culprit or sql or ";\n".join(batch[: (index or 0) + 1]), "seed": args.seed,
                    "generator": GENERATOR, "duck": {"status": status, "error": d2 if culprit else detail}}
             rec["signature"] = triage.signature(rec)
             findings.append(rec)
@@ -341,9 +417,9 @@ def main():
         counts.update(c)
 
     summary = triage.summarize(findings, counts, title=f"mutate seed={args.seed} budget={args.budget}")
-    (out_dir / "summary.md").write_text(summary)
     print(summary)
     serious = [f for f in findings if f["kind"] in ("crash", "internal")]
+    triage.report_gate(out_dir, summary, serious, title="Gate-failing findings (crash, sanitizer report, internal error)")
     sys.exit(1 if serious else 0)
 
 

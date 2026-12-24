@@ -151,3 +151,17 @@ SELECT `abs(x)`, `(- abs(x))`, `(x + 1.5)` FROM gv29;
 CREATE TABLE gn30 USING parquet AS SELECT concat_ws('-', s, 'z'), lower(s) || 'y' FROM VALUES ('AB') AS t(s);
 
 SELECT `concat_ws(-, s, z)`, `concat(lower(s), y)` FROM gn30;
+
+
+-- A bare USER / CURRENT_DATE that is a column keeps the column's name: an outer query reads the column, not the function
+SELECT user FROM (SELECT user FROM VALUES (1) AS t(user));
+
+SELECT current_date FROM (SELECT current_date FROM VALUES (2) AS t(current_date));
+
+-- A lambda too deep to name on the main stack is named again on a large one; its parameter must not stay in scope for
+-- the next statement (x was then named namedlambdavariable() and could not be found)
+SELECT size(transform(array(1), x -> abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+
+SELECT x FROM (SELECT x FROM VALUES (1) AS t(x));
+
+SELECT upper(x) FROM VALUES ('a') AS t(x);

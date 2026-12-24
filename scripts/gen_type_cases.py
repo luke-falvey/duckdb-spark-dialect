@@ -100,6 +100,9 @@ def write(name, header, cases, setup=()):
     for s in setup:
         lines += ["-- @setup", stmt(s)]
     for c in cases:
+        if isinstance(c, tuple):
+            lines.append(f"-- @{c[0]}")
+            c = c[1]
         if DATE_DEPENDENT.search(c):
             # a time without a date is on today's date in Spark: the recorded golden goes stale every day
             # (values_exact.sql pins the behaviour against current_date())
@@ -233,7 +236,13 @@ def c5_common_type():
         for _, ctx in CONTEXTS:
             e = ctx.format(a=va, b=vb)
             cases.append(f"SELECT typeof({e}), {e}")
-        cases.append(f"SELECT typeof(v), v FROM (SELECT {va} AS v UNION ALL SELECT {vb} AS v) ORDER BY v")
+        union_all = f"SELECT typeof(v), v FROM (SELECT {va} AS v UNION ALL SELECT {vb} AS v) ORDER BY v"
+        if a.name.startswith("STRUCT") and b.name.startswith("STRUCT") and \
+                re.findall(r"(\w+):", a.name) != re.findall(r"(\w+):", b.name):
+            # equal values tie in ORDER BY v and typeof shows each input's field names (PushProjectionThroughUnion):
+            # the order of the tied rows is arbitrary in both engines
+            union_all = ("unordered", union_all)
+        cases.append(union_all)
         cases.append(f"SELECT typeof(v), v FROM (SELECT {va} AS v UNION SELECT {vb} AS v) ORDER BY v")
     # reduced set in the other contexts: one pair per pair of groups, plus STRING / DECIMAL / void
     reps = {g: ts[0] for g, ts in BY_GROUP.items()}

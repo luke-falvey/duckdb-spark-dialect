@@ -4,6 +4,8 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "37 4 * * 0" # Weekly live Spark oracle run, bypassing cached recordings.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -11,7 +13,7 @@ concurrency:
 
 env:
   DUCKDB_VERSION: v2.0.1
-  PYSPARK_VERSION: "3.5.*"
+  PYSPARK_VERSION: "3.5.10"
 
 jobs:
   build:
@@ -78,7 +80,11 @@ jobs:
         run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pytest pyarrow
 
       - name: Harness unit tests
-        run: python -m pytest -q test/test_harness.py
+        run: python -m pytest -q test/test_harness.py test/test_scoreboard.py test/test_agents.py test/test_fdlibm.py test/test_known_tolerance.py test/test_known_conf.py
+
+      - name: Parity scoreboard must not rise (plan phase 0)
+        # reads test/xfail.toml and the committed COVERAGE.md; no differential run here
+        run: python scripts/scoreboard.py --check
 
       - name: Settings inventory (plan B1)
         run: python test/settings/check_inventory.py
@@ -91,8 +97,34 @@ jobs:
           python scripts/gen_from_shape_cases.py
           python scripts/gen_type_name_cases.py
           python test/fuzz/args_sweep.py --types --emit
-          git diff --exit-code -- test/cases
+          python scripts/grammar_audit.py cases
+          python scripts/grammar_audit.py render
+          git diff --exit-code -- test/cases docs/plans/spark-parity/grammar_audit.md
           python scripts/gen_arg_type_rules.py --check
+
+  fast:
+    name: Fast PR comparison (committed Spark results)
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # the PR merge commit and its base parent
+      - uses: actions/download-artifact@v4
+        with:
+          name: spark_dialect-${{ env.DUCKDB_VERSION }}-linux_amd64
+          path: build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pyarrow
+      - name: Compare affected files in both dialects
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python scripts/dev/fast_cases.py "$BASE"
 
   golden:
     name: Record expected results with Spark 3.5 (${{ matrix.group }})
@@ -111,21 +143,39 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Identify this group's oracle inputs
+        id: inputs
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          python scripts/case_group.py "${{ matrix.group }}" --digest >> "$GITHUB_OUTPUT"
+          # Cache/upload only the files produced by Spark, not other groups' committed results.
+          mv test/golden "$RUNNER_TEMP/checked-in-golden"
+
+      - name: Restore exact Spark recording
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        id: recording
+        uses: actions/cache@v4
+        with:
+          path: test/golden/
+          key: golden-${{ runner.os }}-${{ env.PYSPARK_VERSION }}-${{ matrix.group }}-${{ steps.inputs.outputs.digest }}-${{ hashFiles('.github/workflows/ci.yml', 'scripts/case_group.py', 'test/make_golden.py', 'test/harness.py', 'test/engines.py', 'test/fixtures/**', 'test/data/**') }}
+
       - name: Set up Java (for Spark)
+        if: steps.recording.outputs.cache-hit != 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Install Python packages
+        if: steps.recording.outputs.cache-hit != 'true'
         run: pip install "pyspark==$PYSPARK_VERSION" pandas pytz
 
       - name: Record expected results with Apache Spark
-        # Re-runs every case in Spark so the comparison is against a live Spark 3.5,
-        # not only the results committed in test/golden/. Done once per group; both dialects compare against it.
+        if: steps.recording.outputs.cache-hit != 'true'
         run: python test/make_golden.py $(python scripts/case_group.py ${{ matrix.group }})
 
       - name: Record the files that run again with ANSI mode on (workstream D)
+        if: steps.recording.outputs.cache-hit != 'true'
         run: |
           files=$(python scripts/case_group.py ${{ matrix.group }} --config ansi)
           if [ -n "$files" ]; then python test/make_golden.py --config spark.sql.ansi.enabled=true $files; fi
@@ -135,6 +185,7 @@ jobs:
         with:
           name: golden-${{ matrix.group }}
           path: test/golden/
+          if-no-files-found: error
 
   test:
     name: Compare DuckDB (${{ matrix.dialect }}, ${{ matrix.group }}) with Spark
@@ -200,6 +251,21 @@ jobs:
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: python test/interval_storage_check.py
+
+      - name: Settings and error classes through the Python relation API (plan U7)
+        if: matrix.group == 'base' && matrix.dialect == 'spark'
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/relation_api_check.py
+
+      - name: SparkNullable against live Spark nullability (test/golden/spark_nullability.json)
+        if: matrix.group == 'base' && matrix.dialect == 'spark'
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+          SPARK_DIALECT_TEST_HOOKS: "1"
+        run: |
+          pip install pytest
+          python -m pytest -rA test/test_spark_nullable.py
 
       - name: Upload test results
         if: always()
@@ -292,6 +358,11 @@ jobs:
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: python test/fuzz/mutate.py --seed 1 --budget 4000 --jobs 2 --out test/fuzz/out/mutate
+
+      - name: Nested-input parse / plan budget (plan 0d)
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/fuzz/parse_budget.py --depth 25 --budget 1
 
       - name: Differential fuzzing against Spark
         env:

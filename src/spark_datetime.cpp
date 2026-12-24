@@ -21,6 +21,10 @@
 
 namespace duckdb {
 
+//! Set while to_json writes under spark.sql.legacy.timeParserPolicy=LEGACY: SimpleDateFormat's year of era (no sign, 1
+//! for 1 BC) for a y / u field of 4 or more letters, where the java.time formatter prints +10000
+thread_local bool spark_legacy_year_of_era = false;
+
 namespace {
 
 const char *MONTH_NAMES[] = {"January", "February", "March",     "April",   "May",      "June",
@@ -693,6 +697,9 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 	Timestamp::Convert(ts, date, time);
 	int32_t year, month, day;
 	Date::Convert(date, year, month, day);
+	if (spark_legacy_year_of_era && year == 1582 && month == 10 && day >= 5 && day <= 14) {
+		day = 15; // the hybrid calendar skips these days: the legacy formatter's rebase lands on 1582-10-15
+	}
 	int32_t hour, minute, second, micros;
 	Time::Convert(time, hour, minute, second, micros);
 	for (auto &t : tokens) {
@@ -706,6 +713,14 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 			if (t.count == 2) {
 				AppendPadded(out, ((year % 100) + 100) % 100, 2);
 			} else {
+				if (spark_legacy_year_of_era) {
+					AppendPadded(out, year > 0 ? year : 1 - year, t.count);
+					break;
+				}
+				// 4 or more letters: SignStyle.EXCEEDS_PAD, a '+' when a positive year has more digits than letters
+				if (t.count >= 4 && year > 0 && to_string(year).size() > idx_t(t.count)) {
+					out += '+';
+				}
 				AppendPadded(out, year, t.count);
 			}
 			break;
@@ -884,9 +899,63 @@ void UsWeekFields(date_t date, int32_t &week_of_year, int32_t &week_year, int32_
 	week_of_month = (date.days - (first.days - SundayIndex(first))) / 7 + 1;
 }
 
+//! The first day of the Gregorian calendar in the hybrid one (1582-10-15), as days since the epoch
+static constexpr int64_t HYBRID_CUTOVER_DAY = -141427;
+
+//! The days the legacy rebase moves a proleptic Gregorian date by: the instant of the same fields in the hybrid
+//! (Julian before 1582-10-15) calendar, less the instant of the Gregorian date; the skipped days 1582-10-05..14
+//! land on 1582-10-15
+int64_t LegacyJulianShift(int32_t year, int32_t month, int32_t day) {
+	if (year > 1582 || (year == 1582 && (month > 10 || (month == 10 && day >= 15)))) {
+		return 0;
+	}
+	if (year == 1582 && month == 10 && day >= 5) {
+		return 15 - day;
+	}
+	int64_t a = (14 - month) / 12;
+	int64_t y = int64_t(year) + 4800 - a;
+	int64_t m = month + 12 * a - 3;
+	int64_t julian_jdn = day + (153 * m + 2) / 5 + 365 * y + y / 4 - 32083;
+	return julian_jdn - (int64_t(Date::FromDate(year, month, day).days) + 2440588);
+}
+
+//! The Julian calendar date of a day counted from the epoch
+void JulianFromEpochDay(int64_t epoch_day, int32_t &year, int32_t &month, int32_t &day) {
+	int64_t c = epoch_day + 2440588 + 32082;
+	int64_t d = (4 * c + 3) / 1461;
+	int64_t e = c - 1461 * d / 4;
+	int64_t m = (5 * e + 2) / 153;
+	day = int32_t(e - (153 * m + 2) / 5 + 1);
+	month = int32_t(m + 3 - 12 * (m / 10));
+	year = int32_t(d - 4800 + m / 10);
+}
+
+//! A session zone id written as a bare offset (`+05:30`, `-08`): the legacy rebase of these takes the date it shifts
+//! by in UTC. `GMT+05:30`, `Etc/GMT-5` and region ids rebase by the local date.
+bool IsUtcRebasedZoneId(const string &id) {
+	return !id.empty() && (id[0] == '+' || id[0] == '-');
+}
+
+//! A session zone id `UTC+5` / `UT-03:00`: java.util.TimeZone (JDK 17, the reference) does not know the id java.time
+//! gives it (`UTC+05:00`) and falls back to GMT, so the legacy formatter prints the instant's UTC wall clock
+bool IsLegacyGmtZoneId(const string &id) {
+	for (auto prefix : {"UTC", "UT"}) {
+		auto n = strlen(prefix);
+		if (id.size() > n && id.compare(0, n, prefix) == 0 && (id[n] == '+' || id[n] == '-')) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! java.text.SimpleDateFormat.format (LEGACY policy) with Locale.US: millisecond precision, every letter count valid
 void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string &out,
                            const FormatZone *zone = nullptr) {
+	FormatZone gmt {"GMT", 0, "GMT"};
+	if (zone && zone->offset != 0 && IsLegacyGmtZoneId(zone->id)) {
+		ts = timestamp_t(Timestamp::GetEpochMicroSeconds(ts) - int64_t(zone->offset) * Interval::MICROS_PER_SEC);
+		zone = &gmt;
+	}
 	date_t date;
 	dtime_t time;
 	Timestamp::Convert(ts, date, time);
@@ -894,6 +963,30 @@ void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, s
 	Date::Convert(date, year, month, day);
 	int32_t hour, minute, second, micros;
 	Time::Convert(time, hour, minute, second, micros);
+	// Spark rebases the instant to the hybrid calendar by the days the local date's fields move
+	// (LegacyJulianShift); for a session zone written as a bare offset (`+05:30`, not `GMT+05:30` or a region) it
+	// takes that shift from the UTC date instead, so near a calendar change the date moves a day
+	int64_t shift_date = date.days;
+	if (zone && zone->offset != 0 && IsUtcRebasedZoneId(zone->id)) {
+		auto utc_micros = Timestamp::GetEpochMicroSeconds(ts) - int64_t(zone->offset) * Interval::MICROS_PER_SEC;
+		shift_date = utc_micros >= 0 ? utc_micros / Interval::MICROS_PER_DAY
+		                             : -((-utc_micros + Interval::MICROS_PER_DAY - 1) / Interval::MICROS_PER_DAY);
+	}
+	int32_t sy, sm, sd;
+	Date::Convert(date_t(int32_t(shift_date)), sy, sm, sd);
+	int64_t hybrid_day = int64_t(date.days) + LegacyJulianShift(sy, sm, sd);
+	int32_t iso_dow = int32_t((((hybrid_day % 7) + 7) % 7 + 3) % 7) + 1; // 1970-01-01 is a Thursday
+	if (hybrid_day >= HYBRID_CUTOVER_DAY) {
+		date = date_t(int32_t(hybrid_day));
+		Date::Convert(date, year, month, day);
+	} else if (hybrid_day != int64_t(date.days) + LegacyJulianShift(year, month, day)) {
+		// the local fields moved: the Julian calendar date of the moved day
+		JulianFromEpochDay(hybrid_day, year, month, day);
+		date_t julian_named;
+		if (Date::TryFromDate(year, month, day, julian_named)) {
+			date = julian_named;
+		}
+	}
 	int32_t era_year = year > 0 ? year : 1 - year;
 	for (auto &t : tokens) {
 		if (t.letter == 0) {
@@ -945,10 +1038,10 @@ void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, s
 			break;
 		}
 		case 'u':
-			AppendPadded(out, Date::ExtractISODayOfTheWeek(date), t.count);
+			AppendPadded(out, iso_dow, t.count);
 			break;
 		case 'E': {
-			string name = DAY_NAMES[Date::ExtractISODayOfTheWeek(date) - 1];
+			string name = DAY_NAMES[iso_dow - 1];
 			out += t.count >= 4 ? name : name.substr(0, 3);
 			break;
 		}
@@ -1970,6 +2063,8 @@ struct ParseDatetimeOptions {
 	bool has_last = false;
 	string_t last_fmt;
 	const CompiledPattern *last_pattern = nullptr;
+	//! the JSON / CSV readers (lenient): the previous row's pattern is one the formatter rejects without an error class
+	bool last_rejected = false;
 
 	ParseDatetimeOptions(ClientContext &context, int32_t flags_p) : flags(flags_p) {
 		policy = GetTimeParserPolicy(context);
@@ -1997,10 +2092,21 @@ bool ParseDatetimeText(ParseDatetimeOptions &o, const string &text, string_t fmt
 		pp = o.last_pattern;
 	} else {
 		pp = &CachedPattern(fmt);
-		CheckPattern(*pp, policy, true, o.ntz);
+		// the JSON / CSV readers build the formatter per record: a pattern it rejects with a plain
+		// IllegalArgumentException (Illegal pattern character: Q) fails each value, as one that does not match (null,
+		// the record malformed under FAILFAST; Spark expert, live 3.5.10). The classed errors (a pattern only the legacy
+		// formatter takes: DATETIME_PATTERN_RECOGNITION; TIMESTAMP_NTZ) and the LEGACY policy still raise.
+		o.last_rejected = lenient && policy != TimeParserPolicy::LEGACY && !o.ntz && !pp->parse_error.empty() &&
+		                  !pp->legacy_error.empty();
+		if (!o.last_rejected) {
+			CheckPattern(*pp, policy, true, o.ntz);
+		}
 		o.has_last = true;
 		o.last_fmt = fmt;
 		o.last_pattern = pp;
+	}
+	if (o.last_rejected) {
+		return false;
 	}
 	auto &p = *pp;
 	string zone_text;
@@ -2145,6 +2251,13 @@ void MakeDateCheckedKernel(DataChunk &args, ExpressionState &state, Vector &resu
 	    });
 }
 
+//! The microseconds of MakeTimestamp's DECIMAL(16, 6) seconds as Spark reads them: secAndMicros.toUnscaledLong.toInt,
+//! the low 32 bits of the unscaled value (only values of up to 8 digits are meant, larger ones wrap: -2147483648
+//! seconds read as 0)
+static int64_t SparkSecondMicros(int64_t unscaled) {
+	return int64_t(int32_t(uint32_t(uint64_t(unscaled))));
+}
+
 //! make_timestamp_checked(y, mo, d, h, mi, sec): the timestamp for fields LocalDateTime.of accepts (Spark's MakeTimestamp: second 60
 //! with a zero fraction is the next minute, with a fraction INVALID_FRACTION_OF_SECOND); otherwise NULL, or the error
 //! under ANSI
@@ -2169,13 +2282,11 @@ void MakeTimestampCheckedKernel(DataChunk &args, ExpressionState &state, Vector 
 		for (idx_t c = 0; c < 5; c++) {
 			v[c] = UnifiedVectorFormat::GetData<int64_t>(formats[c])[formats[c].sel->get_index(i)];
 		}
-		double sec = UnifiedVectorFormat::GetData<double>(formats[5])[formats[5].sel->get_index(i)];
+		// the seconds are a DECIMAL(16, 6): the stored int64 is the unscaled microseconds
+		int64_t sec_micros = SparkSecondMicros(UnifiedVectorFormat::GetData<int64_t>(formats[5])[formats[5].sel->get_index(i)]);
 		string message;
 		bool fraction_error = false;
-		if (!std::isfinite(sec) || std::fabs(sec) > 1e12) {
-			message = "Invalid value for SecondOfMinute (valid values 0 - 59): " + to_string(int64_t(sec));
-		} else {
-			int64_t sec_micros = int64_t(std::llround(sec * 1e6));
+		{
 			int64_t seconds = sec_micros / 1000000 - (sec_micros % 1000000 < 0 ? 1 : 0);
 			int64_t fraction = sec_micros - seconds * 1000000;
 			if (seconds == 60 && fraction != 0) {
@@ -2193,7 +2304,6 @@ void MakeTimestampCheckedKernel(DataChunk &args, ExpressionState &state, Vector 
 		}
 		if (!fraction_error && message.empty()) {
 			date_t date;
-			int64_t sec_micros = int64_t(std::llround(sec * 1e6));
 			if (v[0] >= -290000 && v[0] <= 290000 && Date::TryFromDate(int32_t(v[0]), int32_t(v[1]), int32_t(v[2]), date)) {
 				out[i] = timestamp_t(int64_t(date.days) * Interval::MICROS_PER_DAY + v[3] * Interval::MICROS_PER_HOUR +
 				                     v[4] * Interval::MICROS_PER_MINUTE + sec_micros);
@@ -2248,32 +2358,94 @@ void NextDayTextKernel(DataChunk &args, ExpressionState &state, Vector &result) 
 	    });
 }
 
-//! months_between(t1, t2, roundOff) following Spark's DateTimeUtils.monthsBetween
+//! last_day(d): DateTimeUtils.getLastDayOfMonth adds the days left in the month as a Java int, unchecked, so in July
+//! 5881580 (the last month of Spark's int range) it wraps to a date in -5877641 (live 3.5.10: last_day of
+//! date_from_unix_date(2147483647) is -5877641-07-12, unix_date -2147483629). DuckDB's last_day raised Date out of
+//! range there (differential seed 9149). A wrapped day DuckDB cannot hold (its infinities) stays that error
+void LastDayKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<date_t, date_t>(args.data[0], result, args.size(), [](date_t d) {
+		if (!d.IsFinite()) {
+			return d;
+		}
+		int32_t year, month, day;
+		Date::Convert(d, year, month, day);
+		auto last = int64_t(d.days) + (Date::MonthDays(year, month) - day);
+		auto wrapped = int32_t(uint32_t(uint64_t(last)));
+		date_t out(wrapped);
+		if (!out.IsFinite() || wrapped == NumericLimits<int32_t>::Minimum()) {
+			throw OutOfRangeException("Date out of range");
+		}
+		return out;
+	});
+}
+
+//! months_between(t1, t2, roundOff) following Spark's DateTimeUtils.monthsBetween. The time of day is the seconds
+//! elapsed since the local midnight (micros - daysToMicros(date, zone)): on a day the session zone changes its offset
+//! that is the wall clock less the change, the optional `shift1` / `shift2` (seconds; 0 in a UTC session)
+double MonthsBetween(timestamp_t t1, timestamp_t t2, bool round_off, int64_t shift1, int64_t shift2) {
+	date_t d1, d2;
+	dtime_t tm1, tm2;
+	Timestamp::Convert(t1, d1, tm1);
+	Timestamp::Convert(t2, d2, tm2);
+	int32_t y1, m1, day1, y2, m2, day2;
+	Date::Convert(d1, y1, m1, day1);
+	Date::Convert(d2, y2, m2, day2);
+	int64_t months = int64_t(y1 - y2) * 12 + (m1 - m2);
+	bool last1 = day1 == Date::MonthDays(y1, m1);
+	bool last2 = day2 == Date::MonthDays(y2, m2);
+	if (day1 == day2 || (last1 && last2)) {
+		return double(months);
+	}
+	// Spark counts the time of day in whole seconds (MICROSECONDS.toSeconds truncates) and the difference as a
+	// long, then rounds with Math.round (floor(x + 0.5))
+	int64_t seconds_diff = int64_t(day1 - day2) * 86400 + (tm1.value / Interval::MICROS_PER_SEC - shift1) -
+	                       (tm2.value / Interval::MICROS_PER_SEC - shift2);
+	double diff = double(months) + double(seconds_diff) / double(31 * 86400);
+	if (round_off) {
+		return std::floor(diff * 1e8 + 0.5) / 1e8;
+	}
+	return diff;
+}
+
 void MonthsBetweenKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	TernaryExecutor::Execute<timestamp_t, timestamp_t, bool, double>(
-	    args.data[0], args.data[1], args.data[2], result, args.size(),
-	    [](timestamp_t t1, timestamp_t t2, bool round_off) -> double {
-		    date_t d1, d2;
-		    dtime_t tm1, tm2;
-		    Timestamp::Convert(t1, d1, tm1);
-		    Timestamp::Convert(t2, d2, tm2);
-		    int32_t y1, m1, day1, y2, m2, day2;
-		    Date::Convert(d1, y1, m1, day1);
-		    Date::Convert(d2, y2, m2, day2);
-		    int64_t months = int64_t(y1 - y2) * 12 + (m1 - m2);
-		    bool last1 = day1 == Date::MonthDays(y1, m1);
-		    bool last2 = day2 == Date::MonthDays(y2, m2);
-		    if (day1 == day2 || (last1 && last2)) {
-			    return double(months);
-		    }
-		    double seconds1 = double(day1 - 1) * 86400 + double(tm1.value) / 1e6;
-		    double seconds2 = double(day2 - 1) * 86400 + double(tm2.value) / 1e6;
-		    double diff = double(months) + (seconds1 - seconds2) / (31.0 * 86400);
-		    if (round_off) {
-			    return std::round(diff * 1e8) / 1e8;
-		    }
-		    return diff;
-	    });
+	if (args.ColumnCount() == 3) {
+		TernaryExecutor::Execute<timestamp_t, timestamp_t, bool, double>(
+		    args.data[0], args.data[1], args.data[2], result,
+		    [](timestamp_t t1, timestamp_t t2, bool round_off) { return MonthsBetween(t1, t2, round_off, 0, 0); });
+		return;
+	}
+	// (t1, t2, roundOff, shift1, shift2)
+	UnifiedVectorFormat f[5];
+	for (idx_t c = 0; c < 5; c++) {
+		args.data[c].ToUnifiedFormat(f[c]);
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<double>(result);
+	for (idx_t i = 0; i < args.size(); i++) {
+		idx_t idx[5];
+		bool valid = true;
+		for (idx_t c = 0; c < 3; c++) {
+			idx[c] = f[c].sel->get_index(i);
+			valid = valid && f[c].validity.RowIsValid(idx[c]);
+		}
+		if (!valid) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		int64_t shift[2] = {0, 0};
+		for (idx_t c = 3; c < 5; c++) {
+			idx[c] = f[c].sel->get_index(i);
+			if (f[c].validity.RowIsValid(idx[c])) {
+				shift[c - 3] = UnifiedVectorFormat::GetData<int32_t>(f[c])[idx[c]];
+			}
+		}
+		out[i] = MonthsBetween(UnifiedVectorFormat::GetData<timestamp_t>(f[0])[idx[0]],
+		                       UnifiedVectorFormat::GetData<timestamp_t>(f[1])[idx[1]],
+		                       UnifiedVectorFormat::GetData<bool>(f[2])[idx[2]], shift[0], shift[1]);
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 } // namespace
@@ -2343,12 +2515,18 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 	                                       LogicalType::DATE, MakeDateCheckedKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("make_timestamp_checked"),
 	                                       {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
-	                                        LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DOUBLE},
+	                                        LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DECIMAL(16, 6)},
 	                                       LogicalType::TIMESTAMP, MakeTimestampCheckedKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("next_day_text"), {LogicalType::DATE, LogicalType::VARCHAR},
 	                                       LogicalType::DATE, NextDayTextKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("last_day_impl"), {LogicalType::DATE}, LogicalType::DATE,
+	                                       LastDayKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("months_between_impl"),
 	                                       {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::BOOLEAN},
+	                                       LogicalType::DOUBLE, MonthsBetweenKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("months_between_impl"),
+	                                       {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::BOOLEAN,
+	                                        LogicalType::INTEGER, LogicalType::INTEGER},
 	                                       LogicalType::DOUBLE, MonthsBetweenKernel));
 }
 
@@ -2381,7 +2559,7 @@ bool SparkDatetimeTextParser::Parse(const string &text, const string &pattern, t
 }
 
 //! A region zone id Java's ZoneId.of knows (exact spelling, e.g. America/New_York)
-bool SparkIsRegionZoneId(const string &id) {
+bool SparkIsRegionZoneId(const string &id, bool include_validation_only) {
 	// a hash set built once: FindZoneRow scans the table, and this runs for every string with a zone suffix
 	static const unordered_set<string> ids = [] {
 		unordered_set<string> exact;
@@ -2390,7 +2568,17 @@ bool SparkIsRegionZoneId(const string &id) {
 		}
 		return exact;
 	}();
-	return ids.count(id) > 0;
+	if (ids.count(id)) {
+		return true;
+	}
+	if (include_validation_only) {
+		for (auto zone : ZONE_VALIDATION_ONLY_IDS) {
+			if (zone == id) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 } // namespace duckdb

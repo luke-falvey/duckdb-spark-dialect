@@ -18,6 +18,9 @@
 #include <cstdlib>
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/parser/peg/matcher_token.hpp"
 
 namespace duckdb {
@@ -129,13 +132,14 @@ string DuckStringLiteral(const string &value) {
 
 struct SparkLexResult {
 	string masked;
+	idx_t unterminated_string = DConstants::INVALID_INDEX;
 	//! offset of a masked literal -> its Spark value
 	unordered_map<idx_t, string> strings;
 };
 
 thread_local int lex_flags = 0;
 
-SparkLexResult PreScan(const string &sql) {
+SparkLexResult PreScan(const string &sql, bool strict) {
 	const bool escaped_literals = (lex_flags & SPARK_LEX_ESCAPED_STRING_LITERALS) != 0;
 	const bool quoted_identifiers = (lex_flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) != 0;
 	SparkLexResult result;
@@ -144,11 +148,19 @@ SparkLexResult PreScan(const string &sql) {
 	idx_t i = 0;
 	idx_t last_string_start = DConstants::INVALID_INDEX;
 	idx_t last_string_end = DConstants::INVALID_INDEX;
+	bool first = true, config_assignment = false, first_config_token = false, after_set_time = false;
+	idx_t config_key_start = 0;
 	while (i < n) {
 		char c = sql[i];
 		if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
-			while (i < n && sql[i] != '\n') {
-				i++;
+			while (i < n && sql[i] != '\r' && sql[i] != '\n') {
+				if (sql[i] == '\\' && i + 1 < n && sql[i + 1] == '\n') {
+					// Spark's SIMPLE_COMMENT consumes backslash-LF, so DuckDB must not see that LF.
+					result.masked[i + 1] = ' ';
+					i += 2;
+				} else {
+					i++;
+				}
 			}
 			continue;
 		}
@@ -169,6 +181,109 @@ SparkLexResult PreScan(const string &sql) {
 				}
 			}
 			continue;
+		}
+		if (StringUtil::CharacterIsSpace(c)) {
+			i++;
+			continue;
+		}
+		if (c == ';') {
+			first = true;
+			config_assignment = false;
+			i++;
+			continue;
+		}
+		if (first) {
+			config_assignment = strict && i + 3 <= n && StringUtil::CIEquals(sql.substr(i, 3), "SET") &&
+			                    (i + 3 == n || !IsWordChar(sql[i + 3]));
+			first_config_token = config_assignment;
+			after_set_time = false;
+			first = false;
+		} else if (first_config_token || after_set_time) {
+			idx_t end = i;
+			while (end < n && IsWordChar(sql[end])) {
+				end++;
+			}
+			// current_dialect goes to DuckDB, and SET TIME ZONE takes an expression.
+			auto key = sql.substr(i, end - i);
+			if (first_config_token) {
+				first_config_token = false;
+				config_key_start = i;
+				config_assignment = !StringUtil::CIEquals(key, "current_dialect");
+				after_set_time = StringUtil::CIEquals(key, "TIME");
+			} else {
+				after_set_time = false;
+				config_assignment = !StringUtil::CIEquals(key, "ZONE");
+			}
+		}
+		if (config_assignment && c == '=') {
+			// SET key=value stores text, not an expression. In particular a quote in its value cannot
+			// escape a statement boundary. Backquoted values can contain ';' and are handled below.
+			config_assignment = false;
+			idx_t start = i + 1;
+			while (start < n && StringUtil::CharacterIsSpace(sql[start])) {
+				start++;
+			}
+			if (start < n && sql[start] != '`' && sql[start] != ';') {
+				auto end = sql.find(';', start);
+				// a ';' inside a string literal of the value ('a;b', 'a'';', concat('a', ';'), E'a;b'), before the first
+				// ';' outside one: literals as Spark's lexer reads them (backslash escapes); a quote inside a word
+				// (it's) starts none
+				bool semicolon_in_literal = false;
+				idx_t close = string::npos;
+				for (idx_t k = start; k < n && sql[k] != ';'; k++) {
+					auto ch = sql[k];
+					if (ch != '\'' && ch != '"') {
+						continue;
+					}
+					bool prefixed = k >= 1 && (sql[k - 1] == 'E' || sql[k - 1] == 'e' || sql[k - 1] == 'r' ||
+					                           sql[k - 1] == 'R' || sql[k - 1] == 'X' || sql[k - 1] == 'x');
+					auto word_before = [&](idx_t at) { return at >= 1 && IsWordChar(sql[at - 1]); };
+					if (word_before(k) && !(prefixed && !word_before(k - 1))) {
+						continue;
+					}
+					idx_t m = k + 1;
+					for (; m < n && sql[m] != ch; m++) {
+						if (sql[m] == '\\') {
+							m++;
+						} else if (sql[m] == ';') {
+							semicolon_in_literal = true;
+						}
+					}
+					if (m >= n) {
+						break;
+					}
+					close = m;
+					k = m;
+					if (semicolon_in_literal) {
+						break;
+					}
+				}
+				if (semicolon_in_literal && close != string::npos) {
+					// a quoted value with a ';' inside ('a;b'): Spark parses the whole input as one SET, whose value
+					// may hold a ';' only in backquotes (SparkSqlAstBuilder.visitSetConfiguration)
+					auto key = sql.substr(config_key_start, i - config_key_start);
+					StringUtil::Trim(key);
+					if (!key.empty() && key[0] == '`') {
+						auto bare = key.size() >= 2 ? key.substr(1, key.size() - 2) : key;
+						auto value = sql.substr(start, close + 1 - start);
+						throw ParserException(QueryLocation(start, close + 1 - start),
+						                      "[INVALID_PROPERTY_VALUE] \"%s\" is an invalid property value, please use "
+						                      "quotes, e.g. SET \"%s\"=\"%s\"",
+						                      value, bare, value);
+					}
+					throw ParserException(
+					    QueryLocation(config_key_start, i - config_key_start),
+					    "[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to "
+					    "include special characters in key, or include semicolon in value, please use backquotes, e.g., "
+					    "SET `key`=`value`.");
+				}
+				i = end == string::npos ? n : end;
+				// RewriteStatement reads from this token's source offset to the semicolon.
+				// A single-byte placeholder is never a quoted identifier (not even for SET k="").
+				result.masked[start] = 'x';
+				std::fill(result.masked.begin() + start + 1, result.masked.begin() + i, ' ');
+				continue;
+			}
 		}
 		if (c == '`') {
 			i++;
@@ -239,7 +354,7 @@ SparkLexResult PreScan(const string &sql) {
 			continue;
 		}
 		if (c == '\'' || c == '"') {
-			bool prefix_ok = i >= 1 && (i < 2 || !IsIdentChar(sql[i - 2]));
+			bool prefix_ok = i >= 1 && (i < 2 || !IsWordChar(sql[i - 2]));
 			bool raw = prefix_ok && (sql[i - 1] == 'r' || sql[i - 1] == 'R');
 			bool hex = prefix_ok && c == '\'' && (sql[i - 1] == 'x' || sql[i - 1] == 'X');
 			idx_t j = i + 1;
@@ -256,8 +371,22 @@ SparkLexResult PreScan(const string &sql) {
 				j++;
 			}
 			if (!terminated) {
-				// leave it to the DuckDB tokenizer to report
+				if (!raw && !hex) {
+					result.unterminated_string = i;
+				}
 				break;
+			}
+			if (hex) {
+				// X'...' with a character that is not a hex digit: Spark's parser rejects the binary literal
+				auto content = sql.substr(i + 1, j - i - 1);
+				for (auto ch : content) {
+					if (!IsHex(ch)) {
+						throw ParserException(QueryLocation(i - 1, j - i + 2),
+						                      "[INVALID_TYPED_LITERAL] The value of the typed literal \"X\" is invalid: "
+						                      "'%s'.",
+						                      content);
+					}
+				}
 			}
 			if (!hex && !raw && c == '"' && quoted_identifiers &&
 			    sql.find('`', i + 1) > j) {
@@ -312,7 +441,8 @@ SparkLexResult PreScan(const string &sql) {
 //! holds the caller's vector while tokenizing and lends it back for every forwarded callback.
 class ForwardingBehavior final : public TokenizerBehavior {
 public:
-	ForwardingBehavior(const string &masked, TokenizerBehavior &inner_p) : TokenizerBehavior(masked), inner(inner_p) {
+	ForwardingBehavior(const SparkLexResult &lex, TokenizerBehavior &inner_p)
+	    : TokenizerBehavior(lex.masked), inner(inner_p), unterminated_string(lex.unterminated_string) {
 		std::swap(tokens, inner.tokens);
 	}
 	~ForwardingBehavior() override {
@@ -320,6 +450,14 @@ public:
 	}
 	void PushToken(idx_t start, idx_t end, TokenType type, bool unterminated) override {
 		Lend lend(*this);
+		if (type == TokenType::IDENTIFIER && end == start + 2 && inner.sql[start] == '`' && inner.sql[start + 1] == '`') {
+			// Spark's empty identifier ``: the placeholder name (DuckDB rejects a zero-length quoted identifier)
+			inner.TokenizerBehavior::PushToken(start, end, type, unterminated);
+			auto &token = inner.tokens.back();
+			token.text = string("`") + SPARK_EMPTY_NAME + "`";
+			token.length = 2;
+			return;
+		}
 		inner.PushToken(start, end, type, unterminated);
 	}
 	void OnStatementEnd(idx_t pos) override {
@@ -328,6 +466,16 @@ public:
 	}
 	void OnLastToken(const Tokenizer &tokenizer, TokenizeState state, string last_word, idx_t last_pos) override {
 		Lend lend(*this);
+		if (last_pos == unterminated_string &&
+		    (state == TokenizeState::STRING_LITERAL || state == TokenizeState::QUOTED_IDENTIFIER)) {
+			try {
+				inner.OnLastToken(tokenizer, TokenizeState::STRING_LITERAL, inner.sql.substr(last_pos), last_pos);
+			} catch (const ParserException &) {
+				throw ParserException(QueryLocation(last_pos, 1),
+				                      "[PARSE_SYNTAX_ERROR] Unterminated string literal");
+			}
+			return;
+		}
 		inner.OnLastToken(tokenizer, state, inner.sql.substr(last_pos), last_pos);
 	}
 	TokenType GetTerminator() const override {
@@ -347,6 +495,7 @@ private:
 	};
 
 	TokenizerBehavior &inner;
+	idx_t unterminated_string;
 };
 
 } // namespace
@@ -367,6 +516,150 @@ bool SparkAnsiReservedKeyword(const string &upper) {
 
 int SparkCurrentLexFlags() {
 	return lex_flags;
+}
+
+//! spark_strict: double-quoted texts in name positions of the last tokenized SQL (offset, source text); whether one
+//! is an error depends on spark.sql.ansi.doubleQuotedIdentifiers, which the statement's post-step reads
+static thread_local vector<pair<idx_t, string>> pending_quoted_names;
+
+//! ${...} references outside string literals of the last tokenized SQL (offset of the `$`, length to the `}`)
+static thread_local vector<pair<idx_t, idx_t>> pending_variables;
+
+//! the source spans [start, end) of the statements of the last tokenized SQL
+static thread_local vector<pair<idx_t, idx_t>> statement_spans;
+
+//! The pending state of each tokenized SQL text, keyed by the text the tokens index into (the ParseIterator's string,
+//! which TokenIterator::Source() returns while its statements are transformed) and its size. A statement that runs
+//! while a multi-statement text is transformed can parse other SQL (a PRAGMA's query, a view's definition): it gets
+//! its own entry, so the later statements of the outer text keep theirs. Few texts are in flight at once; an entry is
+//! replaced when its text is tokenized again and the oldest is dropped past the limit.
+struct SparkPendingState {
+	const string *source = nullptr;
+	//! the text's buffer and size as well: a dead text's address reused by another text that this tokenizer did not
+	//! tokenize (a statement after SET current_dialect in the same input) is not mistaken for it
+	const char *data = nullptr;
+	idx_t size = 0;
+	//! the order in which the texts were tokenized (SparkPendingStateGuard drops the ones after its own)
+	idx_t sequence = 0;
+	vector<pair<idx_t, string>> names;
+	vector<pair<idx_t, idx_t>> variables;
+	vector<pair<idx_t, idx_t>> spans;
+};
+static thread_local vector<SparkPendingState> pending_states;
+static thread_local idx_t pending_sequence = 0;
+static constexpr idx_t MAX_PENDING_STATES = 16;
+
+//! (the entry found moves to the back: the oldest entry, dropped past the limit, is one no text in flight looked up last)
+static const SparkPendingState *PendingStateOf(const string *source) {
+	if (!source) {
+		return nullptr;
+	}
+	for (idx_t i = 0; i < pending_states.size(); i++) {
+		auto &state = pending_states[i];
+		if (state.source == source && state.data == source->data() && state.size == source->size()) {
+			if (i + 1 < pending_states.size()) {
+				std::rotate(pending_states.begin() + NumericCast<int64_t>(i),
+				            pending_states.begin() + NumericCast<int64_t>(i + 1), pending_states.end());
+			}
+			return &pending_states.back();
+		}
+	}
+	return nullptr;
+}
+
+static void ForgetPendingState(const string *source) {
+	for (idx_t i = 0; i < pending_states.size(); i++) {
+		if (pending_states[i].source == source) {
+			pending_states.erase(pending_states.begin() + NumericCast<int64_t>(i));
+			return;
+		}
+	}
+}
+
+//! file the lists the last tokenize filled under its text (none when it found nothing pending)
+static void StorePendingState(const string &source) {
+	ForgetPendingState(&source);
+	if (pending_quoted_names.empty() && pending_variables.empty() && statement_spans.empty()) {
+		return;
+	}
+	if (pending_states.size() >= MAX_PENDING_STATES) {
+		pending_states.erase(pending_states.begin());
+	}
+	SparkPendingState state;
+	state.source = &source;
+	state.data = source.data();
+	state.size = source.size();
+	state.sequence = ++pending_sequence;
+	state.names = std::move(pending_quoted_names);
+	state.variables = std::move(pending_variables);
+	state.spans = std::move(statement_spans);
+	pending_states.push_back(std::move(state));
+	pending_quoted_names.clear();
+	pending_variables.clear();
+	statement_spans.clear();
+}
+
+//! the statement whose span starts at start (spans are recorded in source order, only for SQL with a `${`)
+bool SparkStatementSpan(const string *source, idx_t start, idx_t &end) {
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return false;
+	}
+	auto &spans = state->spans;
+	auto it = std::lower_bound(spans.begin(), spans.end(), start,
+	                           [](const pair<idx_t, idx_t> &span, idx_t offset) { return span.first < offset; });
+	if (it == spans.end() || it->first != start) {
+		return false;
+	}
+	end = it->second;
+	return true;
+}
+
+//! the number of non-empty statements in the last tokenized SQL
+static thread_local idx_t tokenized_statements = 0;
+
+idx_t SparkTokenizedStatements() {
+	return tokenized_statements;
+}
+
+vector<pair<idx_t, idx_t>> SparkPendingVariables(const string *source, idx_t start, idx_t end) {
+	vector<pair<idx_t, idx_t>> result;
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return result;
+	}
+	// (recorded in source order)
+	auto &variables = state->variables;
+	auto it = std::lower_bound(variables.begin(), variables.end(), start,
+	                           [](const pair<idx_t, idx_t> &entry, idx_t offset) { return entry.first < offset; });
+	for (; it != variables.end() && it->first < end; ++it) {
+		result.push_back(*it);
+	}
+	return result;
+}
+
+bool SparkPendingQuotedName(const string *source, idx_t start, idx_t end, string &text) {
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return false;
+	}
+	for (auto &entry : state->names) {
+		if (entry.first >= start && entry.first < end) {
+			text = entry.second;
+			return true;
+		}
+	}
+	return false;
+}
+
+SparkPendingStateGuard::SparkPendingStateGuard() : sequence(pending_sequence) {
+}
+
+SparkPendingStateGuard::~SparkPendingStateGuard() {
+	// (Parser::ParseQuery tokenizes a copy of its text, so the inner entries are found by their order, not their text)
+	pending_states.erase(std::remove_if(pending_states.begin(), pending_states.end(),
+	                                    [&](const SparkPendingState &state) { return state.sequence > sequence; }),
+	                     pending_states.end());
 }
 
 SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
@@ -392,15 +685,28 @@ struct CurrentSql {
 } // namespace
 
 bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
-	auto lex = PreScan(behavior.sql);
+	auto lex = PreScan(behavior.sql, strict);
+	if (lex.unterminated_string != DConstants::INVALID_INDEX) {
+		auto pos = lex.unterminated_string;
+		if (strict) {
+			// Prefer a backtick: neither an adjacent string nor a native literal prefix such as b
+			// can absorb it. Forward the original text and STRING_LITERAL state at EOF.
+			lex.masked[pos] = pos > 0 && lex.masked[pos - 1] == '`' ? '\'' : '`';
+			std::fill(lex.masked.begin() + pos + 1, lex.masked.end(), 'x');
+		} else {
+			lex.unterminated_string = DConstants::INVALID_INDEX;
+		}
+	}
 	bool result;
 	{
-		ForwardingBehavior forwarding(lex.masked, behavior);
+		ForwardingBehavior forwarding(lex, behavior);
 		result = Tokenizer::TokenizeInput(forwarding);
 	}
-	if (strict) {
+	{
 		// Spark's lexer reads a run of digits, letters and underscores that is not a number literal (with a type
-		// suffix) as an identifier: 0x1F, 1_000, 0b101, 1L2, 1e are column names, which DuckDB reads as numbers
+		// suffix) as an identifier: 0x1F, 1_000, 0b101, 1L2, 1e are column names, which DuckDB reads as numbers. Both
+		// dialects: such a name can resolve (a PIVOT output 2012_s, a lateral alias, a lambda variable), where DuckDB's
+		// number would be another result (spark-35-expert)
 		auto &tokens = behavior.tokens;
 		auto word_char = [](char c) { return StringUtil::CharacterIsAlphaNumeric(c) || c == '_'; };
 		auto word = [&](const string &text) {
@@ -438,12 +744,19 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 				}
 			}
 			if (identifier) {
-				throw ParserException(QueryLocation(token.offset, name.size()),
-				                      "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function "
-				                      "parameter with name `%s` cannot be resolved.",
-				                      name);
+				// an identifier (a column or an alias: SELECT 1 AS 2012_s); an unknown one is UNRESOLVED_COLUMN at bind
+				bool merged = name.size() > token.text.size();
+				auto offset = token.offset;
+				auto length = name.size();
+				token = MatcherToken("\"" + name + "\"", offset, TokenType::IDENTIFIER);
+				token.length = length;
+				if (merged) {
+					tokens.erase(tokens.begin() + NumericCast<int64_t>(i + 1));
+				}
 			}
 		}
+	}
+	if (strict) {
 		// Spark has neither E'...' escape strings nor $$...$$ dollar quoting (checked before Spark strings are rewritten)
 		for (auto &token : behavior.tokens) {
 			if (token.type != TokenType::STRING_LITERAL || token.text.empty() || token.text[0] == '\'') {
@@ -455,6 +768,13 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 				                      "dollar-quoted strings");
 			}
 			if (token.text.size() > 1 && (token.text[0] == 'E' || token.text[0] == 'e') && token.text[1] == '\'') {
+				// Spark has no '' escape: E'it''s' is the typed literal E 'it' followed by a second literal 's'
+				auto quote = token.text.find("''", 2);
+				if (quote != string::npos && quote + 2 < token.text.size()) {
+					auto second = token.text.substr(quote + 1);
+					throw ParserException(QueryLocation(token.offset + quote + 1, second.size()),
+					                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", second);
+				}
 				throw ParserException(QueryLocation(token.offset, token.text.size()),
 				                      "[UNSUPPORTED_TYPED_LITERAL] Literals of the type \"E\" are not supported: Spark "
 				                      "SQL does not support E'...' escape strings");
@@ -473,6 +793,18 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		token = MatcherToken(DuckStringLiteral(entry->second), token.offset, TokenType::STRING_LITERAL);
 		token.length = length;
 	}
+	// a token no rewrite may stretch past the end of its statement: a statement's location (the text a reparse reads)
+	// is the extent of its tokens, so it would take in the start of the next statement
+	// (one right-to-left pass: the next terminator in token order)
+	idx_t next_terminator = NumericLimits<idx_t>::Maximum();
+	for (idx_t i = behavior.tokens.size(); i-- > 0;) {
+		auto &token = behavior.tokens[i];
+		if (token.type == TokenType::TERMINATOR && token.length > 0) {
+			next_terminator = token.offset;
+		} else if (token.offset < next_terminator && token.offset + token.length > next_terminator) {
+			token.length = next_terminator - token.offset;
+		}
+	}
 	static const bool debug_tokens = getenv("SPARK_DIALECT_DEBUG_TOKENS") != nullptr;
 	if (debug_tokens) {
 		for (auto &token : behavior.tokens) {
@@ -482,7 +814,12 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	}
 	{
 		CurrentSql original(behavior.sql);
-		SparkRewriteTokens(behavior.tokens, strict);
+		pending_quoted_names.clear();
+		pending_variables.clear();
+		statement_spans.clear();
+		tokenized_statements = 0;
+		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
+		StorePendingState(behavior.sql);
 	}
 	if (debug_tokens) {
 		string joined;
@@ -510,7 +847,9 @@ bool IsWord(const MatcherToken &t) {
 }
 
 bool IsWord(const MatcherToken &t, const char *word) {
-	return IsWord(t) && StringUtil::CIEquals(t.text, word);
+	// compared in place: CIEquals(string, const char *) would build a string for `word` on every call (hot: every
+	// statement's token rewrites ask it millions of times over a corpus)
+	return IsWord(t) && StringUtil::CIEquals(t.text.c_str(), t.text.size(), word, strlen(word));
 }
 
 bool IsOp(const MatcherToken &t, const char *op) {
@@ -531,6 +870,18 @@ bool WordAt(const Tokens &ts, idx_t i, const char *word) {
 
 bool OpAt(const Tokens &ts, idx_t i, const char *op) {
 	return i < ts.size() && IsOp(ts[i], op);
+}
+
+//! Does an INSERT's column list start at `i` (not a parenthesized query: `((SELECT ...))`, `(TABLE t)`)?
+bool InsertColumnListAt(const Tokens &ts, idx_t i) {
+	if (!OpAt(ts, i, "(")) {
+		return false;
+	}
+	while (OpAt(ts, i, "(")) {
+		i++;
+	}
+	return !WordAt(ts, i, "SELECT") && !WordAt(ts, i, "WITH") && !WordAt(ts, i, "VALUES") && !WordAt(ts, i, "FROM") &&
+	       !WordAt(ts, i, "TABLE");
 }
 
 //! Is the '-' at position i a unary minus (no operand before it)?
@@ -765,16 +1116,96 @@ bool IsSparkOperator(const string &op) {
 bool EndsWithZone(const string &literal) {
 	static const std::regex zoned(
 	    R"(^\s*[+-]?[0-9]{1,7}-[0-9]{1,2}-[0-9]{1,2}[ T][0-9:.]+\s*(?:Z|z|[+-][0-9]{1,2}(?::?[0-9]{2}){0,2}|\s[A-Za-z][A-Za-z0-9_/+-]*)\s*$)");
-	return std::regex_match(literal, zoned);
+	// std::regex recurses once per character: match only the trimmed text, and no valid literal is longer than 128
+	// characters once trimmed (a zone name is at most a few dozen)
+	auto begin = literal.find_first_not_of(" \t\n\r\f\v");
+	if (begin == string::npos) {
+		return false;
+	}
+	auto end = literal.find_last_not_of(" \t\n\r\f\v");
+	if (end - begin + 1 > 128) {
+		return false;
+	}
+	return std::regex_match(literal.begin() + begin, literal.begin() + end + 1, zoned);
+}
+
+string LiteralText(const MatcherToken &t);
+
+//! Spark's special datetime values (DateTimeUtils.specialDate / specialTimestamp): DATE / TIMESTAMP / TIMESTAMP_NTZ
+//! 'epoch' | 'now' | 'today' | 'tomorrow' | 'yesterday' [zone] as DuckDB SQL (kind 'D', 'T', 'N'), else empty.
+//! current_date() / current_timestamp() as calls, which no column or alias can shadow; a zone after the word is
+//! accepted only after epoch / today / tomorrow / yesterday and only if it looks like one (the tokenizer has no
+//! session: an approximate check), else the literal stays and is INVALID_TYPED_LITERAL.
+string SpecialDatetimeValue(const string &literal, char kind) {
+	auto text = StringUtil::Lower(literal);
+	StringUtil::Trim(text);
+	auto space = text.find_first_of(" \t\n\r\f\v");
+	auto word = text.substr(0, space);
+	auto zone = space == string::npos ? string() : text.substr(space);
+	StringUtil::Trim(zone);
+	static const std::regex ZONE(
+	    R"(z|(utc|gmt|ut)([+-]\d{1,2}(:?\d{2})?)?|[+-]\d{1,2}(:?\d{2})?|[a-z_]+(/[a-z_+\-0-9]+)+|[a-z]{3,4})");
+	// (std::regex recurses once per character: a zone is at most a few dozen characters, and a longer text is none;
+	// a 1 MB literal overflowed the stack, mutate seed 1)
+	if (!zone.empty() && (word == "now" || zone.size() > 128 || !std::regex_match(zone, ZONE))) {
+		return string();
+	}
+	string day = word == "today" || word == "now" ? "current_date ( )"
+	             : word == "tomorrow"             ? "current_date ( ) + 1"
+	             : word == "yesterday"            ? "current_date ( ) - 1"
+	                                              : string();
+	switch (kind) {
+	case 'D':
+		if (word == "epoch") {
+			return "DATE '1970-01-01'";
+		}
+		return day.empty() ? string() : "( " + day + " )";
+	case 'T':
+		// TIMESTAMP 'epoch' is the instant 0 (not a wall clock in the session zone)
+		if (word == "epoch") {
+			return "CAST ( '1970-01-01 00:00:00Z' AS TIMESTAMP )";
+		}
+		if (word == "now") {
+			return "current_timestamp ( )";
+		}
+		return day.empty() ? string() : "CAST ( " + day + " AS TIMESTAMP )";
+	default:
+		// TIMESTAMP_NTZ: the session zone's wall clock
+		if (word == "epoch") {
+			return "CAST ( '1970-01-01 00:00:00' AS TIMESTAMP_NTZ )";
+		}
+		if (word == "now") {
+			return "localtimestamp ( )";
+		}
+		return day.empty() ? string() : "CAST ( " + day + " AS TIMESTAMP_NTZ )";
+	}
 }
 
 void RewriteLiterals(Tokens &ts) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		auto &t = ts[i];
+		// X'hex' (one token): an odd number of digits gets a leading 0, as Spark's parser pads it (DuckDB rejects it)
+		if (t.type == TokenType::STRING_LITERAL && t.text.size() >= 3 && (t.text[0] | 0x20) == 'x' && t.text[1] == '\'' &&
+		    t.text.back() == '\'') {
+			auto hex = t.text.substr(2, t.text.size() - 3);
+			if (hex.size() % 2 == 1 && hex.find_first_not_of("0123456789abcdefABCDEF") == string::npos) {
+				auto length = t.length;
+				ts[i] = MatcherToken(t.text.substr(0, 2) + "0" + hex + "'", t.offset, TokenType::STRING_LITERAL);
+				ts[i].length = length;
+				continue;
+			}
+		}
 		if (IsWord(t, "TIMESTAMP_NTZ") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
 		    ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'') {
 			// TIMESTAMP_NTZ '...' as a CAST, whose TIMESTAMP_NTZ target keeps the wall clock time out of DST gaps
 			auto offset = t.offset;
+			auto special = SpecialDatetimeValue(LiteralText(ts[i + 1]), 'N');
+			if (!special.empty()) {
+				auto tokens = Lex(special, offset);
+				Replace(ts, i, i + 2, tokens);
+				i += tokens.size() - 1;
+				continue;
+			}
 			Tokens replacement = Lex("CAST (", offset);
 			replacement.push_back(ts[i + 1]);
 			auto tail = Lex("AS TIMESTAMP_NTZ )", offset);
@@ -786,11 +1217,13 @@ void RewriteLiterals(Tokens &ts) {
 		if (IsWord(t, "TIMESTAMP") && i + 1 < ts.size() &&
 		    ts[i + 1].type == TokenType::STRING_LITERAL && ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'' &&
 		    EndsWithZone(StringUtil::Replace(ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2), "''", "'"))) {
-			// TIMESTAMP '2024-07-01 12:30:00+05:30': a Spark timestamp is an instant, shown in the session zone
+			// TIMESTAMP '2024-07-01 12:30:00+05:30': a Spark timestamp is an instant, shown in the session zone (also
+			// under spark.sql.timestampType=TIMESTAMP_NTZ, where the TIMESTAMP type keyword is TIMESTAMP_NTZ: hence
+			// TIMESTAMP_LTZ)
 			auto offset = t.offset;
 			Tokens replacement = Lex("CAST (", offset);
 			replacement.push_back(ts[i + 1]);
-			auto tail = Lex("AS TIMESTAMP )", offset);
+			auto tail = Lex("AS TIMESTAMP_LTZ )", offset);
 			replacement.insert(replacement.end(), tail.begin(), tail.end());
 			Replace(ts, i, i + 2, replacement);
 			i += replacement.size() - 1;
@@ -820,6 +1253,40 @@ void RewriteLiterals(Tokens &ts) {
 			}
 			Replace(ts, i, i + 1, singles);
 			i--;
+			continue;
+		}
+		if ((IsWord(t, "ANY") || IsWord(t, "SOME")) && i + 1 < ts.size() && IsOp(ts[i + 1], "(")) {
+			// any(DISTINCT v) / some(v) FILTER (...) / any(v) OVER (...): Spark's bool_or under its other names, an
+			// aggregate call. ANY and SOME are reserved in DuckDB's grammar (quantified comparisons, LIKE ANY), so the
+			// call parses as the backquoted function name
+			idx_t depth = 0, close = i + 1;
+			for (; close < ts.size(); close++) {
+				if (IsOp(ts[close], "(")) {
+					depth++;
+				} else if (IsOp(ts[close], ")") && --depth == 0) {
+					break;
+				}
+			}
+			bool aggregate_call = (i + 2 < ts.size() && IsWord(ts[i + 2], "DISTINCT")) ||
+			                      (close + 1 < ts.size() && (IsWord(ts[close + 1], "OVER") || IsWord(ts[close + 1], "FILTER")));
+			if (aggregate_call) {
+				ts[i].text = "`" + StringUtil::Lower(t.text) + "`";
+				ts[i].type = TokenType::IDENTIFIER;
+				continue;
+			}
+		}
+		if (t.type == TokenType::OPERATOR && t.text == "<>" && i > 0 && StringUtil::CIEquals(ts[i - 1].text, "STRUCT") &&
+		    (i + 1 == ts.size() || ts[i + 1].text == ")" || ts[i + 1].text == "," || ts[i + 1].text == ">" ||
+		     ts[i + 1].text == ";" || StringUtil::CIEquals(ts[i + 1].text, "NOT") ||
+		     StringUtil::CIEquals(ts[i + 1].text, "COMMENT"))) {
+			// STRUCT<> (Spark's complexDataType STRUCT NEQ) where a type ends: the empty field list `<` `>`; a column
+			// named struct compared with something (`struct <> 'a'`, `struct <> x`) keeps its operator
+			auto offset = t.offset;
+			Tokens pair;
+			pair.emplace_back("<", offset, TokenType::OPERATOR);
+			pair.emplace_back(">", offset + 1, TokenType::OPERATOR);
+			Replace(ts, i, i + 1, pair);
+			i++;
 			continue;
 		}
 		if (t.type == TokenType::OPERATOR && t.text.size() > 1 && t.text.find_first_not_of('>') == string::npos) {
@@ -866,7 +1333,12 @@ void RewriteLiterals(Tokens &ts) {
 		} else if (upper == "F") {
 			type = "FLOAT";
 		} else if (upper == "BD") {
-			type = DecimalTypeForLiteral(number, number);
+			try {
+				type = DecimalTypeForLiteral(number, number);
+			} catch (ParserException &) {
+				// AstBuilder.visitBigDecimalLiteral: Literal(BigDecimal) of more than 38 digits
+				throw ParserException("[_LEGACY_ERROR_TEMP_0061] decimal can only support precision up to 38.");
+			}
 		} else if (!suffix.empty() && consumed == 1) {
 			// e.g. 1E3 is a single number token - leave alone
 			continue;
@@ -882,15 +1354,8 @@ void RewriteLiterals(Tokens &ts) {
 			}
 			type = DecimalTypeForLiteral(number, number);
 		} else if (suffix.empty() && number.find_first_of("eE") != string::npos) {
-			// 1E400: Spark's DOUBLE literal must be in range when the query is parsed (DuckDB: infinity)
-			char *end = nullptr;
-			auto value = std::fabs(std::strtold(number.c_str(), &end));
-			static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
-			if (end && *end == '\0' && value > double_max) {
-				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for "
-				                      "type double",
-				                      number);
-			}
+			// 1E3: a DOUBLE, or a DECIMAL under spark.sql.legacy.exponentLiteralAsDecimal.enabled, which the tokenizer
+			// cannot read: the grammar's literal hook decides (and checks the DOUBLE range, 1E400)
 			continue;
 		} else {
 			// plain integer literal larger than BIGINT: Spark makes it a DECIMAL(n, 0)
@@ -969,10 +1434,25 @@ void RewriteLiterals(Tokens &ts) {
 		Replace(ts, i, i + consumed, replacement);
 		i += replacement.size() - 1;
 	}
-	// adjacent string literals concatenate
+	// adjacent string literals concatenate, except in a property list (OPTIONS ('key' 'value'), where Spark's
+	// propertyKey and propertyValue are single literals)
+	vector<bool> in_properties(ts.size(), false);
+	for (idx_t i = 0; i + 1 < ts.size(); i++) {
+		if ((IsWord(ts[i], "OPTIONS") || IsWord(ts[i], "TBLPROPERTIES") || IsWord(ts[i], "DBPROPERTIES") ||
+		     IsWord(ts[i], "SERDEPROPERTIES") || IsWord(ts[i], "PROPERTIES")) &&
+		    OpAt(ts, i + 1, "(")) {
+			auto end = SkipParens(ts, i + 1);
+			for (idx_t k = i + 1; k < end; k++) {
+				in_properties[k] = true;
+			}
+		}
+	}
 	for (idx_t i = 0; i + 1 < ts.size(); i++) {
 		auto &a = ts[i];
 		auto &b = ts[i + 1];
+		if (in_properties[i]) {
+			continue;
+		}
 		if (a.type == TokenType::STRING_LITERAL && b.type == TokenType::STRING_LITERAL && !a.text.empty() &&
 		    !b.text.empty() && a.text[0] == '\'' && b.text[0] == '\'') {
 			auto merged = a.text.substr(0, a.text.size() - 1) + b.text.substr(1);
@@ -981,6 +1461,7 @@ void RewriteLiterals(Tokens &ts) {
 			ts[i] = MatcherToken(merged, offset, TokenType::STRING_LITERAL);
 			ts[i].length = length;
 			Erase(ts, i + 1, i + 2);
+			in_properties.erase(in_properties.begin() + NumericCast<int64_t>(i + 1));
 			i--;
 		}
 	}
@@ -1002,6 +1483,203 @@ string TruncateToMicros(const string &number) {
 	return number.substr(0, end) + (rest == string::npos ? string() : number.substr(rest));
 }
 
+//! The Spark value of a string literal's DuckDB text (a quote is doubled there), for error messages
+string SparkText(const string &duck_text) {
+	return StringUtil::Replace(duck_text, "''", "'");
+}
+
+//! Java's Character.isWhitespace and the ISO controls UTF8String.trimAll removes around an interval string
+bool IntervalSpace(char c) {
+	return (unsigned char)c <= 0x20;
+}
+
+string TrimIntervalSpace(const string &text) {
+	idx_t start = 0, end = text.size();
+	while (start < end && IntervalSpace(text[start])) {
+		start++;
+	}
+	while (end > start && IntervalSpace(text[end - 1])) {
+		end--;
+	}
+	return text.substr(start, end - start);
+}
+
+//! The (trimmed) text of INTERVAL 'text' <from> TO <to> has Spark's form for the range: [+|-], the first field's digits,
+//! then each other field after its separator (y-m, d h:m:s.n, h:m:s.n, m:s.n) with one or two digits (a month: any)
+bool MatchesIntervalRangeFormat(const string &v, bool year_month, idx_t begin, idx_t end) {
+	idx_t pos = 0;
+	if (pos < v.size() && (v[pos] == '+' || v[pos] == '-')) {
+		pos++;
+	}
+	auto digits = [&](idx_t max) {
+		idx_t start = pos;
+		while (pos < v.size() && StringUtil::CharacterIsDigit(v[pos]) && pos - start < max) {
+			pos++;
+		}
+		return pos > start;
+	};
+	if (!digits(NumericLimits<idx_t>::Maximum())) {
+		return false;
+	}
+	for (idx_t field = begin + 1; field <= end; field++) {
+		char separator = year_month ? '-' : field == 1 ? ' ' : ':';
+		if (pos >= v.size() || v[pos] != separator) {
+			return false;
+		}
+		pos++;
+		if (!digits(year_month ? NumericLimits<idx_t>::Maximum() : 2)) {
+			return false;
+		}
+	}
+	if (!year_month && end == 3 && pos < v.size() && v[pos] == '.') {
+		pos++;
+		if (!digits(9)) {
+			return false;
+		}
+	}
+	return pos == v.size();
+}
+
+//! IntervalUtils.parseDayTimeLegacy (spark.sql.legacy.fromDayTimeString.enabled): [+|-][d ][h:]m:s[.n], `from` is
+//! ignored, the fields below `to` are dropped, hours 0-23, minutes and seconds 0-59; the result in microseconds
+//! (days apart). The text arrives as Spark's visitUnitToUnitInterval passes it (a leading minus of the literal
+//! applied to the string). An error is _LEGACY_ERROR_TEMP_0063 like Spark's; untrimmed text fails Spark's assert.
+void LegacyDayTimeString(const string &input, const string &from, const string &to, string &out,
+                         QueryLocation location) {
+	if (input != TrimIntervalSpace(input)) {
+		throw ParserException(location, "assertion failed");
+	}
+	// [+|-][d ][h:]m:s[.n] (Spark's regex, groups numbered as in it), scanned by hand: std::regex recurses once per
+	// character and overflows the stack on long input
+	struct Group {
+		bool matched = false;
+		string text;
+		string str() const {
+			return text;
+		}
+	};
+	Group m[10];
+	auto fail = [&](const string &message) {
+		throw ParserException(location, "[_LEGACY_ERROR_TEMP_0063] %s", message);
+	};
+	auto no_match = [&]() {
+		fail("requirement failed: Interval string must match day-time format of 'd h:m:s.n': " + input +
+		     ", set spark.sql.legacy.fromDayTimeString.enabled to true to restore the behavior before Spark 3.0.");
+	};
+	idx_t pos = 0;
+	if (pos < input.size() && (input[pos] == '+' || input[pos] == '|' || input[pos] == '-')) {
+		m[1] = {true, string(1, input[pos])};
+		pos++;
+	}
+	auto run = [&]() {
+		auto start = pos;
+		while (pos < input.size() && StringUtil::CharacterIsDigit(input[pos])) {
+			pos++;
+		}
+		return input.substr(start, pos - start);
+	};
+	auto first = run();
+	if (first.empty()) {
+		no_match();
+	}
+	vector<string> parts;
+	if (pos < input.size() && input[pos] == ' ') {
+		m[2] = {true, first + " "};
+		m[3] = {true, first};
+		pos++;
+	} else {
+		parts.push_back(first);
+	}
+	while (pos < input.size() && (input[pos] == ':' || parts.empty())) {
+		if (!parts.empty()) {
+			pos++;
+		}
+		auto part = run();
+		if (part.empty()) {
+			no_match();
+		}
+		parts.push_back(part);
+	}
+	if (parts.size() < 2 || parts.size() > 3) {
+		no_match();
+	}
+	if (parts.size() == 3) {
+		m[4] = {true, parts[0] + ":"};
+		m[5] = {true, parts[0]};
+	}
+	m[6] = {true, parts[parts.size() - 2]};
+	m[7] = {true, parts[parts.size() - 1]};
+	if (pos < input.size() && input[pos] == '.') {
+		pos++;
+		auto nanos = run();
+		if (nanos.empty()) {
+			no_match();
+		}
+		m[8] = {true, "." + nanos};
+		m[9] = {true, nanos};
+	}
+	if (pos != input.size()) {
+		no_match();
+	}
+	auto field = [&](int group, const char *name, int64_t max) -> int64_t {
+		if (!m[group].matched) {
+			return 0;
+		}
+		auto digits = m[group].str();
+		auto first = digits.find_first_not_of('0');
+		digits = first == string::npos ? "0" : digits.substr(first);
+		if (digits.size() > 18) {
+			// java.lang.NumberFormatException of s.toLong
+			fail("Error parsing interval day-time string: For input string: \"" + m[group].str() + "\"");
+		}
+		auto value = std::stoll(digits);
+		if (value > max) {
+			fail(StringUtil::Format("Error parsing interval day-time string: requirement failed: %s %lld outside "
+			                        "range [0, %lld]",
+			                        name, (long long)value, (long long)max));
+		}
+		return value;
+	};
+	int64_t sign = m[1].matched && m[1].str() == "-" ? -1 : 1;
+	int64_t days = m[2].matched ? field(3, "day", 2147483647LL) : 0;
+	int64_t hours = 0, minutes = 0, seconds = 0;
+	if (m[5].matched || from == "MINUTE") {
+		hours = field(5, "hour", 23);
+		minutes = field(6, "minute", 59);
+		seconds = field(7, "second", 59);
+	} else if (m[8].matched) {
+		minutes = field(6, "minute", 59);
+		seconds = field(7, "second", 59);
+	} else {
+		hours = field(6, "hour", 23);
+		minutes = field(7, "second", 59);
+	}
+	int64_t micros = 0;
+	if (m[9].matched) {
+		auto nanos = m[9].str();
+		if (nanos.size() < 9) {
+			nanos = (nanos + "000000000").substr(0, 9);
+		}
+		if (nanos.size() > 9) {
+			auto first = nanos.find_first_not_of('0');
+			auto significant = first == string::npos ? string("0") : nanos.substr(first);
+			fail("Error parsing interval day-time string: requirement failed: nanosecond " + significant +
+			     " outside range [0, 999999999]");
+		}
+		micros = std::stoll(nanos) / 1000;
+	}
+	if (to == "HOUR") {
+		minutes = seconds = micros = 0;
+	} else if (to == "MINUTE") {
+		seconds = micros = 0;
+	} else if (to != "SECOND") {
+		fail("Error parsing interval day-time string: Cannot support (interval '" + input + "' " +
+		     StringUtil::Lower(from) + " to " + StringUtil::Lower(to) + ") expression");
+	}
+	micros += hours * 3600000000LL + minutes * 60000000LL + seconds * 1000000LL;
+	out = to_string(sign * days) + " days " + to_string(sign * micros) + " microseconds";
+}
+
 bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out,
                            QueryLocation location) {
 	static const vector<string> year_units = {"YEAR", "MONTH"};
@@ -1021,8 +1699,31 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 	if (begin > end) {
 		return false;
 	}
-	string v = text;
-	StringUtil::Trim(v);
+	if (units == &day_units && begin < end && (lex_flags & SPARK_LEX_LEGACY_DAY_TIME)) {
+		// Spark applies the literal's minus to the string first (visitUnitToUnitInterval)
+		auto value = SparkText(text);
+		if (negate) {
+			value = !value.empty() && value[0] == '-' ? value.substr(1) : "-" + value;
+		}
+		LegacyDayTimeString(value, from, to, out, location);
+		return true;
+	}
+	string v = TrimIntervalSpace(text);
+	if (!MatchesIntervalRangeFormat(v, units == &year_units, begin, end)) {
+		// IntervalUtils.castStringToYMInterval / castStringToDTInterval: [+|-] then the fields, nothing else
+		bool ym = units == &year_units;
+		string pattern = "[+|-]";
+		for (auto field = begin; field <= end; field++) {
+			static const char *YM[] = {"y", "m"};
+			static const char *DT[] = {"d", "h", "m", "s.n"};
+			pattern += string(field == begin ? "" : ym ? "-" : field == 1 ? " " : ":") + (ym ? YM[field] : DT[field]);
+		}
+		throw ParserException(location,
+		                      "[_LEGACY_ERROR_TEMP_0063] Interval string does not match %s format of `%s`, `INTERVAL "
+		                      "[+|-]'%s' %s` when cast to interval %s: %s",
+		                      ym ? "year-month" : "day-time", pattern, pattern, from + " TO " + to,
+		                      StringUtil::Lower(from + " to " + to), SparkText(text));
+	}
 	bool negative = negate;
 	if (!v.empty() && (v[0] == '-' || v[0] == '+')) {
 		negative = negative != (v[0] == '-');
@@ -1073,6 +1774,20 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 		auto part = (*units)[begin + i] == "SECOND" ? TruncateToMicros(parts[i]) : parts[i];
 		out += (negative ? "-" : "") + part + " " + StringUtil::Lower((*units)[begin + i]) + "s";
 	}
+	if (units == &year_units && parts.size() == 2) {
+		// the months of YEAR TO MONTH are an Int: 178956970-8 is one month past it
+		auto strip = [](const string &digits) {
+			auto first = digits.find_first_not_of('0');
+			return first == string::npos ? string("0") : digits.substr(first);
+		};
+		auto years = strip(parts[0]), extra = strip(parts[1]);
+		auto months = years.size() > 10 || extra.size() > 10 ? NumericLimits<int64_t>::Maximum()
+		                                                     : std::stoll(years) * 12 + std::stoll(extra);
+		if (months > (negative ? 2147483648LL : 2147483647LL)) {
+			throw ParserException(location, "[_LEGACY_ERROR_TEMP_0063] Error parsing interval year-month string: "
+			                                "integer overflow");
+		}
+	}
 	return true;
 }
 
@@ -1121,30 +1836,130 @@ Tokens WrapIntervalLiteral(Tokens literal, const string &range, idx_t offset) {
 	return result;
 }
 
-//! The range of an interval string without units after it ('1 day 2 hours'): every word a unit after a number
-string IntervalStringRange(const string &text) {
-	auto words = StringUtil::Split(text, ' ');
-	vector<string> units;
-	for (idx_t i = 0; i < words.size(); i++) {
-		if (words[i].empty()) {
-			continue;
+//! `interval` at i names a table, a CTE or a column list's relation, not an expression (it is non-reserved in Spark)
+bool IntervalIsName(const Tokens &ts, idx_t i) {
+	if (i == 0) {
+		return true;
+	}
+	for (auto word : {"TABLE", "INTO", "VIEW", "AS", "WITH", "FROM", "JOIN", "UPDATE", "EXISTS", "FUNCTION"}) {
+		if (WordAt(ts, i - 1, word)) {
+			return true;
 		}
-		if (i % 2 == 0) {
-			auto number = words[i];
-			if (number[0] == '-' || number[0] == '+') {
-				number = number.substr(1);
-			}
-			if (number.empty() || number.find_first_not_of("0123456789") != string::npos) {
-				return string();
+	}
+	return OpAt(ts, i - 1, ".");
+}
+
+//! A unit word of Spark's interval strings and multi-unit literals (IntervalUtils.stringToInterval), singular and
+//! lower case, or empty
+string IntervalUnitWord(const string &word) {
+	auto unit = StringUtil::Lower(word);
+	if (unit.size() > 1 && unit.back() == 's') {
+		unit.pop_back();
+	}
+	static const unordered_set<string> UNITS = {"year", "month", "week", "day", "hour", "minute", "second",
+	                                            "millisecond", "microsecond"};
+	return UNITS.count(unit) ? unit : string();
+}
+
+//! [+|-] digits [. digits]: a value of a multi-unit interval
+bool IsIntervalNumber(const string &text) {
+	idx_t pos = !text.empty() && (text[0] == '+' || text[0] == '-') ? 1 : 0;
+	idx_t digits = 0, dots = 0;
+	for (; pos < text.size(); pos++) {
+		if (StringUtil::CharacterIsDigit(text[pos])) {
+			digits++;
+		} else if (text[pos] == '.' && dots == 0) {
+			dots++;
+		} else {
+			return false;
+		}
+	}
+	return digits > 0;
+}
+
+//! INTERVAL 'text' without a unit after it, read like IntervalUtils.stringToInterval: an optional leading `interval`,
+//! then pairs of a [+|-] number and a unit, separated by white space (a sign may stand apart from its number; only
+//! seconds take a fraction). `normalized` is the text for DuckDB's interval parser ("3 year -1 month"); false when the
+//! text is not such a string.
+bool ParseIntervalUnitsString(const string &text, string &normalized, vector<string> &units) {
+	vector<string> words;
+	string word;
+	for (idx_t k = 0; k <= text.size(); k++) {
+		if (k == text.size() || IntervalSpace(text[k])) {
+			if (!word.empty()) {
+				words.push_back(std::move(word));
+				word.clear();
 			}
 		} else {
-			units.push_back(words[i]);
+			word += text[k];
 		}
 	}
-	if (words.size() % 2 != 0) {
-		return string();
+	idx_t i = !words.empty() && StringUtil::Lower(words[0]) == "interval" ? 1 : 0;
+	if (i == words.size()) {
+		return false;
 	}
-	return IntervalLiteralRange(units);
+	while (i < words.size()) {
+		string number = words[i++];
+		if ((number == "+" || number == "-") && i < words.size()) {
+			number += words[i++];
+		}
+		if (!IsIntervalNumber(number) || i == words.size()) {
+			return false;
+		}
+		auto unit = IntervalUnitWord(words[i++]);
+		if (unit.empty() || (number.find('.') != string::npos && unit != "second")) {
+			return false;
+		}
+		normalized += (normalized.empty() ? "" : " ") + number + " " + unit;
+		units.push_back(unit);
+	}
+	return true;
+}
+
+//! Spark's multi-unit interval literal (INTERVAL 2 DAYS 3 HOURS, INTERVAL '5' DAY): the units are added up into a
+//! CalendarInterval and converted to the literal's ANSI type with exact arithmetic, so a sum past an Int of months or a
+//! Long of microseconds is an error when the statement is parsed
+void CheckIntervalLiteralOverflow(const vector<pair<string, string>> &values) {
+	hugeint_t months = 0, micros = 0;
+	for (auto &value : values) {
+		auto unit = IntervalUnitWord(value.second);
+		if (unit.empty() || value.first.find('.') != string::npos) {
+			return;
+		}
+		auto text = value.first[0] == '+' || value.first[0] == '-' ? value.first.substr(1) : value.first;
+		auto first_digit = text.find_first_not_of('0');
+		text = first_digit == string::npos ? "0" : text.substr(first_digit);
+		if (value.first[0] == '-') {
+			text = "-" + text;
+		}
+		hugeint_t amount;
+		if (text.size() > 21) {
+			// AstBuilder.visitMultiUnitsInterval: IntervalUtils' overflow, wrapped as _LEGACY_ERROR_TEMP_0062
+			throw ParserException("[_LEGACY_ERROR_TEMP_0062] Error parsing interval, %s.",
+			                      unit == "year" || unit == "month" ? "integer overflow" : "long overflow");
+		}
+		if (!TryCast::Operation(string_t(text), amount)) {
+			return;
+		}
+		if (unit == "year") {
+			months += amount * hugeint_t(12);
+		} else if (unit == "month") {
+			months += amount;
+		} else {
+			static const unordered_map<string, int64_t> FACTORS = {
+			    {"week", 7 * Interval::MICROS_PER_DAY}, {"day", Interval::MICROS_PER_DAY},
+			    {"hour", Interval::MICROS_PER_HOUR},     {"minute", Interval::MICROS_PER_MINUTE},
+			    {"second", Interval::MICROS_PER_SEC},    {"millisecond", Interval::MICROS_PER_MSEC},
+			    {"microsecond", 1}};
+			micros += amount * hugeint_t(FACTORS.at(unit));
+		}
+	}
+	if (months > hugeint_t(NumericLimits<int32_t>::Maximum()) || months < hugeint_t(NumericLimits<int32_t>::Minimum())) {
+		throw ParserException("[_LEGACY_ERROR_TEMP_0062] Error parsing interval, integer overflow.");
+	}
+	if (micros > hugeint_t(NumericLimits<int64_t>::Maximum()) || micros < hugeint_t(NumericLimits<int64_t>::Minimum())) {
+		throw ParserException("long overflow");
+	}
 }
 
 //===----------------------------------------------------------------------===//
@@ -1156,14 +1971,74 @@ bool IsGenerator(const string &name) {
 	       lower == "inline" || lower == "inline_outer" || lower == "stack" || lower == "json_tuple";
 }
 
+//! A window specification's Hive clauses (OVER (DISTRIBUTE BY a SORT BY b), OVER (CLUSTER BY a), also in a named
+//! WINDOW): PARTITION BY / ORDER BY (CLUSTER BY: PARTITION BY). Done before the query-level SORT / CLUSTER / DISTRIBUTE BY rewrites, which mean
+//! something else outside a window.
+void RewriteWindowSpecs(Tokens &ts) {
+	for (idx_t i = 0; i + 1 < ts.size(); i++) {
+		bool over = WordAt(ts, i, "OVER") && OpAt(ts, i + 1, "(");
+		bool named = WordAt(ts, i, "AS") && OpAt(ts, i + 1, "(") && i >= 2 && WordAt(ts, i - 2, "WINDOW");
+		if (!over && !named) {
+			continue;
+		}
+		auto close = SkipParens(ts, i + 1);
+		for (idx_t k = i + 2; k + 1 < close; k++) {
+			if (IsOp(ts[k], "(")) {
+				k = SkipParens(ts, k) - 1;
+				continue;
+			}
+			if (WordAt(ts, k, "DISTRIBUTE") && WordAt(ts, k + 1, "BY")) {
+				ts[k] = MatcherToken("PARTITION", ts[k].offset, TokenType::KEYWORD);
+			} else if (WordAt(ts, k, "SORT") && WordAt(ts, k + 1, "BY")) {
+				ts[k] = MatcherToken("ORDER", ts[k].offset, TokenType::KEYWORD);
+			} else if (WordAt(ts, k, "CLUSTER") && WordAt(ts, k + 1, "BY")) {
+				// CLUSTER BY x: PARTITION BY x only (AstBuilder.visitWindowDef: no order, so a ranking or offset
+				// function over it is not ordered)
+				ts[k] = MatcherToken("PARTITION", ts[k].offset, TokenType::KEYWORD);
+			}
+		}
+	}
+}
+//! ts[i] (a comma) separates the items of a FROM clause: going back at its parenthesis depth, a FROM comes before
+//! any other clause keyword
+static bool InFromList(const Tokens &ts, idx_t i) {
+	int64_t depth = 0;
+	for (idx_t k = i; k-- > 0;) {
+		if (OpAt(ts, k, ")")) {
+			depth++;
+		} else if (OpAt(ts, k, "(")) {
+			if (depth == 0) {
+				return false;
+			}
+			depth--;
+		} else if (depth == 0) {
+			if (WordAt(ts, k, "FROM")) {
+				return true;
+			}
+			for (auto word : {"SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "WINDOW", "QUALIFY",
+			                  "SET", "BY", "ON", "USING"}) {
+				if (WordAt(ts, k, word)) {
+					return false;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+
 void RewriteQueryClauses(Tokens &ts, bool strict) {
+	RewriteWindowSpecs(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
+		// the INTERVAL rewrites below leave ts[i] unchanged unless they replace it and continue
+		const bool is_interval = WordAt(ts, i, "INTERVAL");
 		// INTERVAL 5 DAYS 3 HOURS ... / INTERVAL -'100' YEAR -> INTERVAL '5 days 3 hours'
-		if (WordAt(ts, i, "INTERVAL")) {
+		if (is_interval) {
 			idx_t j = i + 1;
 			string text;
 			idx_t units = 0;
 			vector<string> unit_names;
+			vector<pair<string, string>> values;
 			bool fractional = false;
 			while (j + 1 < ts.size()) {
 				bool negative = false;
@@ -1179,10 +2054,25 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				if (ts[k].type == TokenType::NUMBER_LITERAL) {
 					number = ts[k].text;
 				} else if (ts[k].type == TokenType::STRING_LITERAL && ts[k].text.size() >= 2) {
-					number = ts[k].text.substr(1, ts[k].text.size() - 2);
-					StringUtil::Trim(number);
-					if (number.empty() || number.find_first_not_of("+-0123456789.") != string::npos) {
+					// INTERVAL '-\t 1' DAY: Spark reads the value with the unit appended ("-\t 1 day"), white space
+					// around the number and after its sign is allowed; anything but a number is an error
+					auto raw = ts[k].text.substr(1, ts[k].text.size() - 2);
+					number = TrimIntervalSpace(raw);
+					if (!number.empty() && (number[0] == '+' || number[0] == '-')) {
+						number = number.substr(0, 1) + TrimIntervalSpace(number.substr(1));
+					}
+					if (!IsIntervalNumber(number)) {
+						if (!IntervalUnitWord(ts[k + 1].text).empty() && !WordAt(ts, k + 2, "TO")) {
+							throw ParserException(QueryLocation(ts[k].offset, ts[k].text.size()),
+							                      "[_LEGACY_ERROR_TEMP_0026] Can only use numbers in the interval value "
+							                      "part for multiple unit value pairs interval form, but got invalid "
+							                      "value: %s",
+							                      SparkText(raw));
+						}
 						break;
+					}
+					if (number != raw) {
+						ts[k].text = "'" + number + "'";
 					}
 				} else {
 					break;
@@ -1205,10 +2095,12 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				}
 				text += (text.empty() ? "" : " ") + number + " " + unit;
 				unit_names.push_back(unit);
+				values.emplace_back(number, unit);
 				fractional = fractional || (number.find('.') != string::npos && IntervalLiteralRange({unit}) != "SECOND");
 				units++;
 				j = k + 2;
 			}
+			string mixed;
 			if (strict && units > 1) {
 				// Spark's interval literal has either year-month or day-time fields (a CalendarInterval mixing them
 				// does not exist since Spark 3.2)
@@ -1222,9 +2114,34 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					}
 				}
 				if (year_month && day_time) {
-					throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval %s",
-					                      text);
+					// a CalendarInterval only under spark.sql.legacy.interval.enabled, which the tokenizer cannot read:
+					// the grammar raises the error or takes the literal (ApplyLegacyIntervalToCall)
+					mixed = "MIXED [_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval " + text;
 				}
+			}
+			CheckIntervalLiteralOverflow(values);
+			if (strict && units == 0) {
+				// INTERVAL 10 NANOSECONDS / INTERVAL 1 fake_unit: Spark's grammar has no such unit
+				// (only a number right after INTERVAL: `interval - 1 FROM t` subtracts from a column named interval)
+				idx_t k = i + 1;
+				if (k + 1 < ts.size() && ts[k].type == TokenType::NUMBER_LITERAL && IsWord(ts[k + 1]) &&
+				    IntervalUnitWord(ts[k + 1].text).empty()) {
+					auto &word = ts[k + 1].text;
+					auto location = QueryLocation(ts[k + 1].offset, word.size());
+					if (StringUtil::CIEquals(word, "nanosecond") || StringUtil::CIEquals(word, "nanoseconds")) {
+						throw ParserException(location,
+						                      "[_LEGACY_ERROR_TEMP_0062] Error parsing ' %s %s' to interval, invalid unit "
+						                      "'%s'",
+						                      ts[k].text, word, word);
+					}
+					throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", word);
+				}
+			}
+			// INTERVAL 30 DAY day: a unit word after the literal is the column alias
+			if (units > 0 && j < ts.size() && IsWord(ts[j]) && !IntervalUnitWord(ts[j].text).empty() &&
+			    !WordAt(ts, j + 1, "TO")) {
+				auto as = Lex("AS", ts[j].offset);
+				ts.insert(ts.begin() + NumericCast<int64_t>(j), as.begin(), as.end());
 			}
 			// a fraction is only typed for seconds (Spark rejects INTERVAL 1.5 HOURS; DuckDB's value stays untyped)
 			auto range = fractional ? string() : IntervalLiteralRange(unit_names);
@@ -1232,7 +2149,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				Tokens replacement;
 				replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 				replacement.emplace_back(DuckStringLiteral(text), ts[i].offset, TokenType::STRING_LITERAL);
-				replacement = WrapIntervalLiteral(std::move(replacement), range.empty() ? "CALENDAR" : range,
+				replacement = WrapIntervalLiteral(std::move(replacement),
+				                                  !mixed.empty() ? mixed : range.empty() ? "CALENDAR" : range,
 				                                  ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, j, std::move(replacement));
@@ -1248,20 +2166,92 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				continue;
 			}
 		}
+		// interval(...) is a function call in Spark's grammar, and Spark has no such function
+		if (strict && is_interval && OpAt(ts, i + 1, "(") && !IntervalIsName(ts, i)) {
+			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+			                      "[UNRESOLVED_ROUTINE] Cannot resolve function `interval` on search path "
+			                      "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`].");
+		}
 		// INTERVAL [-]'str' UNIT TO UNIT
-		if (WordAt(ts, i, "INTERVAL")) {
+		if (is_interval) {
 			idx_t j = i + 1;
 			bool negate = false;
 			if (OpAt(ts, j, "-") || OpAt(ts, j, "+")) {
 				negate = OpAt(ts, j, "-");
 				j++;
 			}
+			if (j + 3 < ts.size() && (ts[j].type == TokenType::STRING_LITERAL || ts[j].type == TokenType::NUMBER_LITERAL) &&
+			    IsWord(ts[j + 1]) && WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
+				// AstBuilder.visitUnitToUnitInterval: the value must be a string, the pair one Spark has, and the
+				// literal a single from-to unit (unitInUnitToUnit: singular units only, a plural one is a syntax error)
+				auto from = StringUtil::Upper(ts[j + 1].text), to = StringUtil::Upper(ts[j + 3].text);
+				static const char *const UNITS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+				bool from_unit = false, to_unit = false, plural = false;
+				for (auto unit : UNITS) {
+					from_unit = from_unit || from == unit;
+					to_unit = to_unit || to == unit;
+					plural = plural || from == string(unit) + "S" || to == string(unit) + "S";
+				}
+				if (plural && (from_unit || from.back() == 'S') && (to_unit || to.back() == 'S')) {
+					// '1' MONTHS TO DAYS: Spark reads '1' MONTHS as a unit interval and fails at the second unit
+					throw ParserException(QueryLocation(ts[j + 3].offset, ts[j + 3].text.size()),
+					                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': extra input '%s'.",
+					                      ts[j + 3].text, ts[j + 3].text);
+				}
+				if (from_unit && to_unit) {
+					if (ts[j].type == TokenType::NUMBER_LITERAL) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0027] The value of from-to unit must be a string.");
+					}
+					static const vector<pair<string, string>> PAIRS = {
+					    {"YEAR", "MONTH"}, {"DAY", "HOUR"},   {"DAY", "MINUTE"},   {"DAY", "SECOND"},
+					    {"HOUR", "MINUTE"}, {"HOUR", "SECOND"}, {"MINUTE", "SECOND"}};
+					bool supported = false;
+					for (auto &pair : PAIRS) {
+						supported = supported || (pair.first == from && pair.second == to);
+					}
+					if (!supported) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0028] Intervals FROM %s TO %s are not supported.",
+						                      StringUtil::Lower(ts[j + 1].text), StringUtil::Lower(ts[j + 3].text));
+					}
+					if (j + 4 < ts.size() &&
+					    (ts[j + 4].type == TokenType::STRING_LITERAL || ts[j + 4].type == TokenType::NUMBER_LITERAL)) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0024] Can only have a single from-to unit in the "
+						                      "interval literal syntax.");
+					}
+				}
+			}
 			if (j + 3 < ts.size() && ts[j].type == TokenType::STRING_LITERAL && IsWord(ts[j + 1]) &&
 			    WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
 				auto text = ts[j].text.substr(1, ts[j].text.size() - 2);
 				string converted;
-				if (ConvertIntervalString(text, StringUtil::Upper(ts[j + 1].text), StringUtil::Upper(ts[j + 3].text),
-				                          negate, converted, QueryLocation(ts[j].offset, ts[j].text.size()))) {
+				auto from_unit = StringUtil::Upper(ts[j + 1].text), to_unit = StringUtil::Upper(ts[j + 3].text);
+				bool day_time = from_unit != "YEAR" && from_unit != "MONTH";
+				bool converts;
+				try {
+					converts = ConvertIntervalString(text, from_unit, to_unit, negate, converted,
+					                                 QueryLocation(ts[j].offset, ts[j].text.size()));
+				} catch (ParserException &e) {
+					if (!day_time || (lex_flags & SPARK_LEX_REPARSE)) {
+						throw;
+					}
+					// a day-time literal the strict pattern rejects may be what spark.sql.legacy.fromDayTimeString.enabled
+					// (a setting the tokenizer cannot read) accepts: the error is raised when the statement is bound,
+					// unless the grammar parses the statement again with the legacy pattern (ReparseWithLexSettings)
+					ErrorData error(e);
+					auto replacement = Lex("system . spark . interval_literal_error (", ts[i].offset);
+					replacement.emplace_back(DuckStringLiteral(error.RawMessage()), ts[j].offset,
+					                         TokenType::STRING_LITERAL);
+					// the message token keeps the literal's extent: the statement's location (the text a reparse
+					// reads) is computed from the tokens' extents
+					replacement.back().length = ts[j].length;
+					replacement.emplace_back(")", ts[j + 3].offset, TokenType::OPERATOR);
+					replacement.back().length = ts[j + 3].length;
+					auto size = replacement.size();
+					Replace(ts, i, j + 4, std::move(replacement));
+					i += size - 1;
+					continue;
+				}
+				if (converts) {
 					Tokens replacement;
 					replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 					replacement.emplace_back(DuckStringLiteral(converted), ts[j].offset, TokenType::STRING_LITERAL);
@@ -1269,6 +2259,14 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					                                  StringUtil::Upper(ts[j + 1].text) + " TO " +
 					                                      StringUtil::Upper(ts[j + 3].text),
 					                                  ts[i].offset);
+					// no token reaches past the text it replaces (the converted string is longer than the literal):
+					// the statement's location, the text a reparse reads, is computed from the tokens' extents
+					auto end = ts[j + 3].offset + ts[j + 3].length;
+					for (auto &token : replacement) {
+						if (token.offset + token.length > end) {
+							token.length = end > token.offset ? end - token.offset : 0;
+						}
+					}
 					auto size = replacement.size();
 					Replace(ts, i, j + 4, std::move(replacement));
 					i += size - 1;
@@ -1277,14 +2275,32 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			}
 		}
 		// INTERVAL 'n unit n unit ...': typed by the units in the string ('1 year 2 days' is a CalendarInterval)
-		if (WordAt(ts, i, "INTERVAL") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
-		    !(i + 2 < ts.size() && IsWord(ts[i + 2]) && !IntervalLiteralRange({ts[i + 2].text}).empty())) {
+		if (is_interval && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
+		    !(i + 2 < ts.size() && IsWord(ts[i + 2]) && !IntervalLiteralRange({ts[i + 2].text}).empty()) &&
+		    // Leave an unrecognized trailing qualifier for the grammar to diagnose.
+		    !WordAt(ts, i + 3, "TO")) {
 			auto text = ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2);
-			auto range = IntervalStringRange(text);
-			// Leave an unrecognized trailing qualifier for the grammar to diagnose.
-			if (!range.empty() || !WordAt(ts, i + 3, "TO")) {
+			string normalized;
+			vector<string> unit_names;
+			if (!ParseIntervalUnitsString(text, normalized, unit_names)) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i + 1].offset + ts[i + 1].text.size() - ts[i].offset),
+				                      "[INVALID_TYPED_LITERAL] The value of the typed literal \"INTERVAL\" is invalid: "
+				                      "'%s'.",
+				                      SparkText(text));
+			}
+			auto range = IntervalLiteralRange(unit_names);
+			string mixed;
+			if (strict && range.empty()) {
+				// year-month and day-time units together: a CalendarInterval only with legacy.interval.enabled (the
+				// grammar raises the error or takes the literal, ApplyLegacyIntervalToCall)
+				mixed = "MIXED [_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval '" +
+				        SparkText(text) + "'";
+			}
+			ts[i + 1].text = DuckStringLiteral(normalized);
+			{
 				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
-				auto replacement = WrapIntervalLiteral(std::move(literal), range.empty() ? "CALENDAR" : range, ts[i].offset);
+				auto replacement = WrapIntervalLiteral(std::move(literal),
+				                                       !mixed.empty() ? mixed : range.empty() ? "CALENDAR" : range, ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, i + 2, std::move(replacement));
 				i += size - 1;
@@ -1344,8 +2360,12 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				continue;
 			}
 		}
-		// FROM range(...) / JOIN range(...): Spark's range has a column named id
-		if ((WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN")) && WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(")) {
+		// FROM range(...) / JOIN range(...) / a FROM-list `, range(...)` / LATERAL range(...): Spark's range has a
+		// column named id
+		// (the cheap tests first: InFromList walks back through the statement)
+		if (WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(") &&
+		    (WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN") || WordAt(ts, i, "LATERAL") ||
+		     (OpAt(ts, i, ",") && InFromList(ts, i)))) {
 			auto offset = ts[i + 1].offset;
 			auto close = SkipParens(ts, i + 2);
 			idx_t args = 0, depth = 0;
@@ -1377,7 +2397,10 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			auto offset = ts[i + 1].offset;
 			Tokens replacement = Lex("( SELECT", offset);
 			replacement.insert(replacement.end(), ts.begin() + NumericCast<int64_t>(i + 1), ts.begin() + NumericCast<int64_t>(end));
-			auto tail = Lex(") AS __generator", offset);
+			// an alias of its own (explode(...) AS e(v)) names the derived table
+			bool aliased = (WordAt(ts, end, "AS") && end + 1 < ts.size() && ts[end + 1].type == TokenType::IDENTIFIER) ||
+			               (end < ts.size() && ts[end].type == TokenType::IDENTIFIER);
+			auto tail = Lex(aliased ? ")" : ") AS __generator", offset);
 			replacement.insert(replacement.end(), tail.begin(), tail.end());
 			Replace(ts, i + 1, end, replacement);
 			continue;
@@ -1386,6 +2409,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 		// SELECT * FROM VALUES ..., which takes Spark's alias and column names (col1, col2, ...)
 		if (WordAt(ts, i, "VALUES") && OpAt(ts, i + 1, "(") &&
 		    (i == 0 || WordAt(ts, i - 1, "AS") || OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ";") || WordAt(ts, i - 1, "UNION") ||
+		     WordAt(ts, i - 1, "DESCRIBE") ||
 		     WordAt(ts, i - 1, "INTERSECT") || WordAt(ts, i - 1, "EXCEPT") || WordAt(ts, i - 1, "MINUS") ||
 		     ((WordAt(ts, i - 1, "ALL") || WordAt(ts, i - 1, "DISTINCT")) && i >= 2 &&
 		      (WordAt(ts, i - 2, "UNION") || WordAt(ts, i - 2, "INTERSECT") || WordAt(ts, i - 2, "EXCEPT") ||
@@ -1488,7 +2512,21 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				ts.insert(ts.begin() + NumericCast<int64_t>(end), MatcherToken(")", offset, TokenType::OPERATOR));
 				auto open = Lex(kind + " (", ts[list_start].offset);
 				ts.insert(ts.begin() + NumericCast<int64_t>(list_start), open.begin(), open.end());
-			} else if (WordAt(ts, end, "GROUPING") && WordAt(ts, end + 1, "SETS") && end > list_start) {
+			} else if (WordAt(ts, end, "GROUPING") && WordAt(ts, end + 1, "SETS") && end > list_start &&
+			           !OpAt(ts, end - 1, ",")) {
+				// the legacy form only: `GROUP BY a, GROUPING SETS (...)` (a comma) crosses a with the sets. Spark's
+				// GroupingSets(sets, a, b): a and b are the grouping columns (NULL in a set without them, and the
+				// order of grouping__id); SimpleSelectPost takes them from the marker
+				// GROUP BY GROUPING SETS (...), __spark_grouping_list(a, b)
+				if (OpAt(ts, end + 2, "(")) {
+					auto sets_end = SkipParens(ts, end + 2);
+					Tokens list(ts.begin() + NumericCast<int64_t>(list_start), ts.begin() + NumericCast<int64_t>(end));
+					auto marker = Lex(", __spark_grouping_list (", ts[sets_end - 1].offset);
+					marker.insert(marker.end(), list.begin(), list.end());
+					auto close = Lex(")", ts[sets_end - 1].offset);
+					marker.insert(marker.end(), close.begin(), close.end());
+					ts.insert(ts.begin() + NumericCast<int64_t>(sets_end), marker.begin(), marker.end());
+				}
 				Erase(ts, list_start, end);
 			}
 			continue;
@@ -1590,14 +2628,321 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 // Statement rewrites. `ts` holds one statement (without terminator).
 //===----------------------------------------------------------------------===//
 
-//! Removes Spark table/view/database options that have no DuckDB meaning.
-//! USING provider of CREATE TABLE stays: the grammar parses it (SpUsingClause) and spark_strict decides from it.
-void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
+//! The value of a string literal token (DuckDB spelling after RewriteLiterals), or the token's text
+string LiteralText(const MatcherToken &t) {
+	if (t.type == TokenType::STRING_LITERAL && t.text.size() >= 2 && t.text[0] == '\'') {
+		return StringUtil::Replace(t.text.substr(1, t.text.size() - 2), "''", "'");
+	}
+	if (t.text.size() >= 2 && t.text[0] == '`' && t.text.back() == '`') {
+		return StringUtil::Replace(t.text.substr(1, t.text.size() - 2), "``", "`");
+	}
+	if (t.text.size() >= 2 && t.text[0] == '"' && t.text.back() == '"') {
+		return StringUtil::Replace(t.text.substr(1, t.text.size() - 2), "\"\"", "\"");
+	}
+	return t.text;
+}
+
+//! The statement text as written from the start of ts[from] to the end of ts[to - 1] (tokens joined by spaces when
+//! the text is not known)
+string SourceText(const Tokens &ts, idx_t from, idx_t to) {
+	if (from >= to) {
+		return string();
+	}
+	if (current_sql) {
+		auto &sql = *current_sql;
+		auto begin = ts[from].offset;
+		auto end = ts[to - 1].offset + ts[to - 1].length;
+		bool written = true;
+		for (idx_t k = from; k < to; k++) {
+			written = written && ts[k].length > 0;
+		}
+		if (written && begin <= end && end <= sql.size()) {
+			return sql.substr(begin, end - begin);
+		}
+	}
+	return Join(ts, from, to, " ");
+}
+
+string JsonQuote(const string &value) {
+	string out = "\"";
+	for (auto c : value) {
+		switch (c) {
+		case '"':
+			out += "\\\"";
+			break;
+		case '\\':
+			out += "\\\\";
+			break;
+		case '\n':
+			out += "\\n";
+			break;
+		case '\r':
+			out += "\\r";
+			break;
+		case '\t':
+			out += "\\t";
+			break;
+		default:
+			if (static_cast<unsigned char>(c) < 0x20) {
+				char buffer[8];
+				snprintf(buffer, sizeof(buffer), "\\u%04x", static_cast<unsigned char>(c));
+				out += buffer;
+			} else {
+				out += c;
+			}
+		}
+	}
+	return out + "\"";
+}
+
+string JsonList(const vector<string> &values) {
+	string out = "[";
+	for (idx_t i = 0; i < values.size(); i++) {
+		out += (i ? "," : "") + JsonQuote(values[i]);
+	}
+	return out + "]";
+}
+
+string JsonPairs(const vector<pair<string, string>> &values) {
+	string out = "[";
+	for (idx_t i = 0; i < values.size(); i++) {
+		out += string(i ? "," : "") + "[" + JsonQuote(values[i].first) + "," + JsonQuote(values[i].second) + "]";
+	}
+	return out + "]";
+}
+
+//! Spark's propertyList `(key [=] value, ...)` (OPTIONS, TBLPROPERTIES, DBPROPERTIES; values are optional, as in
+//! UNSET TBLPROPERTIES and partition specs) between ts[open] == '(' and its closing parenthesis. A value is
+//! unquoted, a boolean lower-cased (Spark's visitPropertyValue); a missing value is a NULL `has_value`.
+struct SparkProperty {
+	string key;
+	string value;
+	bool has_value = false;
+	//! the value was a string literal (a partition value: Spark keeps other literals' text)
+	bool string_value = false;
+	//! the value's tokens as written, without white space (ParserRuleContext.getText)
+	string raw;
+	//! the value is the NULL literal
+	bool null_literal = false;
+};
+
+vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
+	vector<SparkProperty> result;
+	auto close = SkipParens(ts, open);
+	if (close <= open + 1) {
+		return result;
+	}
+	idx_t item = open + 1;
+	auto finish_item = [&](idx_t end) {
+		if (end <= item) {
+			return;
+		}
+		SparkProperty property;
+		idx_t key_end = end;
+		for (idx_t k = item; k < end; k++) {
+			if (IsOp(ts[k], "=")) {
+				key_end = k;
+				break;
+			}
+		}
+		idx_t value_start = key_end + 1;
+		if (key_end == end && end - item >= 2) {
+			auto &last = ts[end - 1];
+			bool literal = last.type == TokenType::STRING_LITERAL || last.type == TokenType::NUMBER_LITERAL ||
+			               IsWord(last, "TRUE") || IsWord(last, "FALSE") || IsOp(last, "-");
+			if (literal && !OpAt(ts, end - 2, ".")) {
+				key_end = end - 1;
+				value_start = end - 1;
+				if (OpAt(ts, end - 2, "-") || OpAt(ts, end - 2, "+")) {
+					key_end = end - 2;
+					value_start = end - 2;
+				}
+			}
+		}
+		if (key_end - item == 1) {
+			property.key = LiteralText(ts[item]);
+		} else {
+			for (idx_t k = item; k < key_end; k++) {
+				property.key += IsOp(ts[k], ".") ? "." : LiteralText(ts[k]);
+			}
+		}
+		if (value_start < end) {
+			property.has_value = true;
+			for (idx_t k = value_start; k < end; k++) {
+				property.raw += ts[k].text;
+			}
+			property.null_literal = end - value_start == 1 && IsWord(ts[value_start], "NULL");
+			if (end - value_start == 1) {
+				auto &value = ts[value_start];
+				property.string_value = value.type == TokenType::STRING_LITERAL;
+				property.value = LiteralText(value);
+				if (IsWord(value, "TRUE") || IsWord(value, "FALSE")) {
+					property.value = StringUtil::Lower(property.value);
+				}
+			} else {
+				// a typed literal (TIMESTAMP '...', rewritten into a cast of its string): the string is the value
+				idx_t strings = 0;
+				string text;
+				for (idx_t k = value_start; k < end; k++) {
+					if (ts[k].type == TokenType::STRING_LITERAL) {
+						strings++;
+						text = LiteralText(ts[k]);
+					}
+					property.value += ts[k].text;
+				}
+				if (strings == 1 && ts[value_start].type != TokenType::STRING_LITERAL) {
+					property.value = text;
+					property.string_value = true;
+				}
+			}
+		}
+		result.push_back(std::move(property));
+	};
 	int64_t depth = 0;
+	for (idx_t k = open + 1; k + 1 < close; k++) {
+		if (IsOp(ts[k], "(")) {
+			depth++;
+		} else if (IsOp(ts[k], ")")) {
+			depth--;
+		} else if (depth == 0 && IsOp(ts[k], ",")) {
+			finish_item(k);
+			item = k + 1;
+		}
+	}
+	finish_item(close - 1);
+	return result;
+}
+
+vector<pair<string, string>> PropertyPairs(const vector<SparkProperty> &properties) {
+	vector<pair<string, string>> result;
+	for (auto &property : properties) {
+		result.emplace_back(property.key, property.value);
+	}
+	return result;
+}
+
+//! The column names of a parenthesized list at ts[open] (`(a, b)`, `(a ASC, b)`, Hive's `(a STRING, b INT)`): the first
+//! word of each item
+vector<string> ColumnNameList(const Tokens &ts, idx_t open, bool *has_transform = nullptr) {
+	vector<string> result;
+	auto close = SkipParens(ts, open);
+	int64_t depth = 0;
+	bool first = true;
+	for (idx_t k = open + 1; k + 1 < close; k++) {
+		if (IsOp(ts[k], "(")) {
+			depth++;
+			if (depth == 1 && has_transform) {
+				*has_transform = true;
+			}
+			continue;
+		}
+		if (IsOp(ts[k], ")")) {
+			depth--;
+			continue;
+		}
+		if (depth == 0 && IsOp(ts[k], ",")) {
+			first = true;
+			continue;
+		}
+		if (depth == 0 && first) {
+			string name = LiteralText(ts[k]);
+			// a.b: a nested field reference
+			while (OpAt(ts, k + 1, ".") && k + 2 + 1 < close) {
+				name += "." + LiteralText(ts[k + 2]);
+				k += 2;
+			}
+			result.push_back(name);
+			first = false;
+		}
+	}
+	return result;
+}
+
+static const char *HIVE_TABLE_ERROR =
+    "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable "
+    "it, please set \"spark.sql.catalogImplementation\" to \"hive\".";
+
+//! Spark metadata of a CREATE TABLE / VIEW / DATABASE statement that DuckDB's catalog has no field for, collected
+//! from the options the tokenizer removes (see docs/plans/spark-parity: the metadata store). Handed to the grammar as
+//! one clause `SPARK_META ( 'key' 'value' , ... )`; the CREATE hook moves it into the entry's tags and comments.
+struct SparkCreateMeta {
+	vector<pair<string, string>> items;
+	void Add(const string &key, const string &value) {
+		items.emplace_back(key, value);
+	}
+	Tokens Clause(idx_t offset) const {
+		Tokens result;
+		if (items.empty()) {
+			return result;
+		}
+		result.emplace_back("SPARK_META", offset, TokenType::KEYWORD);
+		result.emplace_back("(", offset, TokenType::OPERATOR);
+		for (idx_t i = 0; i < items.size(); i++) {
+			if (i > 0) {
+				result.emplace_back(",", offset, TokenType::OPERATOR);
+			}
+			result.emplace_back(DuckStringLiteral(items[i].first), offset, TokenType::STRING_LITERAL);
+			result.emplace_back(DuckStringLiteral(items[i].second), offset, TokenType::STRING_LITERAL);
+		}
+		result.emplace_back(")", offset, TokenType::OPERATOR);
+		for (auto &token : result) {
+			token.length = 0;
+		}
+		return result;
+	}
+};
+
+//! Removes Spark table/view/database options that have no DuckDB meaning, recording them in `meta` (when given).
+//! USING provider of CREATE TABLE stays: the grammar parses it (SpUsingClause) and spark_strict decides from it.
+//! Returns the index of the top-level AS (the query of CREATE ... AS), or ts.size().
+string RelationName(const Tokens &ts, idx_t &i);
+string SparkTableText(const string &name);
+
+idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkCreateMeta *meta = nullptr) {
+	string create_table_text;
+	if (keep_using && meta) {
+		idx_t k = start;
+		if (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS")) {
+			k += 3;
+		}
+		create_table_text = SparkTableText(RelationName(ts, k));
+	}
+	int64_t depth = 0;
+	// the brackets of a nested type: a COMMENT inside belongs to a struct field
+	int64_t angle = 0;
+	string column;
+	bool column_next = false;
+	vector<pair<string, string>> column_comments;
+	vector<pair<string, string>> column_defaults;
+	vector<pair<string, string>> options, properties, db_properties;
+	auto finish = [&](idx_t as_position) {
+		if (!meta) {
+			return as_position;
+		}
+		if (!options.empty()) {
+			meta->Add("options", JsonPairs(options));
+		}
+		if (!properties.empty()) {
+			meta->Add("tblproperties", JsonPairs(properties));
+		}
+		if (!db_properties.empty()) {
+			meta->Add("dbproperties", JsonPairs(db_properties));
+		}
+		if (!column_comments.empty()) {
+			meta->Add("column_comments", JsonPairs(column_comments));
+		}
+		if (!column_defaults.empty()) {
+			meta->Add("column_defaults", JsonPairs(column_defaults));
+		}
+		return as_position;
+	};
 	for (idx_t i = start; i < ts.size();) {
 		auto &t = ts[i];
 		if (IsOp(t, "(")) {
 			depth++;
+			if (depth == 1 && angle == 0) {
+				column_next = true;
+			}
 			i++;
 			continue;
 		}
@@ -1606,12 +2951,67 @@ void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 			i++;
 			continue;
 		}
-		if (depth == 0 && IsWord(t, "AS")) {
-			// the query of CREATE ... AS SELECT starts here
-			return;
+		if (depth == 1 && IsOp(t, "<") && i > start &&
+		    (IsWord(ts[i - 1], "ARRAY") || IsWord(ts[i - 1], "MAP") || IsWord(ts[i - 1], "STRUCT"))) {
+			angle++;
+		} else if (depth == 1 && angle > 0 && IsOp(t, ">")) {
+			angle--;
+		} else if (depth == 1 && angle > 0 && IsOp(t, ">>")) {
+			angle = MaxValue<int64_t>(angle - 2, 0);
+		}
+		if (depth == 1 && angle == 0 && IsOp(t, ",")) {
+			column_next = true;
+			i++;
+			continue;
+		}
+		if (depth == 1 && column_next) {
+			column = LiteralText(t);
+			column_next = false;
+			i++;
+			continue;
+		}
+		if (depth == 0 && (IsWord(t, "AS") || (keep_using && (IsWord(t, "SELECT") || IsWord(t, "WITH") ||
+		                                                      IsWord(t, "VALUES") || IsWord(t, "FROM"))))) {
+			// the query of CREATE ... AS SELECT starts here (CREATE TABLE: AS is optional)
+			return finish(i);
 		}
 		if (depth <= 1 && IsWord(t, "COMMENT") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL) {
+			if (meta && depth == 0) {
+				meta->Add("comment", LiteralText(ts[i + 1]));
+			} else if (meta && depth == 1 && angle == 0 && !column.empty()) {
+				column_comments.emplace_back(column, LiteralText(ts[i + 1]));
+			}
 			Erase(ts, i, i + 2);
+			continue;
+		}
+		if (meta && keep_using && depth == 1 && angle == 0 && IsWord(t, "GENERATED") && WordAt(ts, i + 1, "ALWAYS") &&
+		    WordAt(ts, i + 2, "AS")) {
+			throw BinderException("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table %s does not "
+			                      "support generated columns. Please check the current catalog and namespace to make "
+			                      "sure the qualified table name is expected, and also check the catalog implementation "
+			                      "which is configured by \"spark.sql.catalog\".",
+			                      create_table_text);
+		}
+		if (meta && depth == 1 && angle == 0 && IsWord(t, "DEFAULT") && !column.empty()) {
+			// the default's text as written (Spark's DESCRIBE prints it)
+			idx_t k = i + 1;
+			int64_t inner = 0;
+			while (k < ts.size() && !IsEnd(ts[k])) {
+				if (IsOp(ts[k], "(")) {
+					inner++;
+				} else if (IsOp(ts[k], ")")) {
+					if (inner == 0) {
+						break;
+					}
+					inner--;
+				} else if (inner == 0 && (IsOp(ts[k], ",") || IsWord(ts[k], "COMMENT") || IsWord(ts[k], "NOT") ||
+				                          IsWord(ts[k], "PRIMARY") || IsWord(ts[k], "GENERATED"))) {
+					break;
+				}
+				k++;
+			}
+			column_defaults.emplace_back(column, SourceText(ts, i + 1, k));
+			i = k;
 			continue;
 		}
 		if (depth != 0) {
@@ -1619,28 +3019,120 @@ void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 			continue;
 		}
 		if (keep_using && IsWord(t, "USING")) {
+			if (meta && i + 1 < ts.size()) {
+				string provider;
+				for (idx_t k = i + 1; k < ts.size() && (k == i + 1 || OpAt(ts, k, ".") || OpAt(ts, k - 1, ".")); k++) {
+					provider += IsOp(ts[k], ".") ? "." : LiteralText(ts[k]);
+				}
+				meta->Add("provider", provider);
+			}
 			i++;
 			continue;
 		}
+		if (meta && keep_using && IsWord(t, "SKEWED") && WordAt(ts, i + 1, "BY")) {
+			// a Hive skew spec: SparkSqlParser's visitCreateTable rejects it
+			throw ParserException(QueryLocation(t.offset, t.text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TABLE ... SKEWED BY.");
+		}
+		if (meta && keep_using && ((IsWord(t, "STORED") && WordAt(ts, i + 1, "BY")) ||
+		                           (IsWord(t, "ROW") && WordAt(ts, i + 1, "FORMAT")))) {
+			if (IsWord(t, "STORED")) {
+				throw ParserException(QueryLocation(t.offset, t.text.size()),
+				                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: STORED BY.");
+			}
+			throw ParserException(QueryLocation(t.offset, t.text.size()), HIVE_TABLE_ERROR);
+		}
+		if (meta && keep_using && IsWord(t, "STORED") && WordAt(ts, i + 1, "AS")) {
+			// a Hive table: Spark without Hive support rejects it (also in the lenient dialect: it would be a table
+			// of another meaning, plan section 2)
+			throw ParserException(QueryLocation(t.offset, t.text.size()), HIVE_TABLE_ERROR);
+		}
 		if ((IsWord(t, "USING") || IsWord(t, "STORED")) && i + 1 < ts.size()) {
 			auto skip = IsWord(t, "STORED") ? 3 : 2;
+			if (meta) {
+				meta->Add(IsWord(t, "STORED") ? "stored_as" : "provider",
+				          LiteralText(ts[MinValue<idx_t>(i + skip - 1, ts.size() - 1)]));
+			}
 			Erase(ts, i, MinValue<idx_t>(i + skip, ts.size()));
 			continue;
 		}
 		if (IsWord(t, "LOCATION") && i + 1 < ts.size()) {
+			if (meta) {
+				meta->Add("location", LiteralText(ts[i + 1]));
+			}
 			Erase(ts, i, i + 2);
 			continue;
 		}
 		if ((IsWord(t, "PARTITIONED") || IsWord(t, "SORTED")) && WordAt(ts, i + 1, "BY")) {
-			Erase(ts, i, SkipParens(ts, i + 2));
+			auto end = SkipParens(ts, i + 2);
+			// Hive's typed form PARTITIONED BY (p STRING, ...): the columns are added to the table's columns
+			Tokens typed_columns;
+			if (meta && IsWord(t, "PARTITIONED")) {
+				bool transform = false;
+				auto columns = ColumnNameList(ts, i + 2, &transform);
+				if (transform) {
+					// years(ts), bucket(4, a), ...: v2 tables only
+					auto text = SourceText(ts, i + 3, end - 1);
+					throw BinderException("[_LEGACY_ERROR_TEMP_2067] Unsupported partition transform: %s.", text);
+				}
+				meta->Add("partition_columns", JsonList(columns));
+				int64_t inner = 0;
+				idx_t item = i + 3;
+				for (idx_t k = i + 3; k < end && !transform; k++) {
+					if (IsOp(ts[k], "(") || IsOp(ts[k], "<")) {
+						inner++;
+					} else if (IsOp(ts[k], ")") || IsOp(ts[k], ">")) {
+						if (inner == 0) {
+							if (k > item + 1) {
+								typed_columns.emplace_back(",", ts[k].offset, TokenType::OPERATOR);
+								typed_columns.insert(typed_columns.end(), ts.begin() + NumericCast<int64_t>(item),
+								                     ts.begin() + NumericCast<int64_t>(k));
+							}
+							break;
+						}
+						inner--;
+					} else if (inner == 0 && IsOp(ts[k], ",")) {
+						if (k > item + 1) {
+							typed_columns.emplace_back(",", ts[k].offset, TokenType::OPERATOR);
+							typed_columns.insert(typed_columns.end(), ts.begin() + NumericCast<int64_t>(item),
+							                     ts.begin() + NumericCast<int64_t>(k));
+						}
+						item = k + 1;
+					}
+				}
+			}
+			Erase(ts, i, end);
+			idx_t list = start;
+			if (WordAt(ts, list, "IF") && WordAt(ts, list + 1, "NOT") && WordAt(ts, list + 2, "EXISTS")) {
+				list += 3;
+			}
+			while (list + 1 < ts.size() && OpAt(ts, list + 1, ".")) {
+				list += 2;
+			}
+			list++;
+			if (!typed_columns.empty() && OpAt(ts, list, "(") && !WordAt(ts, list + 1, "SELECT")) {
+				// after the table name: its column list
+				auto close = SkipParens(ts, list);
+				ts.insert(ts.begin() + NumericCast<int64_t>(close - 1), typed_columns.begin(), typed_columns.end());
+				i += typed_columns.size();
+			}
 			continue;
 		}
 		if (IsWord(t, "CLUSTERED") && WordAt(ts, i + 1, "BY")) {
 			auto end = SkipParens(ts, i + 2);
+			if (meta) {
+				meta->Add("bucket_columns", JsonList(ColumnNameList(ts, i + 2)));
+			}
 			if (WordAt(ts, end, "SORTED") && WordAt(ts, end + 1, "BY")) {
+				if (meta) {
+					meta->Add("sort_columns", JsonList(ColumnNameList(ts, end + 2)));
+				}
 				end = SkipParens(ts, end + 2);
 			}
 			if (WordAt(ts, end, "INTO") && WordAt(ts, end + 2, "BUCKETS")) {
+				if (meta) {
+					meta->Add("num_buckets", ts[end + 1].text);
+				}
 				end += 3;
 			}
 			Erase(ts, i, end);
@@ -1648,12 +3140,18 @@ void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 		}
 		if (IsWord(t, "TBLPROPERTIES") || IsWord(t, "OPTIONS") || IsWord(t, "DBPROPERTIES")) {
 			auto begin = (i > start && IsWord(ts[i - 1], "WITH")) ? i - 1 : i;
+			if (meta) {
+				auto pairs = PropertyPairs(PropertyList(ts, i + 1));
+				auto &target = IsWord(t, "OPTIONS") ? options : IsWord(t, "DBPROPERTIES") ? db_properties : properties;
+				target.insert(target.end(), pairs.begin(), pairs.end());
+			}
 			Erase(ts, begin, SkipParens(ts, i + 1));
 			i = begin;
 			continue;
 		}
 		i++;
 	}
+	return finish(ts.size());
 }
 
 Tokens EmptyResult(idx_t offset) {
@@ -1687,11 +3185,2922 @@ void Append(Tokens &target, const Tokens &source) {
 	target.insert(target.end(), source.begin(), source.end());
 }
 
+//! A table name of 1 to 3 parts at ts[i] (`t`, `db.t`, `cat.db.t`, backquoted parts) as a DuckDB qualified name
+//! string (each part double-quoted); `i` moves past it. Empty when there is none.
+string RelationName(const Tokens &ts, idx_t &i) {
+	vector<string> parts;
+	idx_t k = i;
+	while (k < ts.size() && (ts[k].type == TokenType::IDENTIFIER || ts[k].type == TokenType::KEYWORD)) {
+		parts.push_back(LiteralText(ts[k]));
+		k++;
+		if (!OpAt(ts, k, ".") || parts.size() == 3) {
+			break;
+		}
+		k++;
+	}
+	if (parts.empty()) {
+		return string();
+	}
+	// spark_catalog is the session catalog: the current DuckDB database
+	if (parts.size() == 3 && StringUtil::CIEquals(parts[0], "spark_catalog")) {
+		parts.erase(parts.begin());
+	}
+	string result;
+	for (auto &part : parts) {
+		result += (result.empty() ? "" : ".") + string("\"") + StringUtil::Replace(part, "\"", "\"\"") + "\"";
+	}
+	i = k;
+	return result;
+}
+
+//! The string a number literal of a partition spec becomes by default: CAST(literal AS STRING) of the literal Spark's
+//! parser builds (05 -> 5, 1.50 -> 1.50, 10L -> 10, 1e2 -> 100.0); empty when the text is no number literal
+string PartitionNumberText(const string &raw) {
+	// [+-] digits [. digits] [e [+-] digits] [L | S | Y | D | F | BD], scanned by hand (no std::regex: it recurses per
+	// character, and a partition value can be long)
+	idx_t i = 0, n = raw.size();
+	string sign;
+	if (i < n && (raw[i] == '+' || raw[i] == '-')) {
+		sign = raw[i] == '-' ? "-" : "";
+		i++;
+	}
+	idx_t int_start = i;
+	while (i < n && StringUtil::CharacterIsDigit(raw[i])) {
+		i++;
+	}
+	auto integer = raw.substr(int_start, i - int_start);
+	bool fraction = false;
+	string digits;
+	if (i < n && raw[i] == '.') {
+		fraction = true;
+		idx_t start = ++i;
+		while (i < n && StringUtil::CharacterIsDigit(raw[i])) {
+			i++;
+		}
+		digits = raw.substr(start, i - start);
+	}
+	if (integer.empty() && digits.empty()) {
+		return string();
+	}
+	bool exponent = false;
+	if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+		idx_t j = i + 1;
+		if (j < n && (raw[j] == '+' || raw[j] == '-')) {
+			j++;
+		}
+		if (j >= n || !StringUtil::CharacterIsDigit(raw[j])) {
+			return string();
+		}
+		while (j < n && StringUtil::CharacterIsDigit(raw[j])) {
+			j++;
+		}
+		exponent = true;
+		i = j;
+	}
+	auto suffix = StringUtil::Upper(raw.substr(i));
+	if (!suffix.empty() && suffix != "L" && suffix != "S" && suffix != "Y" && suffix != "D" && suffix != "F" &&
+	    suffix != "BD") {
+		return string();
+	}
+	if (suffix == "D" || suffix == "F" || (exponent && suffix != "BD")) {
+		auto number = Value(raw.substr(0, i)).DefaultTryCastAs(LogicalType::DOUBLE);
+		if (!number || number->IsNull()) {
+			return string();
+		}
+		return SparkJavaDoubleString(number->GetValue<double>(), suffix == "F");
+	}
+	if (exponent) {
+		return string(); // a BigDecimal with an exponent: not worked out here
+	}
+	auto first = integer.find_first_not_of('0');
+	integer = first == string::npos ? "0" : integer.substr(first);
+	if (fraction && (suffix.empty() || suffix == "BD")) {
+		// a decimal literal: BigDecimal's text keeps the fraction digits as written
+		auto text = integer + (digits.empty() ? "" : "." + digits);
+		return text.find_first_not_of("0.") == string::npos ? text : sign + text;
+	}
+	if (fraction) {
+		return string();
+	}
+	return integer == "0" ? integer : sign + integer;
+}
+
+//! A suffixed number literal (10L, 1.5D) as the tokenizer's earlier pass wrote it:
+//! system.spark.typed_literal(CAST(<n>AS<TYPE>)) / floating_literal(...), back to its text; empty when it is not one
+string SuffixedNumberText(const string &raw) {
+	for (auto prefix : {"system.spark.typed_literal(CAST(", "system.spark.floating_literal(CAST("}) {
+		if (!StringUtil::StartsWith(raw, prefix) || !StringUtil::EndsWith(raw, "))")) {
+			continue;
+		}
+		auto body = raw.substr(strlen(prefix), raw.size() - strlen(prefix) - 2);
+		auto as = body.rfind("AS");
+		if (as == string::npos) {
+			return string();
+		}
+		auto type = body.substr(as + 2);
+		auto number = body.substr(0, as);
+		string suffix = type == "BIGINT"     ? "L"
+		                : type == "SMALLINT" ? "S"
+		                : type == "TINYINT"  ? "Y"
+		                : type == "DOUBLE"   ? "D"
+		                : type == "FLOAT"    ? "F"
+		                                     : "";
+		return suffix.empty() || number.empty() ? string() : number + suffix;
+	}
+	return string();
+}
+
+//! A partition spec's values as Spark's parser reads them (AstBuilder.visitStringConstant): a string literal is its
+//! text; the NULL literal is NULL, or the string 'null' under spark.sql.legacy.parseNullPartitionSpecAsStringLiteral;
+//! another literal is CAST(literal AS STRING), or its text as written under
+//! spark.sql.legacy.keepPartitionSpecAsStringLiteral. Both settings are read when the statement is parsed: the
+//! tokenizer has no connection, so the grammar parses a statement with a partition spec again with them in effect
+//! (ReparseWithLexSettings). A NULL value is "\x01null".
+vector<SparkProperty> PartitionSpecList(const Tokens &ts, idx_t open) {
+	auto properties = PropertyList(ts, open);
+	for (auto &property : properties) {
+		if (property.key.empty()) {
+			// `PARTITION (= 'v')`: Spark's partitionSpec needs a column name (PARSE_SYNTAX_ERROR, live 3.5.10); an empty
+			// key would become a zero-length column reference in the rewritten statement (TRUNCATE ... PARTITION's
+			// DELETE: an INTERNAL "BindingAlias is not set", nightly fuzz)
+			throw ParserException(QueryLocation(ts[open].offset, 1), "[PARSE_SYNTAX_ERROR] Syntax error at or near '='.");
+		}
+		if (!property.has_value || property.string_value) {
+			continue;
+		}
+		// a suffixed number literal (10L, 1.5D) arrives as the typed literal an earlier pass wrote for it
+		auto suffixed = SuffixedNumberText(property.raw);
+		if (!suffixed.empty()) {
+			property.raw = suffixed;
+		}
+		if (property.null_literal) {
+			if (lex_flags & SPARK_LEX_NULL_PARTITION_SPEC_STRING) {
+				property.value = "null";
+				property.string_value = true;
+			} else {
+				property.value = string("\x01null", 5);
+			}
+			continue;
+		}
+		if (lex_flags & SPARK_LEX_KEEP_PARTITION_SPEC) {
+			property.value = property.raw;
+			continue;
+		}
+		auto text = PartitionNumberText(property.raw);
+		if (!text.empty()) {
+			property.value = text;
+		}
+	}
+	return properties;
+}
+
+//! A partition spec `(k = v, k2 = v2, k3)` as JSON pairs (a key without a value has the value NULL, written as
+//! the JSON string "\u0000null")
+string PartitionSpecJson(const Tokens &ts, idx_t open) {
+	vector<pair<string, string>> pairs;
+	for (auto &property : PartitionSpecList(ts, open)) {
+		pairs.emplace_back(property.key, property.has_value ? property.value : string("\x01null", 5));
+	}
+	return JsonPairs(pairs);
+}
+
+//! SELECT * FROM system.spark.<function>(<arguments>): a catalog command (spark_catalog.cpp)
+Tokens CatalogCall(const string &function, const vector<string> &arguments, idx_t offset) {
+	Tokens result = Lex("SELECT * FROM system . spark . " + function + " (", offset);
+	for (idx_t i = 0; i < arguments.size(); i++) {
+		if (i > 0) {
+			result.emplace_back(",", offset, TokenType::OPERATOR);
+		}
+		auto &argument = arguments[i];
+		if (!argument.empty() && argument[0] == '\'') {
+			MatcherToken token(argument, offset, TokenType::STRING_LITERAL);
+			token.length = 0;
+			result.push_back(std::move(token));
+		} else {
+			auto lexed = Lex(argument, offset);
+			Append(result, lexed);
+		}
+	}
+	result.emplace_back(")", offset, TokenType::OPERATOR);
+	for (auto &token : result) {
+		token.length = 0;
+	}
+	return result;
+}
+
+//! `[LIKE] 'pattern'` at ts[i] (SHOW ... LIKE): the pattern as a string literal, or NULL; `i` moves past it
+string ShowPattern(const Tokens &ts, idx_t &i) {
+	idx_t k = i;
+	if (WordAt(ts, k, "LIKE")) {
+		k++;
+	}
+	if (k < ts.size() && ts[k].type == TokenType::STRING_LITERAL) {
+		i = k + 1;
+		return DuckStringLiteral(LiteralText(ts[k]));
+	}
+	return "NULL";
+}
+
+//! SHOW commands of Spark's catalog (spark_catalog.cpp); false: not one of them (or not in a form handled here)
+bool RewriteShow(Tokens &ts, idx_t offset) {
+	idx_t i = 1;
+	if (WordAt(ts, 1, "TABLES") || WordAt(ts, 1, "VIEWS")) {
+		bool views = WordAt(ts, 1, "VIEWS");
+		i = 2;
+		string database = "NULL";
+		if ((WordAt(ts, i, "IN") || WordAt(ts, i, "FROM")) && i + 1 < ts.size()) {
+			database = DuckStringLiteral(LiteralText(ts[i + 1]));
+			i += 2;
+		}
+		auto pattern = ShowPattern(ts, i);
+		if (i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_tables", {database, pattern, views ? "true" : "false"}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "DATABASES") || WordAt(ts, 1, "NAMESPACES") || WordAt(ts, 1, "SCHEMAS")) {
+		i = 2;
+		auto pattern = ShowPattern(ts, i);
+		if (i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_databases", {pattern}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "CURRENT") && (WordAt(ts, 2, "NAMESPACE") || WordAt(ts, 2, "DATABASE") ||
+	                                  WordAt(ts, 2, "SCHEMA")) && ts.size() == 3) {
+		ts = Lex("SELECT 'spark_catalog' AS catalog , CASE WHEN current_schema ( ) = 'main' THEN 'default' ELSE "
+		         "current_schema ( ) END AS namespace",
+		         offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "CATALOGS")) {
+		i = 2;
+		auto pattern = ShowPattern(ts, i);
+		if (i != ts.size()) {
+			return false;
+		}
+		auto filter = pattern == "NULL" ? string() : " WHERE system . spark . spark_name_matches ( 'spark_catalog' , " + pattern + " )";
+		ts = Lex("SELECT 'spark_catalog' AS catalog" + filter, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "TABLE") && WordAt(ts, 2, "EXTENDED")) {
+		i = 3;
+		string database = "NULL";
+		if ((WordAt(ts, i, "IN") || WordAt(ts, i, "FROM")) && i + 1 < ts.size()) {
+			database = DuckStringLiteral(LiteralText(ts[i + 1]));
+			i += 2;
+		}
+		auto pattern = ShowPattern(ts, i);
+		string spec = "NULL";
+		if (WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(")) {
+			spec = DuckStringLiteral(PartitionSpecJson(ts, i + 1));
+			i = SkipParens(ts, i + 1);
+		}
+		if (pattern == "NULL" || i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_table_extended", {database, pattern, spec}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "PARTITIONS")) {
+		i = 2;
+		auto name = RelationName(ts, i);
+		string spec = "NULL";
+		if (WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(")) {
+			spec = DuckStringLiteral(PartitionSpecJson(ts, i + 1));
+			i = SkipParens(ts, i + 1);
+		}
+		if (name.empty() || i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_partitions", {DuckStringLiteral(name), spec}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "CREATE") && WordAt(ts, 2, "TABLE")) {
+		i = 3;
+		auto name = RelationName(ts, i);
+		bool serde = WordAt(ts, i, "AS") && WordAt(ts, i + 1, "SERDE");
+		if (serde) {
+			i += 2;
+		}
+		if (name.empty() || i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_create_table", {DuckStringLiteral(name), serde ? "true" : "false"}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "COLUMNS") && (WordAt(ts, 2, "IN") || WordAt(ts, 2, "FROM"))) {
+		i = 3;
+		auto name = RelationName(ts, i);
+		if (name.empty()) {
+			return false;
+		}
+		if ((WordAt(ts, i, "IN") || WordAt(ts, i, "FROM")) && i + 2 == ts.size()) {
+			auto database = LiteralText(ts[i + 1]);
+			if (StringUtil::CIEquals(database, "global_temp") && name.find("\".\"") == string::npos) {
+				// a global temporary view (see RewriteQualifiers)
+				auto view = name.substr(1, name.size() - 2);
+				ts = CatalogCall("spark_show_columns", {DuckStringLiteral("\"temp\".\"main\".\"__spark_global_temp." + view + "\"")},
+				                 offset);
+				return true;
+			}
+			auto quoted = "\"" + StringUtil::Replace(StringUtil::CIEquals(database, "default") ? string("main") : database,
+			                                         "\"", "\"\"") + "\"";
+			auto dot = name.find("\".\"");
+			if (dot != string::npos) {
+				// SHOW COLUMNS IN db.t FROM db2: the two must name the same database
+				auto written = name.substr(0, dot + 1);
+				if (!StringUtil::CIEquals(written, quoted)) {
+					auto plain = [](const string &q) {
+						auto text = StringUtil::Replace(q.substr(1, q.size() - 2), "\"\"", "\"");
+						return StringUtil::CIEquals(text, "main") ? string("default") : text;
+					};
+					// (Spark 3.5's class; SHOW_COLUMNS_WITH_CONFLICT_NAMESPACE is 4.0's)
+					throw ParserException("[_LEGACY_ERROR_TEMP_1057] SHOW COLUMNS with conflicting databases: '%s' != "
+					                      "'%s'.",
+					                      StringUtil::Lower(database), plain(written));
+				}
+			} else {
+				name = quoted + "." + name;
+			}
+			i += 2;
+		}
+		if (i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_columns", {DuckStringLiteral(name)}, offset);
+		return true;
+	}
+	// SHOW [USER | SYSTEM | ALL] FUNCTIONS [LIKE] [pattern | name]
+	string kind = "all";
+	if ((WordAt(ts, 1, "USER") || WordAt(ts, 1, "SYSTEM") || WordAt(ts, 1, "ALL")) && WordAt(ts, 2, "FUNCTIONS")) {
+		kind = StringUtil::Lower(ts[1].text);
+		i = 3;
+	} else if (WordAt(ts, 1, "FUNCTIONS")) {
+		i = 2;
+	} else {
+		return false;
+	}
+	auto pattern = ShowPattern(ts, i);
+	if (pattern == "NULL" && i < ts.size()) {
+		// a function name (SHOW FUNCTIONS LIKE abs, SHOW FUNCTIONS abs)
+		if (WordAt(ts, i, "LIKE")) {
+			i++;
+		}
+		string name;
+		for (; i < ts.size(); i++) {
+			name += OpAt(ts, i, ".") ? "" : LiteralText(ts[i]);
+		}
+		pattern = DuckStringLiteral(name);
+	}
+	if (i != ts.size()) {
+		return false;
+	}
+	ts = CatalogCall("spark_show_functions", {DuckStringLiteral(kind), pattern}, offset);
+	return true;
+}
+
+//! SPARK_COMMAND 'kind' 'argument' ...: a command the grammar's SpCommand turns into DuckDB statements
+Tokens SparkCommand(const vector<string> &arguments, idx_t offset, const Tokens *original = nullptr) {
+	Tokens result;
+	result.emplace_back("SPARK_COMMAND", offset, TokenType::KEYWORD);
+	for (auto &argument : arguments) {
+		result.emplace_back(DuckStringLiteral(argument), offset, TokenType::STRING_LITERAL);
+	}
+	for (auto &token : result) {
+		token.length = 0;
+	}
+	if (original && !original->empty() && result.size() > 1) {
+		// the statement keeps the extent of the text it was written as, so that the grammar can parse that text again
+		// under a lexical setting (ReparseWithLexSettings: a partition spec under the partition spec settings)
+		auto &last = original->back();
+		result.back().offset = MaxValue<idx_t>(offset, last.offset + last.length);
+	}
+	return result;
+}
+
+//! ALTER TABLE / VIEW / DATABASE and COMMENT ON commands that change Spark metadata; false: not one of them
+//! `spark_catalog`.`db`.`t` of a relation name of RelationName (for Spark's error messages)
+string SparkTableText(const string &name) {
+	vector<string> parts;
+	string part;
+	bool quoted = false;
+	for (idx_t i = 0; i < name.size(); i++) {
+		char c = name[i];
+		if (c == '"') {
+			if (quoted && i + 1 < name.size() && name[i + 1] == '"') {
+				part += '"';
+				i++;
+			} else {
+				quoted = !quoted;
+			}
+		} else if (c == '.' && !quoted) {
+			parts.push_back(part);
+			part.clear();
+		} else {
+			part += c;
+		}
+	}
+	parts.push_back(part);
+	auto table = parts.back();
+	auto database = parts.size() > 1 ? parts[parts.size() - 2] : string("default");
+	if (StringUtil::CIEquals(database, "main")) {
+		database = "default";
+	}
+	return "`spark_catalog`.`" + database + "`.`" + table + "`";
+}
+
+bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
+	if (WordAt(ts, 0, "COMMENT") && WordAt(ts, 1, "ON") && ts.size() >= 5) {
+		bool database = WordAt(ts, 2, "DATABASE") || WordAt(ts, 2, "SCHEMA") || WordAt(ts, 2, "NAMESPACE");
+		auto is = ts.size() - 2;
+		if (!WordAt(ts, is, "IS")) {
+			return false;
+		}
+		bool null_value = WordAt(ts, is + 1, "NULL");
+		if (WordAt(ts, 2, "TABLE") || WordAt(ts, 2, "VIEW")) {
+			// the session catalog's namespaces have one part: a name of more than two parts not under spark_catalog
+			// is REQUIRES_SINGLE_PART_NAMESPACE (V2SessionCatalog.TableIdentifierHelper)
+			vector<string> parts;
+			for (idx_t k = 3; k < is && (ts[k].type == TokenType::IDENTIFIER || ts[k].type == TokenType::KEYWORD); k += 2) {
+				parts.push_back(LiteralText(ts[k]));
+				if (!OpAt(ts, k + 1, ".")) {
+					break;
+				}
+			}
+			if (!parts.empty() && StringUtil::CIEquals(parts[0], "spark_catalog")) {
+				parts.erase(parts.begin());
+			}
+			if (parts.size() > 2) {
+				vector<string> quoted;
+				for (idx_t k = 0; k + 1 < parts.size(); k++) {
+					// (USE default / default.x reach here as DuckDB's main)
+					auto part = k == 0 && StringUtil::CIEquals(parts[k], "main") ? string("default") : parts[k];
+					quoted.push_back("`" + StringUtil::Replace(part, "`", "``") + "`");
+				}
+				throw BinderException("[REQUIRES_SINGLE_PART_NAMESPACE] spark_catalog requires a single-part namespace, "
+				                      "but got %s.",
+				                      StringUtil::Join(quoted, "."));
+			}
+		}
+		if (database && is == 4) {
+			ts = SparkCommand({"comment_database", LiteralText(ts[3]), null_value ? string() : LiteralText(ts[is + 1])},
+			                  offset);
+			return true;
+		}
+		if (null_value && (WordAt(ts, 2, "TABLE") || WordAt(ts, 2, "VIEW") || WordAt(ts, 2, "COLUMN"))) {
+			// Spark stores an empty comment
+			ts[is + 1] = MatcherToken("''", ts[is + 1].offset, TokenType::STRING_LITERAL);
+		}
+		return false;
+	}
+	if (!WordAt(ts, 0, "ALTER")) {
+		return false;
+	}
+	if ((WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "SCHEMA") || WordAt(ts, 1, "NAMESPACE")) && ts.size() > 4 &&
+	    WordAt(ts, 3, "SET") && (WordAt(ts, 4, "DBPROPERTIES") || WordAt(ts, 4, "PROPERTIES")) && OpAt(ts, 5, "(") &&
+	    SkipParens(ts, 5) == ts.size()) {
+		ts = SparkCommand({"set_dbproperties", LiteralText(ts[2]), JsonPairs(PropertyPairs(PropertyList(ts, 5)))},
+		                  offset);
+		return true;
+	}
+	if (!WordAt(ts, 1, "TABLE") && !WordAt(ts, 1, "VIEW")) {
+		return false;
+	}
+	idx_t i = 2;
+	auto name = RelationName(ts, i);
+	if (name.empty()) {
+		return false;
+	}
+	if (WordAt(ts, 1, "TABLE") && WordAt(ts, i, "DROP") && (WordAt(ts, i + 1, "COLUMN") || WordAt(ts, i + 1, "COLUMNS"))) {
+		throw BinderException("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table %s does not "
+		                      "support DROP COLUMN. Please check the current catalog and namespace to make sure the "
+		                      "qualified table name is expected, and also check the catalog implementation which is "
+		                      "configured by \"spark.sql.catalog\".",
+		                      SparkTableText(name));
+	}
+	if (WordAt(ts, 1, "TABLE") && WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(")) {
+		// ALTER TABLE t PARTITION (spec) RENAME TO PARTITION (spec2)
+		auto from_end = SkipParens(ts, i + 1);
+		if (WordAt(ts, from_end, "RENAME") && WordAt(ts, from_end + 1, "TO") && WordAt(ts, from_end + 2, "PARTITION") &&
+		    OpAt(ts, from_end + 3, "(") && SkipParens(ts, from_end + 3) == ts.size()) {
+			ts = SparkCommand({"rename_partition", name, PartitionSpecJson(ts, i + 1), PartitionSpecJson(ts, from_end + 3)},
+			                  offset, &ts);
+			return true;
+		}
+	}
+	if (WordAt(ts, 1, "TABLE") && WordAt(ts, i, "RENAME") && WordAt(ts, i + 1, "COLUMN")) {
+		throw BinderException("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table %s does not "
+		                      "support RENAME COLUMN. Please check the current catalog and namespace to make sure the "
+		                      "qualified table name is expected, and also check the catalog implementation which is "
+		                      "configured by \"spark.sql.catalog\".",
+		                      SparkTableText(name));
+	}
+	if (WordAt(ts, i, "SET") && WordAt(ts, i + 1, "TBLPROPERTIES") && OpAt(ts, i + 2, "(") &&
+	    SkipParens(ts, i + 2) == ts.size()) {
+		ts = SparkCommand({"set_tblproperties", name, JsonPairs(PropertyPairs(PropertyList(ts, i + 2))),
+		                   WordAt(ts, 1, "VIEW") ? "view" : "table"},
+		                  offset);
+		return true;
+	}
+	if (WordAt(ts, i, "UNSET") && WordAt(ts, i + 1, "TBLPROPERTIES")) {
+		idx_t k = i + 2;
+		bool if_exists = WordAt(ts, k, "IF") && WordAt(ts, k + 1, "EXISTS");
+		if (if_exists) {
+			k += 2;
+		}
+		if (OpAt(ts, k, "(") && SkipParens(ts, k) == ts.size()) {
+			vector<string> keys;
+			for (auto &property : PropertyList(ts, k)) {
+				keys.push_back(property.key);
+			}
+			ts = SparkCommand({"unset_tblproperties", name, if_exists ? "1" : "0", JsonList(keys),
+			                   WordAt(ts, 1, "VIEW") ? "view" : "table"},
+			                  offset);
+			return true;
+		}
+		return false;
+	}
+	if ((WordAt(ts, i, "ALTER") || WordAt(ts, i, "CHANGE")) && WordAt(ts, 1, "TABLE")) {
+		// ALTER TABLE t (ALTER | CHANGE) [COLUMN] c action, and Hive's CHANGE [COLUMN] c new_name type [COMMENT 'x']
+		// [FIRST | AFTER x]: a v1 table only takes a comment (and the type it has)
+		bool change = WordAt(ts, i, "CHANGE");
+		idx_t k = i + 1;
+		if (WordAt(ts, k, "COLUMN")) {
+			k++;
+		}
+		if (k >= ts.size()) {
+			return false;
+		}
+		string column = LiteralText(ts[k]);
+		bool nested = OpAt(ts, k + 1, ".");
+		k++;
+		if (nested) {
+			return false;
+		}
+		string new_name = column;
+		string type;
+		bool has_comment = false;
+		string comment;
+		string position;
+		if (WordAt(ts, k, "SET") && WordAt(ts, k + 1, "DEFAULT")) {
+			if (change) {
+				ts[i] = MatcherToken("ALTER", ts[i].offset, TokenType::KEYWORD);
+			}
+			return false;
+		}
+		if (WordAt(ts, k, "DROP") && WordAt(ts, k + 1, "DEFAULT")) {
+			if (change) {
+				ts[i] = MatcherToken("ALTER", ts[i].offset, TokenType::KEYWORD);
+			}
+			return false;
+		}
+		if ((WordAt(ts, k, "SET") || WordAt(ts, k, "DROP")) && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "NULL")) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1053] ALTER COLUMN with v1 tables cannot specify NOT NULL.");
+		}
+		if (WordAt(ts, k, "TYPE")) {
+			k++;
+			auto type_start = k;
+			while (k < ts.size() && !WordAt(ts, k, "COMMENT") && !WordAt(ts, k, "FIRST") && !WordAt(ts, k, "AFTER")) {
+				k++;
+			}
+			type = SourceText(ts, type_start, k);
+		} else if (change && k < ts.size() && !WordAt(ts, k, "COMMENT") && !WordAt(ts, k, "FIRST") &&
+		           !WordAt(ts, k, "AFTER")) {
+			// Hive's form: the new name and type
+			new_name = LiteralText(ts[k]);
+			k++;
+			auto type_start = k;
+			while (k < ts.size() && !WordAt(ts, k, "COMMENT") && !WordAt(ts, k, "FIRST") && !WordAt(ts, k, "AFTER")) {
+				k++;
+			}
+			type = SourceText(ts, type_start, k);
+		}
+		if (WordAt(ts, k, "COMMENT") && k + 1 < ts.size()) {
+			has_comment = true;
+			comment = LiteralText(ts[k + 1]);
+			k += 2;
+		}
+		if (WordAt(ts, k, "FIRST")) {
+			position = "FIRST";
+			k++;
+		} else if (WordAt(ts, k, "AFTER") && k + 1 < ts.size()) {
+			position = "AFTER";
+			k += 2;
+		}
+		if (k != ts.size()) {
+			return false;
+		}
+		if (type.empty() && !has_comment && position.empty()) {
+			throw ParserException("[_LEGACY_ERROR_TEMP_0035] Operation not allowed: ALTER TABLE table CHANGE COLUMN "
+			                      "requires a TYPE, a SET/DROP, a COMMENT, or a FIRST/AFTER.");
+		}
+		ts = SparkCommand({"change_column", name, column, new_name, type, has_comment ? "1" : "0", comment, position},
+		                  offset);
+		return true;
+	}
+	bool add = WordAt(ts, i, "ADD");
+	if ((add || WordAt(ts, i, "DROP")) && WordAt(ts, 1, "TABLE")) {
+		idx_t k = i + 1;
+		bool if_flag = add ? (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS"))
+		                   : (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "EXISTS"));
+		if (if_flag) {
+			k += add ? 3 : 2;
+		}
+		if (!WordAt(ts, k, "PARTITION")) {
+			return false;
+		}
+		vector<string> arguments = {add ? "add_partitions" : "drop_partitions", name, if_flag ? "1" : "0"};
+		while (WordAt(ts, k, "PARTITION") && OpAt(ts, k + 1, "(")) {
+			arguments.push_back(PartitionSpecJson(ts, k + 1));
+			k = SkipParens(ts, k + 1);
+			if (add && WordAt(ts, k, "LOCATION") && k + 1 < ts.size()) {
+				k += 2;
+			}
+			if (!add && OpAt(ts, k, ",")) {
+				k++;
+			}
+		}
+		if (!add && WordAt(ts, k, "PURGE")) {
+			k++;
+		}
+		if (k != ts.size()) {
+			return false;
+		}
+		ts = SparkCommand(arguments, offset, &ts);
+		return true;
+	}
+	return false;
+}
+
+//! A column name as a DuckDB identifier token text ("name")
+string QuoteIdentifierText(const string &name) {
+	return "\"" + StringUtil::Replace(name, "\"", "\"\"") + "\"";
+}
+
+//! Spark's catalog qualifiers: `spark_catalog.db.t` is `db.t` of the current DuckDB database, and the global
+//! temporary views of `global_temp.v` live in the schema `global_temp` of DuckDB's temporary catalog
+//! Whether `global_temp . x` at ts[i] names a relation: after FROM / JOIN / TABLE / VIEW / INTO / UPDATE, a comma of
+//! a FROM list, or a command keyword (DESCRIBE, SHOW ... IN); not in a select list or a condition
+bool GlobalTempAllowed(const Tokens &ts, idx_t i) {
+	if (i == 0) {
+		return false;
+	}
+	auto &previous = ts[i - 1];
+	static const char *WORDS[] = {"FROM", "JOIN", "TABLE", "VIEW", "INTO", "UPDATE", "DESCRIBE", "DESC", "EXISTS",
+	                              "EXTENDED", "FORMATTED", "TBLPROPERTIES", "COLUMNS", "IN", "CREATE", "OVERWRITE"};
+	for (auto word : WORDS) {
+		if (IsWord(previous, word)) {
+			return true;
+		}
+	}
+	if (IsOp(previous, ",")) {
+		// a FROM list: a FROM before the comma at the same depth, with no SELECT list in between
+		int64_t depth = 0;
+		for (idx_t k = i - 1; k-- > 0;) {
+			if (IsOp(ts[k], ")")) {
+				depth++;
+			} else if (IsOp(ts[k], "(")) {
+				if (depth == 0) {
+					return false;
+				}
+				depth--;
+			} else if (depth == 0 && (IsWord(ts[k], "FROM") || IsWord(ts[k], "JOIN"))) {
+				return true;
+			} else if (depth == 0 && (IsWord(ts[k], "SELECT") || IsWord(ts[k], "WHERE") || IsWord(ts[k], "ON"))) {
+				return false;
+			}
+		}
+	}
+	return false;
+}
+
+//! `global_temp . v` at ts[i] is a relation of a FROM clause (after FROM, JOIN or a FROM list's comma) that has no
+//! alias: the next token ends the relation (a clause keyword, a join, a set operator, `)`, `,` or the end)
+bool GlobalTempNeedsAlias(const Tokens &ts, idx_t i) {
+	if (i == 0 || !(IsWord(ts[i - 1], "FROM") || IsWord(ts[i - 1], "JOIN") || IsOp(ts[i - 1], ","))) {
+		return false;
+	}
+	// a query's relation only (not SHOW COLUMNS FROM v, DESCRIBE, ... whose rewrites read the name to the end)
+	if (WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "ANALYZE") ||
+	    WordAt(ts, 0, "CACHE") || WordAt(ts, 0, "UNCACHE") || WordAt(ts, 0, "REFRESH")) {
+		return false;
+	}
+	idx_t next = i + 3;
+	if (next >= ts.size() || IsOp(ts[next], ")") || IsOp(ts[next], ",") || IsOp(ts[next], ";")) {
+		return true;
+	}
+	static const char *ENDS[] = {"WHERE",  "GROUP",  "ORDER",   "HAVING", "LIMIT",  "OFFSET",    "JOIN",
+	                             "INNER",  "LEFT",   "RIGHT",   "FULL",   "CROSS",  "NATURAL",   "ON",
+	                             "USING",  "UNION",  "EXCEPT",  "INTERSECT", "MINUS", "WINDOW", "CLUSTER",
+	                             "DISTRIBUTE", "SORT", "QUALIFY", "SEMI",  "ANTI",   "LATERAL", "TABLESAMPLE",
+	                             "SELECT", "INSERT", "PIVOT", "UNPIVOT"};
+	for (auto word : ENDS) {
+		if (IsWord(ts[next], word)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! IDENTIFIER('...') where Spark's grammar has no identifierReference (a struct field `.IDENTIFIER(...)`, a window
+//! name after OVER or WINDOW, a CTE name, a USING column), or whose text is no multipart identifier (Spark parses it
+//! with parseMultipartIdentifier: `c 1` has extra input): PARSE_SYNTAX_ERROR
+//! The parts of a multipart identifier: dots split it except inside backquotes (`a.b`.c is two parts)
+vector<string> SplitIdentifierParts(const string &text) {
+	vector<string> parts(1);
+	bool quoted = false;
+	for (auto c : text) {
+		if (c == '`') {
+			quoted = !quoted;
+		}
+		if (c == '.' && !quoted) {
+			parts.emplace_back();
+			continue;
+		}
+		parts.back() += c;
+	}
+	return parts;
+}
+
+void IdentifierClauseSyntax(const Tokens &ts, idx_t i, const string &text) {
+	auto location = QueryLocation(ts[i].offset, ts[i].text.size());
+	bool misplaced = false;
+	if (i > 0) {
+		misplaced = OpAt(ts, i - 1, ".") || WordAt(ts, i - 1, "OVER") || WordAt(ts, i - 1, "WINDOW") ||
+		            WordAt(ts, i - 1, "WITH") || WordAt(ts, i - 1, "RECURSIVE");
+		if (!misplaced && (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
+			// a column of USING (a, b, ...)
+			idx_t k = i - 1;
+			while (k > 0 && !OpAt(ts, k, "(")) {
+				// (names only: a keyword such as SELECT ends the walk, MERGE ... USING (SELECT IDENTIFIER(...) ...))
+				bool column = OpAt(ts, k, ",") || ts[k].type == TokenType::IDENTIFIER;
+				if (!column) {
+					break;
+				}
+				k--;
+			}
+			misplaced = OpAt(ts, k, "(") && k > 0 && WordAt(ts, k - 1, "USING");
+		}
+	}
+	if (misplaced) {
+		throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '('.");
+	}
+	if (text.empty()) {
+		return; // (PARSE_EMPTY_STATEMENT in Spark: the binder's error stands)
+	}
+	for (auto &part : SplitIdentifierParts(text)) {
+		auto trimmed = part;
+		StringUtil::Trim(trimmed);
+		if (trimmed.size() >= 2 && trimmed.front() == '`' && trimmed.back() == '`') {
+			continue;
+		}
+		bool valid = !trimmed.empty();
+		for (auto c : trimmed) {
+			valid = valid && (StringUtil::CharacterIsAlphaNumeric(c) || c == '_' || static_cast<unsigned char>(c) >= 0x80);
+		}
+		if (!valid) {
+			throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", text);
+		}
+	}
+}
+
+void RewriteQualifiers(Tokens &ts) {
+	for (idx_t i = 0; i + 2 < ts.size(); i++) {
+		if (i > 0 && OpAt(ts, i - 1, ".")) {
+			continue;
+		}
+		bool is_identifier = ts[i].type == TokenType::IDENTIFIER || ts[i].type == TokenType::KEYWORD;
+		if (is_identifier && StringUtil::CIEquals(LiteralText(ts[i]), "spark_catalog") && OpAt(ts, i + 1, ".") &&
+		    i + 3 < ts.size() && OpAt(ts, i + 3, ".")) {
+			Erase(ts, i, i + 2);
+			i--; // the database part is read next
+			continue;
+		}
+		// `global_temp.v.c` in an expression: the column c of the global temporary view v, which a FROM clause reads
+		// under the alias v (GlobalTempNeedsAlias)
+		if (is_identifier && StringUtil::CIEquals(LiteralText(ts[i]), "global_temp") && OpAt(ts, i + 1, ".") &&
+		    OpAt(ts, i + 3, ".") && !GlobalTempAllowed(ts, i) &&
+		    (ts[i + 2].type == TokenType::IDENTIFIER || ts[i + 2].type == TokenType::KEYWORD)) {
+			Erase(ts, i, i + 2);
+			i--;
+			continue;
+		}
+		// `global_temp.v`, not a column `global_temp.c` of a relation aliased global_temp (Spark's global_temp is
+		// a reserved database name; an alias of that name is not followed by a relation clause here)
+		if (is_identifier && StringUtil::CIEquals(LiteralText(ts[i]), "global_temp") && OpAt(ts, i + 1, ".") &&
+		    !OpAt(ts, i + 3, ".") && GlobalTempAllowed(ts, i) &&
+		    (ts[i + 2].type == TokenType::IDENTIFIER || ts[i + 2].type == TokenType::KEYWORD)) {
+			// a global temporary view is the temporary view `__spark_global_temp.v` (see GlobalTempView in the grammar)
+			auto name = "\"__spark_global_temp." + StringUtil::Replace(LiteralText(ts[i + 2]), "\"", "\"\"") + "\"";
+			Tokens replacement = Lex("temp . main .", ts[i].offset);
+			MatcherToken view(name, ts[i + 2].offset, TokenType::IDENTIFIER);
+			view.length = ts[i + 2].length;
+			replacement.push_back(view);
+			if (GlobalTempNeedsAlias(ts, i)) {
+				// a relation of a FROM clause without an alias: Spark qualifies its columns with the view's name
+				// (`view1.c`, also `global_temp.view1.c`, see GlobalTempColumns); DuckDB would use the stored name
+				auto as = Lex("AS", ts[i + 2].offset);
+				replacement.insert(replacement.end(), as.begin(), as.end());
+				MatcherToken alias(QuoteIdentifierText(LiteralText(ts[i + 2])), ts[i + 2].offset, TokenType::IDENTIFIER);
+				alias.length = ts[i + 2].length;
+				replacement.push_back(alias);
+			}
+			Replace(ts, i, i + 3, replacement);
+			i += replacement.size() - 1;
+		}
+	}
+}
+
+//! CREATE TEMPORARY VIEW v (c TYPE, ...) USING format [OPTIONS (...)]: a data source view. Without a path it is an
+//! empty relation of that schema (what Spark reads); a view over files is not supported (plan section 2, D1)
+bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset, bool global_view) {
+	idx_t i = view + 1;
+	if (WordAt(ts, i, "IF") && WordAt(ts, i + 1, "NOT") && WordAt(ts, i + 2, "EXISTS")) {
+		i += 3;
+	}
+	auto name_start = i;
+	auto name = RelationName(ts, i);
+	if (name.empty()) {
+		return false;
+	}
+	auto name_end = i;
+	idx_t columns_open = DConstants::INVALID_INDEX;
+	if (OpAt(ts, i, "(")) {
+		columns_open = i;
+		i = SkipParens(ts, i);
+	}
+	if (!WordAt(ts, i, "USING") || i + 1 >= ts.size()) {
+		return false;
+	}
+	i += 2;
+	while (OpAt(ts, i, ".") && i + 1 < ts.size()) {
+		i += 2;
+	}
+	if (WordAt(ts, i, "OPTIONS") && OpAt(ts, i + 1, "(")) {
+		for (auto &option : PropertyList(ts, i + 1)) {
+			if (StringUtil::CIEquals(option.key, "path") || StringUtil::CIEquals(option.key, "paths")) {
+				throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: a temporary view over files "
+				                      "(CREATE TEMPORARY VIEW ... USING with a path): file-based data sources are not "
+				                      "emulated by the Spark dialects.");
+			}
+		}
+		i = SkipParens(ts, i + 1);
+	}
+	if (i != ts.size()) {
+		return false;
+	}
+	if (columns_open == DConstants::INVALID_INDEX) {
+		throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: a data source view without a schema "
+		                      "or a path: file-based data sources are not emulated by the Spark dialects.");
+	}
+	// the column list `c TYPE [COMMENT 'x'], ...` as SELECT CAST(NULL AS TYPE) AS c, ... WHERE false
+	Tokens query = Lex("AS SELECT", offset);
+	auto close = SkipParens(ts, columns_open);
+	idx_t item = columns_open + 1;
+	int64_t depth = 0;
+	bool first = true;
+	auto emit = [&](idx_t end) {
+		if (end <= item + 1) {
+			return;
+		}
+		idx_t type_end = end;
+		for (idx_t k = item + 1; k < end; k++) {
+			if (WordAt(ts, k, "COMMENT") || WordAt(ts, k, "NOT")) {
+				type_end = k;
+				break;
+			}
+		}
+		if (!first) {
+			query.emplace_back(",", offset, TokenType::OPERATOR);
+		}
+		first = false;
+		Append(query, Lex("CAST ( NULL AS", offset));
+		query.insert(query.end(), ts.begin() + NumericCast<int64_t>(item + 1), ts.begin() + NumericCast<int64_t>(type_end));
+		Append(query, Lex(") AS", offset));
+		query.push_back(ts[item]);
+	};
+	for (idx_t k = columns_open + 1; k + 1 < close; k++) {
+		if (IsOp(ts[k], "(") || IsOp(ts[k], "<")) {
+			depth++;
+		} else if (IsOp(ts[k], ")") || IsOp(ts[k], ">")) {
+			depth--;
+		} else if (depth == 0 && IsOp(ts[k], ",")) {
+			emit(k);
+			item = k + 1;
+		}
+	}
+	emit(close - 1);
+	Append(query, Lex("WHERE false", offset));
+	// marked for the CREATE branch: a data source view has no view text (SPARK_META datasource_view)
+	for (auto &token : query) {
+		if (token.offset == offset) {
+			token.length = 0;
+		}
+	}
+	Tokens rewritten(ts.begin(), ts.begin() + NumericCast<int64_t>(view));
+	SparkCreateMeta meta;
+	meta.Add("datasource_view", "1");
+	if (global_view) {
+		meta.Add("global_temp", "1");
+	}
+	Append(rewritten, meta.Clause(offset));
+	rewritten.insert(rewritten.end(), ts.begin() + NumericCast<int64_t>(view), ts.begin() + NumericCast<int64_t>(name_end));
+	(void)name_start;
+	Append(rewritten, query);
+	ts = rewritten;
+	return true;
+}
+
+//! RewriteStatement is rewriting the statement of an EXPLAIN
+thread_local bool explaining = false;
+
+//! (e1 AS a, e2 AS b): Spark's row constructor with field names is a named struct (an unnamed item is named by its
+//! column, else colN); in the rows of VALUES the names are dropped (the table alias names the columns). One pass
+//! finds the rewritten parentheses (a stack of open groups), a second one writes the result.
+void RewriteRowConstructors(Tokens &ts) {
+	struct Item {
+		idx_t start, end, as;
+	};
+	struct Group {
+		idx_t open;
+		bool eligible;
+		bool aliased = false;
+		vector<Item> items;
+		idx_t item_start;
+		idx_t item_as = DConstants::INVALID_INDEX;
+	};
+	struct Rewrite {
+		bool values_row;
+		vector<Item> items;
+	};
+	// the rewritten groups by the index of their opening parenthesis; the VALUES rows by their closing one
+	unordered_map<idx_t, Rewrite> rewrites;
+	unordered_set<idx_t> values_rows;
+	// none without an item `e AS name` before `,` / `)` (most statements): nothing to do
+	bool alias_item = false;
+	for (idx_t k = 0; !alias_item && k + 2 < ts.size(); k++) {
+		alias_item = ts[k].type == TokenType::KEYWORD && (OpAt(ts, k + 2, ",") || OpAt(ts, k + 2, ")")) &&
+		             IsWord(ts[k], "AS");
+	}
+	if (!alias_item) {
+		return;
+	}
+	vector<Group> stack;
+	for (idx_t i = 0; i < ts.size(); i++) {
+		if (IsOp(ts[i], "(")) {
+			Group group;
+			group.open = i;
+			group.item_start = i + 1;
+			group.eligible =
+			    i > 0 && !WordAt(ts, i + 1, "SELECT") && !WordAt(ts, i + 1, "WITH") && !WordAt(ts, i + 1, "VALUES") &&
+			    !WordAt(ts, i + 1, "FROM") &&
+			    ((ts[i - 1].type == TokenType::OPERATOR && !IsOp(ts[i - 1], ")") && !IsOp(ts[i - 1], ".")) ||
+			     WordAt(ts, i - 1, "SELECT") || WordAt(ts, i - 1, "VALUES") || WordAt(ts, i - 1, "WHEN") ||
+			     WordAt(ts, i - 1, "THEN") || WordAt(ts, i - 1, "ELSE") || WordAt(ts, i - 1, "AND") ||
+			     WordAt(ts, i - 1, "OR") || WordAt(ts, i - 1, "NOT") || WordAt(ts, i - 1, "WHERE") ||
+			     WordAt(ts, i - 1, "ON") || WordAt(ts, i - 1, "HAVING"));
+			stack.push_back(std::move(group));
+			continue;
+		}
+		if (stack.empty()) {
+			continue;
+		}
+		auto &top = stack.back();
+		if (IsOp(ts[i], ",")) {
+			if (top.eligible) {
+				top.items.push_back({top.item_start, i, top.item_as});
+			}
+			top.item_start = i + 1;
+			top.item_as = DConstants::INVALID_INDEX;
+		} else if (WordAt(ts, i, "AS") && i + 2 < ts.size() && (OpAt(ts, i + 2, ",") || OpAt(ts, i + 2, ")")) &&
+		           (ts[i + 1].type == TokenType::IDENTIFIER || ts[i + 1].type == TokenType::KEYWORD)) {
+			top.item_as = i;
+			top.aliased = true;
+		} else if (IsOp(ts[i], ")")) {
+			if (top.eligible) {
+				top.items.push_back({top.item_start, i, top.item_as});
+			}
+			auto open = top.open;
+			// a row of VALUES: after VALUES, or after `,` following a row of the same VALUES
+			bool values_row = WordAt(ts, open - 1, "VALUES") ||
+			                  (open >= 2 && OpAt(ts, open - 1, ",") && OpAt(ts, open - 2, ")") &&
+			                   values_rows.count(open - 2));
+			if (values_row) {
+				values_rows.insert(i);
+			}
+			if (top.eligible && top.aliased && top.items.size() >= 2) {
+				rewrites[open] = Rewrite {values_row, std::move(top.items)};
+			}
+			stack.pop_back();
+		}
+		if (IsEnd(ts[i])) {
+			stack.clear();
+		}
+	}
+	if (rewrites.empty()) {
+		return;
+	}
+	// what to write at an index: the AS name of an item is skipped, a name is written before an item
+	unordered_map<idx_t, string> names_before;
+	unordered_set<idx_t> skip;
+	for (auto &entry : rewrites) {
+		auto &rewrite = entry.second;
+		for (idx_t n = 0; n < rewrite.items.size(); n++) {
+			auto &item = rewrite.items[n];
+			idx_t expr_end = item.as == DConstants::INVALID_INDEX ? item.end : item.as;
+			if (item.as != DConstants::INVALID_INDEX) {
+				skip.insert(item.as);
+				skip.insert(item.as + 1);
+			}
+			if (rewrite.values_row) {
+				continue;
+			}
+			string name;
+			auto named_token = [&](idx_t k) {
+				return ts[k].type == TokenType::IDENTIFIER ||
+				       (ts[k].type == TokenType::KEYWORD && !WordAt(ts, k, "TRUE") && !WordAt(ts, k, "FALSE") &&
+				        !WordAt(ts, k, "NULL"));
+			};
+			if (item.as != DConstants::INVALID_INDEX) {
+				name = LiteralText(ts[item.as + 1]);
+			} else if (expr_end > item.start && named_token(expr_end - 1) &&
+			           (expr_end - 1 == item.start || OpAt(ts, expr_end - 2, "."))) {
+				name = LiteralText(ts[expr_end - 1]);
+			} else {
+				name = "col" + to_string(n + 1);
+			}
+			names_before[item.start] = name;
+		}
+	}
+	Tokens out;
+	out.reserve(ts.size() + 4 * names_before.size());
+	for (idx_t i = 0; i < ts.size(); i++) {
+		// an item's name first (the item itself may be a rewritten row), then the row's head
+		auto name = names_before.find(i);
+		if (name != names_before.end()) {
+			auto key = Lex(DuckStringLiteral(name->second) + " ,", ts[i].offset);
+			out.insert(out.end(), key.begin(), key.end());
+		}
+		auto rewrite = rewrites.find(i);
+		if (rewrite != rewrites.end() && !rewrite->second.values_row) {
+			auto head = Lex("named_struct", ts[i].offset);
+			out.insert(out.end(), head.begin(), head.end());
+		}
+		if (!skip.count(i)) {
+			out.push_back(ts[i]);
+		}
+	}
+	ts = std::move(out);
+}
+
+//! A generator as a relation (FROM explode(x) t(c), JOIN LATERAL posexplode(x), FROM t, LATERAL stack(...)): Spark's
+//! table-valued generator functions; DuckDB's are scalar here, so the relation is [LATERAL] (SELECT gen(...)) with
+//! the alias and its column names. Only in a FROM clause (a FROM-list comma, JOIN, LATERAL), tracked per parenthesis.
+void RewriteFromGenerators(Tokens &ts) {
+	static const char *GENERATORS[] = {"EXPLODE",    "EXPLODE_OUTER", "POSEXPLODE", "POSEXPLODE_OUTER",
+	                                   "INLINE",     "INLINE_OUTER",  "JSON_TUPLE", "STACK"};
+	auto generator_at = [&](idx_t k) {
+		if (k >= ts.size() || !OpAt(ts, k + 1, "(") || !IsWord(ts[k])) {
+			return false;
+		}
+		for (auto word : GENERATORS) {
+			if (IsWord(ts[k], word)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	// cheap test first: no generator call at all
+	bool any = false;
+	for (idx_t k = 0; !any && k + 1 < ts.size(); k++) {
+		any = generator_at(k);
+	}
+	if (!any) {
+		return;
+	}
+	static const char *CLAUSE_ENDS[] = {"SELECT", "WHERE",  "GROUP", "HAVING", "ORDER",  "LIMIT",   "WINDOW", "UNION",
+	                                    "EXCEPT", "INTERSECT", "QUALIFY", "SORT", "CLUSTER", "DISTRIBUTE", "OFFSET", "MINUS"};
+	vector<bool> in_from {false};
+	Tokens out;
+	out.reserve(ts.size() + 8);
+	for (idx_t i = 0; i < ts.size(); i++) {
+		auto &t = ts[i];
+		if (IsOp(t, "(")) {
+			in_from.push_back(false);
+		} else if (IsOp(t, ")")) {
+			if (in_from.size() > 1) {
+				in_from.pop_back();
+			}
+		} else if (IsEnd(t)) {
+			in_from.assign(1, false);
+		} else if ((IsWord(t, "FROM") && !(i > 0 && WordAt(ts, i - 1, "DISTINCT"))) || IsWord(t, "VALUES")) {
+			// (not IS [NOT] DISTINCT FROM; FROM VALUES (..) AS t(a), LATERAL gen(a) stays a FROM list)
+			in_from.back() = true;
+		} else if (IsWord(t)) {
+			for (auto word : CLAUSE_ENDS) {
+				if (IsWord(t, word)) {
+					in_from.back() = false;
+					break;
+				}
+			}
+		}
+		// [LATERAL] gen ( ... ) right after FROM / JOIN / a FROM-list comma / LATERAL
+		idx_t gen = WordAt(ts, i, "LATERAL") ? i + 1 : i;
+		bool relation_start = i > 0 && in_from.back() &&
+		                      (WordAt(ts, i - 1, "FROM") || WordAt(ts, i - 1, "JOIN") || OpAt(ts, i - 1, ","));
+		if (!relation_start || !generator_at(gen)) {
+			out.push_back(t);
+			continue;
+		}
+		idx_t close = SkipParens(ts, gen + 1);
+		// LATERAL only when written (the transformer keeps it as a mark): without it, Spark resolves the generator's
+		// arguments against the enclosing query only, not the relations before it; DuckDB binds the subquery
+		// laterally either way
+		auto head = Lex(gen != i ? "LATERAL ( SELECT" : "( SELECT", t.offset);
+		out.insert(out.end(), head.begin(), head.end());
+		out.insert(out.end(), ts.begin() + NumericCast<int64_t>(gen), ts.begin() + NumericCast<int64_t>(close));
+		auto tail = Lex(")", ts[close - 1].offset);
+		out.insert(out.end(), tail.begin(), tail.end());
+		i = close - 1;
+	}
+	ts = std::move(out);
+}
+
+//! Forms of Spark's grammar the DuckDB grammar has no rule for, rewritten into ones it has
+//! ts[i] is a parameter of a lambda's parenthesized list ((all, i) -> ...): the lambda pass renames those
+bool InLambdaParameters(const Tokens &ts, idx_t i) {
+	if (!OpAt(ts, i - 1, "(") && !OpAt(ts, i - 1, ",")) {
+		return false;
+	}
+	int64_t depth = 0;
+	for (idx_t k = i; k-- > 0;) {
+		if (IsOp(ts[k], ")")) {
+			depth++;
+		} else if (IsOp(ts[k], "(")) {
+			if (depth == 0) {
+				return OpAt(ts, SkipParens(ts, k), "->");
+			}
+			depth--;
+		}
+	}
+	return false;
+}
+
+void RewriteGrammarForms(Tokens &ts, bool strict) {
+	bool seen_with = false;
+	RewriteRowConstructors(ts);
+	RewriteFromGenerators(ts);
+	for (idx_t i = 0; i < ts.size(); i++) {
+		// IDENTIFIER('name'): the identifier the constant string names
+		// LATERAL (SELECT *) without FROM: a marked star; the grammar drops the item (DropLateralStars)
+		// (only as a later item of a comma list, without an alias: the grammar drops such an item)
+		if (WordAt(ts, i, "LATERAL") && i > 0 && OpAt(ts, i - 1, ",") && OpAt(ts, i + 1, "(") &&
+		    WordAt(ts, i + 2, "SELECT") && OpAt(ts, i + 3, "*") && OpAt(ts, i + 4, ")") &&
+		    (i + 5 >= ts.size() || IsEnd(ts[i + 5]) || OpAt(ts, i + 5, ",") || OpAt(ts, i + 5, ")") ||
+		     WordAt(ts, i + 5, "WHERE") || WordAt(ts, i + 5, "GROUP") || WordAt(ts, i + 5, "ORDER") ||
+		     WordAt(ts, i + 5, "HAVING") || WordAt(ts, i + 5, "LIMIT") || WordAt(ts, i + 5, "UNION") ||
+		     WordAt(ts, i + 5, "INTERSECT") || WordAt(ts, i + 5, "EXCEPT") || WordAt(ts, i + 5, "WINDOW"))) {
+			auto marker = Lex(string(SPARK_LATERAL_STAR) + " . *", ts[i + 3].offset);
+			Replace(ts, i + 3, i + 4, marker);
+			continue;
+		}
+		// ALL is not reserved in Spark: in an identifier position (after AS, a list item before or after a comma,
+		// T(all)) and as the lone item of GROUP BY / ORDER BY, it is the column `all`. DuckDB's binder, in its Spark
+		// compatibility mode, reads a lone GROUP BY / ORDER BY column `all` that names no column in scope as GROUP BY
+		// ALL / ORDER BY ALL (bind_select_node.cpp), after a FROM column and a select alias of that name, as Spark's
+		// ResolveReferencesInAggregate / ResolveReferencesInSort do. UNION ALL, SELECT ALL x, x > ALL (...) and
+		// LIKE ALL (...) keep the keyword.
+		if (ts[i].type == TokenType::KEYWORD && i > 0 && WordAt(ts, i, "ALL") && !OpAt(ts, i + 1, "(") &&
+		    !OpAt(ts, i + 1, "->") && !InLambdaParameters(ts, i)) {
+			bool lone_by = WordAt(ts, i - 1, "BY") && i >= 2 && (WordAt(ts, i - 2, "GROUP") || WordAt(ts, i - 2, "ORDER")) &&
+			               !OpAt(ts, i + 1, ",");
+			if (WordAt(ts, i - 1, "AS") || OpAt(ts, i + 1, ",") || OpAt(ts, i - 1, ",") ||
+			    (OpAt(ts, i - 1, "(") && OpAt(ts, i + 1, ")")) || lone_by) {
+				ts[i].text = "\"all\"";
+				ts[i].type = TokenType::IDENTIFIER;
+				continue;
+			}
+		}
+		// name => value with a reserved word as the name (count_min_sketch(column => c)): a quoted identifier
+		if (ts[i].type == TokenType::KEYWORD && OpAt(ts, i + 1, "=>") && i > 0 &&
+		    (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
+			ts[i].text = "\"" + StringUtil::Lower(ts[i].text) + "\"";
+			ts[i].type = TokenType::IDENTIFIER;
+			continue;
+		}
+		// db.t.* / catalog.db.t.*: DuckDB qualifies a star by the table only
+		if (OpAt(ts, i, "*") && i >= 4 && OpAt(ts, i - 1, ".") && OpAt(ts, i - 3, ".") &&
+		    ts[i - 2].type == TokenType::IDENTIFIER &&
+		    (ts[i - 4].type == TokenType::IDENTIFIER || ts[i - 4].type == TokenType::KEYWORD)) {
+			idx_t first = i - 4;
+			while (first >= 2 && OpAt(ts, first - 1, ".") && (ts[first - 2].type == TokenType::IDENTIFIER ||
+			                                                  ts[first - 2].type == TokenType::KEYWORD)) {
+				first -= 2;
+			}
+			// only when the qualifier is a relation of this statement (FROM / JOIN / `,` db.t): `alias.struct_col.*`
+			// is a struct's fields, left to DuckDB
+			bool relation = false;
+			for (idx_t k = 1; !relation && k + (i - 2 - first) < ts.size(); k++) {
+				if (!WordAt(ts, k - 1, "FROM") && !WordAt(ts, k - 1, "JOIN") && !OpAt(ts, k - 1, ",")) {
+					continue;
+				}
+				relation = true;
+				for (idx_t m = 0; relation && m <= i - 2 - first; m++) {
+					auto &a = ts[k + m];
+					auto &b = ts[first + m];
+					relation = a.type == b.type && (IsOp(b, ".") ? IsOp(a, ".") : StringUtil::CIEquals(LiteralText(a), LiteralText(b)));
+				}
+			}
+			bool global_temp = first + 2 == i - 2 && StringUtil::CIEquals(LiteralText(ts[first]), "global_temp");
+			if (!relation && !global_temp) {
+				// alias.struct_col.* as a select item: the fields of a struct column (Spark expands it in place);
+				// DuckDB's unnest of a struct gives them as columns with their names
+				bool item_start = first > 0 && (WordAt(ts, first - 1, "SELECT") || OpAt(ts, first - 1, ",") ||
+				                                WordAt(ts, first - 1, "DISTINCT"));
+				bool item_end = i + 1 >= ts.size() || IsEnd(ts[i + 1]) || OpAt(ts, i + 1, ",") ||
+				                WordAt(ts, i + 1, "FROM");
+				// a select item, not an argument (f(x, a.s.*) and struct(a.s.*) expand the star in the call): the
+				// nearest SELECT before it at the same parenthesis depth
+				if (item_start && item_end && !WordAt(ts, first - 1, "SELECT")) {
+					int64_t depth = 0;
+					bool in_select = false;
+					for (idx_t m = first - 1; m-- > 0;) {
+						if (IsOp(ts[m], ")")) {
+							depth++;
+						} else if (IsOp(ts[m], "(")) {
+							if (--depth < 0) {
+								break;
+							}
+						} else if (depth == 0 && (WordAt(ts, m, "SELECT") || WordAt(ts, m, "FROM") || IsEnd(ts[m]))) {
+							in_select = WordAt(ts, m, "SELECT");
+							break;
+						}
+					}
+					item_start = in_select;
+				}
+				if (item_start && item_end) {
+					Tokens unnest = Lex("system . main . unnest (", ts[first].offset);
+					unnest.insert(unnest.end(), ts.begin() + NumericCast<int64_t>(first),
+					              ts.begin() + NumericCast<int64_t>(i - 1));
+					auto close = Lex(")", ts[i].offset);
+					unnest.insert(unnest.end(), close.begin(), close.end());
+					Replace(ts, first, i + 1, unnest);
+					i = first + unnest.size() - 1;
+				}
+				continue;
+			}
+			if (global_temp) {
+				// global_temp.v.*: the star of the temporary view `__spark_global_temp.v` (see RewriteQualifiers)
+				ts[i - 2].text = "\"__spark_global_temp." + StringUtil::Replace(LiteralText(ts[i - 2]), "\"", "\"\"") + "\"";
+			}
+			Erase(ts, first, i - 2);
+			i = first + 2;
+			continue;
+		}
+		// (...) AS (c1, c2): a relation alias of column names only gets a name; AS t (c1, all): reserved words as
+		// column names are quoted
+		if (WordAt(ts, i, "AS") && i > 0 && OpAt(ts, i - 1, ")")) {
+			idx_t list = OpAt(ts, i + 1, "(") ? i + 1 : (OpAt(ts, i + 2, "(") && ts[i + 1].type == TokenType::IDENTIFIER ? i + 2 : 0);
+			bool names = list != 0;
+			idx_t k = list + 1;
+			for (; names && k < ts.size() && !OpAt(ts, k, ")"); k += 2) {
+				names = (ts[k].type == TokenType::IDENTIFIER || ts[k].type == TokenType::KEYWORD) &&
+				        (OpAt(ts, k + 1, ",") || OpAt(ts, k + 1, ")"));
+			}
+			// only the alias of a relation: the parenthesis before AS closes one that follows FROM / JOIN / a comma /
+			// VALUES / LATERAL, not a function call (posexplode(x) AS (p, v) is a generator's column names)
+			if (names && list == i + 1) {
+				int64_t depth = 0;
+				idx_t open = i - 1;
+				for (idx_t m = i; m-- > 0;) {
+					if (IsOp(ts[m], ")")) {
+						depth++;
+					} else if (IsOp(ts[m], "(") && --depth == 0) {
+						open = m;
+						break;
+					}
+				}
+				names = depth == 0 && open > 0 &&
+				        (WordAt(ts, open - 1, "FROM") || WordAt(ts, open - 1, "JOIN") || OpAt(ts, open - 1, ",") ||
+				         WordAt(ts, open - 1, "VALUES") || WordAt(ts, open - 1, "LATERAL"));
+			}
+			if (names && k > list + 1) {
+				for (idx_t m = list + 1; m < k; m += 2) {
+					if (ts[m].type == TokenType::KEYWORD) {
+						ts[m].text = "\"" + ts[m].text + "\"";
+						ts[m].type = TokenType::IDENTIFIER;
+					}
+				}
+				if (list == i + 1) {
+					MatcherToken alias("__spark_relation", ts[i].offset, TokenType::IDENTIFIER);
+					alias.length = 0;
+					ts.insert(ts.begin() + NumericCast<int64_t>(i + 1), alias);
+				}
+			}
+		}
+		// DATE / TIMESTAMP / TIMESTAMP_LTZ 'epoch' | 'now' | 'today' | 'tomorrow' | 'yesterday' [zone] (SpecialDatetimeValue;
+		// TIMESTAMP_NTZ in RewriteLiterals)
+		if ((WordAt(ts, i, "DATE") || WordAt(ts, i, "TIMESTAMP") || WordAt(ts, i, "TIMESTAMP_LTZ")) &&
+		    i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL && !(i > 0 && OpAt(ts, i - 1, "."))) {
+			auto replacement = SpecialDatetimeValue(LiteralText(ts[i + 1]), WordAt(ts, i, "DATE") ? 'D' : 'T');
+			if (!replacement.empty()) {
+				auto tokens = Lex(replacement, ts[i].offset);
+				Replace(ts, i, i + 2, tokens);
+				i += tokens.size() - 1;
+				continue;
+			}
+		}
+		// x FROM FROM t: Spark's FROM is not reserved (spark.sql.ansi.enforceReservedKeywords=false), so the first is
+		// an implicit alias of x (sql-compatibility-functions.sql: count(*) FROM from tempView1)
+		// (after an expression's last token: an identifier, a literal or `)`; not `*`, SELECT, DISTINCT, ALL, DELETE)
+		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "FROM") && i > 0 &&
+		    (OpAt(ts, i - 1, ")") || ts[i - 1].type == TokenType::IDENTIFIER ||
+		     ts[i - 1].type == TokenType::STRING_LITERAL || ts[i - 1].type == TokenType::NUMBER_LITERAL ||
+		     (IsWord(ts[i - 1]) && !WordAt(ts, i - 1, "SELECT") && !WordAt(ts, i - 1, "DISTINCT") &&
+		      !WordAt(ts, i - 1, "ALL") && !WordAt(ts, i - 1, "DELETE")))) {
+			Tokens alias = Lex("AS", ts[i].offset);
+			alias.emplace_back("\"" + ts[i].text + "\"", ts[i].offset, TokenType::IDENTIFIER);
+			alias.back().length = ts[i].length;
+			Replace(ts, i, i + 1, alias);
+			i++;
+			continue;
+		}
+		// VALUES 1, 2 AS t(c): rows of one literal each, without parentheses
+		if (WordAt(ts, i, "VALUES") && i + 1 < ts.size() && !OpAt(ts, i + 1, "(")) {
+			auto literal_at = [&](idx_t k) {
+				return k < ts.size() && (ts[k].type == TokenType::NUMBER_LITERAL ||
+				                         ts[k].type == TokenType::STRING_LITERAL || WordAt(ts, k, "NULL") ||
+				                         WordAt(ts, k, "TRUE") || WordAt(ts, k, "FALSE"));
+			};
+			vector<pair<idx_t, idx_t>> rows;
+			idx_t k = i + 1;
+			while (true) {
+				idx_t row_start = k;
+				if (OpAt(ts, k, "-")) {
+					k++;
+				}
+				if (!literal_at(k)) {
+					rows.clear();
+					break;
+				}
+				rows.emplace_back(row_start, k + 1);
+				k++;
+				if (!OpAt(ts, k, ",")) {
+					break;
+				}
+				k++;
+			}
+			// the rows end at an alias, a clause or the end of the statement, not inside an expression
+			static const char *CLAUSES[] = {"AS",    "WHERE", "GROUP",  "ORDER",     "LIMIT", "UNION", "EXCEPT",
+			                                "INTERSECT", "MINUS", "ON",    "USING", "JOIN",  "INNER", "LEFT",
+			                                "RIGHT", "FULL",  "CROSS", "NATURAL", "SEMI",  "ANTI",  "WINDOW",
+			                                "HAVING", "SORT", "CLUSTER", "DISTRIBUTE", "OFFSET", "LATERAL"};
+			bool clean = k >= ts.size() || IsEnd(ts[k]) || OpAt(ts, k, ")") || ts[k].type == TokenType::IDENTIFIER;
+			for (auto word : CLAUSES) {
+				clean = clean || WordAt(ts, k, word);
+			}
+			if (!rows.empty() && clean) {
+				Tokens wrapped;
+				for (auto &row : rows) {
+					if (!wrapped.empty()) {
+						wrapped.push_back(ts[row.first - 1]);
+					}
+					auto open = Lex("(", ts[row.first].offset);
+					wrapped.insert(wrapped.end(), open.begin(), open.end());
+					wrapped.insert(wrapped.end(), ts.begin() + NumericCast<int64_t>(row.first),
+					               ts.begin() + NumericCast<int64_t>(row.second));
+					auto close = Lex(")", ts[row.second - 1].offset);
+					wrapped.insert(wrapped.end(), close.begin(), close.end());
+				}
+				Replace(ts, i + 1, rows.back().second, wrapped);
+			}
+			continue;
+		}
+		// (a constant string: literals joined by ||)
+		idx_t literal_end = i + 2;
+		string text;
+		bool identifier_call = WordAt(ts, i, "IDENTIFIER") && OpAt(ts, i + 1, "(");
+		while (identifier_call && literal_end < ts.size() && ts[literal_end].type == TokenType::STRING_LITERAL) {
+			text += LiteralText(ts[literal_end]);
+			literal_end++;
+			if (!OpAt(ts, literal_end, "||") || literal_end + 1 >= ts.size() ||
+			    ts[literal_end + 1].type != TokenType::STRING_LITERAL) {
+				break;
+			}
+			literal_end++;
+		}
+		bool after_dot = i > 0 && OpAt(ts, i - 1, ".");
+		if (identifier_call && after_dot && i >= 2) {
+			// db.IDENTIFIER(...) in FROM is a table-valued function with a qualified name (AstBuilder); only a FROM /
+			// JOIN of the statement's own level (not EXTRACT(x FROM ...) inside parentheses)
+			idx_t k = i - 1;
+			while (k >= 2 && OpAt(ts, k, ".") && (ts[k - 1].type == TokenType::IDENTIFIER || ts[k - 1].type == TokenType::KEYWORD)) {
+				k -= 2;
+			}
+			int64_t depth = 0;
+			for (idx_t p = 0; p < k; p++) {
+				depth += OpAt(ts, p, "(") ? 1 : OpAt(ts, p, ")") ? -1 : 0;
+			}
+			if (depth == 0 && (WordAt(ts, k, "FROM") || WordAt(ts, k, "JOIN"))) {
+				vector<string> parts;
+				for (idx_t p = k + 1; p <= i; p += 2) {
+					parts.push_back("`" + StringUtil::Replace(LiteralText(ts[p]), "`", "``") + "`");
+				}
+				throw ParserException("[INVALID_SQL_SYNTAX.INVALID_TABLE_VALUED_FUNC_NAME] Invalid SQL syntax: Table "
+				                      "valued function cannot specify database name: %s.",
+				                      StringUtil::Join(parts, "."));
+			}
+		}
+		if (identifier_call && literal_end > i + 2 && OpAt(ts, literal_end, ")")) {
+			// the name's parts: split at the dots outside backquotes, trimmed, unquoted
+			vector<string> parts;
+			string part;
+			bool quoted = false;
+			for (idx_t c = 0; c < text.size(); c++) {
+				if (text[c] == '`') {
+					quoted = !quoted;
+				}
+				if (text[c] == '.' && !quoted) {
+					parts.push_back(part);
+					part.clear();
+				} else {
+					part += text[c];
+				}
+			}
+			parts.push_back(part);
+			for (auto &p : parts) {
+				StringUtil::Trim(p);
+				if (p.size() >= 2 && p.front() == '`' && p.back() == '`') {
+					p = StringUtil::Replace(p.substr(1, p.size() - 2), "``", "`");
+				}
+			}
+			// FROM IDENTIFIER('s').tab, expr.IDENTIFIER('a'), OVER IDENTIFIER('x.win'): Spark's grammar has none of them
+			if (strict && OpAt(ts, literal_end + 1, ".") && i > 0 && (WordAt(ts, i - 1, "FROM") || WordAt(ts, i - 1, "JOIN"))) {
+				throw ParserException(QueryLocation(ts[literal_end + 1].offset, 1),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '.'.");
+			}
+			if (strict && after_dot && i >= 2 && OpAt(ts, i - 2, ")")) {
+				throw ParserException(QueryLocation(ts[i - 1].offset, 1), "[PARSE_SYNTAX_ERROR] Syntax error at or near '.'.");
+			}
+			if (strict && i > 0 && WordAt(ts, i - 1, "OVER") && parts.size() > 1) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
+			}
+			if (!after_dot && parts.size() == 1 && parts[0].empty() && text.find('`') == string::npos) {
+				// parseMultipartIdentifier of an empty text (ParseException.withCommand)
+				throw ParserException("[PARSE_EMPTY_STATEMENT] Syntax error, unexpected empty statement.");
+			}
+			IdentifierClauseSyntax(ts, i, text);
+			if (!after_dot && OpAt(ts, literal_end + 1, "(") &&
+			    parts.size() - (StringUtil::CIEquals(parts[0], "spark_catalog") ? 1 : 0) > 2) {
+				// a function name has at most two parts (CatalogV2Implicits.asFunctionIdentifier)
+				vector<string> quoted_parts;
+				for (auto &p : parts) {
+					quoted_parts.push_back("`" + StringUtil::Replace(p, "`", "``") + "`");
+				}
+				throw BinderException("[IDENTIFIER_TOO_MANY_NAME_PARTS] %s is not a valid identifier as it has more "
+				                      "than 2 name parts.",
+				                      StringUtil::Join(quoted_parts, "."));
+			}
+			Tokens name;
+			for (auto &p : parts) {
+				if (!name.empty()) {
+					name.emplace_back(".", ts[i].offset, TokenType::OPERATOR);
+				}
+				// an empty part is Spark's empty identifier (IDENTIFIER('``')): the placeholder name
+				auto part = p.empty() ? string(SPARK_EMPTY_NAME) : p;
+				name.emplace_back("\"" + StringUtil::Replace(part, "\"", "\"\"") + "\"", ts[i].offset,
+				                  TokenType::IDENTIFIER);
+			}
+			// IDENTIFIER('t').c1: Spark's column t and its field c1 (an expression, not the column c1 of a relation t):
+			// __spark_identifier_ref(t).c1, which the transformer makes identifier_field(t, 'c1')
+			if (OpAt(ts, literal_end + 1, ".") && literal_end + 2 < ts.size() &&
+			    (ts[literal_end + 2].type == TokenType::IDENTIFIER || ts[literal_end + 2].type == TokenType::KEYWORD)) {
+				auto call = Lex("__spark_identifier_ref (", ts[i].offset);
+				name.insert(name.begin(), call.begin(), call.end());
+				auto close = Lex(")", ts[i].offset);
+				name.insert(name.end(), close.begin(), close.end());
+			}
+			Replace(ts, i, literal_end + 1, name);
+			i += name.size() - 1;
+			continue;
+		}
+		if (identifier_call && !after_dot) {
+			// IDENTIFIER(<expr>) of another expression: its checks are made when it is bound. Only in an expression:
+			// `identifier` is also a plain name (an alias with columns, a CTE, a table: AS identifier(a, b),
+			// WITH identifier(a) AS ..., CREATE TABLE identifier(...))
+			static const char *NAME_BEFORE[] = {"AS",    "WITH",  "TABLE", "VIEW",   "INTO",    "FROM",
+			                                    "JOIN",  "UPDATE", "EXISTS", "LATERAL", "FUNCTION"};
+			// (a word that starts an expression is not an operand, whatever type the lexer gave it)
+			static const char *EXPRESSION_BEFORE[] = {"SELECT", "WHERE", "AND", "OR",   "NOT",  "BY",       "HAVING",
+			                                          "WHEN",   "THEN",  "ELSE", "CASE", "ON",   "IN",       "IS",
+			                                          "VALUES", "DISTINCT", "ALL", "SET", "LIKE", "BETWEEN", "QUALIFY"};
+			bool expression_word = false;
+			for (auto word : EXPRESSION_BEFORE) {
+				expression_word = expression_word || (i > 0 && WordAt(ts, i - 1, word));
+			}
+			bool name_position = i > 0 && !expression_word && (ts[i - 1].type == TokenType::IDENTIFIER ||
+			                               ts[i - 1].type == TokenType::STRING_LITERAL ||
+			                               ts[i - 1].type == TokenType::NUMBER_LITERAL || OpAt(ts, i - 1, ")") ||
+			                               OpAt(ts, i - 1, "]"));
+			for (auto word : NAME_BEFORE) {
+				name_position = name_position || (i > 0 && WordAt(ts, i - 1, word));
+			}
+			auto close = SkipParens(ts, i + 1);
+			name_position = name_position || (WordAt(ts, close, "AS") && OpAt(ts, close + 1, "("));
+			if (!name_position) {
+				if (strict && OpAt(ts, close, "(")) {
+					// IDENTIFIER(<expr>)(args): the name is checked first; the call's arguments do not matter
+					Erase(ts, close, SkipParens(ts, close));
+				}
+				auto call = Lex("system.spark.__spark_identifier", ts[i].offset);
+				Replace(ts, i, i + 1, call);
+				i += call.size() - 1;
+				continue;
+			}
+		}
+		// first(x IGNORE NULLS) / last / any_value / first_value / last_value: the ignoreNulls argument
+		if ((WordAt(ts, i, "FIRST") || WordAt(ts, i, "LAST") || WordAt(ts, i, "ANY_VALUE")) && OpAt(ts, i + 1, "(") &&
+		    !(i > 0 && OpAt(ts, i - 1, "."))) {
+			auto close = SkipParens(ts, i + 1);
+			if (close >= 4 && OpAt(ts, close - 1, ")") && WordAt(ts, close - 2, "NULLS") &&
+			    (WordAt(ts, close - 3, "IGNORE") || WordAt(ts, close - 3, "RESPECT"))) {
+				bool ignore = WordAt(ts, close - 3, "IGNORE");
+				Tokens flag = Lex(ignore ? ", true" : ", false", ts[close - 3].offset);
+				Replace(ts, close - 3, close - 1, flag);
+			}
+			continue;
+		}
+		// f(x) IGNORE | RESPECT NULLS [OVER (...)]: the NULL treatment inside the call (DuckDB's postfix form is for
+		// lag / lead only); without OVER, the aggregates' ignoreNulls argument (first(a) IGNORE NULLS)
+		if ((WordAt(ts, i, "IGNORE") || WordAt(ts, i, "RESPECT")) && WordAt(ts, i + 1, "NULLS") && i > 0 &&
+		    OpAt(ts, i - 1, ")")) {
+			bool over = WordAt(ts, i + 2, "OVER");
+			// the call's opening parenthesis and name
+			int64_t depth = 0;
+			idx_t open = i - 1;
+			for (idx_t k = i; k-- > 0;) {
+				if (IsOp(ts[k], ")")) {
+					depth++;
+				} else if (IsOp(ts[k], "(")) {
+					depth--;
+					if (depth == 0) {
+						open = k;
+						break;
+					}
+				}
+			}
+			bool aggregate = open > 0 && (WordAt(ts, open - 1, "first") || WordAt(ts, open - 1, "last") ||
+			                              WordAt(ts, open - 1, "any_value") ||
+			                              (!over && (WordAt(ts, open - 1, "first_value") || WordAt(ts, open - 1, "last_value"))));
+			if (open > 0 && (aggregate || (over && (WordAt(ts, open - 1, "first_value") ||
+			                                        WordAt(ts, open - 1, "last_value") ||
+			                                        WordAt(ts, open - 1, "nth_value"))))) {
+				bool ignore = WordAt(ts, i, "IGNORE");
+				Tokens treatment(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
+				if (aggregate) {
+					// the aggregates' own ignoreNulls argument
+					treatment = Lex(ignore ? ", true" : ", false", ts[i].offset);
+				}
+				Erase(ts, i, i + 2);
+				ts.insert(ts.begin() + NumericCast<int64_t>(i - 1), treatment.begin(), treatment.end());
+				i += treatment.size() - 1;
+			}
+			continue;
+		}
+		// WITH c (x, y) (SELECT ...): the AS of a named query is optional
+		if (WordAt(ts, i, "WITH")) {
+			seen_with = true;
+		}
+		if (seen_with && (WordAt(ts, i, "WITH") || (OpAt(ts, i, ",") && i > 0)) && i + 2 < ts.size() &&
+		    (ts[i + 1].type == TokenType::IDENTIFIER || ts[i + 1].type == TokenType::KEYWORD) && OpAt(ts, i + 2, "(")) {
+			auto columns_end = SkipParens(ts, i + 2);
+			if (OpAt(ts, columns_end, "(") && (WordAt(ts, columns_end + 1, "SELECT") || WordAt(ts, columns_end + 1, "WITH") ||
+			                                   WordAt(ts, columns_end + 1, "FROM") || WordAt(ts, columns_end + 1, "VALUES"))) {
+				bool column_list = true;
+				for (idx_t k = i + 3; k + 1 < columns_end; k++) {
+					column_list = column_list && (IsOp(ts[k], ",") || ts[k].type == TokenType::IDENTIFIER ||
+					                              ts[k].type == TokenType::KEYWORD);
+				}
+				if (column_list) {
+					MatcherToken as("AS", ts[columns_end].offset, TokenType::KEYWORD);
+					as.length = 0;
+					ts.insert(ts.begin() + NumericCast<int64_t>(columns_end), as);
+				}
+			}
+		}
+	}
+	// t JOIN u without ON / USING: Spark's joinCriteria is optional (every pair of rows matches)
+	// what goes where (in order of position): ON true for a JOIN without a condition, an alias for a relation that
+	// is joined to itself without one; the tokens are rebuilt once at the end
+	vector<pair<idx_t, string>> inserts;
+	idx_t self_aliases = 0;
+	for (idx_t i = 1; i < ts.size(); i++) {
+		if (!WordAt(ts, i, "JOIN")) {
+			continue;
+		}
+		// not NATURAL / POSITIONAL / ASOF joins (with only join-type words between): they take no condition, or
+		// reject its absence themselves
+		idx_t kind = i - 1;
+		while (kind > 0 && (WordAt(ts, kind, "LEFT") || WordAt(ts, kind, "RIGHT") || WordAt(ts, kind, "FULL") ||
+		                    WordAt(ts, kind, "OUTER") || WordAt(ts, kind, "INNER") || WordAt(ts, kind, "SEMI") ||
+		                    WordAt(ts, kind, "ANTI"))) {
+			kind--;
+		}
+		if (WordAt(ts, kind, "NATURAL") || WordAt(ts, kind, "POSITIONAL") || WordAt(ts, kind, "ASOF")) {
+			continue;
+		}
+		// CROSS JOIN u ON c is Spark's inner join; CROSS JOIN u alone needs nothing
+		bool cross = WordAt(ts, i - 1, "CROSS");
+		static const char *STOPS[] = {"JOIN",   "INNER",  "LEFT",      "RIGHT", "FULL",   "CROSS",  "NATURAL", "WHERE",
+		                              "GROUP",  "HAVING", "ORDER",     "LIMIT", "UNION",  "EXCEPT", "INTERSECT",
+		                              "MINUS",  "WINDOW", "QUALIFY",   "SORT",  "CLUSTER", "DISTRIBUTE", "LATERAL",
+		                              "PIVOT",  "UNPIVOT", "OFFSET",   "SEMI",  "ANTI",   "POSITIONAL", "ASOF"};
+		int64_t depth = 0;
+		// JOIN LATERAL (subquery) / JOIN LATERAL f(...): the relation starts after LATERAL
+		idx_t begin = WordAt(ts, i + 1, "LATERAL") ? i + 2 : i + 1;
+		idx_t k = begin;
+		bool condition = false;
+		// JOIN VALUES (..), (..) AS t ON ...: the commas between the rows do not end the join
+		bool values = WordAt(ts, i + 1, "VALUES");
+		for (; k < ts.size(); k++) {
+			if (IsOp(ts[k], "(")) {
+				depth++;
+				continue;
+			}
+			if (IsOp(ts[k], ")")) {
+				if (depth == 0) {
+					break;
+				}
+				depth--;
+				continue;
+			}
+			if (depth > 0) {
+				continue;
+			}
+			if (WordAt(ts, k, "ON") || WordAt(ts, k, "USING")) {
+				condition = true;
+				break;
+			}
+			if (values && IsOp(ts[k], ",") && k + 1 < ts.size() && IsOp(ts[k + 1], "(")) {
+				continue;
+			}
+			if (IsOp(ts[k], ",") || IsEnd(ts[k])) {
+				break;
+			}
+			bool stop = false;
+			for (auto word : STOPS) {
+				stop = stop || WordAt(ts, k, word);
+			}
+			if (stop) {
+				break;
+			}
+		}
+		if (cross && condition) {
+			ts[i - 1].text = "INNER";
+		}
+		// t JOIN t without an alias (Spark: two relations of one name; DuckDB: a duplicate alias): the second gets one
+		idx_t name_end = begin;
+		while (name_end < ts.size() && IsWord(ts[name_end]) && !WordAt(ts, name_end, "ON") &&
+		       !WordAt(ts, name_end, "USING")) {
+			name_end++;
+			if (!OpAt(ts, name_end, ".")) {
+				break;
+			}
+			name_end++;
+		}
+		if (name_end > begin && !WordAt(ts, begin, "LATERAL") && !OpAt(ts, name_end, "(") &&
+		    (name_end >= ts.size() || IsEnd(ts[name_end]) || WordAt(ts, name_end, "ON") ||
+		     WordAt(ts, name_end, "USING") || name_end == k)) {
+			// the same name as a relation earlier in the same FROM clause (after its FROM, a JOIN or a comma, at the
+			// same parenthesis level: not one inside a subquery)
+			bool repeated = false;
+			idx_t length = name_end - begin;
+			auto name_at = [&](idx_t m) {
+				if (m + length > ts.size() || (m + length < ts.size() && OpAt(ts, m + length, "."))) {
+					return false;
+				}
+				for (idx_t n = 0; n < length; n++) {
+					bool same = IsOp(ts[begin + n], ".")
+					                ? IsOp(ts[m + n], ".")
+					                : (IsWord(ts[m + n]) &&
+					                   StringUtil::CIEquals(LiteralText(ts[m + n]), LiteralText(ts[begin + n])));
+					if (!same) {
+						return false;
+					}
+				}
+				// an occurrence with an alias of its own (t a, t AS a) does not collide with this one
+				auto next = m + length;
+				if (next < ts.size() && (IsWord(ts[next]) || ts[next].type == TokenType::IDENTIFIER) &&
+				    !WordAt(ts, next, "ON") && !WordAt(ts, next, "USING") && !WordAt(ts, next, "OUTER")) {
+					bool clause = false;
+					for (auto word : STOPS) {
+						clause = clause || WordAt(ts, next, word);
+					}
+					if (!clause) {
+						return false;
+					}
+				}
+				return true;
+			};
+			int64_t level = 0;
+			for (idx_t m = i; !repeated && m-- > 0;) {
+				if (IsOp(ts[m], ")")) {
+					level++;
+					continue;
+				}
+				if (IsOp(ts[m], "(")) {
+					if (--level < 0) {
+						break;
+					}
+					continue;
+				}
+				if (level > 0) {
+					continue;
+				}
+				if (WordAt(ts, m, "FROM") || WordAt(ts, m, "JOIN") || OpAt(ts, m, ",")) {
+					repeated = name_at(m + 1);
+				}
+				if (WordAt(ts, m, "FROM") || IsEnd(ts[m])) {
+					break;
+				}
+			}
+			if (repeated) {
+				inserts.emplace_back(name_end, "AS __spark_self_" + to_string(++self_aliases));
+			}
+		}
+		if (!cross && !condition && k > begin) {
+			inserts.emplace_back(k, "ON true");
+		}
+	}
+	if (!inserts.empty()) {
+		std::stable_sort(inserts.begin(), inserts.end(),
+		                 [](const pair<idx_t, string> &a, const pair<idx_t, string> &b) { return a.first < b.first; });
+		Tokens out;
+		out.reserve(ts.size() + 3 * inserts.size());
+		idx_t next = 0;
+		for (idx_t k = 0; k < ts.size(); k++) {
+			while (next < inserts.size() && inserts[next].first == k) {
+				auto tokens = Lex(inserts[next].second, ts[k > 0 ? k - 1 : 0].offset);
+				out.insert(out.end(), tokens.begin(), tokens.end());
+				next++;
+			}
+			out.push_back(ts[k]);
+		}
+		for (; next < inserts.size(); next++) {
+			auto tokens = Lex(inserts[next].second, ts.back().offset);
+			out.insert(out.end(), tokens.begin(), tokens.end());
+		}
+		ts = std::move(out);
+	}
+	// FROM t SELECT a ... SELECT b ...: the bodies of one FROM, UNION ALL of each (also in parentheses)
+	for (idx_t start = 0; start < ts.size(); start++) {
+		if (!WordAt(ts, start, "FROM") || !(start == 0 || OpAt(ts, start - 1, "("))) {
+			continue;
+		}
+		idx_t stop = start == 0 ? ts.size() : SkipParens(ts, start - 1) - 1;
+		int64_t depth = 0;
+		vector<idx_t> selects;
+		for (idx_t k = start + 1; k < stop; k++) {
+			if (IsOp(ts[k], "(")) {
+				depth++;
+			} else if (IsOp(ts[k], ")")) {
+				depth--;
+			} else if (depth == 0 && WordAt(ts, k, "SELECT")) {
+				selects.push_back(k);
+			} else if (depth == 0 && (WordAt(ts, k, "UNION") || WordAt(ts, k, "INSERT") || WordAt(ts, k, "EXCEPT") ||
+			                          WordAt(ts, k, "INTERSECT"))) {
+				selects.clear();
+				break;
+			}
+		}
+		if (selects.size() < 2) {
+			continue;
+		}
+		Tokens from(ts.begin() + NumericCast<int64_t>(start), ts.begin() + NumericCast<int64_t>(selects[0]));
+		Tokens rewritten;
+		for (idx_t b = 0; b < selects.size(); b++) {
+			auto end = b + 1 < selects.size() ? selects[b + 1] : stop;
+			// each body keeps its own ORDER BY / LIMIT
+			if (b > 0) {
+				Append(rewritten, Lex("UNION ALL", ts[selects[b]].offset));
+			}
+			rewritten.emplace_back("(", ts[selects[b]].offset, TokenType::OPERATOR);
+			Append(rewritten, from);
+			rewritten.insert(rewritten.end(), ts.begin() + NumericCast<int64_t>(selects[b]),
+			                 ts.begin() + NumericCast<int64_t>(end));
+			rewritten.emplace_back(")", ts[selects[b]].offset, TokenType::OPERATOR);
+		}
+		if (start > 0) {
+			// a subquery: the union is one query of its own
+			auto head = Lex("SELECT * FROM (", ts[start].offset);
+			rewritten.insert(rewritten.begin(), head.begin(), head.end());
+			rewritten.emplace_back(")", ts[start].offset, TokenType::OPERATOR);
+		}
+		Replace(ts, start, stop, rewritten);
+		start += rewritten.size() - 1;
+	}
+	(void)strict;
+}
+
+//! spark_strict: a Hive statement Spark's grammar parses only to reject (SqlBaseParser unsupportedHiveNativeCommands,
+//! SparkSqlParser's SET ROLE and EXPLAIN LOGICAL) is _LEGACY_ERROR_TEMP_0035 with the leading keywords as written
+//! (visitFailNativeCommand joins the tokens' text; SET ROLE and EXPLAIN LOGICAL are fixed text), where the dialect
+//! would raise a syntax error or run DuckDB's statement of the same name (COMMIT, EXPORT, ...). CREATE / DROP INDEX
+//! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
+//! spark_strict: syntax Spark's parser (AstBuilder) rejects and the DuckDB grammar takes, on the statement's tokens
+//! before any rewrite (Spark expert rulings, live 3.5.10)
+//! The window names the WINDOW clauses of a statement define (StrictWindowAndLateral)
+struct WindowNames {
+	bool built = false;
+	bool opaque = false;
+	unordered_set<string> names;
+};
+
+static bool IsNameToken(const MatcherToken &t) {
+	return t.type == TokenType::IDENTIFIER || t.type == TokenType::KEYWORD;
+}
+
+//! The definitions of the WINDOW clause at `w`: calls `on_name(k)` for each defined name; false when the clause is not
+//! a list of `name AS (...)` / `name AS other`
+template <class F>
+static bool ForEachWindowDefinition(const Tokens &ts, idx_t w, F &&on_name) {
+	idx_t k = w + 1;
+	if (!(k + 2 < ts.size() && IsNameToken(ts[k]) && WordAt(ts, k + 1, "AS"))) {
+		return false;
+	}
+	while (k + 2 < ts.size() && IsNameToken(ts[k]) && WordAt(ts, k + 1, "AS")) {
+		on_name(k);
+		k = OpAt(ts, k + 2, "(") ? SkipParens(ts, k + 2) : k + 3;
+		if (!OpAt(ts, k, ",")) {
+			break;
+		}
+		k++;
+	}
+	return true;
+}
+
+//! spark_strict, at a WINDOW / OVER / LATERAL token `i` (StrictSparkSyntax):
+//! - WINDOW w AS (...), w AS (...): AstBuilder.withWindowClause rejects a name defined twice (its text, as written)
+//! - f(...) OVER w that no WINDOW clause of the statement defines: Spark's analyzer (WindowsSubstitution,
+//!   CheckAnalysis) reports _LEGACY_ERROR_TEMP_1004 (DuckDB's parser: "window w does not exist"). Raised here, before
+//!   analysis errors Spark would find first without a WINDOW clause (a missing relation, an unknown column).
+//! - JOIN LATERAL: AstBuilder.withJoinRelation rejects NATURAL with it, and USING
+template <class ENCLOSING>
+static void StrictWindowAndLateral(const Tokens &ts, idx_t i, bool window_word, bool over_word, ENCLOSING &enclosing,
+                                   WindowNames &window_names) {
+	if (window_word) {
+		if (OpAt(ts, i + 1, "(")) {
+			return; // window(...), a function
+		}
+		vector<string> names;
+		ForEachWindowDefinition(ts, i, [&](idx_t k) {
+			for (auto &defined : names) {
+				if (defined == ts[k].text) {
+					throw ParserException(QueryLocation(ts[k].offset, ts[k].text.size()),
+					                      "[INVALID_SQL_SYNTAX.REPETITIVE_WINDOW_DEFINITION] Invalid SQL syntax: The "
+					                      "definition of window `%s` is repetitive.",
+					                      LiteralText(ts[k]));
+				}
+			}
+			names.push_back(ts[k].text);
+		});
+		return;
+	}
+	if (over_word) {
+		// after a call: f(...) OVER, f(...) FILTER (...) OVER, f(...) IGNORE / RESPECT NULLS OVER
+		bool after_call = WordAt(ts, i - 1, "NULLS");
+		if (!after_call && i > 0 && OpAt(ts, i - 1, ")")) {
+			auto open = enclosing(i - 1);
+			after_call = open != DConstants::INVALID_INDEX && open > 0 && IsNameToken(ts[open - 1]);
+		}
+		if (!after_call || i + 1 >= ts.size() || !IsNameToken(ts[i + 1]) || OpAt(ts, i + 2, "(")) {
+			return;
+		}
+		if (!window_names.built) {
+			window_names.built = true;
+			for (idx_t w = 0; w < ts.size(); w++) {
+				if (WordAt(ts, w, "WINDOW") && !OpAt(ts, w + 1, "(") &&
+				    !ForEachWindowDefinition(ts, w, [&](idx_t k) { window_names.names.insert(ts[k].text); })) {
+					window_names.opaque = true;
+				}
+			}
+		}
+		if (!window_names.opaque && !window_names.names.count(ts[i + 1].text)) {
+			throw ParserException(QueryLocation(ts[i + 1].offset, ts[i + 1].text.size()),
+			                      "[_LEGACY_ERROR_TEMP_1004] Window specification %s is not defined in the WINDOW clause.",
+			                      LiteralText(ts[i + 1]));
+		}
+		return;
+	}
+	if (i == 0 || !WordAt(ts, i - 1, "JOIN")) {
+		return;
+	}
+	for (idx_t m = i - 1; m-- > 0 && IsWord(ts[m]);) {
+		if (WordAt(ts, m, "NATURAL")) {
+			throw ParserException(QueryLocation(ts[m].offset, ts[m].text.size()),
+			                      "[INCOMPATIBLE_JOIN_TYPES] The join types NATURAL and LATERAL are incompatible.");
+		}
+		static const char *JOIN_TYPES[] = {"LEFT", "RIGHT", "FULL", "OUTER", "INNER", "CROSS", "SEMI", "ANTI"};
+		bool join_type = false;
+		for (auto word : JOIN_TYPES) {
+			join_type = join_type || WordAt(ts, m, word);
+		}
+		if (!join_type) {
+			break;
+		}
+	}
+	idx_t k = i + 1;
+	if (!OpAt(ts, k, "(") && k < ts.size() && IsNameToken(ts[k])) {
+		k++; // a table-valued function
+	}
+	k = SkipParens(ts, k);
+	// an alias: after AS, or an identifier (not a keyword such as the next JOIN)
+	if (WordAt(ts, k, "AS")) {
+		k++;
+		if (k < ts.size() && IsNameToken(ts[k])) {
+			k = SkipParens(ts, k + 1);
+		}
+	} else if (k < ts.size() && ts[k].type == TokenType::IDENTIFIER) {
+		k = SkipParens(ts, k + 1);
+	}
+	if (WordAt(ts, k, "USING")) {
+		throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+		                      "[UNSUPPORTED_FEATURE.LATERAL_JOIN_USING] The feature is not supported: JOIN USING with "
+		                      "LATERAL correlation.");
+	}
+}
+
+//! A statement DuckDB's Python relation API generated: it names a relation `"__duckdb_s<n>"` / `"__duckdb_in<n>"` (the
+//! CTEs of set_alias / join / select) or `"__duckdb_source_..."` (from_df), and its double-quoted texts are DuckDB's
+//! identifiers (AS "x" for set_alias('x'), "df_<hash>"), not Spark strings. Only these exact names: user SQL that
+//! writes one of them loses Spark's string reading of its double-quoted texts (known_differences.md).
+bool GeneratedRelationStatement(const Tokens &ts) {
+	if (!current_sql) {
+		return false;
+	}
+	auto &sql = *current_sql;
+	auto digits = [&](idx_t from, idx_t to) {
+		if (from >= to) {
+			return false;
+		}
+		for (idx_t k = from; k < to; k++) {
+			if (!isdigit((unsigned char)sql[k])) {
+				return false;
+			}
+		}
+		return true;
+	};
+	for (auto &token : ts) {
+		if (token.type != TokenType::STRING_LITERAL || token.length < 3 || token.offset + token.length > sql.size() ||
+		    sql[token.offset] != '"' || sql.compare(token.offset + 1, 9, "__duckdb_") != 0) {
+			continue;
+		}
+		idx_t name = token.offset + 1, end = token.offset + token.length - 1;
+		if ((sql.compare(name, 10, "__duckdb_s") == 0 && digits(name + 10, end)) ||
+		    (sql.compare(name, 11, "__duckdb_in") == 0 && digits(name + 11, end)) ||
+		    (sql.compare(name, 16, "__duckdb_source_") == 0 && end > name + 16)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! A generated statement (GeneratedRelationStatement): every double-quoted text becomes the quoted identifier it is
+//! to DuckDB (both dialects; the client writes names with quote(), so the text as written is the identifier's)
+void GeneratedQuotedIdentifiers(Tokens &ts) {
+	if (!GeneratedRelationStatement(ts)) {
+		return;
+	}
+	auto &sql = *current_sql;
+	for (auto &token : ts) {
+		if (token.type != TokenType::STRING_LITERAL || token.length < 2 || token.offset + token.length > sql.size() ||
+		    sql[token.offset] != '"') {
+			continue;
+		}
+		auto length = token.length;
+		token = MatcherToken(sql.substr(token.offset, length), token.offset, TokenType::IDENTIFIER);
+		token.length = length;
+	}
+}
+
+//! ${name} / ${prefix:name} outside a string literal: Spark substitutes the statement's text before parsing it
+//! (spark.sql.variable.substitute), which the tokenizer cannot do (no connection). The reference becomes one placeholder
+//! identifier, so that the statement parses, and is marked pending: the statement's post-step substitutes the text and
+//! parses it again (ReparseWithLexSettings), or raises the syntax error Spark's parser gives the unsubstituted text.
+void PendingVariables(Tokens &ts) {
+	if (!current_sql) {
+		return;
+	}
+	auto &sql = *current_sql;
+	for (idx_t i = 0; i + 2 < ts.size(); i++) {
+		if (!OpAt(ts, i, "$") || ts[i].offset + 1 >= sql.size() || sql[ts[i].offset] != '$' ||
+		    sql[ts[i].offset + 1] != '{' || !OpAt(ts, i + 1, "{")) {
+			continue;
+		}
+		idx_t close = i + 2;
+		while (close < ts.size() && !OpAt(ts, close, "}") && !OpAt(ts, close, "{") && !OpAt(ts, close, ";")) {
+			close++;
+		}
+		if (close >= ts.size() || !OpAt(ts, close, "}") || close == i + 2) {
+			continue;
+		}
+		auto length = ts[close].offset + 1 - ts[i].offset;
+		pending_variables.emplace_back(ts[i].offset, length);
+		// in IDENTIFIER(...), which takes a constant string expression, a string; elsewhere a name
+		bool in_identifier = false;
+		for (idx_t depth = 0, k = i; k-- > 0;) {
+			if (OpAt(ts, k, ")")) {
+				depth++;
+			} else if (OpAt(ts, k, "(")) {
+				if (depth == 0) {
+					in_identifier = k > 0 && WordAt(ts, k - 1, "IDENTIFIER");
+					break;
+				}
+				depth--;
+			}
+		}
+		auto placeholder = in_identifier ? MatcherToken("'__spark_variable'", ts[i].offset, TokenType::STRING_LITERAL)
+		                                 : MatcherToken("__spark_variable", ts[i].offset, TokenType::IDENTIFIER);
+		placeholder.length = length;
+		Tokens replacement {placeholder};
+		Replace(ts, i, close + 1, std::move(replacement));
+	}
+}
+
+//! "t"."a", t."a", "t".*: a double-quoted text in a qualified name is part of it to Spark's grammar only under
+//! spark.sql.ansi.doubleQuotedIdentifiers (with ANSI mode), otherwise a string where a name must be: a syntax error.
+//! The tokenizer cannot read the setting, and DuckDB's grammar takes no string there, so the statement would not parse
+//! and never reach ReparseWithLexSettings: the part becomes a quoted identifier, marked pending, and the statement's
+//! post-step parses it again with the setting or raises the syntax error (both dialects)
+void QuotedNameChains(Tokens &ts) {
+	if (!current_sql) {
+		return;
+	}
+	auto &sql = *current_sql;
+	for (idx_t i = 0; i < ts.size(); i++) {
+		auto &token = ts[i];
+		if (token.type != TokenType::STRING_LITERAL || token.length < 2 || token.offset + token.length > sql.size() ||
+		    sql[token.offset] != '"') {
+			continue;
+		}
+		// after a '.' (t."a", "t"."a"), or before '.' and a double-quoted part or '*' ("t"."a", "t".*): a parse error
+		// to Spark when it is a string. "t".a stays a string: Spark dereferences it (an analysis error).
+		auto quoted_at = [&](idx_t k) {
+			return k < ts.size() && ts[k].type == TokenType::STRING_LITERAL && ts[k].offset < sql.size() &&
+			       sql[ts[k].offset] == '"';
+		};
+		bool after_dot = i > 0 && OpAt(ts, i - 1, ".");
+		bool before_part = OpAt(ts, i + 1, ".") && (quoted_at(i + 2) || OpAt(ts, i + 2, "*"));
+		if (!after_dot && !before_part) {
+			continue;
+		}
+		// (not the names DuckDB and its clients generate: "__duckdb_source_...", the Python relation API's
+		// "unnamed_relation_..." and "arrow_object_...")
+		if (sql.compare(token.offset + 1, 9, "__duckdb_") == 0 || sql.compare(token.offset + 1, 8, "__spark_") == 0 ||
+		    sql.compare(token.offset + 1, 17, "unnamed_relation_") == 0 ||
+		    sql.compare(token.offset + 1, 13, "arrow_object_") == 0) {
+			continue;
+		}
+		pending_quoted_names.emplace_back(token.offset, sql.substr(token.offset, token.length));
+		// (the text as written: a "" inside is the escaped quote of both Spark's quoted identifier and DuckDB's)
+		auto length = token.length;
+		ts[i] = MatcherToken(sql.substr(token.offset, length), token.offset, TokenType::IDENTIFIER);
+		ts[i].length = length;
+	}
+}
+
+//! A replacement of ts[start, end) that StrictSparkSyntax applies after its scan, all in one pass: replacing each in
+//! place would move every token after it, quadratic in a statement of many (`FROM range(TABLE(t)), range(...), ...`)
+struct DeferredTokenEdit {
+	idx_t start;
+	idx_t end;
+	Tokens tokens;
+};
+
+//! Apply `edits` (ascending and not overlapping: StrictTableArgument drops the edits a new one encloses) in one pass
+static void ApplyDeferredTokenEdits(Tokens &ts, vector<DeferredTokenEdit> &edits) {
+	if (edits.empty()) {
+		return;
+	}
+	Tokens result;
+	result.reserve(ts.size());
+	idx_t k = 0;
+	for (auto &edit : edits) {
+		for (; k < edit.start; k++) {
+			result.push_back(std::move(ts[k]));
+		}
+		for (auto &token : edit.tokens) {
+			result.push_back(std::move(token));
+		}
+		k = edit.end;
+	}
+	for (; k < ts.size(); k++) {
+		result.push_back(std::move(ts[k]));
+	}
+	ts = std::move(result);
+	edits.clear();
+}
+
+//! spark_strict: TABLE t / TABLE(t) as an argument of a table-valued function in FROM (`range(TABLE(t))`,
+//! `explode(collection => TABLE(v))`). Spark 3.5 passes the relation's rows as a struct, which range and the
+//! generators reject once the relation resolves (Spark expert, live 3.5.10): range's UNEXPECTED_INPUT_TYPE, a
+//! generator's DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; a relation no catalog has is TABLE_OR_VIEW_NOT_FOUND first.
+//! The call becomes spark_table_command_error(relation, message), which resolves the relation and raises: an edit in
+//! `edits`, applied after the scan (ts is unchanged here). `end` is the index of the call's ')'. Not for TABLE(query)
+//! (no relation to resolve) or another function. `comma_from` caches, per ',' already looked at, whether the item
+//! after it is a FROM item (the walk back stops at such a comma: linear in a list of many).
+template <class ENCLOSING>
+static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t &end,
+                                vector<DeferredTokenEdit> &edits, unordered_map<idx_t, bool> &comma_from) {
+	auto open = enclosing(i);
+	if (open == DConstants::INVALID_INDEX || open < 2 || !IsNameToken(ts[open - 1])) {
+		return false;
+	}
+	bool from_item = WordAt(ts, open - 2, "FROM") || WordAt(ts, open - 2, "JOIN") || WordAt(ts, open - 2, "LATERAL");
+	if (!from_item && OpAt(ts, open - 2, ",")) {
+		// `FROM a, range(...)`: the nearest clause word before it at the same parenthesis depth is FROM
+		int64_t depth = 0;
+		for (idx_t m = open - 2; m-- > 0;) {
+			if (depth == 0 && OpAt(ts, m, ",")) {
+				auto cached = comma_from.find(m);
+				if (cached != comma_from.end()) {
+					from_item = cached->second;
+					break;
+				}
+			}
+			if (OpAt(ts, m, ")")) {
+				depth++;
+			} else if (OpAt(ts, m, "(")) {
+				if (--depth < 0) {
+					break;
+				}
+			} else if (depth == 0 && IsWord(ts[m])) {
+				if (WordAt(ts, m, "FROM") || WordAt(ts, m, "JOIN")) {
+					from_item = true;
+					break;
+				}
+				if (WordAt(ts, m, "SELECT") || WordAt(ts, m, "WHERE") || WordAt(ts, m, "GROUP") || WordAt(ts, m, "BY") ||
+				    WordAt(ts, m, "ORDER") || WordAt(ts, m, "HAVING") || WordAt(ts, m, "VALUES") || WordAt(ts, m, "ON")) {
+					break;
+				}
+			}
+		}
+		comma_from[open - 2] = from_item;
+	}
+	if (!from_item) {
+		return false;
+	}
+	auto function = StringUtil::Lower(LiteralText(ts[open - 1]));
+	static const unordered_set<string> GENERATORS {"explode", "explode_outer", "posexplode", "posexplode_outer",
+	                                               "inline",  "inline_outer",  "stack",      "json_tuple"};
+	bool range = function == "range";
+	if (!range && !GENERATORS.count(function)) {
+		return false;
+	}
+	// the relation: TABLE name or TABLE(name) (RelationName: quoted parts, spark_catalog dropped)
+	idx_t k = i + 1;
+	bool parenthesized = OpAt(ts, k, "(");
+	if (parenthesized) {
+		k++;
+	}
+	if (WordAt(ts, k, "SELECT") || WordAt(ts, k, "WITH") || WordAt(ts, k, "VALUES") || WordAt(ts, k, "FROM")) {
+		return false; // TABLE(query)
+	}
+	auto relation = RelationName(ts, k);
+	if (relation.empty() || OpAt(ts, k, ".") || (parenthesized && !OpAt(ts, k, ")"))) {
+		return false;
+	}
+	if (range && !OpAt(ts, i - 1, "(")) {
+		return false; // (a table argument after another argument: its parameter number is not reproduced)
+	}
+	if (!OpAt(ts, open, "(")) {
+		return false;
+	}
+	auto close = SkipParens(ts, open);
+	auto message = range ? "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range` requires the \"BIGINT\" type, "
+	                       "however the table argument {table} has the type \"STRUCT\"."
+	                     : "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"" + function +
+	                           "\" due to data type mismatch: the table argument {table} has the type \"STRUCT\".";
+	auto offset = ts[open - 1].offset;
+	Tokens call = Lex("system . spark . spark_table_command_error (", offset);
+	MatcherToken name(DuckStringLiteral(relation), offset, TokenType::STRING_LITERAL);
+	call.push_back(std::move(name));
+	call.emplace_back(",", offset, TokenType::OPERATOR);
+	MatcherToken text(DuckStringLiteral(message), offset, TokenType::STRING_LITERAL);
+	call.push_back(std::move(text));
+	call.emplace_back(")", offset, TokenType::OPERATOR);
+	for (auto &token : call) {
+		token.length = 0; // (no text of the statement: error positions point at the call's start)
+	}
+	// (a call that encloses earlier ones, `explode((SELECT * FROM range(TABLE(t))), TABLE(u))`, replaces them too: the
+	// scan resumes after each call, so a later one either encloses earlier ones or follows them)
+	while (!edits.empty() && edits.back().start >= open - 1) {
+		edits.pop_back();
+	}
+	edits.push_back(DeferredTokenEdit {open - 1, close, std::move(call)});
+	end = close - 1;
+	return true;
+}
+
+void StrictSparkSyntax(Tokens &ts) {
+	auto syntax_error = [&](idx_t i) {
+		auto text = i < ts.size() && !IsEnd(ts[i]) ? ts[i].text : string();
+		if (i < ts.size() && ts[i].type == TokenType::STRING_LITERAL && current_sql && ts[i].offset < current_sql->size() &&
+		    ts[i].length > 0 && ts[i].offset + ts[i].length <= current_sql->size()) {
+			text = current_sql->substr(ts[i].offset, ts[i].length);
+		}
+		if (text.empty()) {
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near end of input.");
+		}
+		throw ParserException(QueryLocation(ts[i].offset, text.size()), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
+		                      text);
+	};
+	// (a statement DuckDB's relation API generated has no double-quoted texts left: GeneratedQuotedIdentifiers)
+	auto double_quoted = [&](idx_t i) {
+		// (not the names in statements DuckDB and its clients generate: "__duckdb_source_...", the Python relation
+		// API's "unnamed_relation_..." and "arrow_object_...", which a replacement scan resolves)
+		return ts[i].type == TokenType::STRING_LITERAL && current_sql && ts[i].offset < current_sql->size() &&
+		       (*current_sql)[ts[i].offset] == '"' &&
+		       current_sql->compare(ts[i].offset + 1, 9, "__duckdb_") != 0 &&
+		       current_sql->compare(ts[i].offset + 1, 8, "__spark_") != 0 &&
+		       current_sql->compare(ts[i].offset + 1, 17, "unnamed_relation_") != 0 &&
+		       current_sql->compare(ts[i].offset + 1, 13, "arrow_object_") != 0;
+	};
+	if (ts.empty() || WordAt(ts, 0, "SET") || WordAt(ts, 0, "RESET")) {
+		return; // (Spark reads their values as text)
+	}
+	bool create_function = false;
+	for (idx_t k = 1; WordAt(ts, 0, "CREATE") && k < ts.size() && k < 6; k++) {
+		create_function = create_function || WordAt(ts, k, "FUNCTION");
+	}
+	// the '(' that encloses each token (DConstants::INVALID_INDEX at the top level), built when a rule first needs it
+	vector<idx_t> enclosing_table;
+	auto enclosing = [&](idx_t token) {
+		if (enclosing_table.empty()) {
+			enclosing_table.resize(ts.size(), DConstants::INVALID_INDEX);
+			vector<idx_t> open;
+			for (idx_t k = 0; k < ts.size(); k++) {
+				enclosing_table[k] = open.empty() ? DConstants::INVALID_INDEX : open.back();
+				if (OpAt(ts, k, "(")) {
+					open.push_back(k);
+				} else if (OpAt(ts, k, ")") && !open.empty()) {
+					open.pop_back();
+				}
+			}
+		}
+		return enclosing_table[token];
+	};
+	// a token inside the parentheses of a call (f(...), EXTRACT(... FROM ...)), not of a clause
+	auto in_call = [&](idx_t k) {
+		auto open = enclosing(k);
+		return open != DConstants::INVALID_INDEX && open > 0 && IsWord(ts[open - 1]) &&
+		       !WordAt(ts, open - 1, "AS") && !WordAt(ts, open - 1, "IN") && !WordAt(ts, open - 1, "EXISTS");
+	};
+	auto parse_number = [&](idx_t k, double &value) {
+		if (k >= ts.size() || ts[k].type != TokenType::NUMBER_LITERAL) {
+			return false;
+		}
+		char *end = nullptr;
+		value = strtod(ts[k].text.c_str(), &end);
+		return end && *end == '\0' && !ts[k].text.empty() && ts[k].text != ".";
+	};
+	// SHOW TABLE EXTENDED [IN db]: LIKE is required
+	if (WordAt(ts, 0, "SHOW") && WordAt(ts, 1, "TABLE") && WordAt(ts, 2, "EXTENDED")) {
+		idx_t k = 3;
+		if (WordAt(ts, k, "IN") || WordAt(ts, k, "FROM")) {
+			k += 2;
+		}
+		if (k >= ts.size() || IsEnd(ts[k])) {
+			syntax_error(k);
+		}
+	}
+	static const char *UNITS[] = {"YEAR",    "YEARS",   "MONTH",       "MONTHS",       "WEEK",        "WEEKS",
+	                              "DAY",     "DAYS",    "HOUR",        "HOURS",        "MINUTE",      "MINUTES",
+	                              "SECOND",  "SECONDS", "MILLISECOND", "MILLISECONDS", "MICROSECOND", "MICROSECONDS"};
+	auto unit_at = [&](idx_t k) {
+		for (auto unit : UNITS) {
+			if (WordAt(ts, k, unit)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	//! a word after which an expression starts (not an operand)
+	auto expression_start = [&](idx_t k) {
+		static const char *WORDS[] = {"SELECT", "WHERE", "AND",  "OR",     "NOT",   "WHEN",     "THEN", "ELSE",
+		                              "HAVING", "ON",    "IN",   "IS",     "BY",    "VALUES",   "CASE", "ARRAY",
+		                              "RETURN", "DISTINCT", "ALL", "LIKE", "ILIKE", "RLIKE",    "AS",   "BETWEEN",
+		                              "QUALIFY", "LIMIT", "OFFSET", "EXISTS", "ESCAPE"};
+		for (auto word : WORDS) {
+			if (WordAt(ts, k, word)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	// (no typed literal in commands, whose patterns and names precede strings: SHOW TABLES IN db 'pattern')
+	// the names each WINDOW clause defines, raw (Spark compares the names' text), built when OVER first needs them;
+	// `opaque` when a WINDOW clause is not a list of `name AS ...` (WINDOW IDENTIFIER('w') AS ...: a syntax error)
+	WindowNames window_names;
+	// the table-argument calls to replace, applied after the scan (StrictTableArgument)
+	vector<DeferredTokenEdit> deferred_edits;
+	unordered_map<idx_t, bool> comma_from;
+	bool command = WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "USE") ||
+	               WordAt(ts, 0, "ADD") || WordAt(ts, 0, "LIST");
+	for (idx_t i = 0; i < ts.size(); i++) {
+		// the rules below start at a word with one of these letters, a string or an operator: other tokens (numbers,
+		// most words) skip them all
+		auto type = ts[i].type;
+		char letter = 0;
+		if (type == TokenType::KEYWORD || type == TokenType::IDENTIFIER) {
+			letter = ts[i].text.empty() ? 0 : char(toupper((unsigned char)ts[i].text[0]));
+			bool before_string = i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL;
+			// WINDOW / OVER / LATERAL: their own rules below (no other rule starts at them)
+			auto size = ts[i].text.size();
+			bool window_word = letter == 'W' && size == 6 && IsWord(ts[i], "WINDOW");
+			bool over_word = letter == 'O' && size == 4 && IsWord(ts[i], "OVER");
+			bool lateral_word = letter == 'L' && size == 7 && IsWord(ts[i], "LATERAL");
+			if (window_word || over_word || lateral_word) {
+				StrictWindowAndLateral(ts, i, window_word, over_word, enclosing, window_names);
+				continue;
+			}
+			if (letter == 'T' && size == 5 && IsWord(ts[i], "TABLE") && i > 0 &&
+			    (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ",") || OpAt(ts, i - 1, "=>"))) {
+				idx_t end;
+				if (StrictTableArgument(ts, i, enclosing, end, deferred_edits, comma_from)) {
+					// (the call is replaced after the scan: its arguments are not looked at)
+					i = end;
+					continue;
+				}
+			}
+			if (!before_string && (letter == 0 || !strchr("GRCTIPFJ`", letter))) {
+				continue;
+			}
+			// `IDENTIFIER`('abs')(c1): backquoted, IDENTIFIER is an ordinary function name and Spark reports it
+			// unresolved whatever follows its call (Spark expert, live 3.5.10): the second argument list goes
+			if (letter == '`' && StringUtil::CIEquals(ts[i].text, "`IDENTIFIER`") && OpAt(ts, i + 1, "(")) {
+				auto close = SkipParens(ts, i + 1);
+				if (OpAt(ts, close, "(")) {
+					// (the deferred edits, all before i, first: positions after them move)
+					idx_t shift_from = ts.size();
+					ApplyDeferredTokenEdits(ts, deferred_edits);
+					i += ts.size() - shift_from;
+					close += ts.size() - shift_from;
+					comma_from.clear();
+					Erase(ts, close, SkipParens(ts, close));
+					enclosing_table.clear();
+				}
+				continue;
+			}
+		} else if (type != TokenType::STRING_LITERAL && type != TokenType::OPERATOR) {
+			continue;
+		}
+		// :name, Spark's named parameter marker, where an operand starts (not after a name, a literal or a closing
+		// bracket: STRUCT<a: INT>): DuckDB's $name, so that a statement run without its value raises
+		// UNBOUND_SQL_PARAMETER (SparkErrorClassState::QueryEnd) instead of a syntax error
+		// (a word before it only if it starts an expression and is not a struct field name: STRUCT<values:INT>)
+		if (type == TokenType::OPERATOR && ts[i].text == ":" && i > 0 && i + 1 < ts.size() && !command &&
+		    (ts[i + 1].type == TokenType::IDENTIFIER || ts[i + 1].type == TokenType::KEYWORD) &&
+		    ts[i + 1].offset == ts[i].offset + 1 && ts[i - 1].type != TokenType::IDENTIFIER &&
+		    (ts[i - 1].type != TokenType::KEYWORD ||
+		     (expression_start(i - 1) && !(i >= 2 && (OpAt(ts, i - 2, "<") || OpAt(ts, i - 2, ","))))) &&
+		    ts[i - 1].type != TokenType::NUMBER_LITERAL && ts[i - 1].type != TokenType::STRING_LITERAL &&
+		    !OpAt(ts, i - 1, ")") && !OpAt(ts, i - 1, "]")) {
+			// DuckDB's $name is the operator '$' and the name (ColLabelParameter): only the ':' changes
+			auto length = ts[i].length;
+			ts[i] = MatcherToken("$", ts[i].offset, TokenType::OPERATOR);
+			ts[i].length = length;
+			continue;
+		}
+		// a double-quoted string (spark.sql.ansi.doubleQuotedIdentifiers off) where Spark wants a name
+		if (double_quoted(i) && i > 0) {
+			// (not a relation name after FROM / JOIN / INTO / TABLE: DuckDB's clients generate `FROM "name"` statements,
+			// a replacement scan's name, that pass through the dialect)
+			bool name = WordAt(ts, i - 1, "WITH") || (WordAt(ts, i - 1, "AS") && !create_function);
+			// a column alias list: AS x("a", ...)
+			if (!name && (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
+				auto k = enclosing(i);
+				name = k != DConstants::INVALID_INDEX && k >= 2 && IsWord(ts[k - 1]) && WordAt(ts, k - 2, "AS");
+			}
+			// a function name: "f"(...)
+			// a function name, "f"(...) or "db".f(...): a quoted name for the first parse, so that the statement parses
+			// and its post-step decides (DuckDB's grammar takes no string there)
+			bool function = (OpAt(ts, i + 1, "(") || (OpAt(ts, i + 1, ".") && i + 3 < ts.size() && IsWord(ts[i + 2]) &&
+			                                           OpAt(ts, i + 3, "("))) &&
+			                !OpAt(ts, i - 1, ")") && ts[i - 1].type != TokenType::STRING_LITERAL;
+			if ((name || function) && ts[i].length > 0 && ts[i].offset + ts[i].length <= current_sql->size()) {
+				// raised by the statement's post-step unless spark.sql.ansi.doubleQuotedIdentifiers makes it a name
+				pending_quoted_names.emplace_back(ts[i].offset, current_sql->substr(ts[i].offset, ts[i].length));
+				if (function) {
+					auto value = current_sql->substr(ts[i].offset + 1, ts[i].length - 2);
+					auto length = ts[i].length;
+					ts[i] = MatcherToken("\"" + StringUtil::Replace(value, "\"", "\"\"") + "\"", ts[i].offset,
+					                     TokenType::IDENTIFIER);
+					ts[i].length = length;
+				}
+			}
+		}
+		// PARTITION BY a, ORDER BY b: after the comma ORDER is a column, BY the stray token
+		if (OpAt(ts, i, ",") && (WordAt(ts, i + 1, "ORDER") || WordAt(ts, i + 1, "SORT")) && WordAt(ts, i + 2, "BY")) {
+			syntax_error(i + 2);
+		}
+		// GROUP BY WITH ROLLUP: WITH is read as a grouping expression
+		if (WordAt(ts, i, "GROUP") && WordAt(ts, i + 1, "BY") && WordAt(ts, i + 2, "WITH") &&
+		    (WordAt(ts, i + 3, "ROLLUP") || WordAt(ts, i + 3, "CUBE"))) {
+			syntax_error(i + 3);
+		}
+		// ROLLUP / CUBE with an empty grouping set
+		if ((WordAt(ts, i, "ROLLUP") || WordAt(ts, i, "CUBE")) && OpAt(ts, i + 1, "(") && !(i > 0 && OpAt(ts, i - 1, "."))) {
+			auto end = SkipParens(ts, i + 1);
+			for (idx_t k = i + 2; k + 1 < end; k++) {
+				if (OpAt(ts, k, "(") && OpAt(ts, k + 1, ")") && (OpAt(ts, k - 1, "(") || OpAt(ts, k - 1, ","))) {
+					throw ParserException("[_LEGACY_ERROR_TEMP_0051] Empty set in %s grouping sets is not supported.",
+					                      StringUtil::Upper(ts[i].text));
+				}
+				if (OpAt(ts, k, "(") && k > i + 2) {
+					k = SkipParens(ts, k) - 1;
+				}
+			}
+		}
+		// TABLESAMPLE (...): Spark's forms and the fraction's range (AstBuilder.withSample)
+		if (WordAt(ts, i, "TABLESAMPLE") && OpAt(ts, i + 1, "(")) {
+			auto end = SkipParens(ts, i + 1);
+			idx_t k = i + 2;
+			double numerator, denominator;
+			if (WordAt(ts, k, "BUCKET") && WordAt(ts, k + 2, "OUT") && WordAt(ts, k + 3, "OF") && k + 4 < ts.size()) {
+				if (WordAt(ts, k + 5, "ON")) {
+					bool function = OpAt(ts, k + 7, "(");
+					throw ParserException("[_LEGACY_ERROR_TEMP_0015] TABLESAMPLE(BUCKET x OUT OF y ON %s) is not supported.",
+					                      function ? "function" : "colname");
+				}
+				if (parse_number(k + 1, numerator) && parse_number(k + 4, denominator)) {
+					double fraction = numerator / denominator;
+					if (!(fraction >= -1e-6 && fraction <= 1 + 1e-6)) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0064] Sampling fraction (%s) must be on interval [0, 1].",
+						                      SparkJavaDoubleString(fraction, false));
+					}
+				}
+			} else {
+				bool negative = OpAt(ts, k, "-");
+				idx_t number = negative || OpAt(ts, k, "+") ? k + 1 : k;
+				double percent;
+				if (parse_number(number, percent)) {
+					if (WordAt(ts, number + 1, "PERCENT") && number + 2 + 1 == end) {
+						double fraction = (negative ? -1 : 1) * percent / 100.0;
+						if (!(fraction >= -1e-6 && fraction <= 1 + 1e-6)) {
+							throw ParserException("[_LEGACY_ERROR_TEMP_0064] Sampling fraction (%s) must be on interval "
+							                      "[0, 1].",
+							                      SparkJavaDoubleString(fraction, false));
+						}
+					}
+				}
+				// a byte length: 100M (digits and one of bBkKmMgG, one token, which the lexer quotes as a name)
+				auto text = k < ts.size() ? ts[k].text : string();
+				if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+					text = text.substr(1, text.size() - 2);
+				}
+				if (k + 2 == end && text.size() > 1 && string("bBkKmMgG").find(text.back()) != string::npos &&
+				    text.find_first_not_of("0123456789") == text.size() - 1) {
+					throw ParserException("[_LEGACY_ERROR_TEMP_0015] TABLESAMPLE(byteLengthLiteral) is not supported.");
+				}
+			}
+		}
+		// an INTERVAL literal of several units with a from-to unit among them
+		if (WordAt(ts, i, "INTERVAL")) {
+			idx_t k = i + 1, parts = 0;
+			bool from_to = false;
+			while (k < ts.size()) {
+				idx_t value = OpAt(ts, k, "-") || OpAt(ts, k, "+") ? k + 1 : k;
+				if (value >= ts.size() ||
+				    (ts[value].type != TokenType::NUMBER_LITERAL && ts[value].type != TokenType::STRING_LITERAL) ||
+				    !unit_at(value + 1)) {
+					break;
+				}
+				k = value + 2;
+				parts++;
+				if (WordAt(ts, k, "TO") && unit_at(k + 1)) {
+					from_to = true;
+					k += 2;
+				}
+			}
+			if (from_to && parts > 1) {
+				throw ParserException("[_LEGACY_ERROR_TEMP_0024] Can only have a single from-to unit in the interval "
+				                      "literal syntax.");
+			}
+		}
+		// a window frame bound must be a literal when the statement is parsed (visitFrameBound)
+		if ((WordAt(ts, i, "PRECEDING") || WordAt(ts, i, "FOLLOWING")) && i > 0 &&
+		    (WordAt(ts, i + 1, "AND") || OpAt(ts, i + 1, ")"))) {
+			// the bound's tokens back to BETWEEN / AND / ROWS / RANGE (none: not a frame; a ',' or a '(' first: no
+			// bound), a CAST(...) of a literal is one
+			idx_t stop = DConstants::INVALID_INDEX;
+			for (idx_t k = i; k-- > 0;) {
+				if (WordAt(ts, k, "BETWEEN") || WordAt(ts, k, "AND") || WordAt(ts, k, "ROWS") || WordAt(ts, k, "RANGE")) {
+					stop = k;
+					break;
+				}
+				if (OpAt(ts, k, ",") || (OpAt(ts, k, "(") && !(k > 0 && WordAt(ts, k - 1, "CAST")))) {
+					break;
+				}
+			}
+			for (idx_t k = stop == DConstants::INVALID_INDEX ? i : stop + 1; k < i; k++) {
+				if (WordAt(ts, k, "CAST") && OpAt(ts, k + 1, "(")) {
+					k = SkipParens(ts, k + 1) - 1;
+					continue;
+				}
+				// (a number's suffix, 1L / 2.5BD, is a separate word right after it)
+				bool suffix = k > 0 && ts[k - 1].type == TokenType::NUMBER_LITERAL &&
+				              ts[k - 1].offset + ts[k - 1].text.size() == ts[k].offset && ts[k].text.size() <= 2;
+				if (IsWord(ts[k]) && !suffix && !WordAt(ts, k, "UNBOUNDED") && !WordAt(ts, k, "INTERVAL") &&
+				    !WordAt(ts, k, "TO") && !WordAt(ts, k, "TRUE") && !WordAt(ts, k, "FALSE") && !WordAt(ts, k, "NULL") &&
+				    !unit_at(k)) {
+					throw ParserException("[_LEGACY_ERROR_TEMP_0064] Frame bound value must be a literal.");
+				}
+			}
+		}
+		// position(...) that is not position(a IN b) is the function locate: no arguments, a lambda argument
+		if (WordAt(ts, i, "POSITION") && OpAt(ts, i + 1, "(") && !(i > 0 && OpAt(ts, i - 1, "."))) {
+			auto end = SkipParens(ts, i + 1);
+			if (OpAt(ts, i + 2, ")")) {
+				throw ParserException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `position` requires [2, 3] parameters but "
+				                      "the actual number is 0. Please, refer to "
+				                      "'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix.");
+			}
+			for (idx_t k = i + 2; k + 1 < end; k++) {
+				if (OpAt(ts, k, "(")) {
+					k = SkipParens(ts, k) - 1;
+				} else if (OpAt(ts, k, "->")) {
+					throw ParserException("[INVALID_LAMBDA_FUNCTION_CALL.NON_HIGHER_ORDER_FUNCTION] Invalid lambda function "
+					                      "call. A lambda function should only be used in a higher order function. However, "
+					                      "its class is org.apache.spark.sql.catalyst.expressions.StringLocate, which is not a "
+					                      "higher order function.");
+				}
+			}
+		}
+		// `test-table` in FROM: an identifier with a '-' in it (errorCapturingIdentifier)
+		if ((WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN")) && !in_call(i) && i + 3 < ts.size() && IsWord(ts[i + 1]) &&
+		    OpAt(ts, i + 2, "-") && IsWord(ts[i + 3]) && ts[i + 1].offset + ts[i + 1].text.size() == ts[i + 2].offset &&
+		    ts[i + 2].offset + 1 == ts[i + 3].offset) {
+			auto name = ts[i + 1].text + "-" + ts[i + 3].text;
+			throw ParserException("[INVALID_IDENTIFIER] The identifier %s is invalid. Please, consider quoting it with "
+			                      "back-quotes as `%s`.",
+			                      name, name);
+		}
+		// `[`: Spark has no array literal (a subscript follows an operand)
+		if (OpAt(ts, i, "[") && !(i > 0 && (OpAt(ts, i - 1, ")") || OpAt(ts, i - 1, "]") ||
+		                                    ts[i - 1].type == TokenType::STRING_LITERAL ||
+		                                    (ts[i - 1].type == TokenType::IDENTIFIER && !expression_start(i - 1)) ||
+		                                    (ts[i - 1].type == TokenType::KEYWORD && !expression_start(i - 1))))) {
+			syntax_error(i);
+		}
+		// <name> '<text>' where an expression starts: a typed literal of a type Spark has none of
+		// (visitTypeConstructor); DATE / TIMESTAMP / INTERVAL / X'..' are literals, a property list is not an
+		// expression
+		bool before_string = !command && i > 0 && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
+		                     IsWord(ts[i]);
+		bool type_word = false;
+		if (before_string && ts[i].type != TokenType::IDENTIFIER) {
+			static const char *TYPE_WORDS[] = {"INT",     "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "STRING",
+			                                   "BINARY",  "BOOLEAN", "DOUBLE", "FLOAT",    "DECIMAL", "VARCHAR",
+			                                   "CHAR",    "REAL",    "LONG",   "SHORT",    "BYTE",    "NUMERIC",
+			                                   "DEC",     "TIMESTAMP_LTZ"};
+			for (auto word : TYPE_WORDS) {
+				type_word = type_word || WordAt(ts, i, word);
+			}
+		}
+		if (before_string && (ts[i].type == TokenType::IDENTIFIER || type_word) &&
+		    ((ts[i - 1].type == TokenType::OPERATOR && !OpAt(ts, i - 1, ")") && !OpAt(ts, i - 1, "]") &&
+		      !OpAt(ts, i - 1, ".")) ||
+		     (expression_start(i - 1) && !WordAt(ts, i - 1, "BY") && !WordAt(ts, i - 1, "AS")))) {
+			static const char *SUPPORTED[] = {"DATE", "TIMESTAMP", "TIMESTAMP_LTZ", "TIMESTAMP_NTZ", "INTERVAL", "X"};
+			bool supported = false;
+			for (auto type : SUPPORTED) {
+				supported = supported || WordAt(ts, i, type);
+			}
+			auto k = enclosing(i);
+			bool properties = k != DConstants::INVALID_INDEX && k > 0 &&
+			                  (WordAt(ts, k - 1, "OPTIONS") || WordAt(ts, k - 1, "TBLPROPERTIES") ||
+			                   WordAt(ts, k - 1, "DBPROPERTIES") || WordAt(ts, k - 1, "SERDEPROPERTIES") ||
+			                   WordAt(ts, k - 1, "PROPERTIES"));
+			if (!supported && !properties && !create_function) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "[UNSUPPORTED_TYPED_LITERAL] Literals of the type \"%s\" are not supported. Supported "
+				                      "types are \"DATE\", \"TIMESTAMP_NTZ\", \"TIMESTAMP_LTZ\", \"TIMESTAMP\", "
+				                      "\"INTERVAL\", \"X\".",
+				                      StringUtil::Upper(ts[i].text));
+			}
+		}
+	}
+	ApplyDeferredTokenEdits(ts, deferred_edits);
+}
+
+void RejectHiveNativeCommand(const Tokens &ts) {
+	struct HiveCommand {
+		vector<const char *> words;
+		//! the words after the table name of ALTER TABLE (index 2 on), with an optional partition spec before them
+		bool after_table = false;
+		bool partition_spec = false;
+	};
+	static const vector<HiveCommand> COMMANDS = {
+	    {{"CREATE", "ROLE"}},           {{"DROP", "ROLE"}},           {{"GRANT", "ROLE"}},
+	    {{"GRANT"}},                    {{"REVOKE", "ROLE"}},         {{"REVOKE"}},
+	    {{"SHOW", "GRANT"}},            {{"SHOW", "ROLE", "GRANT"}},  {{"SHOW", "ROLE"}},
+	    {{"SHOW", "PRINCIPALS"}},       {{"SHOW", "ROLES"}},          {{"SHOW", "CURRENT", "ROLES"}},
+	    {{"EXPORT", "TABLE"}},          {{"IMPORT", "TABLE"}},        {{"SHOW", "COMPACTIONS"}},
+	    {{"SHOW", "TRANSACTIONS"}},     {{"SHOW", "INDEXES"}},        {{"SHOW", "LOCKS"}},
+	    {{"ALTER", "INDEX"}},
+	    {{"LOCK", "TABLE"}},            {{"LOCK", "DATABASE"}},       {{"UNLOCK", "TABLE"}},
+	    {{"UNLOCK", "DATABASE"}},       {{"CREATE", "TEMPORARY", "MACRO"}}, {{"DROP", "TEMPORARY", "MACRO"}},
+	    {{"START", "TRANSACTION"}},     {{"COMMIT"}},                 {{"ROLLBACK"}},
+	    {{"DFS"}},                      {{"SET", "ROLE"}},            {{"EXPLAIN", "LOGICAL"}},
+	    {{"ALTER", "TABLE", "NOT", "CLUSTERED"}, true},
+	    {{"ALTER", "TABLE", "CLUSTERED", "BY"}, true},
+	    {{"ALTER", "TABLE", "NOT", "SORTED"}, true},
+	    {{"ALTER", "TABLE", "SKEWED", "BY"}, true},
+	    {{"ALTER", "TABLE", "NOT", "SKEWED"}, true},
+	    {{"ALTER", "TABLE", "NOT", "STORED", "AS", "DIRECTORIES"}, true},
+	    {{"ALTER", "TABLE", "SET", "SKEWED", "LOCATION"}, true},
+	    {{"ALTER", "TABLE", "EXCHANGE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "ARCHIVE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "UNARCHIVE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "TOUCH"}, true},
+	    {{"ALTER", "TABLE", "COMPACT"}, true, true},
+	    {{"ALTER", "TABLE", "CONCATENATE"}, true, true},
+	    {{"ALTER", "TABLE", "SET", "FILEFORMAT"}, true, true}};
+	if (ts.empty() || (ts[0].type != TokenType::KEYWORD && ts[0].type != TokenType::IDENTIFIER)) {
+		return;
+	}
+	for (auto &command : COMMANDS) {
+		if (!WordAt(ts, 0, command.words[0])) {
+			continue;
+		}
+		idx_t k = 1;
+		idx_t w = 1;
+		bool matched = true;
+		string text = ts[0].text;
+		for (; w < command.words.size(); w++) {
+			if (command.after_table && w == 2) {
+				idx_t table = k;
+				if (RelationName(ts, table).empty()) {
+					matched = false;
+					break;
+				}
+				k = table;
+				if (command.partition_spec && WordAt(ts, k, "PARTITION")) {
+					k = SkipParens(ts, k + 1);
+				}
+			}
+			if (!WordAt(ts, k, command.words[w])) {
+				matched = false;
+				break;
+			}
+			text += " " + ts[k].text;
+			k++;
+		}
+		if (matched) {
+			if (WordAt(ts, 0, "SET") || WordAt(ts, 0, "EXPLAIN")) {
+				text = WordAt(ts, 0, "SET") ? "SET ROLE" : "EXPLAIN LOGICAL";
+			}
+			throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: %s.", text);
+		}
+	}
+}
+
 bool RewriteStatement(Tokens &ts, bool strict) {
 	if (ts.empty()) {
 		return false;
 	}
 	auto offset = ts[0].offset;
+	// the rewrites' own clauses (zero-length tokens); one the user typed is a syntax error
+	if ((WordAt(ts, 0, "SPARK_COMMAND") && ts[0].length != 0)) {
+		throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+		                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[0].text);
+	}
+	if (strict) {
+		RejectHiveNativeCommand(ts);
+	}
+	if (!WordAt(ts, 0, "SET") && !WordAt(ts, 0, "RESET")) {
+		RewriteQualifiers(ts);
+		RewriteGrammarForms(ts, strict);
+	}
+	if (strict) {
+		// UPDATE / DELETE / MERGE: Spark's session catalog tables (v1) take none of them (the lenient dialect keeps
+		// DuckDB's, plan D1)
+		if (WordAt(ts, 0, "DELETE") && WordAt(ts, 1, "FROM")) {
+			idx_t k = 2;
+			auto name = RelationName(ts, k);
+			throw BinderException("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table %s does not "
+			                      "support DELETE. Please check the current catalog and namespace to make sure the "
+			                      "qualified table name is expected, and also check the catalog implementation which is "
+			                      "configured by \"spark.sql.catalog\".",
+			                      SparkTableText(name));
+		}
+		if (WordAt(ts, 0, "UPDATE") && ts.size() > 2) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_2096] UPDATE TABLE is not supported temporarily.");
+		}
+		// commands Spark rejects for a session-catalog (datasource) table once the table resolves: the table is
+		// resolved first (TABLE_OR_VIEW_NOT_FOUND), then the command's error (Spark expert, live 3.5.10)
+		auto table_error = [&](idx_t name_at, const string &message) {
+			idx_t k = name_at;
+			auto name = RelationName(ts, k);
+			if (name.empty()) {
+				return false;
+			}
+			ts = CatalogCall("spark_table_command_error", {DuckStringLiteral(name), DuckStringLiteral(message)}, offset);
+			return true;
+		};
+		static const string TABLE_OPERATION = "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: "
+		                                      "Table {table} does not support %s. Please check the current catalog and "
+		                                      "namespace to make sure the qualified table name is expected, and also check "
+		                                      "the catalog implementation which is configured by \"spark.sql.catalog\".";
+		if (WordAt(ts, 0, "REPLACE") && WordAt(ts, 1, "TABLE")) {
+			// (no table needed: the session catalog cannot replace a table)
+			idx_t k = 2;
+			auto name = RelationName(ts, k);
+			if (!name.empty()) {
+				throw BinderException(StringUtil::Replace(StringUtil::Format(TABLE_OPERATION, "REPLACE TABLE"), "{table}",
+				                                          SparkTableText(name)));
+			}
+		}
+		if (WordAt(ts, 0, "INSERT") && (WordAt(ts, 1, "INTO") || WordAt(ts, 1, "OVERWRITE"))) {
+			idx_t k = WordAt(ts, 2, "TABLE") ? 3 : 2;
+			idx_t after = k;
+			bool named = !RelationName(ts, after).empty();
+			if (OpAt(ts, after, "(")) {
+				after = SkipParens(ts, after); // a column list
+			}
+			if (named && WordAt(ts, after, "REPLACE") && WordAt(ts, after + 1, "WHERE") &&
+			    table_error(k, "[_LEGACY_ERROR_TEMP_1012] Cannot write into v1 table: {table}.")) {
+				return true;
+			}
+		}
+		if (WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "TABLE")) {
+			idx_t after = 2;
+			if (!RelationName(ts, after).empty()) {
+				if (WordAt(ts, after, "PARTITION")) {
+					after = SkipParens(ts, after + 1);
+				}
+				if (WordAt(ts, after, "REPLACE") && WordAt(ts, after + 1, "COLUMNS") &&
+				    table_error(2, StringUtil::Format(TABLE_OPERATION, "REPLACE COLUMNS"))) {
+					return true;
+				}
+				if (WordAt(ts, after, "SET") && WordAt(ts, after + 1, "SERDE") &&
+				    table_error(2, "[_LEGACY_ERROR_TEMP_1248] Operation not allowed: ALTER TABLE SET SERDE is not "
+				                   "supported for tables created with the datasource API.")) {
+					return true;
+				}
+			}
+		}
+		if (WordAt(ts, 0, "LOAD") && WordAt(ts, 1, "DATA")) {
+			for (idx_t k = 2; k + 2 < ts.size(); k++) {
+				if (WordAt(ts, k, "INTO") && WordAt(ts, k + 1, "TABLE") &&
+				    table_error(k + 2, "[_LEGACY_ERROR_TEMP_1261] LOAD DATA is not supported for datasource tables: "
+				                       "{table}.")) {
+					return true;
+				}
+			}
+		}
+		if ((WordAt(ts, 0, "CREATE") || WordAt(ts, 0, "DROP")) && WordAt(ts, 1, "INDEX")) {
+			bool create = WordAt(ts, 0, "CREATE");
+			for (idx_t k = 2; k + 1 < ts.size(); k++) {
+				if (WordAt(ts, k, "ON")) {
+					idx_t name_at = WordAt(ts, k + 1, "TABLE") ? k + 2 : k + 1;
+					if (table_error(name_at, string("[_LEGACY_ERROR_TEMP_1332] ") + (create ? "Create" : "Drop") +
+					                             "Index is not supported in this table {db.table}.")) {
+						return true;
+					}
+					break;
+				}
+			}
+		}
+		// TABLESAMPLE (-n ROWS) is a LIMIT -n: INVALID_LIMIT_LIKE_EXPRESSION once the table resolves
+		for (idx_t k = 2; k + 5 < ts.size(); k++) {
+			if (WordAt(ts, k, "TABLESAMPLE") && OpAt(ts, k + 1, "(") && OpAt(ts, k + 2, "-") &&
+			    ts[k + 3].type == TokenType::NUMBER_LITERAL && WordAt(ts, k + 4, "ROWS") && OpAt(ts, k + 5, ")")) {
+				idx_t start = k - 1;
+				while (start >= 2 && OpAt(ts, start - 1, ".") && IsWord(ts[start - 2])) {
+					start -= 2;
+				}
+				auto value = "-" + ts[k + 3].text;
+				if (start > 0 && (WordAt(ts, start - 1, "FROM") || WordAt(ts, start - 1, "JOIN")) &&
+				    table_error(start, "[INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE] The limit like expression \"" + value +
+				                           "\" is invalid. The limit expression must be equal to or greater than 0, but "
+				                           "got " + value + ".")) {
+					return true;
+				}
+			}
+		}
+		// time travel on a session-catalog table: FROM t VERSION | TIMESTAMP AS OF ...
+		for (idx_t k = 1; k + 3 < ts.size(); k++) {
+			if ((WordAt(ts, k, "VERSION") || WordAt(ts, k, "TIMESTAMP")) && WordAt(ts, k + 1, "AS") &&
+			    WordAt(ts, k + 2, "OF") && IsWord(ts[k - 1])) {
+				idx_t start = k - 1;
+				while (start >= 2 && OpAt(ts, start - 1, ".") && IsWord(ts[start - 2])) {
+					start -= 2;
+				}
+				if (start > 0 && (WordAt(ts, start - 1, "FROM") || WordAt(ts, start - 1, "JOIN")) &&
+				    table_error(start, "[UNSUPPORTED_FEATURE.TIME_TRAVEL] The feature is not supported: Time travel on "
+				                       "the relation: {table}.")) {
+					return true;
+				}
+			}
+		}
+		if (WordAt(ts, 0, "MERGE") && WordAt(ts, 1, "INTO")) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_2096] MERGE INTO TABLE is not supported temporarily.");
+		}
+	}
+	// ---- out of scope (plan section 2, D1): JVM functions and resources, file locations, script transforms ----
+	{
+		const char *feature = nullptr;
+		if (WordAt(ts, 0, "CREATE") && (WordAt(ts, 1, "FUNCTION") || (WordAt(ts, 1, "TEMPORARY") && WordAt(ts, 2, "FUNCTION")) ||
+		                                (WordAt(ts, 1, "OR") && WordAt(ts, 2, "REPLACE") && (WordAt(ts, 3, "FUNCTION") ||
+		                                                                                     WordAt(ts, 4, "FUNCTION"))))) {
+			// Spark's form names a class: `AS 'class'` right after the (unparenthesized) name; DuckDB's CREATE
+			// FUNCTION f(x) AS expr (a macro) stays
+			for (idx_t k = 2; k + 1 < ts.size() && !OpAt(ts, k, "("); k++) {
+				if (WordAt(ts, k, "AS") && ts[k + 1].type == TokenType::STRING_LITERAL) {
+					feature = "CREATE FUNCTION (a function implemented in a JVM class)";
+					break;
+				}
+			}
+		} else if (WordAt(ts, 0, "LIST") && (WordAt(ts, 1, "JAR") || WordAt(ts, 1, "JARS") || WordAt(ts, 1, "FILE") ||
+		                                     WordAt(ts, 1, "FILES") || WordAt(ts, 1, "ARCHIVE") || WordAt(ts, 1, "ARCHIVES"))) {
+			feature = "LIST JARS / FILES / ARCHIVES (JVM resources)";
+		} else if (WordAt(ts, 0, "ADD") && (WordAt(ts, 1, "JAR") || WordAt(ts, 1, "JARS") || WordAt(ts, 1, "FILE") ||
+		                                    WordAt(ts, 1, "FILES") || WordAt(ts, 1, "ARCHIVE") || WordAt(ts, 1, "ARCHIVES"))) {
+			feature = "ADD JAR / FILE / ARCHIVE (JVM resources)";
+		} else if (WordAt(ts, 0, "ALTER") && ts.size() >= 4) {
+			for (idx_t k = 2; k + 1 < ts.size(); k++) {
+				if (WordAt(ts, k, "SET") && (WordAt(ts, k + 1, "LOCATION") || WordAt(ts, k + 1, "SERDE") ||
+				                             WordAt(ts, k + 1, "SERDEPROPERTIES") || WordAt(ts, k + 1, "FILEFORMAT"))) {
+					feature = "ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables)";
+					break;
+				}
+			}
+		} else if (WordAt(ts, 0, "INSERT") && WordAt(ts, 1, "OVERWRITE") &&
+		           (WordAt(ts, 2, "DIRECTORY") || (WordAt(ts, 2, "LOCAL") && WordAt(ts, 3, "DIRECTORY")))) {
+			feature = "INSERT OVERWRITE DIRECTORY (writing files)";
+		} else if (WordAt(ts, 0, "LOAD") && WordAt(ts, 1, "DATA")) {
+			feature = "LOAD DATA (reading files into a table)";
+		}
+		// a script transform has USING '<script>': only then look for TRANSFORM / MAP / REDUCE (one pass)
+		bool using_literal = false;
+		for (idx_t k = 0; !feature && !using_literal && k + 1 < ts.size(); k++) {
+			using_literal = WordAt(ts, k, "USING") && ts[k + 1].type == TokenType::STRING_LITERAL;
+		}
+		for (idx_t k = 0; !feature && using_literal && k + 1 < ts.size(); k++) {
+			if ((WordAt(ts, k, "TRANSFORM") && OpAt(ts, k + 1, "(") && k > 0 && WordAt(ts, k - 1, "SELECT")) ||
+			    ((WordAt(ts, k, "MAP") || WordAt(ts, k, "REDUCE")) && !OpAt(ts, k + 1, "(") && !OpAt(ts, k + 1, "<") &&
+			     (k == 0 || WordAt(ts, 0, "FROM")))) {
+				feature = "TRANSFORM / MAP / REDUCE ... USING a script";
+				if (WordAt(ts, k, "TRANSFORM")) {
+					// Spark's parse errors come first: the input list is plain expressions (no alias), and LINES
+					// TERMINATED BY takes only '\n'
+					auto end = SkipParens(ts, k + 1);
+					for (idx_t j = k + 2; j + 1 < end; j++) {
+						if (OpAt(ts, j, "(")) {
+							j = SkipParens(ts, j) - 1;
+							continue;
+						}
+						bool after_operand =
+						    j > k + 2 && ((IsWord(ts[j - 1]) && !WordAt(ts, j - 1, "DISTINCT") && !WordAt(ts, j - 1, "ALL") &&
+						                   !WordAt(ts, j - 1, "NOT") && !WordAt(ts, j - 1, "IS") && !WordAt(ts, j - 1, "AND") &&
+						                   !WordAt(ts, j - 1, "OR") && !WordAt(ts, j - 1, "LIKE") && !WordAt(ts, j - 1, "RLIKE") &&
+						                   !WordAt(ts, j - 1, "BETWEEN") && !WordAt(ts, j - 1, "WHEN") &&
+						                   !WordAt(ts, j - 1, "THEN") && !WordAt(ts, j - 1, "ELSE") && !WordAt(ts, j - 1, "IN") &&
+						                   !WordAt(ts, j - 1, "CASE")) ||
+						                  OpAt(ts, j - 1, ")") || ts[j - 1].type == TokenType::NUMBER_LITERAL ||
+						                  ts[j - 1].type == TokenType::STRING_LITERAL);
+						if (WordAt(ts, j, "AS") || (ts[j].type == TokenType::IDENTIFIER && IsWord(ts[j]) && after_operand &&
+						                            !WordAt(ts, j, "LIKE") && !WordAt(ts, j, "RLIKE") &&
+						                            !WordAt(ts, j, "BETWEEN") && !WordAt(ts, j, "IN") && !WordAt(ts, j, "IS"))) {
+							throw ParserException(QueryLocation(ts[j].offset, ts[j].text.size()),
+							                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[j].text);
+						}
+					}
+					for (idx_t j = end; j + 3 < ts.size(); j++) {
+						if (WordAt(ts, j, "LINES") && WordAt(ts, j + 1, "TERMINATED") && WordAt(ts, j + 2, "BY") &&
+						    ts[j + 3].type == TokenType::STRING_LITERAL && LiteralText(ts[j + 3]) != "\n") {
+							throw ParserException("[_LEGACY_ERROR_TEMP_0064] LINES TERMINATED BY only supports newline "
+							                      "'\\n' right now: %s.",
+							                      LiteralText(ts[j + 3]));
+						}
+					}
+				}
+			}
+		}
+		if (feature) {
+			throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+			                      "[UNSUPPORTED_FEATURE] The feature is not supported: %s; out of scope of the Spark "
+			                      "dialects (docs/plans/full-parity-then-performance.md, section 2).",
+			                      feature);
+		}
+	}
 	// The SET / RESET rules take the strings this rewrite produces; a SET inside PREPARE / EXPLAIN never goes through it
 	if (WordAt(ts, 0, "PREPARE") || WordAt(ts, 0, "EXPLAIN")) {
 		// the statement EXPLAIN [mode] / PREPARE name AS wraps: its first token
@@ -1703,6 +6112,11 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 		} else {
 			start = WordAt(ts, 2, "AS") ? 3 : ts.size();
+		}
+		// INSERT INTO TABLE t of the explained statement (the INSERT rewrite below sees only
+		// statements that start with INSERT)
+		if (WordAt(ts, start, "INSERT") && WordAt(ts, start + 1, "INTO") && WordAt(ts, start + 2, "TABLE")) {
+			Erase(ts, start + 2, start + 3);
 		}
 		auto reject = [&](idx_t i) {
 			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
@@ -1731,10 +6145,18 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (WordAt(ts, i, "OR") && WordAt(ts, i + 1, "REPLACE")) {
 			i += 2;
 		}
-		if (WordAt(ts, i, "GLOBAL")) {
+		bool global_view = WordAt(ts, i, "GLOBAL");
+		if (global_view) {
 			Erase(ts, i, i + 1);
 		}
 		if (WordAt(ts, i, "EXTERNAL")) {
+			bool location = false;
+			for (idx_t k = i + 1; k < ts.size() && !WordAt(ts, k, "AS"); k++) {
+				location = location || WordAt(ts, k, "LOCATION");
+			}
+			if (!location) {
+				throw BinderException("[_LEGACY_ERROR_TEMP_1069] CREATE EXTERNAL TABLE must be accompanied by LOCATION.");
+			}
 			Erase(ts, i, i + 1);
 		}
 		if (WordAt(ts, i, "TEMPORARY") || WordAt(ts, i, "TEMP")) {
@@ -1745,8 +6167,97 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
-		if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
-			StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"));
+		// a clause an earlier rewrite of this statement injected (zero length): its items are kept; one the user
+		// typed is a syntax error
+		vector<pair<string, string>> injected_meta;
+		if (WordAt(ts, i, "SPARK_META") && ts[i].length == 0 && OpAt(ts, i + 1, "(")) {
+			auto end = SkipParens(ts, i + 1);
+			for (idx_t k = i + 2; k + 1 < end; k += 3) {
+				injected_meta.emplace_back(LiteralText(ts[k]), LiteralText(ts[k + 1]));
+			}
+			Erase(ts, i, end);
+		}
+		if (WordAt(ts, i, "SPARK_META")) {
+			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
+		}
+		if (WordAt(ts, i, "VIEW") && RewriteDataSourceView(ts, i, offset, global_view)) {
+			return RewriteStatement(ts, strict);
+		}
+		if (WordAt(ts, i, "VIEW") && current_sql) {
+			// CREATE VIEW v("c1", ...): a double-quoted column name parses here (a marked identifier) so the grammar's
+			// StatementPost can parse the statement again under spark.sql.ansi.doubleQuotedIdentifiers, or else raise
+			// Spark's syntax error for it (SparkCheckQuotedViewColumns)
+			idx_t k = i + 1;
+			if (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS")) {
+				k += 3;
+			}
+			if (k < ts.size() && ts[k].type == TokenType::STRING_LITERAL) {
+				k++; // a double-quoted view name (DuckDB takes a string as the name)
+			} else {
+				RelationName(ts, k);
+			}
+			if (OpAt(ts, k, "(")) {
+				auto end = SkipParens(ts, k);
+				for (idx_t j = k + 1; j < end; j++) {
+					bool item_start = OpAt(ts, j - 1, "(") || OpAt(ts, j - 1, ",");
+					if (item_start && ts[j].type == TokenType::STRING_LITERAL && ts[j].offset < current_sql->size() &&
+					    (*current_sql)[ts[j].offset] == '"') {
+						auto length = ts[j].length;
+						ts[j] = MatcherToken("\"" + string(SPARK_QUOTED_VIEW_COLUMN) +
+						                         StringUtil::Replace(LiteralText(ts[j]), "\"", "\"\"") + "\"",
+						                     ts[j].offset, TokenType::IDENTIFIER);
+						ts[j].length = length; // the source's extent (error locations)
+					} else if (OpAt(ts, j, "(")) {
+						j = SkipParens(ts, j) - 1;
+					}
+				}
+			}
+		}
+		// CREATE TABLE t2 LIKE t1 [USING p] [TBLPROPERTIES ...] [LOCATION ...]: a placeholder column list; the pre-bind
+		// pass copies t1's columns and storage facts (SparkCreateLike, spark_semantics.cpp)
+		if (WordAt(ts, i, "TABLE") && !type_probe) {
+			idx_t k = i + 1;
+			if (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS")) {
+				k += 3;
+			}
+			RelationName(ts, k);
+			if (WordAt(ts, k, "LIKE")) {
+				idx_t source_end = k + 1;
+				auto source = RelationName(ts, source_end);
+				if (source.empty()) {
+					throw ParserException(QueryLocation(ts[k].offset, ts[k].text.size()),
+					                      "[PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'.");
+				}
+				injected_meta.emplace_back("like", source);
+				auto placeholder = Lex("( __spark_like INT )", ts[k].offset);
+				Replace(ts, k, source_end, placeholder);
+			}
+		}
+		if (type_probe) {
+			StripTableOptions(ts, i + 1, true);
+		} else if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
+			SparkCreateMeta meta;
+			meta.items = injected_meta;
+			auto as_position = StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"), &meta);
+			if (WordAt(ts, i, "TABLE") && as_position < ts.size() && !WordAt(ts, as_position, "AS")) {
+				// CREATE TABLE t USING parquet SELECT ...: Spark's AS is optional before the query
+				MatcherToken as("AS", ts[as_position].offset, TokenType::KEYWORD);
+				as.length = 0;
+				ts.insert(ts.begin() + NumericCast<int64_t>(as_position), as);
+			}
+			if (WordAt(ts, i, "VIEW") && as_position + 1 < ts.size()) {
+				meta.Add("view_text", SourceText(ts, as_position + 1, ts.size()));
+			}
+			if (global_view && WordAt(ts, i, "VIEW")) {
+				// a global temporary view lives in the schema global_temp of the temporary catalog (ApplyCreateMeta)
+				meta.Add("global_temp", "1");
+			}
+			// right before TABLE / VIEW / SCHEMA: the grammar's SpMetaCreate (CREATE [OR REPLACE] [TEMPORARY] SPARK_META
+			// (...) <the CREATE statement>)
+			auto clause = meta.Clause(ts[i].offset);
+			ts.insert(ts.begin() + NumericCast<int64_t>(i), clause.begin(), clause.end());
+			i += clause.size();
 		}
 		if (WordAt(ts, i, "TABLE")) {
 			// CHAR(n) columns are blank-padded in Spark
@@ -1763,7 +6274,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				    k + 3 < ts.size() && ts[k + 2].type == TokenType::NUMBER_LITERAL && OpAt(ts, k + 3, ")")) {
 					Replace(ts, k, k + 4, Lex("system . spark . spark_char ( " + ts[k + 2].text + " )", ts[k].offset));
 				}
-				// TIMESTAMP_NTZ columns keep their type (a TIMESTAMP alias) so unix_timestamp reads them as UTC
+				// TIMESTAMP_NTZ columns keep their type (a TIMESTAMP alias) so unix_timestamp reads them as UTC (the
+				// type probe gets the alias from the grammar's TIMESTAMP_NTZ type, TransformTypeAlias, as well)
 				if (!type_probe && depth == 1 && IsWord(ts[k], "TIMESTAMP_NTZ")) {
 					Replace(ts, k, k + 1, Lex("system . spark . spark_timestamp_ntz", ts[k].offset));
 				}
@@ -1776,6 +6288,104 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 		}
 		return false;
+	}
+	if (WordAt(ts, 0, "REFRESH") && WordAt(ts, 1, "FUNCTION") && ts.size() >= 3) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1017] %s is a built-in/temporary function. 'REFRESH FUNCTION' expects "
+		                      "a persistent function.",
+		                      LiteralText(ts[ts.size() - 1]));
+	}
+	// ---- [MSCK] REPAIR TABLE t [ADD | DROP | SYNC PARTITIONS]: spark_repair_table(name) checks the table ----
+	{
+		idx_t i = WordAt(ts, 0, "MSCK") ? 1 : 0;
+		if (WordAt(ts, i, "REPAIR") && WordAt(ts, i + 1, "TABLE")) {
+			i += 2;
+			auto name = RelationName(ts, i);
+			if ((WordAt(ts, i, "ADD") || WordAt(ts, i, "DROP") || WordAt(ts, i, "SYNC")) && WordAt(ts, i + 1, "PARTITIONS")) {
+				i += 2;
+			}
+			if (!name.empty() && i == ts.size()) {
+				ts = CatalogCall("spark_repair_table", {DuckStringLiteral(name)}, offset);
+				return true;
+			}
+			if (!name.empty() && i < ts.size()) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
+			}
+		}
+	}
+	// ---- commands without an effect here (file-based partition discovery, statistics, resources) ----
+	if ((WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "TABLE") && ts.size() >= 5 && WordAt(ts, ts.size() - 2, "RECOVER") &&
+	     WordAt(ts, ts.size() - 1, "PARTITIONS")) ||
+	    (WordAt(ts, 0, "REPAIR") && WordAt(ts, 1, "TABLE")) ||
+	    (WordAt(ts, 0, "ANALYZE") && WordAt(ts, 1, "TABLES")) ||
+	    (WordAt(ts, 0, "REFRESH") && ts.size() == 2 && ts[1].type == TokenType::STRING_LITERAL)) {
+		ts = EmptyResult(offset);
+		return true;
+	}
+	// ---- DROP TABLE ... PURGE (no trash here) ----
+	if (WordAt(ts, 0, "DROP") && WordAt(ts, 1, "TABLE") && WordAt(ts, ts.size() - 1, "PURGE")) {
+		ts.pop_back();
+	}
+	// ---- USE DATABASE | NAMESPACE db ----
+	if (WordAt(ts, 0, "USE") && (WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "NAMESPACE") || WordAt(ts, 1, "SCHEMA")) &&
+	    ts.size() == 3) {
+		Erase(ts, 1, 2);
+	}
+	// USE default: Spark's default database is DuckDB's main schema
+	if (WordAt(ts, 0, "USE") && ts.size() == 2 && StringUtil::CIEquals(LiteralText(ts[1]), "default")) {
+		ts[1] = MatcherToken("main", ts[1].offset, TokenType::IDENTIFIER);
+	}
+	// ---- SET CATALOG spark_catalog: the only catalog ----
+	if (WordAt(ts, 0, "SET") && WordAt(ts, 1, "CATALOG") && ts.size() == 3) {
+		auto name = LiteralText(ts[2]);
+		if (!StringUtil::CIEquals(name, "spark_catalog")) {
+			throw ParserException("[CATALOG_NOT_FOUND] The catalog `%s` not found. Consider to set the SQL config "
+			                      "`spark.sql.catalog.%s` to a catalog plugin.",
+			                      name, name);
+		}
+		ts = EmptyResult(offset);
+		return true;
+	}
+	// ---- DROP TEMPORARY FUNCTION: there are no temporary functions here ----
+	if (WordAt(ts, 0, "DROP") && WordAt(ts, 1, "TEMPORARY") && WordAt(ts, 2, "FUNCTION")) {
+		if (WordAt(ts, 3, "IF") && WordAt(ts, 4, "EXISTS")) {
+			ts = EmptyResult(offset);
+			return true;
+		}
+		if (ts.size() == 4) {
+			throw BinderException("[ROUTINE_NOT_FOUND] The function `%s` cannot be found. Verify the spelling and "
+			                      "correctness of the schema and catalog.",
+			                      LiteralText(ts[3]));
+		}
+	}
+	// ---- ALTER VIEW v [(columns)] AS query: the view's new query ----
+	if (WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "VIEW")) {
+		idx_t i = 2;
+		auto name = RelationName(ts, i);
+		if (!name.empty() && WordAt(ts, i, "AS") && i + 1 < ts.size()) {
+			Tokens head = Lex("CREATE OR REPLACE VIEW", offset);
+			ts.erase(ts.begin(), ts.begin() + 2);
+			ts.insert(ts.begin(), head.begin(), head.end());
+			return RewriteStatement(ts, strict);
+		}
+	}
+	// ---- TRUNCATE TABLE t PARTITION (spec): the partition's rows ----
+	if (WordAt(ts, 0, "TRUNCATE") && WordAt(ts, 1, "TABLE")) {
+		idx_t i = 2;
+		auto name = RelationName(ts, i);
+		if (!name.empty() && WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(") && SkipParens(ts, i + 1) == ts.size()) {
+			vector<string> conditions;
+			for (auto &property : PartitionSpecList(ts, i + 1)) {
+				bool null_value = !property.has_value || property.value == string("\x01null", 5);
+				conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
+				                     (null_value ? string("NULL") : DuckStringLiteral(property.value)));
+			}
+			Tokens rewritten = Lex("DELETE FROM", offset);
+			rewritten.insert(rewritten.end(), ts.begin() + 2, ts.begin() + NumericCast<int64_t>(i));
+			Append(rewritten, Lex("WHERE " + StringUtil::Join(conditions, " AND "), offset));
+			ts = rewritten;
+			return true;
+		}
 	}
 	// ---- DROP DATABASE ----
 	if (WordAt(ts, 0, "DROP") && (WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "NAMESPACE"))) {
@@ -1790,13 +6400,116 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 	}
 	// ---- DESCRIBE / EXPLAIN ----
-	if (WordAt(ts, 0, "SHOW") && WordAt(ts, 1, "COLUMNS") &&
-	    (WordAt(ts, 2, "IN") || WordAt(ts, 2, "FROM")) && ts.size() >= 4) {
-		auto rewritten = Lex("SELECT col_name FROM (DESCRIBE", offset);
-		rewritten.insert(rewritten.end(), ts.begin() + 3, ts.end());
-		Append(rewritten, Lex(")", offset));
-		ts = std::move(rewritten);
+	if (RewriteMetadataCommand(ts, offset)) {
 		return true;
+	}
+	if (WordAt(ts, 0, "SHOW") && RewriteShow(ts, offset)) {
+		return true;
+	}
+	if ((WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC")) && ts.size() >= 3) {
+		// DESC FUNCTION [EXTENDED] name / DESC DATABASE | SCHEMA | NAMESPACE [EXTENDED] name
+		bool function = WordAt(ts, 1, "FUNCTION");
+		bool database = WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "SCHEMA") || WordAt(ts, 1, "NAMESPACE");
+		if (function || database) {
+			idx_t i = 2;
+			bool extended = false;
+			if (WordAt(ts, i, "EXTENDED") && i + 1 < ts.size()) {
+				extended = true;
+				i++;
+			}
+			string name;
+			if (function) {
+				// a name, a string literal or an operator (DESC FUNCTION +); a qualified name keeps its last part
+				for (idx_t k = i; k < ts.size(); k++) {
+					if (OpAt(ts, k, ".") && k + 1 < ts.size()) {
+						name.clear();
+						continue;
+					}
+					name += LiteralText(ts[k]);
+				}
+			} else if (i + 1 == ts.size()) {
+				name = LiteralText(ts[i]);
+			}
+			if (!name.empty()) {
+				ts = CatalogCall(function ? "spark_describe_function" : "spark_describe_database",
+				                 {DuckStringLiteral(name), extended ? "true" : "false"}, offset);
+				return true;
+			}
+		}
+	}
+	if (WordAt(ts, 0, "SHOW") && WordAt(ts, 1, "TBLPROPERTIES") && ts.size() >= 3) {
+		idx_t end = 2;
+		auto name = RelationName(ts, end);
+		if (!name.empty()) {
+			string key = "NULL";
+			if (OpAt(ts, end, "(")) {
+				auto keys = PropertyList(ts, end);
+				if (keys.size() == 1) {
+					key = DuckStringLiteral(keys[0].key);
+				}
+				end = SkipParens(ts, end);
+			}
+			if (end == ts.size()) {
+				ts = CatalogCall("spark_show_tblproperties", {DuckStringLiteral(name), key}, offset);
+				return true;
+			}
+		}
+	}
+	if ((WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC")) && !WordAt(ts, 1, "FUNCTION") &&
+	    !WordAt(ts, 1, "DATABASE") && !WordAt(ts, 1, "SCHEMA") && !WordAt(ts, 1, "NAMESPACE") &&
+	    !WordAt(ts, 1, "QUERY")) {
+		// DESCRIBE [TABLE] [EXTENDED | FORMATTED] name [PARTITION (...)] [column]
+		idx_t i = 1;
+		if (WordAt(ts, i, "TABLE")) {
+			i++;
+		}
+		bool extended = false;
+		if ((WordAt(ts, i, "EXTENDED") || WordAt(ts, i, "FORMATTED")) && i + 1 < ts.size() && !OpAt(ts, i + 1, ".")) {
+			extended = true;
+			i++;
+		}
+		bool query = WordAt(ts, i, "SELECT") || WordAt(ts, i, "WITH") || WordAt(ts, i, "VALUES") ||
+		             WordAt(ts, i, "FROM") || WordAt(ts, i, "TABLE") || OpAt(ts, i, "(") || WordAt(ts, i, "MAP") ||
+		             WordAt(ts, i, "REDUCE");
+		idx_t end = i;
+		auto name = query ? string() : RelationName(ts, end);
+		if (!name.empty()) {
+			string partition = "NULL";
+			if (WordAt(ts, end, "PARTITION") && OpAt(ts, end + 1, "(")) {
+				for (auto &property : PropertyList(ts, end + 1)) {
+					if (!property.has_value) {
+						throw ParserException("[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] Invalid SQL syntax: Partition "
+						                      "key `%s` must set value.",
+						                      property.key);
+					}
+				}
+				// under EXPLAIN the partition need not exist (the command does not run)
+				partition = DuckStringLiteral((explaining ? "\x02" : "") + PartitionSpecJson(ts, end + 1));
+				end = SkipParens(ts, end + 1);
+			}
+			string column = "NULL";
+			if (end < ts.size()) {
+				idx_t column_end = end;
+				string column_name;
+				while (column_end < ts.size()) {
+					column_name += (column_name.empty() ? "" : ".") + LiteralText(ts[column_end]);
+					column_end++;
+					if (!OpAt(ts, column_end, ".")) {
+						break;
+					}
+					column_end++;
+				}
+				if (column_end == ts.size()) {
+					column = DuckStringLiteral(column_name);
+					end = column_end;
+				}
+			}
+			if (end == ts.size()) {
+				ts = CatalogCall("spark_describe_table",
+				                 {DuckStringLiteral(name), extended ? "true" : "false", column, partition}, offset);
+				return true;
+			}
+		}
 	}
 	if (WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC")) {
 		ts[0] = MatcherToken("DESCRIBE", offset, TokenType::KEYWORD);
@@ -1814,7 +6527,85 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		    WordAt(ts, 1, "FORMATTED")) {
 			Erase(ts, 1, 2);
 		}
+		if (WordAt(ts, 1, "DESC") || WordAt(ts, 1, "DESCRIBE") || WordAt(ts, 1, "SHOW")) {
+			// EXPLAIN of a catalog command: the plan of its rewrite (which Spark does not run: a missing partition
+			// is no error there)
+			Tokens inner(ts.begin() + 1, ts.end());
+			struct ExplainingGuard {
+				bool previous = explaining;
+				ExplainingGuard() {
+					explaining = true;
+				}
+				~ExplainingGuard() {
+					explaining = previous;
+				}
+			} guard;
+			bool replaced = RewriteStatement(inner, strict);
+			ts.erase(ts.begin() + 1, ts.end());
+			Append(ts, inner);
+			return replaced;
+		}
 		return false;
+	}
+	// ---- FROM t INSERT INTO a SELECT ... INSERT INTO b SELECT ...: one INSERT per body, each reading the FROM ----
+	if (WordAt(ts, 0, "FROM")) {
+		int64_t depth = 0;
+		vector<idx_t> inserts;
+		for (idx_t k = 1; k < ts.size(); k++) {
+			if (IsOp(ts[k], "(")) {
+				depth++;
+			} else if (IsOp(ts[k], ")")) {
+				depth--;
+			} else if (depth == 0 && WordAt(ts, k, "INSERT")) {
+				inserts.push_back(k);
+			}
+		}
+		if (!inserts.empty()) {
+			Tokens from(ts.begin(), ts.begin() + NumericCast<int64_t>(inserts[0]));
+			Tokens result;
+			for (idx_t b = 0; b < inserts.size(); b++) {
+				auto end = b + 1 < inserts.size() ? inserts[b + 1] : ts.size();
+				// INSERT ... [PARTITION (...)] [IF NOT EXISTS] SELECT ...: the FROM goes before the body's SELECT
+				idx_t select = inserts[b];
+				while (select < end && !WordAt(ts, select, "SELECT")) {
+					select = OpAt(ts, select, "(") ? SkipParens(ts, select) : select + 1;
+				}
+				if (select == end) {
+					return false;
+				}
+				Tokens body(ts.begin() + NumericCast<int64_t>(inserts[b]), ts.begin() + NumericCast<int64_t>(select));
+				Append(body, from);
+				body.insert(body.end(), ts.begin() + NumericCast<int64_t>(select), ts.begin() + NumericCast<int64_t>(end));
+				RewriteStatement(body, strict);
+				if (!result.empty()) {
+					result.push_back(InjectedTerminator(offset));
+				}
+				Append(result, body);
+			}
+			// ONE statement, like Spark's: each INSERT (and the DELETE of an INSERT OVERWRITE) after a zero-length
+			// ~~SPARK_MULTI_INSERT~~, which the grammar's SpMultiInsert makes one MultiStatement (one query, one
+			// transaction). A body rewritten into another kind of statement keeps the statements as they are.
+			Tokens marked;
+			bool piece_start = true;
+			bool all_dml = true;
+			for (auto &token : result) {
+				if (token.type == TokenType::TERMINATOR) {
+					piece_start = true;
+					continue;
+				}
+				if (piece_start) {
+					all_dml = all_dml && (IsWord(token, "INSERT") || IsWord(token, "DELETE"));
+					// a text no identifier matcher takes (an alias position precedes it) and no user can type as one token
+					MatcherToken marker("~~SPARK_MULTI_INSERT~~", token.offset, TokenType::OPERATOR);
+					marker.length = 0;
+					marked.push_back(marker);
+					piece_start = false;
+				}
+				marked.push_back(token);
+			}
+			ts = all_dml ? marked : result;
+			return true;
+		}
 	}
 	// ---- INSERT ----
 	if (WordAt(ts, 0, "INSERT")) {
@@ -1834,13 +6625,74 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (name_end > ts.size()) {
 			return false; // no table name (truncated statement): let the parser report it
 		}
+		// PARTITION (p = 'v', q): static partition values go into the rows at their columns' positions
+		// (spark_static_partition); a spec of dynamic columns only changes nothing
+		vector<SparkProperty> partition_spec;
+		bool static_partition = false;
 		if (WordAt(ts, name_end, "PARTITION") && OpAt(ts, name_end + 1, "(")) {
+			partition_spec = PartitionSpecList(ts, name_end + 1);
+			for (auto &property : partition_spec) {
+				static_partition = static_partition || property.has_value;
+			}
 			Erase(ts, name_end, SkipParens(ts, name_end + 1));
 		}
+		bool if_not_exists = false;
+		if (!overwrite && WordAt(ts, name_end, "IF") && WordAt(ts, name_end + 1, "NOT") &&
+		    WordAt(ts, name_end + 2, "EXISTS")) {
+			throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: INSERT INTO ... IF NOT EXISTS.");
+		}
 		if (WordAt(ts, name_end, "IF") && WordAt(ts, name_end + 1, "NOT") && WordAt(ts, name_end + 2, "EXISTS")) {
+			if_not_exists = overwrite && static_partition;
 			Erase(ts, name_end, name_end + 3);
 		}
-		for (idx_t k = name_end; k + 1 < ts.size(); k++) {
+		string static_condition;
+		if (static_partition) {
+			vector<pair<string, string>> spec;
+			vector<string> conditions;
+			for (auto &property : partition_spec) {
+				spec.emplace_back(property.key, property.has_value ? property.value : string("\x01dynamic", 8));
+				if (property.has_value) {
+					bool null_value = property.value == string("\x01null", 5);
+					conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
+					                     (null_value ? string("NULL") : DuckStringLiteral(property.value)));
+				}
+			}
+			static_condition = StringUtil::Join(conditions, " AND ");
+			idx_t query_start = name_end;
+			if (query_start < ts.size() && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
+			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
+			                                WordAt(ts, query_start, "TABLE") || OpAt(ts, query_start, "("))) {
+				string table_name = Join(ts, name_start, name_end);
+				Tokens wrapped = Lex("SELECT * FROM system . spark . spark_static_partition (", offset);
+				wrapped.emplace_back(DuckStringLiteral(table_name), offset, TokenType::STRING_LITERAL);
+				wrapped.emplace_back(",", offset, TokenType::OPERATOR);
+				wrapped.emplace_back(DuckStringLiteral(JsonPairs(spec)), offset, TokenType::STRING_LITERAL);
+				wrapped.emplace_back(",", offset, TokenType::OPERATOR);
+				wrapped.emplace_back("(", offset, TokenType::OPERATOR);
+				wrapped.insert(wrapped.end(), ts.begin() + NumericCast<int64_t>(query_start), ts.end());
+				wrapped.emplace_back(")", offset, TokenType::OPERATOR);
+				wrapped.emplace_back(")", offset, TokenType::OPERATOR);
+				if (if_not_exists) {
+					// INSERT OVERWRITE ... PARTITION (...) IF NOT EXISTS: nothing when the partition has rows
+					Append(wrapped, Lex("WHERE NOT EXISTS ( SELECT 1 FROM", offset));
+					wrapped.insert(wrapped.end(), ts.begin() + NumericCast<int64_t>(name_start),
+					               ts.begin() + NumericCast<int64_t>(name_end));
+					Append(wrapped, Lex("WHERE " + static_condition + " )", offset));
+				}
+				for (auto &token : wrapped) {
+					if (token.offset == offset) {
+						token.length = 0;
+					}
+				}
+				ts.erase(ts.begin() + NumericCast<int64_t>(query_start), ts.end());
+				ts.insert(ts.end(), wrapped.begin(), wrapped.end());
+			}
+		}
+		// INSERT INTO t (c1, c2) SELECT ...: Spark matches nested struct fields by name (spark_semantics.cpp,
+		// InsertByName), so the values keep their field names
+		bool column_list = InsertColumnListAt(ts, name_end);
+		for (idx_t k = name_end; k + 1 < ts.size() && !column_list; k++) {
 			if (IsWord(ts[k], "named_struct") && OpAt(ts, k + 1, "(")) {
 				// Spark stores struct values by position: named_struct('x', 1, 'y', 2) is ROW(1, 2) here
 				auto close = SkipParens(ts, k + 1);
@@ -1873,8 +6725,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			ts[1] = MatcherToken("INTO", ts[1].offset, TokenType::KEYWORD);
 			// the query starts after an optional column list
 			idx_t query_start = name_end;
-			if (OpAt(ts, name_end, "(") && !WordAt(ts, name_end + 1, "SELECT") && !WordAt(ts, name_end + 1, "WITH") &&
-			    !WordAt(ts, name_end + 1, "VALUES") && !WordAt(ts, name_end + 1, "FROM")) {
+			if (InsertColumnListAt(ts, name_end)) {
 				query_start = SkipParens(ts, name_end);
 			}
 			idx_t query_end = query_start;
@@ -1882,9 +6733,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				query_end++;
 			}
 			Tokens prefix;
-			if (query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
-			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
-			                                OpAt(ts, query_start, "("))) {
+			bool has_query = query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
+			                                             WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
+			                                             OpAt(ts, query_start, "("));
+			if (has_query) {
 				// the INSERT is bound (and inserts nothing) before the DELETE: a statement Spark rejects when it is
 				// analyzed leaves the table as it was
 				prefix.insert(prefix.end(), ts.begin(), ts.begin() + NumericCast<int64_t>(query_start));
@@ -1896,11 +6748,27 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				prefix.insert(prefix.end(), close.begin(), close.end());
 				prefix.push_back(InjectedTerminator(offset));
 			}
-			auto del = Lex("DELETE FROM", offset);
-			prefix.insert(prefix.end(), del.begin(), del.end());
-			prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(name_start),
-			              ts.begin() + NumericCast<int64_t>(name_end));
-			prefix.push_back(InjectedTerminator(offset));
+			if (!if_not_exists) {
+				auto del = Lex("DELETE FROM", offset);
+				prefix.insert(prefix.end(), del.begin(), del.end());
+				prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(name_start),
+				              ts.begin() + NumericCast<int64_t>(name_end));
+				if (!static_condition.empty()) {
+					// a static partition: only its rows are replaced
+					Append(prefix, Lex("WHERE " + static_condition, offset));
+				}
+				if (has_query) {
+					// spark.sql.sources.partitionOverwriteMode (or the table's partitionOverwriteMode option) DYNAMIC
+					// replaces only the partitions the query writes: the pre-bind pass (spark_semantics.cpp) decides,
+					// knowing the table's partition columns, from the query's rows (columns in the table's order)
+					Append(prefix, Lex(static_condition.empty() ? "WHERE" : "AND", offset));
+					Append(prefix, Lex("system . spark . overwrite_scope ( EXISTS (", offset));
+					prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
+					              ts.begin() + NumericCast<int64_t>(query_end));
+					Append(prefix, Lex(name_end == query_start ? ") , false )" : ") , true )", offset));
+				}
+				prefix.push_back(InjectedTerminator(offset));
+			}
 			ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		}
 		return false;
@@ -1937,6 +6805,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			replacement.insert(replacement.end(), name.begin(), name.end());
 			replacement.emplace_back("AS", offset, TokenType::KEYWORD);
 			replacement.insert(replacement.end(), ts.begin() + NumericCast<int64_t>(k), ts.end());
+			ts = replacement;
+			return false; // the query still gets the clause rewrites (interval literals, ...) like CREATE VIEW AS
 		} else {
 			replacement = Lex("SELECT 1 FROM", offset);
 			replacement.insert(replacement.end(), name.begin(), name.end());
@@ -1964,8 +6834,6 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		return true;
 	}
 	if ((WordAt(ts, 0, "CLEAR") && WordAt(ts, 1, "CACHE")) || WordAt(ts, 0, "REFRESH") ||
-	    (WordAt(ts, 0, "ADD") && (WordAt(ts, 1, "JAR") || WordAt(ts, 1, "FILE") || WordAt(ts, 1, "ARCHIVE") ||
-	                              WordAt(ts, 1, "JARS") || WordAt(ts, 1, "FILES") || WordAt(ts, 1, "ARCHIVES"))) ||
 	    WordAt(ts, 0, "MSCK") || (WordAt(ts, 0, "ANALYZE") && WordAt(ts, 1, "TABLE"))) {
 		ts = EmptyResult(offset);
 		return true;
@@ -1991,7 +6859,16 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	};
 	if (WordAt(ts, 0, "RESET")) {
 		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
-		if (key.empty() || key.find('.') != string::npos || strict) {
+		if (key.find("${") != string::npos && current_sql) {
+			// a key written with ${...} is substituted before Spark matches it, so its text is taken as written (the
+			// tokens joined would run `x ${k}` together into one key)
+			auto begin = ts[1].offset, end = ts.back().offset + ts.back().length;
+			if (end <= current_sql->size() && begin < end) {
+				key = current_sql->substr(begin, end - begin);
+			}
+		}
+		if (key.empty() || key.find('.') != string::npos || key.find(':') != string::npos ||
+		    key.find("${") != string::npos || strict) {
 			ts = Lex("RESET " + DuckStringLiteral(key), offset);
 			return true;
 		}
@@ -2039,7 +6916,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					seconds = -seconds;
 				}
 				if (seconds > 18 * 3600 || seconds < -18 * 3600) {
-					throw ParserException("The interval for the time zone displacement must be within -18:00 and +18:00");
+					throw ParserException("[_LEGACY_ERROR_TEMP_0044] The interval value must be in the range of [-18, +18] hours "
+					                      "with second precision.");
 				}
 				char buffer[24];
 				int64_t magnitude = seconds < 0 ? -seconds : seconds;
@@ -2052,7 +6930,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				id = buffer;
 			} else {
-				throw ParserException("syntax error at or near \"%s\"", ts[3].text);
+				throw ParserException("Invalid time zone displacement value"); // Spark: _LEGACY_ERROR_TEMP_0045
 			}
 			if (local) {
 				return false; // SET TIME ZONE LOCAL is a grammar rule (SpSetTimeZoneLocal)
@@ -2088,11 +6966,15 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// Spark stores any key=value; spark_strict never passes a setting on to DuckDB
 		bool quoted_key = !raw_key.empty() && (raw_key[0] == '\'' || (strict && raw_key[0] == '"'));
-		bool spark_key = strict || quoted_key || key.find('.') != string::npos || StringUtil::StartsWith(key, "-");
+		// a key with '.' or ':' (Spark's variable namespaces, SET hivevar:x = ...) is never a DuckDB setting
+		// (a key written with ${...} is substituted when the setting is stored: SET ${k} = v)
+		bool variable_key = !backquoted_key && raw_key.find("${") != string::npos;
+		bool spark_key = strict || quoted_key || variable_key || key.find('.') != string::npos ||
+		                 key.find(':') != string::npos || StringUtil::StartsWith(key, "-");
 		if (key.empty() || !spark_key) {
 			return false;
 		}
-		if (!backquoted_key) {
+		if (!backquoted_key && !variable_key) {
 			// an unquoted key is letters, digits, '_', '.', ':' and '\'; a double quoted one is a syntax error
 			if (raw_key[0] == '"') {
 				throw ParserException(QueryLocation(ts[1].offset, ts[1].length),
@@ -2125,7 +7007,23 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 			StringUtil::Trim(value);
 		}
-		if (value.size() >= 2 && value.front() == '`' && value.back() == '`') {
+		bool backquoted_value = value.size() >= 2 && value.front() == '`' && value.back() == '`';
+		if (!backquoted_value && value.find(';') != string::npos) {
+			// a ';' in the value ('a;b'): Spark parses the whole input as one SET, whose value may hold a ';' only in
+			// backquotes (SparkSqlAstBuilder.visitSetConfiguration; spark_strict's lexer stops at it first)
+			if (backquoted_key) {
+				throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+				                      "[INVALID_PROPERTY_VALUE] \"%s\" is an invalid property value, please use quotes, "
+				                      "e.g. SET \"%s\"=\"%s\"",
+				                      value, key, value);
+			}
+			throw ParserException(
+			    QueryLocation(ts[0].offset, ts[0].text.size()),
+			    "[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to include "
+			    "special characters in key, or include semicolon in value, please use backquotes, e.g., SET "
+			    "`key`=`value`.");
+		}
+		if (backquoted_value) {
 			value = StringUtil::Replace(value.substr(1, value.size() - 2), "``", "`");
 		}
 		ts = Lex("SET " + DuckStringLiteral(key) + " = " + DuckStringLiteral(value), offset);
@@ -2142,28 +7040,79 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			return false; // no table name (truncated statement): let the parser report it
 		}
 		Tokens head(ts.begin(), ts.begin() + NumericCast<int64_t>(name_end));
+		if (WordAt(ts, name_end, "ADD")) {
+			// an added CHAR(n) / VARCHAR(n) column keeps its type, as CREATE TABLE's columns do
+			for (idx_t k = name_end + 1; k + 3 < ts.size(); k++) {
+				if (!OpAt(ts, k + 1, "(") || ts[k + 2].type != TokenType::NUMBER_LITERAL || !OpAt(ts, k + 3, ")")) {
+					continue;
+				}
+				// only in a type position: after the column name, or `<` / `:` of a nested type (not Spark's char()
+				// function in a DEFAULT or CHECK expression)
+				auto &previous = ts[k - 1];
+				bool type_position = OpAt(ts, k - 1, "<") || OpAt(ts, k - 1, ":") ||
+				                     ((IsWord(previous) || previous.type == TokenType::IDENTIFIER) &&
+				                      !WordAt(ts, k - 1, "DEFAULT") && !WordAt(ts, k - 1, "CHECK") &&
+				                      !WordAt(ts, k - 1, "AS") && !WordAt(ts, k - 1, "COLUMN") &&
+				                      !WordAt(ts, k - 1, "COLUMNS"));
+				if (!type_position) {
+					continue;
+				}
+				if (IsWord(ts[k], "CHAR") || IsWord(ts[k], "CHARACTER")) {
+					Replace(ts, k, k + 4, Lex("system . spark . spark_char ( " + ts[k + 2].text + " )", ts[k].offset));
+				} else if (IsWord(ts[k], "VARCHAR")) {
+					Replace(ts, k, k + 4, Lex("system . spark . spark_varchar ( " + ts[k + 2].text + " )", ts[k].offset));
+				}
+			}
+		}
+		if (WordAt(ts, name_end, "ADD") && !OpAt(ts, name_end + 2, "(") && ts.size() > name_end + 2) {
+			// ADD [COLUMN] c TYPE ... FIRST | AFTER x: a v1 table appends the column whatever the position says
+			if (WordAt(ts, ts.size() - 1, "FIRST")) {
+				ts.pop_back();
+			} else if (ts.size() >= 2 && WordAt(ts, ts.size() - 2, "AFTER")) {
+				ts.erase(ts.end() - 2, ts.end());
+			}
+		}
 		if (WordAt(ts, name_end, "ADD") && (WordAt(ts, name_end + 1, "COLUMNS") || WordAt(ts, name_end + 1, "COLUMN")) &&
 		    OpAt(ts, name_end + 2, "(")) {
 			idx_t end = SkipParens(ts, name_end + 2);
 			Tokens result;
 			idx_t col_start = name_end + 3;
 			int64_t depth = 0;
+			// the brackets of a nested type (ARRAY<...>, MAP<K, V>, STRUCT<a: T, ...>): a comma inside is no column
+			// separator
+			int64_t angle = 0;
 			for (idx_t k = col_start; k < end; k++) {
 				bool last = k + 1 == end;
 				if (IsOp(ts[k], "(")) {
 					depth++;
 				} else if (IsOp(ts[k], ")") && !last) {
 					depth--;
+				} else if (IsOp(ts[k], "<") && k > col_start &&
+				           (WordAt(ts, k - 1, "ARRAY") || WordAt(ts, k - 1, "MAP") || WordAt(ts, k - 1, "STRUCT"))) {
+					angle++;
+				} else if (angle > 0 && IsOp(ts[k], ">")) {
+					angle--;
+				} else if (angle > 0 && IsOp(ts[k], ">>")) {
+					angle = MaxValue<int64_t>(angle - 2, 0);
 				}
-				if ((depth == 0 && IsOp(ts[k], ",")) || last) {
-					if (!result.empty()) {
-						result.push_back(InjectedTerminator(offset));
+				if ((depth == 0 && angle == 0 && IsOp(ts[k], ",")) || last) {
+					// one statement, `ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b INT`: the grammar's SpAlterAddColumns
+					// makes it one query, so the columns are added together or not at all
+					if (result.empty()) {
+						result.insert(result.end(), head.begin(), head.end());
+					} else {
+						result.emplace_back(",", offset, TokenType::OPERATOR);
 					}
-					result.insert(result.end(), head.begin(), head.end());
 					auto add = Lex("ADD COLUMN", offset);
 					result.insert(result.end(), add.begin(), add.end());
 					Tokens column(ts.begin() + NumericCast<int64_t>(col_start), ts.begin() + NumericCast<int64_t>(k));
 					StripTableOptions(column, 0);
+					// a position (FIRST / AFTER c): a v1 table appends the column whatever it says
+					if (!column.empty() && WordAt(column, column.size() - 1, "FIRST")) {
+						column.pop_back();
+					} else if (column.size() >= 2 && WordAt(column, column.size() - 2, "AFTER")) {
+						column.erase(column.end() - 2, column.end());
+					}
 					result.insert(result.end(), column.begin(), column.end());
 					col_start = k + 1;
 				}
@@ -2352,6 +7301,45 @@ bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const s
 	return true;
 }
 
+//! The window column of window(t, d[, s[, startTime]]): __spark_window for a tumbling window, the unnested
+//! sliding_windows (one row per window) otherwise; durations that are not string / INT / LONG literals are checked
+Tokens WindowColumnCall(const vector<Tokens> &args, idx_t offset) {
+	Tokens fn = Lex(args.size() <= 2 ? "system . spark . __spark_window (" : "__spark_unnest ( system . spark . sliding_windows (", offset);
+	for (idx_t a = 0; a < args.size(); a++) {
+		if (a > 0) {
+			fn.emplace_back(",", offset, TokenType::OPERATOR);
+		}
+		// TimeWindow.parseExpression takes a duration that is a string, INT or LONG literal: NULL, an INTERVAL
+		// literal, a CAST or a fractional number is _LEGACY_ERROR_TEMP_1207 (live 3.5.10), raised by
+		// window_duration_check in spark_strict
+		auto &arg = args[a];
+		bool invalid = a > 0 && !arg.empty() &&
+		               (IsWord(arg[0], "NULL") || IsWord(arg[0], "INTERVAL") || IsWord(arg[0], "CAST") ||
+		                (arg.size() == 1 && arg[0].type == TokenType::NUMBER_LITERAL &&
+		                 arg[0].text.find_first_of(".eE") != string::npos));
+		bool typed = false;
+		for (idx_t k = 0; a > 0 && k < arg.size() && !invalid; k++) {
+			// literals the earlier rewrites turned into calls: an INTERVAL literal, 1.5D / 5F, and a SMALLINT or
+			// TINYINT literal (5S, 5Y: IntegerLiteral matches INT only)
+			typed = typed || IsWord(arg[k], "typed_literal");
+			invalid = IsWord(arg[k], "interval_typed") || IsWord(arg[k], "floating_literal") ||
+			          (typed && (IsWord(arg[k], "SMALLINT") || IsWord(arg[k], "TINYINT")));
+		}
+		if (invalid) {
+			Append(fn, Lex("system . spark . window_duration_check (", offset));
+		}
+		Append(fn, arg);
+		if (invalid) {
+			fn.emplace_back(")", offset, TokenType::OPERATOR);
+		}
+	}
+	fn.emplace_back(")", offset, TokenType::OPERATOR);
+	if (args.size() > 2) {
+		fn.emplace_back(")", offset, TokenType::OPERATOR);
+	}
+	return fn;
+}
+
 //! GROUP BY ..., window(ts, ...) / session_window(ts, gap): Spark adds a struct column named `window` /
 //! `session_window`. The FROM source of that query block becomes a subquery computing the column (sliding
 //! windows emit one row per window, sessions merge overlapping gaps per group), and the call in GROUP BY
@@ -2448,17 +7436,7 @@ bool RewriteGroupingWindow(Tokens &ts) {
 		if (kind == "window") {
 			// tumbling and sliding windows: the window column comes from a lateral join, so the source (and its
 			// aliases) stays as it is; rows without a window are dropped by the WHERE
-			Tokens fn = Lex(args.size() <= 2 ? "system . spark . __spark_window (" : "__spark_unnest ( system . spark . sliding_windows (", offset);
-			for (idx_t a = 0; a < args.size(); a++) {
-				if (a > 0) {
-					fn.emplace_back(",", offset, TokenType::OPERATOR);
-				}
-				Append(fn, args[a]);
-			}
-			fn.emplace_back(")", offset, TokenType::OPERATOR);
-			if (args.size() > 2) {
-				fn.emplace_back(")", offset, TokenType::OPERATOR);
-			}
+			Tokens fn = WindowColumnCall(args, offset);
 			Tokens replacement = source;
 			Append(replacement, Lex(", LATERAL ( SELECT", offset));
 			Append(replacement, fn);
@@ -2639,10 +7617,134 @@ bool RewriteGroupingWindow(Tokens &ts) {
 	return false;
 }
 
+//! SELECT ..., window(t, d, s[, startTime]) ... FROM src [WHERE c] without GROUP BY: Spark's TimeWindowing expands each
+//! row into one row per sliding window that contains t (Expand + Filter), so the FROM source gets the same lateral
+//! window column as the grouping rewrite and the call becomes a reference to it. One window() call per block (Spark
+//! rejects several); a tumbling window (two arguments) stays a function of its row.
+bool RewriteSelectWindow(Tokens &ts) {
+	for (idx_t sel = 0; sel < ts.size(); sel++) {
+		if (!WordAt(ts, sel, "SELECT")) {
+			continue;
+		}
+		// the select list ends at this block's FROM
+		idx_t from = DConstants::INVALID_INDEX, list_end = ts.size();
+		bool nested_select = false;
+		int64_t depth = 0;
+		for (idx_t k = sel + 1; k < ts.size(); k++) {
+			if (IsOp(ts[k], "(")) {
+				depth++;
+			} else if (IsOp(ts[k], ")")) {
+				if (depth == 0) {
+					list_end = k;
+					break;
+				}
+				depth--;
+			} else if (depth == 0 && WordAt(ts, k, "FROM")) {
+				from = k;
+				break;
+			} else if (depth == 0 && WordAt(ts, k, "SELECT")) {
+				nested_select = true;
+				break;
+			} else if (IsEnd(ts[k])) {
+				list_end = k;
+				break;
+			} else if (depth == 0 && ts[k].type == TokenType::KEYWORD && !OpAt(ts, k + 1, "(")) {
+				// (a clause keyword; window( is the call)
+				bool clause = false;
+				for (auto word : QUERY_CLAUSES) {
+					clause = clause || WordAt(ts, k, word);
+				}
+				if (clause) {
+					list_end = k;
+					break;
+				}
+			}
+		}
+		if (nested_select) {
+			continue;
+		}
+		bool one_row = from == DConstants::INVALID_INDEX;
+		if (one_row) {
+			// no FROM: Spark's one-row relation
+			from = list_end;
+		}
+		idx_t call = DConstants::INVALID_INDEX;
+		vector<string> distinct_calls;
+		for (idx_t k = sel + 1; k + 1 < from; k++) {
+			if (WordAt(ts, k, "SELECT")) {
+				// a nested query block in the select list is rewritten on its own
+				break;
+			}
+			if (IsWord(ts[k], "window") && OpAt(ts, k + 1, "(") && !(k > 0 && OpAt(ts, k - 1, "."))) {
+				string text;
+				for (idx_t m = k; m < SkipParens(ts, k + 1); m++) {
+					text += StringUtil::Lower(ts[m].text) + " ";
+				}
+				if (std::find(distinct_calls.begin(), distinct_calls.end(), text) == distinct_calls.end()) {
+					distinct_calls.push_back(text);
+				}
+				call = k;
+			}
+		}
+		if (distinct_calls.size() > 1) {
+			// TimeWindowing: one window expression per query block
+			throw BinderException("[_LEGACY_ERROR_TEMP_1039] Multiple time/session window expressions would result in a "
+			                      "cartesian product of rows, therefore they are currently not supported.");
+		}
+		if (distinct_calls.size() != 1) {
+			continue;
+		}
+		auto call_end = SkipParens(ts, call + 1);
+		auto args = CallArguments(ts, call + 1, call_end);
+		if (args.size() < 3 || args.size() > 4) {
+			continue;
+		}
+		if (one_row) {
+			auto offset = ts[call].offset;
+			Tokens from_one = Lex("FROM ( SELECT 1 ) AS __spark_one", offset);
+			ts.insert(ts.begin() + NumericCast<int64_t>(from), from_one.begin(), from_one.end());
+		}
+		auto source_end = ClauseEnd(ts, from + 1, QUERY_CLAUSES);
+		idx_t where = DConstants::INVALID_INDEX, block_end = source_end;
+		if (source_end < ts.size() && WordAt(ts, source_end, "WHERE")) {
+			where = source_end;
+			block_end = ClauseEnd(ts, where + 1, QUERY_CLAUSES);
+		}
+		if (block_end < ts.size() && (WordAt(ts, block_end, "GROUP") || WordAt(ts, block_end, "LATERAL"))) {
+			continue;
+		}
+		auto offset = ts[call].offset;
+		Tokens source(ts.begin() + NumericCast<int64_t>(from + 1), ts.begin() + NumericCast<int64_t>(source_end));
+		const string column = "\"window\"";
+		Tokens replacement = source;
+		Append(replacement, Lex(", LATERAL ( SELECT", offset));
+		Append(replacement, WindowColumnCall(args, offset));
+		replacement.emplace_back("AS", offset, TokenType::KEYWORD);
+		replacement.emplace_back(column, offset, TokenType::IDENTIFIER);
+		Append(replacement, Lex(") AS __spark_w WHERE", offset));
+		if (where != DConstants::INVALID_INDEX) {
+			Tokens user_condition(ts.begin() + NumericCast<int64_t>(where + 1), ts.begin() + NumericCast<int64_t>(block_end));
+			Append(replacement, Parenthesized(user_condition, offset));
+			Append(replacement, Lex("AND", offset));
+		}
+		replacement.emplace_back(column, offset, TokenType::IDENTIFIER);
+		Append(replacement, Lex(". start IS NOT NULL AND", offset));
+		replacement.emplace_back(column, offset, TokenType::IDENTIFIER);
+		Append(replacement, Lex(". \"end\" IS NOT NULL", offset));
+		// the source (after the call) first, so that the call's indexes stay valid
+		Replace(ts, from + 1, block_end, replacement);
+		Replace(ts, call, call_end, {MatcherToken(column, offset, TokenType::IDENTIFIER)});
+		return true;
+	}
+	return false;
+}
+
 //! References to the `window` / `session_window` column: quote the name (a keyword in DuckDB), and name
 //! SELECT window.start columns after the field like Spark does
 void RewriteWindowColumn(Tokens &ts) {
 	while (RewriteGroupingWindow(ts)) {
+	}
+	while (RewriteSelectWindow(ts)) {
 	}
 	for (idx_t i = 0; i < ts.size(); i++) {
 		if (!(IsWord(ts[i], "window") || IsWord(ts[i], "session_window")) || OpAt(ts, i + 1, "(") ||
@@ -2697,6 +7799,17 @@ Tokens PivotKey(const Tokens &ts, idx_t begin, idx_t end) {
 	return result;
 }
 
+//! The key of a pivot value; a tuple value of a struct pivot column ((1, 'a')) is Spark's struct of its fields
+//! (DuckDB's PIVOT would read the tuple as the values of several pivot columns)
+Tokens PivotValueKey(const Tokens &ts, idx_t begin, idx_t end) {
+	if (OpAt(ts, begin, "(") && SkipParens(ts, begin) == end && SplitTopLevel(ts, begin + 1, end - 1).size() > 1) {
+		Tokens tuple = Lex("struct", ts[begin].offset);
+		tuple.insert(tuple.end(), ts.begin() + NumericCast<int64_t>(begin), ts.begin() + NumericCast<int64_t>(end));
+		return PivotKey(tuple, 0, tuple.size());
+	}
+	return PivotKey(ts, begin, end);
+}
+
 //! PIVOT (... FOR col IN (v AS a, ...)): Spark casts each value to the column's type and compares values; DuckDB
 //! compares their texts (1.00 is not 1). Both sides are compared through pivot_key, a canonical text of the value.
 //! `ts[for_idx]` is FOR; returns the new end of the PIVOT clause.
@@ -2739,11 +7852,11 @@ idx_t RewritePivotValues(Tokens &ts, idx_t for_idx, idx_t end) {
 				if (p) {
 					replacement.emplace_back(",", ts[vbegin].offset, TokenType::OPERATOR);
 				}
-				Append(replacement, PivotKey(ts, parts[p].first, parts[p].second));
+				Append(replacement, PivotValueKey(ts, parts[p].first, parts[p].second));
 			}
 			replacement.emplace_back(")", ts[vbegin].offset, TokenType::OPERATOR);
 		} else {
-			replacement = PivotKey(ts, vbegin, expr_end);
+			replacement = PivotValueKey(ts, vbegin, expr_end);
 		}
 		auto old_size = expr_end - vbegin;
 		Replace(ts, vbegin, expr_end, replacement);
@@ -2822,7 +7935,7 @@ void RenameWindowCalls(Tokens &ts) {
 	}
 }
 
-void SparkRewriteTokens(Tokens &tokens, bool strict) {
+void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 	if (strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
 		for (idx_t i = 0; i + 1 < tokens.size(); i++) {
@@ -2836,17 +7949,44 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 	Tokens result;
 	result.reserve(tokens.size());
 	idx_t start = 0;
+	// the pending-variable and quoted-name passes only where the text has a `${` / a double quote (once per input)
+	const bool any_variable = current_sql && current_sql->find("${") != string::npos;
+	const bool any_double_quote = current_sql && current_sql->find('"') != string::npos;
 	for (idx_t i = 0; i <= tokens.size(); i++) {
 		if (i < tokens.size() && !IsEnd(tokens[i])) {
 			continue;
 		}
 		Tokens statement(tokens.begin() + NumericCast<int64_t>(start), tokens.begin() + NumericCast<int64_t>(i));
-		RewriteLiterals(statement);
-		if (!RewriteStatement(statement, strict)) {
-			RewriteQueryClauses(statement, strict);
-			RewritePivotAggregates(statement);
-			RewriteWindowColumn(statement);
-			RenameWindowCalls(statement);
+		// A highlight/completion client needs the original incomplete token, including its span.
+		bool at_eof = i == tokens.size() || tokens[i].type != TokenType::TERMINATOR;
+		tokenized_statements += statement.empty() ? 0 : 1;
+		if (!(incomplete_tail && at_eof) && (statement.empty() || !statement.back().unterminated)) {
+			if (any_variable && !statement.empty() && current_sql) {
+				statement_spans.emplace_back(statement.front().offset,
+				                             i < tokens.size() ? tokens[i].offset : current_sql->size());
+			}
+			// (not in SET / RESET, whose value is kept as written and substituted when it is stored)
+			bool set_statement = WordAt(statement, 0, "SET") || WordAt(statement, 0, "RESET");
+			if (any_variable && !set_statement) {
+				PendingVariables(statement);
+			}
+			if (any_double_quote) {
+				GeneratedQuotedIdentifiers(statement);
+				if (!set_statement) {
+					QuotedNameChains(statement);
+				}
+			}
+			if (strict) {
+				// once per statement, on the tokens as written (before literals and grammar forms are rewritten)
+				StrictSparkSyntax(statement);
+			}
+			RewriteLiterals(statement);
+			if (!RewriteStatement(statement, strict)) {
+				RewriteQueryClauses(statement, strict);
+				RewritePivotAggregates(statement);
+				RewriteWindowColumn(statement);
+				RenameWindowCalls(statement);
+			}
 		}
 		result.insert(result.end(), statement.begin(), statement.end());
 		if (i < tokens.size()) {
@@ -2855,6 +7995,10 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 		start = i + 1;
 	}
 	tokens = std::move(result);
+}
+
+string SparkDecimalLiteralType(const string &number, string &plain) {
+	return DecimalTypeForLiteral(number, plain);
 }
 
 } // namespace duckdb

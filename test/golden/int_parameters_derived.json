@@ -191,6 +191,10 @@
   1,
   2
  ],
+ "make_interval": [
+  0,
+  1
+ ],
  "make_timestamp": [
   0,
   1,

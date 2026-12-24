@@ -28,7 +28,7 @@ from harness import (ROOT, case_file_name, config_slug, file_directives, is_comm
 
 def set_conf(spark, key, value):
     try:
-        spark.spark.conf.set(key, value)
+        spark.set_conf(key, value)
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"cannot set {key}={value} in Spark (static setting?): {str(e).splitlines()[0]}")
 
@@ -64,9 +64,9 @@ def run_cases(spark, file, base_conf, old=None, only_errors=None, only_types=Non
         r = spark.run(case.sql)
         for key, _ in case.sets:
             if previous[key] is None:
-                spark.spark.conf.unset(key)
+                spark.unset_conf(key)
             else:
-                spark.spark.conf.set(key, previous[key])
+                spark.set_conf(key, previous[key])
         entry = {"sql": case.sql, "ok": r.ok, "sets": case.sets}
         if r.ok:
             entry["schema"] = r.schema
@@ -118,7 +118,7 @@ def main():
             spark.reset()
             spark.spark.sql("RESET")  # a SET inside the file must not leak into the next one
             for key, _ in conf:
-                spark.spark.conf.unset(key)
+                spark.unset_conf(key)
 
 
 if __name__ == "__main__":

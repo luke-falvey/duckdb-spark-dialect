@@ -10960,6 +10960,7 @@ SELECT typeof(array(named_struct('a', 1, 'b', 'x'), named_struct('x', 1, 'y', 'x
 
 SELECT typeof(named_struct('a', 1, 'b', 'x') IN (named_struct('x', 1, 'y', 'x'), named_struct('a', 1, 'b', 'x'))), named_struct('a', 1, 'b', 'x') IN (named_struct('x', 1, 'y', 'x'), named_struct('a', 1, 'b', 'x'));
 
+-- @unordered
 SELECT typeof(v), v FROM (SELECT named_struct('a', 1, 'b', 'x') AS v UNION ALL SELECT named_struct('x', 1, 'y', 'x') AS v) ORDER BY v;
 
 SELECT typeof(v), v FROM (SELECT named_struct('a', 1, 'b', 'x') AS v UNION SELECT named_struct('x', 1, 'y', 'x') AS v) ORDER BY v;
@@ -11366,6 +11367,7 @@ SELECT typeof(array(CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STR
 
 SELECT typeof(CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>) IN (named_struct('x', 1, 'y', 'x'), CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>))), CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>) IN (named_struct('x', 1, 'y', 'x'), CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>));
 
+-- @unordered
 SELECT typeof(v), v FROM (SELECT CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>) AS v UNION ALL SELECT named_struct('x', 1, 'y', 'x') AS v) ORDER BY v;
 
 SELECT typeof(v), v FROM (SELECT CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>) AS v UNION SELECT named_struct('x', 1, 'y', 'x') AS v) ORDER BY v;
@@ -11744,6 +11746,7 @@ SELECT typeof(array(named_struct('x', 1, 'y', 'x'), named_struct('a', 1, 'b', 'x
 
 SELECT typeof(named_struct('x', 1, 'y', 'x') IN (named_struct('a', 1, 'b', 'x'), named_struct('x', 1, 'y', 'x'))), named_struct('x', 1, 'y', 'x') IN (named_struct('a', 1, 'b', 'x'), named_struct('x', 1, 'y', 'x'));
 
+-- @unordered
 SELECT typeof(v), v FROM (SELECT named_struct('x', 1, 'y', 'x') AS v UNION ALL SELECT named_struct('a', 1, 'b', 'x') AS v) ORDER BY v;
 
 SELECT typeof(v), v FROM (SELECT named_struct('x', 1, 'y', 'x') AS v UNION SELECT named_struct('a', 1, 'b', 'x') AS v) ORDER BY v;
@@ -11758,6 +11761,7 @@ SELECT typeof(array(named_struct('x', 1, 'y', 'x'), CAST(named_struct('a', 1, 'b
 
 SELECT typeof(named_struct('x', 1, 'y', 'x') IN (CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>), named_struct('x', 1, 'y', 'x'))), named_struct('x', 1, 'y', 'x') IN (CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>), named_struct('x', 1, 'y', 'x'));
 
+-- @unordered
 SELECT typeof(v), v FROM (SELECT named_struct('x', 1, 'y', 'x') AS v UNION ALL SELECT CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>) AS v) ORDER BY v;
 
 SELECT typeof(v), v FROM (SELECT named_struct('x', 1, 'y', 'x') AS v UNION SELECT CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>) AS v) ORDER BY v;

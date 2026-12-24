@@ -56,6 +56,10 @@ def signature(rec):
     if kind == "slow_parse":
         sql = rec.get("reduced_sql") or rec["sql"]
         return f"{kind}|{rec.get('stage', '?')}|{','.join(functions_in(sql)[:6])}"
+    if kind == "local_relation_only":
+        sql = rec.get("reduced_sql") or rec["sql"]
+        return f"{kind}|{rec.get('dialect')}|{mask_message(err)[:60] or rec.get('difference', '?')}|" \
+               f"{','.join(functions_in(sql)[:6])}"
     if kind in ("lenient", "strict_lenient", "lenient_runtime"):
         spark = rec.get("spark") or {}
         return f"{kind}|{mask_message(spark.get('error'))[:80]}"
@@ -104,6 +108,48 @@ def summarize(findings, counts=None, title="fuzz run", examples=1):
     # a finding can carry text that is no valid UTF-8 (a mutated input with a lone surrogate from a decoded byte):
     # escape it, so that writing or printing the summary cannot fail
     return ("\n".join(lines) + "\n").encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+GATE_LIMIT = 50      # findings listed in full
+GATE_CHARS = 2000    # characters of each field
+
+
+def _cap(text, n=GATE_CHARS):
+    text = str(text)
+    return text if len(text) <= n else text[:n] + f" ... [{len(text)} chars]"
+
+
+def gate_section(failing, title="Gate-failing findings (not covered by known_differences.toml)"):
+    """Every finding that fails the gate, in full, so that a red run can be diagnosed from its job log and step
+    summary alone (the findings artifact is not always readable): kind, signature, dialect, settings, the SQL (the
+    reduced and the original statement), DuckDB's outcome (the sanitizer / assertion message of a shell run) and
+    Spark's. The first GATE_LIMIT findings are listed, then a count of the rest; each field is capped at GATE_CHARS."""
+    lines = [f"## {title}", "", f"{len(failing)} findings"]
+    for i, f in enumerate(failing[:GATE_LIMIT]):
+        lines += ["", f"### {i + 1}. {f.get('kind')} `{_cap(f.get('signature') or signature(f), 300)}`", "",
+                  f"dialect `{f.get('dialect')}`, seed {f.get('seed')}"
+                  + (f", file `{f['file']}`" if f.get("file") else "")
+                  + (f", function `{f['function']}`" if f.get("function") else "")]
+        if f.get("conf"):
+            lines += ["", "settings: " + _cap(", ".join(f"{k}={v}" for k, v in sorted(f["conf"].items())))]
+        if f.get("reduced_sql") and f.get("reduced_sql") != f.get("sql"):
+            lines += ["", "reduced:", "", "```sql", _cap(f["reduced_sql"]), "```"]
+        lines += ["", "```sql", _cap(f.get("sql", "")), "```"]
+        for side in ("duck", "plain", "spark", "difference", "reduced"):
+            if f.get(side) not in (None, "", {}):
+                lines += ["", f"> {side}: " + _cap(f[side]).replace("\n", "\n> ")]
+    if len(failing) > GATE_LIMIT:
+        lines += ["", f"... and {len(failing) - GATE_LIMIT} more gate-failing findings (findings*.jsonl)"]
+    lines.append("")
+    return ("\n".join(lines) + "\n").encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def report_gate(out_dir, summary, failing, **kw):
+    """Write summary.md with the gate section appended and print the section to the job log."""
+    section = gate_section(failing, **kw) if failing else ""
+    (Path(out_dir) / "summary.md").write_text(summary + ("\n" + section if section else ""))
+    if section:
+        print(section, flush=True)
 
 
 def load_findings(run_dir):

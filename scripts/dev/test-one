@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() { echo "Usage: BUILD_DIR=/path/to/build scripts/dev/test-one FILE.sql:CASE [--dialect spark|spark_strict] [--config key=value]" >&2; }
+if [[ ${1:-} == --help ]]; then usage; exit 0; fi
+if [[ ! ${1:-} =~ ^(.+\.sql):([1-9][0-9]*)$ ]]; then usage; exit 2; fi
+file=${BASH_REMATCH[1]} index=${BASH_REMATCH[2]}
+shift
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
+build=$(realpath -m "${BUILD_DIR:-$root/build}")
+case "$file" in
+    /*) ;;
+    test/cases/*) file=$root/$file ;;
+    *) file=$root/test/cases/$file ;;
+esac
+[[ -f $file ]] || { echo "No case file: $file" >&2; exit 2; }
+cache=$build/CMakeCache.txt
+if [[ ! -f $cache ]]; then
+    echo "Set BUILD_DIR to the configured DuckDB CMake build for this worktree (no $cache)." >&2
+    exit 2
+fi
+configs=$(sed -n 's/^DUCKDB_EXTENSION_CONFIGS:[^=]*=//p' "$cache")
+if [[ ";$configs;" != *";$root/extension_config.cmake;"* ]]; then
+    echo "Wrong build: $cache does not reference $root/extension_config.cmake." >&2
+    exit 2
+fi
+cmake --build "$build" --target spark_dialect_loadable_extension
+export SPARK_EXTENSION="$build/extension/spark_dialect/spark_dialect.duckdb_extension"
+[[ -f $SPARK_EXTENSION ]] || { echo "Build did not produce $SPARK_EXTENSION" >&2; exit 1; }
+python=${PYTHON:-${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}}
+if [[ -z $python && -x $root/.venv/bin/python ]]; then python=$root/.venv/bin/python; fi
+results=$(mktemp -d)
+trap 'find "$results" -maxdepth 1 -type f -delete; rmdir -- "$results"' EXIT
+"${python:-python3}" "$root/test/run_duckdb.py" --case "$index" --dialect spark_strict -v \
+    --results "$results" "$file" "$@"

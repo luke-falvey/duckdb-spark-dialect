@@ -9,13 +9,14 @@ so the limit is set before the dialect is selected), selects the dialect and run
 either rows or an error whose text contains a substring. Exit status 1 when a check fails.
 """
 import argparse
+from datetime import datetime, timedelta
 import multiprocessing as mp
 import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engines import extension_path, first_line, use_utc  # noqa: E402
+from engines import error_class_of, extension_path, first_line, use_utc  # noqa: E402
 
 N = 100_000  # "very deep": far beyond any limit, must fail cleanly
 
@@ -31,9 +32,455 @@ def nest(prefix, n, inner, suffix=""):
 MAX_DEPTH = "Max expression depth limit of"
 TOO_DEEP = "Expression is nested too deeply"
 
+# Inferred label on 789de1b3, for an argument with no Spark pretty-name rewrite.
+ASSERT_CALL = "assert_true(a[0], 'bad')"
+ASSERT_LABEL = "assert_true(a[0], bad)"  # Spark's generated name (phase 7)
+ASSERT_FROM = " from values (array(true)) as t(a)"
+TS_CALL = "to_timestamp('20240305', 'yyyyMMdd')"
+TS_NAME = "to_timestamp(20240305, yyyyMMdd)"  # Spark's generated names (phase 7)
+TS_YEAR_NAME = f"year({TS_NAME})"
+TS_SUBST = "to_timestamp('20240305','${fmt}')"
+ELT_CALL = "elt(2, 'a', 'b')"
+ELT_LABEL = "elt(2, a, b)"
+DAY_CALL = "date_sub(timestamp_ntz '2024-01-05', '1.2')"
+DAY_CASE = f"case when false then {DAY_CALL} else date '2024-01-05' end"
+
+
+def date_day_name_checks():
+    ansi = ["set spark.sql.ansi.enabled=true"]
+    for dialect in ("spark", "spark_strict"):
+        # Spark's generated names (phase 7)
+        label = "date_sub(TIMESTAMP_NTZ '2024-01-05 00:00:00', 1.2)"
+        case_label = f"CASE WHEN false THEN {label} ELSE DATE '2024-01-05' END"
+        for expr, name, suffix, expected in [(DAY_CALL, label, " limit 0", []), (DAY_CASE, case_label, "", [[True]])]:
+            witness = "limit" if suffix else "case"
+            query = f"select {expr}, {expr} as named{suffix}"
+            yield (f"date_literal_days_{witness}_schema", None, ("script_schema", ansi, query),
+                   [[name, "DATE"], ["named", "DATE"]], [dialect])
+            yield (f"date_literal_days_{witness}_lookup", None,
+                   ("script", ansi, f"with q as ({query}) select `{name}` = named from q"), expected, [dialect])
+
+
+SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
+SORT_SUBST_LABEL = "sort_array(array(), true)"  # Spark names by the substituted text (phase 7)
+TUPLE_TRANSFORM = "transform(array(1), x -> (x, 2))"
+TUPLE_ZIP = "zip_with(array(1), array(2), (x, y) -> (y, x))"
+TUPLE_TRANSFORM_LABEL = ("transform(array(1), lambdafunction(named_struct(x, namedlambdavariable(), col2, 2), "
+                         "namedlambdavariable()))")  # Spark's name (the tuple is CreateStruct)
+TUPLE_ZIP_LABEL = ("zip_with(array(1), array(2), lambdafunction(named_struct(y, namedlambdavariable(), x, "
+                   "namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))")  # Spark's name
+
+
+def tuple_label_checks():
+    for kind, call, label, outer in (
+            ("transform", TUPLE_TRANSFORM, TUPLE_TRANSFORM_LABEL, f"size({TUPLE_TRANSFORM_LABEL})"),
+            ("zip", TUPLE_ZIP, TUPLE_ZIP_LABEL, f"size({TUPLE_ZIP_LABEL})")):
+        for depth, expr, header, dialects in (
+            ("direct", call, label, ["spark", "spark_strict"]),
+            ("outer", f"size({call})", outer, ["spark", "spark_strict"]),
+        ):
+            key = f"lambda_tuple_label_{kind}_{depth}"
+            yield (key, None, ("column_names", f"select {expr}, {expr} as chosen"), [[header, "chosen"]], dialects)
+            read = f"size(`{header}`)" if depth == "direct" else f"`{header}`"
+            alias = "size(chosen)" if depth == "direct" else "chosen"
+            yield (key + "_cte", None, f"with c as (select {expr}, {expr} as chosen) select {read}, {alias} from c",
+                   [[1, 1]], dialects)
+
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    *tuple_label_checks(),
+    # the tokenizer's pending state is kept per tokenized text: a statement that parses other SQL while the outer text
+    # is transformed (PRAGMA show_tables) leaves the later statements' ${x} references and quoted names pending
+    ("pending_state_pragma_variable", None, ("script", ["set v.ps = 5"], "PRAGMA show_tables; SELECT ${v.ps} AS a"),
+     [[5]], ["spark"]),
+    ("pending_state_pragma_quoted_name", None, ("script", ["create temp view ps_t as select 1 as a"],
+     'PRAGMA show_tables; SELECT ps_t."a" FROM ps_t'), ("error", "[PARSE_SYNTAX_ERROR] Syntax error at or near '\"a\"'"),
+     ["spark"]),
+    ("pending_state_later_statement", None, ("script", ["set v.ps = 5"], "SELECT 1; SELECT ${v.ps} + 1 AS a"), [[6]]),
+    # SET with a ';' inside a literal of the value: one SET to Spark, INVALID_SET_SYNTAX; a ';' after the literal ends it
+    ("set_semicolon_doubled_quote", None, "SET k.e = 'a'';'", ("error", "[INVALID_SET_SYNTAX]")),
+    ("set_semicolon_in_call", None, "SET k.f = concat('a', ';')", ("error", "[INVALID_SET_SYNTAX]")),
+    ("set_semicolon_escaped_quote", None, "SET k.a = 'it\\';s'", ("error", "[INVALID_SET_SYNTAX]")),
+    ("set_then_statement", None, "SET k.x = 'it''s'; SELECT ';'", [[";"]]),
+    # RESET ${k} with more than the key: the substituted text is no key (ResetCommand)
+    ("reset_variable_key_with_text", None, ("script", ["set v.rk = my.key"], "RESET x ${v.rk}"),
+     ("error", "[_LEGACY_ERROR_TEMP_0043]")),
+    ("lambda_tuple_native_row", None, ("script", ["reset current_dialect"],
+     "select row(10, 20)[2], (1, 2) in ((1, 2), (3, 4))"), [[20, True]]),
+    ("stack_count_native", None, ("script", ["reset current_dialect"],
+     "select stack(coalesce(2, 2), 1, 2, 3)"), ("error", "stack does not exist")),
+    *((f"stack_count_shadow_padding_{dialect}", None, ("script", ["reset current_dialect",
+       "create macro list_resize(xs, n) as xs", f"set current_dialect='{dialect}'"],
+       "select stack(3, 7)"), [[7], [None], [None]], [dialect]) for dialect in ("spark", "spark_strict")),
+    ("stack_count_spelled_helper", None, "select stack(coalesce(system.spark.typed_literal(cast(2 as tinyint)), 1), 1)",
+     [[1], [None]], ["spark"]),  # a foldable INT count (Stack.checkInputDataTypes), evaluated at analysis
+    ("stack_count_spelled_sign", None, "select stack(coalesce(0, system.spark.negative(0.5)), 1)",
+     ("error", "UNEXPECTED_INPUT_TYPE"), ["spark"]),  # DECIMAL count: Spark checks the INT type first
+    *((f"timestamp_positive_limit_{ansi}_{op}_{seconds}", None,
+       ("fetch_error_class" if error else "script", [f"set spark.sql.ansi.enabled={ansi}"],
+        f"select unix_micros({op}({seconds}L as timestamp))"),
+       [["CAST_INVALID_INPUT"]] if error else [[micros]])
+      for ansi in ("false", "true") for op in ("cast", "try_cast")
+      for seconds, micros in ((9223372036854, 9223372036854000000), (9223372036855, None))
+      for error in (ansi == "true" and op == "cast" and micros is None,)),
+    # enforceReservedKeywords rejects a reserved word taken as a name, not one in its grammatical place
+    ("reserved_keywords_grammatical_places", None, ("script",
+     ["set spark.sql.ansi.enabled=true", "set spark.sql.ansi.enforceReservedKeywords=true"],
+     "select count(distinct x), count(all x), sum(all x) from (select all x from values (1) t(x) union all "
+     "select x from values (2) t(x) intersect distinct select 2 except all select 3) as s"), [[2, 2, 3]]),
+    ("reserved_keyword_alias_rejected", None, ("script",
+     ["set spark.sql.ansi.enabled=true", "set spark.sql.ansi.enforceReservedKeywords=true"],
+     "select 1 as all"), ("error", "[PARSE_SYNTAX_ERROR] Syntax error at or near 'all'")),
+    ("timestamp_reserved_micros_stored", None, ("script",
+     ["create table offsets using parquet as select interval 1 microsecond as d, interval 1 month as m"],
+     "select (cast(-9223372036855L as timestamp) + d) is null, "
+     "timestamp '2024-01-31' + m = timestamp '2024-02-29', "
+     "timestamp '2024-03-31' - m = timestamp '2024-02-29' from offsets"), [[True, True, True]]),
+    *((f"timestamp_reserved_micros_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"],
+       "select k, (t + d) is null, (d + t) is null, (t - (-d)) is null, unix_micros(t + d) "
+       "from (select k, cast(s as timestamp) as t, d from values "
+       "(1, -9223372036855L, interval 1 microsecond), (2, -9223372036855L, interval 2 microseconds), "
+       "(3, 9223372036854L, interval 775807 microseconds), (4, 9223372036854L, interval 775806 microseconds), "
+       "(5, 0L, cast(null as interval second)) as v(k, s, d)) as inputs order by k"),
+       [[1, True, True, True, None], [2, False, False, False, -9223372036854775806],
+        [3, True, True, True, None], [4, False, False, False, 9223372036854775806], [5, True, True, True, None]])
+      for ansi in ("false", "true")),
+    *((f"timestamp_native_infinities_{dialect}", None, ("script", ["reset current_dialect",
+       "create table edges as select timestamp 'infinity' as hi, timestamp '-infinity' as lo",
+       f"set current_dialect='{dialect}'"],
+       "select hi + interval 1 microsecond = hi, interval 1 microsecond + lo = lo, lo - interval 1 microsecond = lo "
+       "from edges"), [[True, True, True]], [dialect]) for dialect in ("spark", "spark_strict")),
+    ("collect_set_qualified_map", None, "explain select system.spark.collect_set(map(1, 2))",
+     ("error", "[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE]"), ["spark_strict"]),
+    ("collect_set_scalar_subquery", None, "select collect_set((select 7))", [[[7]]]),
+    ("collect_set_lenient", None, "select collect_set(v), collect_list(v) "
+     "from values (map(1, 2)), (map(1, 2)), (null) as inputs(v)",
+     [[[{1: 2}], [{1: 2}, {1: 2}]]], ["spark"]),
+    ("collect_set_native", None, ("script", ["reset current_dialect"],
+     "select system.spark.collect_set(v), list(distinct v) from (values (map([1], [2]))) as inputs(v)"),
+     [[[{1: 2}], [{1: 2}]]], ["spark"]),
+    ("collect_set_native_name", None, ("script", ["reset current_dialect"],
+     "select column_name from (describe select system.spark.collect_set(v) from (values (1)) as inputs(v))"),
+     [['"system".spark.collect_set(v)']], ["spark"]),
+    ("collect_set_native_interval_equality", None, ("script", ["reset current_dialect"],
+     "select len(system.spark.collect_set(v)), len(system.spark.collect_set([v])), "
+     "len(list(distinct v)), len(list(distinct [v])) "
+     "from (values (interval '1 month'), (interval '30 days')) as inputs(v)"), [[2, 2, 1, 1]], ["spark"]),
+    ("collect_set_other_schema", None, ("script", ["reset current_dialect", "create schema spark",
+     "create macro spark.collect_set(x) as 42", "set current_dialect='spark_strict'"],
+     "select spark.collect_set(map(1, 2))"), [[42]], ["spark_strict"]),
+    ("collect_set_names", None, ("column_names", "select collect_set(v), collect_list(v), collect_set(v) as kept "
+     "from values (1) as inputs(v)"), [["collect_set(v)", "collect_list(v)", "kept"]]),
+    # collect_set is an aggregate (FILTER binds); spark_strict raises Spark's input type error first
+    ("collect_set_rand_filter", None, "select size(collect_set(map(1, 2)) filter (where rand(5) >= 0))", [[1]],
+     ["spark"]),
+    ("collect_set_rand_filter_strict", None, "explain select collect_set(map(1, 2)) filter (where rand(5) >= 0)",
+     ("error", "[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE]"), ["spark_strict"]),
+    ("collect_set_nondeterministic_filter", None, "explain select collect_set(1) filter (where rand(5) >= 0)",
+     ("error", "[_LEGACY_ERROR_TEMP_1024]"), ["spark_strict"]),
+    ("collect_set_rows_window", None, "select collect_set(v) over (rows between unbounded preceding and current row) "
+     "from values (1) as inputs(v)", [[[1]]]),
+    ("collect_set_expression_window", None, "select collect_set(v) over (order by v + 1) as kept "
+     "from values (1) as inputs(v)", [[[1]]]),
+    # EXPLAIN must fail: these are analysis errors, not errors deferred to execution.
+    *[(f"sort_array_{case}_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"], "explain " + sql),
+       ("error", diagnostic), ["spark_strict"])
+      for ansi in ("false", "true")
+      for case, sql, diagnostic in (
+          ("unused_direction", "with q as (select sort_array(array(1), coalesce(true, false))) select 1",
+           "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
+          ("qualified_direction", "select system.spark.sort_array(array(1, 2), coalesce(false, true))",
+           "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
+          *[(f"qualified_map_{direction}", f"select SYSTEM.spark.Sort_Array(array(map(1, 2)), {direction})",
+             "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]") for direction in ("true", "false")],
+          *[(f"named_map_{direction}", f"select system.spark.sort_array(a => array(map(1, 2)), ascending => {direction})",
+             "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]") for direction in ("true", "false")],
+          ("reordered_baseline", "select system.spark.sort_array(ascending => true, a => array(2, 1))",
+           "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
+          ("map", "select sort_array(collect_list(k)) from values (map(1, 2)) as t(k) where false",
+           "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("nested_map", "select sort_array(cast(null as array<struct<a:array<map<int,int>>>>), false)",
+           "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("calendar", "select sort_array(array(named_struct('i', make_interval(1))))",
+           "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("missing_input", "select sort_array(missing_input, false)", 'Referenced column "missing_input"'),
+          ("map_bad_literal", "select sort_array(array(map(1, 2)), 1)", "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("baseline_precedence", "select sort_array(array(map(1, 2)), coalesce(true, false))",
+           "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
+      )],
+    *[(f"sort_array_{case}_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"], sql), rows)
+      for ansi in ("false", "true")
+      for case, sql, rows in (
+          ("unused_valid", "with q as (select sort_array(array(1), true)) select 1", [[1]]),
+          ("qualified_valid", "select system.spark.sort_array(array(2, 1), true), system.spark.sort_array(array(1, 2), false)",
+           [[[1, 2], [2, 1]]]),
+          ("named_valid", "select system.spark.sort_array(a => array(1, 2), ascending => false)", [[[2, 1]]]),
+          ("extrema_isolation", "select array_min(array(map(1, 2), map(1, 1)))[1], "
+           "array_max(array(map(1, 2), map(1, 1)))[1]", [[1, 2]]),
+          ("nested_valid", "select sort_array(array(array(2), array(1))), "
+           "sort_array(array(named_struct('a', 2), named_struct('a', 1)))[0].a", [[[[1], [2]], 1]]),
+          ("bool_null", "select sort_array(array(false, null, true), false), sort_array(null), sort_array(array(null))",
+           [[[True, False, None], None, [None]]]),
+          ("range_valid", "select sort_array(array(interval '2' day, interval '1' day))[0] = interval '1' day", [[True]]),
+          ("comparator", "select array_sort(array(map(1, 2), map(1, 1)), (a, b) -> a[1] - b[1])[0][1]", [[1]]),
+      )],
+    *[(f"sort_array_other_schema_{schema}_{ansi}", None, ("script", ["reset current_dialect", f"create schema {schema}",
+       f"create macro {schema}.sort_array(a, d) as 42", "set current_dialect='spark_strict'",
+       f"set spark.sql.ansi.enabled={ansi}"], f"select {schema}.sort_array(array(1), coalesce(true, false)), "
+       f"{schema}.sort_array(array(map(1, 2)), true)"), [[42, 42]], ["spark_strict"])
+      for ansi in ("false", "true") for schema in ("other", "spark")],
+    ("sort_array_qualified_labels", None, ("column_names",
+     "select system.spark.sort_array(v,true), nvl(system.spark.sort_array(v,true),v) from values (array(1)) as t(v)"),
+     [["sort_array(v, true)", "nvl(sort_array(v, true), v)"]]),
+    ("sort_array_substitution_labels", None, ("column_names",
+     f"select {SORT_SUBST}, nvl({SORT_SUBST}, array('s')), {SORT_SUBST} as kept"),
+     [[SORT_SUBST_LABEL, f"nvl({SORT_SUBST_LABEL}, array(s))", "kept"]]),
+    ("sort_array_substitution_outer", None,
+     f"with q as (select {SORT_SUBST}) select `{SORT_SUBST_LABEL}` from q", [[[""]]]),
+    ("sort_array_user_macro_label", None, ("script", ["reset current_dialect", "create schema spark",
+     "create macro spark.sort_array_input(x) as x", "set current_dialect='spark_strict'"],
+     "with q as (select memory.spark.sort_array_input(x) from values (3) as t(x)) "
+     "select `memory.spark.sort_array_input(x)` from q"), [[3]], ["spark_strict"]),
+    ("sort_array_qualified_outer_lookup", None,
+     'with q as (select system.spark.sort_array(v,true) from values (array(2,1)) as t(v)) '
+     'select `sort_array(v, true)` from q', [[ [1, 2] ]]),
+    ("sort_array_qualified_lenient", None,
+     "select system.spark.sort_array(array(map(1, 2), map(1, 1)), true)[0][1]", [[1]], ["spark"]),
+    ("sort_array_qualified_native", None, ("script", ["reset current_dialect"],
+     "select system.spark.sort_array([map([1],[2]), map([1],[1])], true)[1][1]"), [[1]]),
+    ("sort_array_native", None, ("script", ["reset current_dialect"],
+     "select list_sort([map([1], [2]), map([1], [1])])[1][1]"), [[1]]),
+    ("sort_array_lenient", None, "select sort_array(array(map(1, 2), map(1, 1)))[0][1]", [[1]], ["spark"]),
+    *[("sort_array_labels", None, ("column_names", "select sort_array(v), sort_array(v, false) as d "
+                                   "from values (array(1)) as t(v)"), [[label, "d"]], [dialect])
+      for dialect, label in (("spark", "sort_array(v, true)"), ("spark_strict", "sort_array(v, true)"))],
+    ("sort_array_fixed", None, ("script", ["reset current_dialect",
+     "create temp view fixed as select cast(null as map(int,int)[2]) as v", "set current_dialect='spark_strict'"],
+     "explain select sort_array(v) from fixed"), ("error", 'type "ARRAY<MAP<INT,INT>>"'), ["spark_strict"]),
+    ("by_orderability_exists_schema", None, ("column_names",
+     "select max_by(v, k) filter (where exists (select 1)), "
+     "min_by(v, k) filter (where exists (select 1)) as m from values (3, 1), (7, 2) as t(v, k)"),
+     [["max_by(v, k) FILTER (WHERE exists())", "m"]]),
+    ("by_orderability_exists_outer", None,
+     "with q as (select max_by(v, k) filter (where exists (select 1)) from values (3, 1), (7, 2) as t(v, k)) "
+     'select `max_by(v, k) FILTER (WHERE exists())` from q', [[7]]),
+    *[(f"by_orderability_{name}_{case}", None, sql.format(name=name), ("error", diagnostic), ["spark_strict"])
+      for name in ("min_by", "max_by")
+      for case, sql, diagnostic in (
+          ("filter_type_first", "select {name}(1, map(1, 2)) filter (where 7)", "[_LEGACY_ERROR_TEMP_1025]"),
+          ("window_filter_key_first", "select {name}(1, map(1, 2)) filter (where false) over ()",
+           "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("window_distinct_key_first", "select {name}(distinct 1, map(1, 2)) over ()",
+           "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("window_filter_valid_key", "select {name}(1, 2) filter (where false) over ()", "[_LEGACY_ERROR_TEMP_1030]"),
+          ("window_distinct_valid_key", "select {name}(distinct 1, 2) over ()", "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED]"),
+      )],
+    ("offset_nulls_token_boundaries", None,
+     "select LaG(v)IgNoRe /* separator */ NuLlS OvEr(order by n), `LeAd`(v) ReSpEcT\nNuLlS over(order by n) "
+     "from values (1, 4), (2, null), (3, 6) as t(n,v) order by n", [[None, None], [4, 6], [4, None]]),
+    ("offset_nulls_names", None, ("column_names",
+     "select lag(v) ignore nulls over w, lead(v) respect nulls over w, lag(v) ignore nulls over w as kept "
+     "from values (1, 2) as t(n,v) window w as (order by n)"),
+     # Spark's Lag / Lead print without IGNORE NULLS (golden: types/offset_window_null_treatment.sql)
+     [["lag(v, 1, NULL) OVER (ORDER BY n ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)",
+       "lead(v, 1, NULL) OVER (ORDER BY n ASC NULLS FIRST ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)", "kept"]]),
+    ("offset_nulls_alias", None, ("column_names", "select lag(1) over (order by 1) `ignore nulls`"),
+     [["ignore nulls"]]),
+    *[(f"postfix_offset_column_{fn}_{treatment}", None,
+       f"explain select {fn}(v,n) {treatment} nulls over (order by n) from values (1,7) as t(n,v)",
+       ("error", "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT]"), ["spark_strict"])
+      for fn in ("lag", "lead") for treatment in ("ignore", "respect")],
+    ("postfix_offset_parameter", None, ("params", "select lag(v, cast(? as int) + 1, 9) ignore nulls "
+     "over (order by n) from values (1,7), (2,8) as t(n,v) order by n", [0]), [[9], [7]], ["spark_strict"]),
+    ("postfix_offset_bigint_parameter", None, ("params", "select lead(1, ?) respect nulls over (order by 1)",
+     [2147483648]), ("error", "[_LEGACY_ERROR_TEMP_1035]"), ["spark_strict"]),
+    ("postfix_offset_unresolved", None, "explain select lead(1, missing) respect nulls over (order by 1)",
+     ("error", "missing"), ["spark_strict"]),
+    ("postfix_offset_typed_null_analysis", None, ("script",
+     ["explain select lead(1, cast(null as int)) respect nulls over (order by 1)"], "select 1"),
+     [[1]], ["spark_strict"]),
+    ("postfix_offset_parameter_and_reference", None, ("params",
+     "select lag(1, n + cast(? as int)) ignore nulls over (order by n) from values (1) as t(n)", [1]),
+     ("error", "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT]"), ["spark_strict"]),
+    ("postfix_offset_unevaluated_operands", None, ("script",
+     ["explain select lead(cast(raise_error('value') as int), 1 + 1, cast(raise_error('default') as int)) "
+      "respect nulls over (order by 1)"], "select 1"), [[1]], ["spark_strict"]),
+    ("postfix_offset_no_operand_evaluation", None, "explain select lag(cast(raise_error('value') as int), n, "
+     "cast(raise_error('default') as int)) ignore nulls over (order by n) from values (1) as t(n)",
+     ("error", "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT]"), ["spark_strict"]),
+    ("postfix_offset_name", None, ("column_names", "select lag(v, 2, n) ignore nulls over (order by n) "
+     "from values (1,7) as t(n,v)"),
+     [["lag(v, 2, n) OVER (ORDER BY n ASC NULLS FIRST ROWS BETWEEN -2 FOLLOWING AND -2 FOLLOWING)"]]),
+    ("postfix_offset_lenient", None, "select lag(v, n, 9) respect nulls over (order by n) "
+     "from values (0,7), (1,8) as t(n,v) order by n", [[7], [7]], ["spark"]),
+    ("postfix_offset_native", None, ("script", ["reset current_dialect"], "select lead(v, n, 9 ignore nulls) "
+     "over (order by n) from (values (0,7), (1,8)) as t(n,v) order by n"), [[7], [9]], ["spark"]),
+    *[(f"offset_nulls_invalid_{i}", None, f"select lag(1) {suffix}", ("error", "Parser Error"))
+      for i, suffix in enumerate(("ignore nulls respect nulls over (order by 1)", "respect nulls",
+                                  "ignore nullsx over (order by 1)", "ignore_nulls over (order by 1)",
+                                  "`ignore` nulls over (order by 1)", "ignore `nulls` over (order by 1)"))],
+    ("offset_nulls_duplicate_inside", None, "select lead(1 respect nulls) ignore nulls over (order by 1)",
+     ("error", "Cannot specify NULL treatment twice")),
+    ("offset_nulls_unsupported_sum", None, "select sum(1) ignore nulls over (order by 1)",
+     ("error", "Postfix NULL treatment is only supported")),
+    # Spark's functionCall takes a NULL treatment after the call (grammar audit, primaryExpression / functionCall
+    # IGNORE NULLS OVER): first_value / last_value take it, as inside the call
+    *[(f"offset_nulls_postfix_{func}", None, f"select {func}(1) ignore nulls over (order by 1)", [[1]])
+      for func in ("first_value", "last_value")],
+    ("offset_nulls_suffix_name", None, "select mylag(1) ignore nulls over (order by 1)",
+     ("error", "Postfix NULL treatment is only supported"), ["spark"]),
+    ("offset_nulls_argument_order", None, "select lag(v order by n) ignore nulls over (order by n) "
+     "from values (1, 2) as t(n,v)", ("error", "requires a plain lag or lead call")),
+    ("offset_nulls_qualified", None, "select main.lag(1) respect nulls over (order by 1)",
+     ("error", "Postfix NULL treatment is only supported")),
+    ("offset_nulls_native_postfix", None, ("script", ["reset current_dialect"],
+     "select lag(1) ignore nulls over (order by 1)"), ("error", "Parser Error"), ["spark"]),
+    ("offset_nulls_native_inside", None, ("script", ["reset current_dialect"],
+     "select lead(v ignore nulls) over (order by n) from (values (1, 4), (2, null), (3, 6)) as t(n,v) order by n"),
+     [[6], [6], [None]], ["spark"]),
+    ("offset_nulls_lenient_inside", None,
+     "select lead(v ignore nulls) over (order by n) from values (1, 4), (2, null), (3, 6) as t(n,v) order by n",
+     [[6], [6], [None]], ["spark"]),
+    ("offset_default_fallback_name", None, ("column_names",
+     "select lag(v, 1, d) over (order by n), lead(v, 1, d) over (order by n) as following_value "
+     "from values (1, 2, 3) as t(n, v, d)"),
+     [["lag(v, 1, d) OVER (ORDER BY n ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)", "following_value"]]),
+    ("offset_default_native", None, ("script", ["reset current_dialect"],
+     "select lag(v, 1, d) over (order by n) from (values (1, 2, 3.9)) as t(n, v, d)"), [[4]]),
+    ("offset_default_lenient", None,
+     "select lag(v, 1, cast(null as date)) over (order by n) from values (1, 2) as t(n, v)", [[None]], ["spark"]),
+    # Companion strict checks for controls whose lenient rows differ from the Spark oracle.
+    ("offset_default_interval_units", None, ("script", ["set spark.sql.ansi.enabled=true"],
+     "select lead(interval '2' day, 1, '1') over (order by n), lag(interval '2' hour, 1, '-3') over (order by n) "
+     "from values (1) as t(n)"), [[timedelta(days=1), timedelta(hours=-3)]], ["spark_strict"]),
+    *[(f"offset_default_timestamp_offset_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"],
+       "select lag(v, 1, d) over (order by n), lead(v, 1, d) over (order by n) "
+       "from values (1, timestamp '2000-01-01', '2021-03-14 02:30:00+05:00') as t(n, v, d)"),
+       [[datetime(2021, 3, 13, 21, 30)] * 2], ["spark_strict"]) for ansi in ("false", "true")],
+    ("by_orderability_names", None, ("column_names",
+     "select max_by(v, k), min_by(v, k) as m from values (1, 2) as t(v, k)"), [["max_by(v, k)", "m"]]),
+    ("by_orderability_window_name", None, ("column_names",
+     "select min_by(v, k) over () from values (1, 2) as t(v, k)"), [["min_by(v, k) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"]]),
+    ("by_orderability_outer_names", None,
+     "with q as (select min_by(v, k) over (), max_by(v, k) over () as m from values (1, 2) as t(v, k)) "
+     "select `min_by(v, k) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)`, m from q", [[1, 1]]),
+    ("by_orderability_filter_label", None, ("column_names",
+     "select max_by(v, k) filter (where v > 0) from values (1, 2) as t(v, k)"),
+     [["max_by(v, k) FILTER (WHERE (v > 0))"]]),
+    ("by_orderability_filter_missing_key", None, "select min_by(1, missing_key) filter (where 7)",
+     ("error", 'Referenced column "missing_key"'), ["spark_strict"]),
+    ("by_orderability_filter_missing_predicate", None,
+     "select max_by(1, map(1, 2)) filter (where missing_predicate)",
+     ("error", 'Referenced column "missing_predicate"'), ["spark_strict"]),
+    ("by_orderability_window_missing_key", None, "select min_by(1, missing_key) filter (where false) over ()",
+     ("error", 'Referenced column "missing_key"'), ["spark_strict"]),
+    ("by_orderability_window_missing_value", None, "select max_by(distinct missing_value, map(1, 2)) over ()",
+     ("error", 'Referenced column "missing_value"'), ["spark_strict"]),
+    ("by_orderability_window_missing_order", None, "select min_by(distinct 1, map(1, 2)) over (order by missing_key)",
+     ("error", 'Referenced column "missing_key"'), ["spark_strict"]),
+    ("by_orderability_other_window", None, "select sum(1) filter (where false) over ()",
+     ("error", "Window aggregate function with filter predicate is not supported yet"), ["spark_strict"]),
+    ("by_orderability_native_filter_cast", None, ("script", ["reset current_dialect"],
+     "select cast(7 as boolean), max_by(1, 2) filter (where 7)"), [[True, 1]]),
+    ("by_orderability_nested_window", None,
+     "select nvl(min_by(v, k) over (), 0) from values (1, 2) as t(v, k)", [[1]]),
+    ("by_orderability_nested_label", None, ("column_names",
+     "select nvl(min_by(v, k) over (), 0) from values (1, 2) as t(v, k)"),
+     [["nvl(min_by(v, k) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), 0)"]]),
+    ("by_orderability_window_null_winner", None,
+     "select max_by(v, k) over () from values (1, 1), (null, 2) as t(v, k)", [[None], [None]], ["spark_strict"]),
+    ("by_orderability_lenient_window_null_winner", None,
+     # Spark's MaxMinBy returns the NULL value of the extreme row, also in a window (live 3.5.10: NULL, NULL)
+     "select max_by(v, k) over () from values (1, 1), (null, 2) as t(v, k)", [[None], [None]], ["spark"]),
+    ("by_orderability_lenient", None,
+     "select max_by(v, array(map(1, k))), min_by(v, make_interval(k)) from values ('x', 2), ('y', 1) as t(v, k)",
+     [["x", "y"]], ["spark"]),
+    ("by_orderability_native", None, ("script", ["reset current_dialect"],
+     "select max_by(v, map([1], [k])), min_by(v, k) from (values (3, 1), (7, 2)) t(v, k)"), [[7, 3]]),
+    ("extrema_outer_lookup", None,
+     "with q as (select min(v), max(v) as m from values (2), (1) as t(v)) select `min(v)`, m from q", [[1, 2]]),
+    ("extrema_native_map", None, ("script", ["reset current_dialect"],
+     "select min(v) = map([1], [1]), max(v) = map([1], [2]) from (values (map([1], [2])), (map([1], [1]))) t(v)"),
+     [[True, True]]),
+    ("extrema_lenient_map", None,
+     "select min(v)[1], max(v)[1] from values (map(1, 2)), (map(1, 1)) as t(v)", [[1, 2]], ["spark"]),
+    ("map_key_lenient_string", None, "select map_contains_key(map(1, 'a'), '1')", [[True]], ["spark"]),
+    ("map_key_native_string", None,
+     ("script", ["reset current_dialect"], "select map_contains(map([1], ['a']), '1')"), [[True]]),
+    *date_day_name_checks(),
+    ("date_literal_days_labels", None, ("script", ["set spark.sql.ansi.enabled=true"],
+     "with q as (select date_add(d, n), date_sub(d, n) as prev from values (date '2024-01-05', 2) as t(d, n)) "
+     "select `date_add(d, n)` = date '2024-01-07', prev = date '2024-01-03' from q"), [[True, True]]),
+    ("date_literal_days_native", None, ("script", ["reset current_dialect"],
+     "select date_add(date '2024-01-05', interval '2 days') = timestamp '2024-01-07'"), [[True]]),
+    ("date_literal_days_lenient", None, "select date_add(date '2024-01-05', 2l) = date '2024-01-07'", [[True]], ["spark"]),
+    ("date_string_subtraction_labels", None, ("script", ["set spark.sql.ansi.enabled=true"],
+     "with q as (select d - s, d - s as elapsed from values (date '2024-03-11', '2024-03-09') as t(d, s)) "
+     "select `(d - s)` = interval '2' day, elapsed = `(d - s)` from q"), [[True, True]]),
+    ("date_string_subtraction_native", None, ("script", ["set spark.sql.ansi.enabled=true", "reset current_dialect"],
+     "select typeof(date '2024-03-11' - date '2024-03-09'), date '2024-03-11' - date '2024-03-09'"),
+     [["BIGINT", 2]]),
+    ("date_string_subtraction_prepared_today", None, ("script", [
+     "set spark.sql.ansi.enabled=true", "set spark.sql.session.timeZone=-12:00",
+     "create table clock_check(d date) using parquet",
+     "prepare elapsed as select (date '1970-01-01' - 'today') = (date '1970-01-01' - d) from clock_check",
+     "set spark.sql.session.timeZone=+14:00", "insert into clock_check select current_date()"],
+     "execute elapsed"), [[True]], ["spark"]),
+    ("date_string_subtraction_left_once", None, ("script", ["reset current_dialect", "create sequence day_number",
+     "set current_dialect=spark", "set spark.sql.ansi.enabled=true"],
+     "select (date '1970-01-01' + cast(nextval('day_number') as int) - s) = interval '1' day "
+     "from values ('1970-01-01') as inputs(s)"), [[True]], ["spark"]),
+    ("date_string_subtraction_baseline_subquery", None, ("script", ["set spark.sql.ansi.enabled=true"],
+     "select (select cast(null as date)) - (select cast(raise_error('unused') as string))"),
+     [[None]]),
+    ("elt_index_error_first", None, "select elt(cast(raise_error('bad index') as int), raise_error('bad choice'))",
+     ("error", "bad index")),
+    ("elt_output_names", None, ("column_names", f"select {ELT_CALL}, {ELT_CALL} as explicit_name"),
+     [[ELT_LABEL, "explicit_name"]]),
+    ("elt_outer_lookup", None,
+     f"with q as (select {ELT_CALL}, {ELT_CALL} as explicit_name) select `{ELT_LABEL}`, explicit_name from q",
+     [["b", "b"]]),
+    ("assert_bind_output_names", None,
+     ("column_names", f"select {ASSERT_CALL}, {ASSERT_CALL} as explicit_name{ASSERT_FROM}"),
+     [[ASSERT_LABEL, "explicit_name"]], ["spark_strict"]),
+    ("timestamp_format_schema", None,
+     ("column_names", f"select {TS_CALL}, year({TS_CALL}), {TS_CALL} as explicit_name"),
+     [[TS_NAME, TS_YEAR_NAME, "explicit_name"]], ["spark_strict"]),
+    ("timestamp_format_cte_lookup", None,
+     f"with q as (select {TS_CALL}, year({TS_CALL})) select `{TS_NAME}`, `{TS_YEAR_NAME}` from q",
+     [[datetime(2024, 3, 5), 2024]], ["spark_strict"]),
+    ("timestamp_format_substituted_lookup", None,
+     ("script", ["set fmt=yyyyMMdd"],
+      f"with q as (select to_timestamp('20240305', '${{fmt}}')) select `{TS_NAME}` from q"),
+     [[datetime(2024, 3, 5)]], ["spark_strict"]),
+    ("timestamp_format_scalar_subquery_lookup", None,
+     f"with q as (select (select {TS_CALL})) select `scalarsubquery()` from q",
+     [[datetime(2024, 3, 5)]], ["spark_strict"]),
+    ("timestamp_format_coalesce_substituted_lookup", None,
+     ("script", ["set fmt=yyyyMMdd"],
+      f"with q as (select coalesce({TS_SUBST}, null)) select `coalesce({TS_NAME}, NULL)` from q"),
+     [[datetime(2024, 3, 5)]], ["spark_strict"]),
+    ("assert_bind_outer_lookup", None,
+     f"with q as (select {ASSERT_CALL}{ASSERT_FROM}) select `{ASSERT_LABEL}` from q", [[None]], ["spark_strict"]),
+    *[(f"assert_bind_invalid_{kind}_{ansi}", None,
+       ("script", [f"set spark.sql.ansi.enabled = {ansi}"], f"explain select assert_true(true, {message})"),
+       ("error", "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"), ["spark_strict"])
+      for kind, message in [("array", "array(1)"), ("map", "map(1,2)"), ("struct", "named_struct('a',1)")]
+      for ansi in ["true", "false"]],
+    ("assert_bind_atomic_messages", None,
+     "select assert_true(true, 23), assert_true(true, cast(null as int)), assert_true(true, x'41'), "
+     "assert_true(true, date'2020-01-01'), assert_true(true, interval 1 month)", [[None] * 5], ["spark_strict"]),
+    ("assert_bind_calendar_message", None, "select assert_true(true, make_interval(1))",
+     ("error", "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"), ["spark_strict"]),
+    ("assert_bind_calendar_message_ansi", None,
+     ("script", ["set spark.sql.ansi.enabled = true"], "select assert_true(true, make_interval(1))"),
+     [[None]], ["spark_strict"]),
+    ("assert_bind_message_once", None,
+     ("after_error", ["reset current_dialect", "create sequence calls", "set current_dialect = 'spark_strict'",
+                      "select assert_true(x, (select cast(system.main.nextval('calls') as string))) "
+                      "from values (false), (false), (false) as t(x)"],
+      "select system.main.currval('calls')"), [[1]], ["spark_strict"]),
     # ---- item 11: max_expression_depth is enforced while parsing, in both directions ----
     ("limit20_chain50_add", 20, chain("+", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
     ("limit20_chain50_cmp", 20, chain("=", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
@@ -77,20 +524,79 @@ CHECKS = [
     ("limit1e6_deep_parens", 1_000_000, nest("(", N, "1", ")"), ("error", TOO_DEEP)),
     ("limit1e6_deep_unary", 1_000_000, nest("- ", N, "1"), ("error", TOO_DEEP)),
     # ---- written column names (item 18) stay out of subqueries without a SELECT block around them ----
+    # UPDATE / DELETE: the lenient dialect's (DuckDB's); spark_strict raises Spark's error (plan D1)
     ("names_update_in_subquery", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
-     "(2, 5); UPDATE nd SET B = 0 WHERE A IN (SELECT b)", [[1]]),
+     "(2, 5); UPDATE nd SET B = 0 WHERE A IN (SELECT b)", [[1]], ["spark"]),
     ("names_update_scalar_subquery", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1); "
-     "UPDATE nd SET B = (SELECT a) WHERE A = 1", [[1]]),
+     "UPDATE nd SET B = (SELECT a) WHERE A = 1", [[1]], ["spark"]),
     ("names_delete_exists", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
-     "(2, 5); DELETE FROM nd WHERE EXISTS (SELECT A) AND a = 2", [[1]]),
+     "(2, 5); DELETE FROM nd WHERE EXISTS (SELECT A) AND a = 2", [[1]], ["spark"]),
     ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
      [[1], [2]]),
-    ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]]),
+    ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]], ["spark"]),
+    # rewritten aggregates (mode -> mode_pick(histogram(x)), WITHIN GROUP -> list) are still aggregates for HAVING
+    ("having_mode_rewritten", None, "SELECT k FROM VALUES (1, 2), (1, 3) AS t(k, x) GROUP BY k HAVING mode(x) > 0",
+     [[1]]),
+    ("having_percentile_cont_rewritten", None,
+     "SELECT k FROM VALUES (1, 2), (1, 3) AS t(k, x) GROUP BY k HAVING percentile_cont(0.5) WITHIN GROUP (ORDER BY x) > 0",
+     [[1]]),
+    # mode ties as Spark's OpenHashMap slot order (Spark 3.5.10: 1 of {1, 2}, 'b' of {'a', 'b', 'c'})
+    ("mode_tie_slot_order", None,
+     "SELECT mode(b), (SELECT mode(s) FROM VALUES ('a'), ('b'), ('c') AS u(s)) FROM VALUES (1), (2) AS t(b)",
+     [[1, "b"]]),
+    ("percentile_approx_distinct_names", None, ("column_names",
+     "SELECT approx_percentile(DISTINCT x, 0.5), percentile_approx(DISTINCT x, 0.5, 100) FROM VALUES (1), (2) AS t(x)"),
+     [["approx_percentile(DISTINCT x, 0.5, 10000)", "percentile_approx(DISTINCT x, 0.5, 100)"]]),
+    # Spark 3.5.10 accepts the frame it gives a window without ORDER BY (ResolveWindowFrame) written out
+    ("percentile_window_whole_partition", None,
+     "SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED "
+     "FOLLOWING) FROM VALUES (1), (2) AS t(x)", [[1.0], [1.0]]),
+    ("percentile_window_other_frame", None,
+     "SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
+     "FROM VALUES (1), (2) AS t(x)", ("error", "INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC"), ["spark_strict"]),
+    ("percentile_approx_distinct_accuracy", None,
+     "SELECT percentile_approx(DISTINCT x, 0.5, 0) FROM VALUES (1), (2) AS t(x)",
+     ("error", "VALUE_OUT_OF_RANGE"), ["spark_strict"]),
+    # Spark 3.5.10: a scalar subquery is not foldable (CheckAnalysis.checkLimitLikeClause)
+    ("names_limit_subquery_strict", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)",
+     ("error", "INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE"), ["spark_strict"]),
     # a select-list column that exists nowhere: DuckDB's column-not-found error, not the written name's alias
     ("names_unresolved_column", None, "SELECT A, nosuch FROM VALUES (1) AS t(a)",
      ("error", 'Referenced column "nosuch" not found in FROM clause')),
     ("names_unresolved_column_ctas", None, "CREATE TABLE nd USING parquet AS SELECT nosuch FROM VALUES (1) AS t(a)",
      ("error", 'Referenced column "nosuch" not found in FROM clause')),
+    # long literal texts fail cleanly (no regex recursion per character), with and without the legacy day-time pattern
+    ("long_legacy_day_time", None, "SET spark.sql.legacy.fromDayTimeString.enabled=true; SELECT interval '"
+     + "1" * 50_000 + ":1' hour to second", ("error", "_LEGACY_ERROR_TEMP_0063")),
+    ("long_timestamp_zone", None, "SELECT TIMESTAMP '2020-01-01 " + "1" * 200_000 + "Z'",
+     ("error", "INVALID_TYPED_LITERAL")),
+    # a rewritten interval literal ends with its statement: the reparse under a lexical setting reads only it
+    ("reparse_day_time_then_select", None, "SET spark.sql.legacy.fromDayTimeString.enabled=true; "
+     "SELECT interval '10 11:12' day to minute; SELECT 5", [[5]]),
+    ("reparse_day_time_second_then_select", None, "SET spark.sql.legacy.fromDayTimeString.enabled=true; "
+     "SELECT interval '10 11:12:13.5' day to second;SELECT 2", [[2]]),
+    ("reparse_escaped_then_select", None, "SET spark.sql.legacy.fromDayTimeString.enabled=true; "
+     "SET spark.sql.parser.escapedStringLiterals=true; SELECT interval '10 11:12:13.5' day to second, 'a\\b';"
+     "SELECT 2", [[2]]),
+    # size(map_from_arrays()) is not folded (and no out-of-bounds read)
+    ("size_map_from_arrays_no_args", None, "SELECT size(map_from_arrays())", ("error", "map_from_arrays")),
+    # spark_strict's table-argument rewrites are applied after the scan: a generator call whose TABLE argument comes
+    # after a nested FROM-item call replaces that call too (one error call, not two overlapping edits)
+    *((f"table_argument_enclosing_{name}", None, ("script", ["reset current_dialect",
+       "create table t as select 1 as c1", "create table u as select 1 as c1", "set current_dialect='spark_strict'"],
+       f"select * from {name}(1, (select * from range(table(t))), table(u))".replace("explode(1, ", "explode(")),
+       ("error", f'Cannot resolve "{name}" due to data type mismatch: the table argument'), ["spark_strict"])
+      for name in ("explode", "stack")),
+    # many table arguments in one FROM list (linear: the parse scaling check's table_args shape)
+    ("table_argument_many", None, ("script", ["reset current_dialect", "create table t as select 1 as c1",
+     "set current_dialect='spark_strict'"], "select * from " + ", ".join(["range(table(t))"] * 300)),
+     ("error", "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range`"), ["spark_strict"]),
+    # EXTRACT('year' FROM d): the Spark dialects take only an identifier as the field (PARSE_SYNTAX_ERROR at FROM);
+    # their grammar change must leave DuckDB's default dialect, which also accepts a string field, as it is
+    ("extract_string_field_default_dialect", None,
+     ("script", ["reset current_dialect"], "SELECT EXTRACT('year' FROM DATE '2019-08-12')"), [[2019]]),
+    ("extract_string_field_spark", None, "SELECT EXTRACT('year' FROM DATE '2019-08-12')",
+     ("error", "[PARSE_SYNTAX_ERROR] Syntax error at or near 'FROM'")),
 ]
 
 
@@ -116,6 +622,41 @@ CHECKS += [
     accepted("explain_many_set_columns", "EXPLAIN SELECT " + ", ".join(["1 AS set"] * 20000)),
 ]
 
+# user text of 1 MB where the dialect used std::regex, which recursed once per character (each was a SIGSEGV): SET
+# value checks, ${var} substitution, TBLPROPERTIES redaction, SHOW ... LIKE patterns and names, the zone of a
+# special DATE literal, and the std::regex fallback (lookaround / backreferences) of split / parse_url
+MB = 1_000_000
+MB_DIGITS = "1" * MB
+REDACT_SETUP = ["CREATE TABLE rx_t (a INT) USING parquet TBLPROPERTIES ('k' = '" + "x" * MB + "token')"]
+CHECKS += [
+    ("mb_set_int", None, ("script", [f"SET spark.sql.adaptive.coalescePartitions.initialPartitionNum = {MB_DIGITS}x"],
+                          "SELECT 1"), ("error", "should be int, but was 1111"), ["spark_strict"]),
+    ("mb_set_double", None, ("script", [f"SET spark.sql.adaptive.nonEmptyPartitionRatioForBroadcastJoin = "
+                                        f"{MB_DIGITS}.5e3x"], "SELECT 1"), ("error", "should be double, but was 1111")),
+    ("mb_set_bytes", None, ("script", [f"SET spark.sql.adaptive.coalescePartitions.minPartitionSize = {MB_DIGITS}kbx"],
+                            "SELECT 1"), ("error", "Failed to parse byte string: 1111"), ["spark_strict"]),
+    ("mb_set_time", None, ("script", [f"SET spark.sql.broadcastTimeout = {MB_DIGITS}minx"], "SELECT 1"),
+     ("error", "Failed to parse time string: 1111"), ["spark_strict"]),
+    ("mb_substitute_unclosed", None, "SELECT length('" + "${a" * (MB // 3) + "')", [[MB - 1]]),
+    ("mb_substitute_dollar_brace", None, "SELECT length('" + "${" * (MB // 2) + "')", [[MB]]),
+    ("mb_substitute_references", None, ("script", ["SET v.x = 'ab'"], "SELECT length('" + "${v.x}" * (MB // 6) + "')"),
+     [[(MB // 6) * 4]]),
+    ("mb_redact_show_create", None, ("script", REDACT_SETUP, "SHOW CREATE TABLE rx_t"),
+     [["CREATE TABLE spark_catalog.default.rx_t (\n  a INT)\nUSING parquet\nTBLPROPERTIES (\n"
+       "  'k' = '*********(redacted)')\n"]]),
+    ("mb_show_like_pattern", None, "SHOW FUNCTIONS LIKE '" + "a" * MB + "'", []),
+    # a pattern part long enough for the helper thread, after a short one (the compiled-pattern cache is per thread)
+    ("show_like_long_part", None, "SHOW FUNCTIONS LIKE 'abs|" + "b" * 1000 + "'", [["abs"]]),
+    ("mb_show_like_stars", None, "SHOW FUNCTIONS LIKE '" + "a*" * (MB // 2) + "'", []),
+    ("show_like_10k_name", None, ("script", ["CREATE TEMP VIEW v" + "a" * 10000 + " AS SELECT 1"],
+                                  "SHOW TABLES LIKE 'v*'"), [["", "v" + "a" * 10000, True]]),
+    ("mb_date_today_zone", None, "SELECT DATE 'today " + "a" * MB + "'", ("error", "INVALID_TYPED_LITERAL")),
+    ("mb_split_lookahead", None, "SELECT size(split(repeat('a', 1000000), '(?=a)'))", [[MB]]),
+    ("mb_split_lookahead_deep", None, "SELECT size(split(repeat('a', 1000000) || 'b', '(?=a)a*b'))", [[2]]),
+    ("mb_parse_url_lookahead_deep", None,
+     "SELECT length(parse_url('http://h/p?k=' || repeat('a', 1000000), 'QUERY', '(?=k)k'))", [[MB]]),
+]
+
 SYNTAX = "[PARSE_SYNTAX_ERROR] Syntax error at or near "
 ROUTINE = "[UNRESOLVED_ROUTINE] Cannot resolve function "
 STRICT = []
@@ -136,7 +677,7 @@ for args in [
     ("SELECT try(1)", "try", ROUTINE + "`try`"),
     ("SELECT COLUMNS(*) FROM VALUES (1) AS t(a)", "COLUMNS", ROUTINE + "`columns`"),
     ("SELECT nosuchfn(1)", "nosuchfn", ROUTINE + "`nosuchfn`: it is not a Spark SQL function"),
-    ("SELECT * FROM read_csv('x.csv')", "read_csv", "[UNRESOLVED_ROUTINE] Cannot resolve table-valued function"),
+    ("SELECT * FROM read_csv('x.csv')", "read_csv", "[UNRESOLVABLE_TABLE_VALUED_FUNCTION] Could not resolve `read_csv`"),
     ("SELECT CAST(1 AS UUID)", "UUID", "[UNSUPPORTED_DATATYPE]"),
     ("SELECT CAST(1 AS VARCHAR)", "VARCHAR", "[DATATYPE_MISSING_SIZE]"),
     ("SELECT CAST(1 AS INT[])", "[", SYNTAX + "'['"),
@@ -144,13 +685,14 @@ for args in [
     ("SELECT 1, $$dollar$$", "$$", SYNTAX + "'$'"),
     ("SELECT 1, E'a'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
     ("SELECT 1, $t$it's$t$, 'x'", "$t$", SYNTAX + "'$'"),
-    ("SELECT 1, E'it''s', 'x'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
+    # Spark has no '' escape: E 'it' is a typed literal and 's' a second literal it cannot take
+    ("SELECT 1, E'it''s', 'x'", "'s'", SYNTAX + "''s''"),
     ("SELECT 1, ROW(1, 2)", "ROW", ROUTINE + "`row`"),
     ("INSERT INTO t VALUES (1) RETURNING a", "RETURNING", SYNTAX + "'RETURNING'"),
     ("INSERT OR REPLACE INTO t VALUES (1)", "OR", SYNTAX + "'OR'"),
     # '{' and '#' start no other expression: the alternatives are removed, DuckDB's own syntax error at the token
-    ("SELECT 1, {'a': 1}", "{", 'syntax error at or near "{"'),
-    ("SELECT #1 FROM VALUES (1) AS t(a)", "#", 'syntax error at or near "#"'),
+    ("SELECT 1, {'a': 1}", "{", "[PARSE_SYNTAX_ERROR] Syntax error at or near '{'"),
+    ("SELECT #1 FROM VALUES (1) AS t(a)", "#", "[PARSE_SYNTAX_ERROR] Syntax error at or near '#'"),
 ]:
     STRICT.append(at(*args))
 CHECKS += [(name, limit, sql, expected) + tuple(rest) for name, limit, sql, expected, *rest in STRICT]
@@ -226,6 +768,9 @@ CHECKS += [
     ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
     # the written-name rebind (OnPlanningError) is only requested for a query whose parse added written-name aliases.
     # DuckDB's own error for a select-list alias equal to a missing column is the trigger text it matches on
+    # iff's UNRESOLVED_ROUTINE is the Spark dialects' only: DuckDB's own dialect has no iff either (its catalog error)
+    ("iff_duckdb_dialect", None, ("script", ["SELECT 1", "RESET current_dialect"], "SELECT iff(true, 1, 2)"),
+     ("error", "Catalog Error: Scalar Function with name iff does not exist")),
     ("rebind_trigger_text", None, ("script", ["RESET current_dialect"], "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
      ("error", "cannot be referenced before it is defined")),
     # a Spark select first (aliases added), then DuckDB's dialect: its statements are not bound again without aliases
@@ -264,6 +809,10 @@ CHECKS += [
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows
+    ("macro_aggregate_load_while_parsing", None,
+     ("load_while_parsing", "SELECT count_if(DISTINCT x > 1), first(x) FILTER (WHERE x > 1) "
+      "FROM VALUES (1), (2), (3) AS t(x)", 8),
+     [[1, 2]]),
     ("concurrent_overrides", None,
      ("concurrent", "SELECT nvl(NULL, 1) + locate('b', 'abc') + size(array(1, 2)) + instr('xay', 'a'), "
                     "concat_ws('-', 'a', 'b'), left('abc', 2)"),
@@ -292,10 +841,25 @@ CHECKS += [
                  "PREPARE pr AS SELECT date_format(ts, 'XXX') FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts) AS t",
                  "EXECUTE pr", "SET TIME ZONE '+05:30'"], "EXECUTE pr"),
      [["+05:30"]], ["spark"]),
+    # (a view too: spark_session_timezone() is CONSISTENT_WITHIN_QUERY, read when each query is planned)
+    ("view_time_zone_per_query", None,
+     ("script", ["SET TIME ZONE 'America/Los_Angeles'",
+                 "CREATE TEMPORARY VIEW vz AS SELECT date_format(ts, 'XXX z'), from_unixtime(0) "
+                 "FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts) AS t",
+                 "SELECT * FROM vz", "SET spark.sql.session.timeZone=Asia/Tokyo"], "SELECT * FROM vz"),
+     [["+09:00 JST", "1970-01-01 09:00:00"]], ["spark"]),
     ("prepared_rebind_ansi", None,
      ("script", ["SET spark.sql.ansi.enabled=true", "PREPARE pa AS SELECT CAST('x' AS INT), 2147483647 + 1",
                  "SET spark.sql.ansi.enabled=false"], "EXECUTE pa"),
      [[None, -2147483648]], ["spark"]),
+    ("prepared_fold_error_execute", None,
+     ("script", ["SET spark.sql.ansi.enabled=true", "PREPARE pf AS SELECT id FROM (VALUES (1)) t(id) WHERE id > 5 AND CAST('x' AS INT) = 1"],
+      "EXECUTE pf"),
+     ("error", "CAST_INVALID_INPUT"), ["spark"]),
+    ("prepared_fold_error_execute_twice", None,
+     ("script", ["SET spark.sql.ansi.enabled=true", "PREPARE pg AS SELECT id FROM (VALUES (1)) t(id) WHERE id > 5 AND CAST('x' AS INT) = 1",
+                 "EXECUTE pg"], "EXECUTE pg"),
+     ("error", "CAST_INVALID_INPUT"), ["spark"]),
     ("prepared_rebind_policy", None,
      ("script", ["SET spark.sql.legacy.timeParserPolicy=LEGACY",
                  "PREPARE pp AS SELECT CAST(to_timestamp('2024-1-5 10:00:00', 'yyyy-MM-dd HH:mm:ss') AS STRING)",
@@ -303,8 +867,49 @@ CHECKS += [
                  "EXECUTE pp"],
       "EXECUTE pp"),
      [[None]], ["spark"]),
+    ("named_struct_name_param", None, ("params", "select to_json(named_struct(?, 7))", ["k"]), [['{"k":7}']]),
+    ("named_struct_value_param", None, ("params", "select to_json(named_struct(coalesce('x', 'y'), ?))", [7]),
+     [['{"x":7}']]),
+    ("named_struct_qualified_name_call", None, "select named_struct(main.greatest('x', 'y'), 1)",
+     ("error", "CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING")),
+    ("named_struct_qualified_outer", None, "select no_schema.named_struct('x', 1)", ("error", "named_struct")),
+    ("named_struct_unknown_call", None, "select named_struct(no_such_name_function('x'), 1)",
+     ("error", "no_such_name_function")),
+    ("named_struct_unresolved_name", None, "select named_struct(coalesce('x', missing), 1)",
+     ("error", 'Referenced column "missing"')),
+    ("named_struct_unresolved_value", None, "select named_struct(ifnull('x', 'y'), missing)",
+     ("error", 'Referenced column "missing"')),
 ]
 
+
+# INCOMPATIBLE_COLUMN_TYPE's text, as Spark 3.5.10 prints it (live, both ANSI modes; the goldens compare only the
+# class): the operator is the node name (EXCEPT for MINUS, EXCEPT ALL / INTERSECT ALL), the failing input of a SQL set
+# operation is the second table of a binary node, the left type is the widened one, ordinals past "third" are "4th",
+# and the empty hint leaves the message ending in ".." (both dialects: the lenient one raises it where DuckDB has no cast)
+INCOMPATIBLE = "[INCOMPATIBLE_COLUMN_TYPE] {op} can only be performed on tables with compatible column types. The {col} column " \
+               "of the second table is \"{t1}\" type which is not compatible with \"{t2}\" at the same column of the first table.."
+CHECKS += [
+    ("setop_message_minus", None, "SELECT 1 MINUS SELECT timestamp_millis(1)",
+     ("error", INCOMPATIBLE.format(op="EXCEPT", col="first", t1="TIMESTAMP", t2="INT"))),
+    ("setop_message_except_all", None, "SELECT 1 EXCEPT ALL SELECT DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="EXCEPT ALL", col="first", t1="DATE", t2="INT"))),
+    ("setop_message_chain", None, "SELECT 1 UNION SELECT 2L UNION SELECT DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="UNION", col="first", t1="DATE", t2="BIGINT"))),
+    ("setop_message_4th_column", None, "SELECT 1, 2, 3, 4 UNION ALL SELECT 1, 2, 3, DATE'2020-01-01'",
+     ("error", INCOMPATIBLE.format(op="UNION", col="4th", t1="DATE", t2="INT"))),
+    ("setop_message_intersect_all", None, "SELECT 1 INTERSECT ALL SELECT true",
+     ("error", INCOMPATIBLE.format(op="INTERSECT ALL", col="first", t1="BOOLEAN", t2="INT")), ["spark_strict"]),
+]
+
+# ANSI: a string a TIMESTAMP_NTZ cannot take names TIMESTAMP_NTZ in CAST_INVALID_INPUT (Spark 3.5.10, conf fuzz 9163-2;
+# the goldens compare only the class)
+NTZ_MALFORMED = "of the type \"STRING\" cannot be cast to \"TIMESTAMP_NTZ\" because it is malformed"
+CHECKS += [
+    ("ntz_cast_error_names_ntz", None, ("script", ["set spark.sql.ansi.enabled = true"], "SELECT CAST('123-3-3' AS TIMESTAMP_NTZ)"),
+     ("error", "[CAST_INVALID_INPUT] The value '123-3-3' " + NTZ_MALFORMED)),
+    ("ntz_to_timestamp_ntz_error_names_ntz", None, ("script", ["set spark.sql.ansi.enabled = true"], "SELECT to_timestamp_ntz('0-3-3')"),
+     ("error", "[CAST_INVALID_INPUT] The value '0-3-3' " + NTZ_MALFORMED)),
+]
 
 def _concurrent(databases, dialect, sql, threads=8, runs=200):
     """Runs `sql` `runs` times on each of `threads` threads, alternating the databases; the distinct results"""
@@ -366,9 +971,27 @@ def _worker(conn, extension, dialect, limit, sql):
         if isinstance(sql, tuple) and sql[0] == "debug_tokens":
             conn.send(("ok", _stderr_lines(con, sql[1], "rewritten:")))
             return
-        if isinstance(sql, tuple) and sql[0] == "script":
+        if isinstance(sql, tuple) and sql[0] == "column_names":
+            conn.send(("ok", [[col[0] for col in con.execute(sql[1]).description]]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "params":
+            conn.send(("ok", [list(row) for row in con.execute(sql[1], sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] in ("script", "script_schema", "fetch_error_class"):
             for statement in sql[1]:
                 con.execute(statement).fetchall()
+            if sql[0] == "script_schema":
+                conn.send(("ok", [[col[0], str(col[1])] for col in con.execute(sql[2]).description]))
+                return
+            if sql[0] == "fetch_error_class":
+                rel = con.sql(sql[2])  # must bind successfully
+                try:
+                    rel.fetchall()
+                except duckdb.Error as e:
+                    conn.send(("ok", [[error_class_of(str(e))]]))
+                    return
+                conn.send(("error", "expected a runtime error"))
+                return
             conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
             return
         if isinstance(sql, tuple) and sql[0] == "after_error":
@@ -419,6 +1042,45 @@ def _worker(conn, extension, dialect, limit, sql):
             grown = plain.execute(size).fetchall()[0][0] - before
             conn.send(("ok", [["grown"] if grown else ["flat"]]))
             return
+        if isinstance(sql, tuple) and sql[0] == "load_while_parsing":
+            # LOAD in other databases while this one parses: every LOAD registers the macros again, and the parser
+            # reads the macro aggregates' bodies (DISTINCT / FILTER expansion)
+            import threading
+            import time
+            stop = time.time() + sql[2]
+            results, lock = set(), threading.Lock()
+
+            def loader():
+                while time.time() < stop:
+                    other = duckdb.connect(config={"allow_unsigned_extensions": "true",
+                                                   "allow_extensions_metadata_mismatch": "true"})
+                    other.execute(f"LOAD '{extension}'")
+                    other.close()
+
+            def parser():
+                cur = con.cursor()
+                cur.execute(f"SET current_dialect = '{dialect}'")
+                while time.time() < stop:
+                    try:
+                        rows = repr([list(row) for row in cur.execute(sql[1]).fetchall()])
+                    except Exception as e:  # noqa: BLE001
+                        rows = "error: " + first_line(e)
+                    with lock:
+                        results.add(rows)
+
+            workers = [threading.Thread(target=loader) for _ in range(2)] + \
+                      [threading.Thread(target=parser) for _ in range(4)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            if len(results) != 1:
+                conn.send(("error", f"{len(results)} distinct results: {sorted(results)[:3]}"))
+                return
+            import ast
+            result = results.pop()
+            conn.send(("error", result) if result.startswith("error: ") else ("ok", ast.literal_eval(result)))
+            return
         if isinstance(sql, tuple) and sql[0] == "concurrent":
             other = duckdb.connect(config={"allow_unsigned_extensions": "true",
                                            "allow_extensions_metadata_mismatch": "true"})
@@ -467,7 +1129,9 @@ def caret_offset(error):
 
 def judge(expected, status, value):
     if isinstance(expected, tuple) and expected[0] == "accepted":
-        return status == "ok" or (status == "error" and "PARSE_SYNTAX_ERROR" not in value)
+        # a syntax error at SET / RESET means the alias was read as a SET statement (every syntax error carries
+        # PARSE_SYNTAX_ERROR since phase 7, a statement strict mode rejects for another reason is fine)
+        return status == "ok" or (status == "error" and not re.search(r"(?i)at or near '(set|reset)'", value))
     if isinstance(expected, tuple) and expected[0] == "error":
         return status == "error" and expected[1] in value
     if isinstance(expected, tuple) and expected[0] == "error_at":

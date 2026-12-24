@@ -167,6 +167,19 @@ SELECT position('a' LIKE 'a%', 'true'), position(1 BETWEEN 0 AND 2, 'true'), pos
 
 SELECT position(1 IN (1, 2), 'true'), position(NOT true, 'false'), position('a' IN (SELECT 'abc'));
 
+-- position(NOT x, ...) takes Spark's booleanExpression NOT x: NOT ((SELECT 1) = 2), not (NOT (SELECT 1)) = 2
+SELECT position(NOT (SELECT 1) = 2, 'xtrue'), position(NOT (SELECT 1) = 1, 'xfalse'), position(NOT EXISTS (SELECT 1), 'xfalse');
+
+SELECT position(NOT true AND false OR true, 'xtrue'), position(NOT 1 IN (2, 3), 'xtrue'), position('b', 'abcb', 3);
+
+SELECT position('a', 'bca',);
+
+SELECT position();
+
+SELECT position('a');
+
+SELECT position(x -> x, 'abc');
+
 SELECT position(CAST('a' = 'b' AS STRING) IN 'false'), POSITION ( 'a' IN 'bca' ) AS p, Position('a','bca') AS q;
 
 -- 25 levels of position(position(...), ...) parse in linear time (they took 2^depth: parse_budget.py)

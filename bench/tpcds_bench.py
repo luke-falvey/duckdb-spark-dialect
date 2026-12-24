@@ -1,7 +1,9 @@
 """TPC-DS in the Spark dialects vs DuckDB's default dialect, on the same database.
 
 The 99 queries in bench/tpcds/ are the text of the tpcds extension's tpcds_queries() (the TPC templates with their
-default parameters; they are standard SQL and run in all dialects unchanged). For each query: the result under every
+default parameters). They are standard SQL; eight of them quote column aliases in double quotes ("30 days"), which
+Spark reads as strings (PARSE_SYNTAX_ERROR with spark.sql.ansi.doubleQuotedIdentifiers off), so the Spark dialects get
+those aliases backquoted, as in Spark's own TPC-DS queries (spark_sql()). For each query: the result under every
 dialect is compared with the native result (multiset compare, informational: tie-ordering under LIMIT may differ),
 then timed. Queries that fail to parse / bind / run in a dialect are reported as errors (these are findings).
 
@@ -13,6 +15,7 @@ usage: python bench/tpcds_bench.py [--sf 1] [--runs 3] [--queries 1,2,...] [--th
 """
 import argparse
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -53,6 +56,12 @@ def first_line(e):
     return str(e).split("\n")[0][:200]
 
 
+def spark_sql(sql):
+    """The query as Spark SQL: a double-quoted alias becomes a backquoted one (the TPC-DS texts use double quotes for
+    column aliases only, never for strings)."""
+    return re.sub(r'"([^"]*)"', lambda m: "`" + m.group(1).replace("`", "``") + "`", sql)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sf", default="1")
@@ -85,10 +94,11 @@ def main():
             continue
         for d in dialects:
             common.set_dialect(con, d)
+            dsql = spark_sql(sql)
             try:
-                got = normalized(con.execute(sql).fetchall())
+                got = normalized(con.execute(dsql).fetchall())
                 row[f"{d}_same_result"] = results_equal(expected, got, ordered=False)
-                row[d] = common.timeit(lambda: con.execute(sql).fetchall(), runs=runs)
+                row[d] = common.timeit(lambda: con.execute(dsql).fetchall(), runs=runs)
                 row[f"{d}_ratio"] = row[d]["median"] / row["native"]["median"]
             except Exception as e:  # noqa: BLE001
                 row[f"{d}_error"] = first_line(e)
