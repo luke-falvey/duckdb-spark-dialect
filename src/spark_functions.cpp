@@ -36676,6 +36676,33 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 	return MarkNullMapKeyLookup(input, null_key_map, BindMapContainsKeyImpl(input));
 }
 
+//! list_contains(list, value) with each argument evaluated once, NULL for a NULL value also over an empty list (DuckDB:
+//! false), as Spark's ArrayContains
+static ExprP ListContainsOnce(Builder &b, ExprP list, ExprP value) {
+	vector<LogicalType> types {list->GetReturnType(), value->GetReturnType()};
+	shared_ptr<Expression> contains = b.Call("list_contains", make_uniq<BoundReferenceExpression>(types[0], 0),
+	                                         make_uniq<BoundReferenceExpression>(types[1], 1));
+	ScalarFunction function(Identifier("spark_list_contains@@" + types[0].ToString()), types, LogicalType::BOOLEAN,
+	                        [contains](DataChunk &args, ExpressionState &state, Vector &result) {
+		                        ExpressionExecutor executor(state.GetContext(), *contains);
+		                        executor.ExecuteExpression(args, result);
+		                        auto count = args.size();
+		                        UnifiedVectorFormat values;
+		                        args.data[1].ToUnifiedFormat(count, values);
+		                        bool constant = args.AllConstant();
+		                        result.Flatten(count);
+		                        for (idx_t i = 0; i < count; i++) {
+			                        if (!values.validity.RowIsValid(values.sel->get_index(i))) {
+				                        FlatVector::ValidityMutable(result).SetInvalid(i);
+			                        }
+		                        }
+		                        if (constant) {
+			                        result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		                        }
+	                        });
+	return b.Kernel(function, std::move(list), std::move(value));
+}
+
 ExprP BindMapContainsKeyImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "map_contains_key", 2, 2);
 	Builder b(input.context);
@@ -36760,7 +36787,10 @@ ExprP BindMapContainsKeyImpl(FunctionBindExpressionInput &input) {
 			ExprP found = b.Case(std::move(empty), std::move(on_empty), std::move(contains));
 			return b.Case(b.IsNull(std::move(map_copy)), b.NullOf(LogicalType::BOOLEAN), std::move(found));
 		}
-		ExprP found = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
+		auto lookup = cast(std::move(key), wider);
+		ExprP found = key_copy || ContainsSubquery(*lookup) || ContainsSubquery(*keys)
+		                  ? b.Call("list_contains", std::move(keys), std::move(lookup))
+		                  : ListContainsOnce(b, std::move(keys), std::move(lookup));
 		if (key_copy) {
 			// a NULL lookup is NULL also for an empty map (DuckDB's list_contains: false); the lookup is read again only
 			// where nothing was found, after its first evaluation succeeded
