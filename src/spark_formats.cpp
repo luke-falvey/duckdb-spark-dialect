@@ -3193,6 +3193,16 @@ ExprP CheckSchemaOfJsonFoldable(FunctionBindExpressionInput &input) {
 void JsonValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(
 	    args.data[0], result, args.size(), [&](string_t value) -> optional<string_t> {
+		    auto data = value.GetData();
+		    auto size = value.GetSize();
+		    // the common values need no rewriting: a string without an escape, and an integer
+		    if (size >= 2 && data[0] == '"' && data[size - 1] == '"' && !memchr(data, '\\', size)) {
+			    return StringVector::AddString(result, data + 1, size - 2);
+		    }
+		    if (size > 0 && (data[0] == '-' || StringUtil::CharacterIsDigit(data[0])) &&
+		        std::all_of(data + 1, data + size, [](char c) { return StringUtil::CharacterIsDigit(c); })) {
+			    return StringVector::AddString(result, value);
+		    }
 		    auto text = value.GetString();
 		    if (text == "null") {
 			    return {};
@@ -3311,6 +3321,28 @@ void JsonValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! A raw character below U+0020 inside a JSON string becomes its escape, so both read the same value (the generator
 //! writes it escaped again: get_json_object('{"a":"x<TAB>y"}', '$') = '{"a":"x\\ty"}')
 void JsonControlsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	// almost no document has one: the input itself then, without a copy
+	UnifiedVectorFormat input;
+	args.data[0].ToUnifiedFormat(args.size(), input);
+	auto documents = UnifiedVectorFormat::GetData<string_t>(input);
+	bool found = false;
+	for (idx_t row = 0; row < args.size() && !found; row++) {
+		auto idx = input.sel->get_index(row);
+		if (!input.validity.RowIsValid(idx)) {
+			continue;
+		}
+		auto data = const_data_ptr_cast(documents[idx].GetData());
+		auto size = documents[idx].GetSize();
+		uint8_t control = 0;
+		for (idx_t i = 0; i < size; i++) {
+			control |= uint8_t(data[i] < 0x20);
+		}
+		found = control != 0;
+	}
+	if (!found) {
+		result.Reference(args.data[0]);
+		return;
+	}
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t value) {
 		auto data = value.GetData();
 		auto size = value.GetSize();
