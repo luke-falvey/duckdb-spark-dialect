@@ -2,6 +2,9 @@
 
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/peg/keyword_helper.hpp"
+#include "duckdb/parser/peg/matcher.hpp"
+#include "duckdb/parser/peg/matcher_factory.hpp"
 
 namespace duckdb {
 
@@ -11,6 +14,34 @@ SparkDialect::SparkDialect(bool strict_p)
 
 unique_ptr<Tokenizer> SparkDialect::CreateTokenizer(CreateTokenizerInput &input) {
 	return make_uniq<SparkTokenizer>(input.keyword_helper, strict);
+}
+
+namespace {
+
+//! DuckDB computes the FIRST sets of its own grammar's matchers (the tokens a rule can start with), so rules that cannot
+//! match at a token are skipped, but not those of a dialect's grammar (DialectExtension::GetCompiledGrammar). This
+//! factory builds all matchers when it is made, so that they can be prepared before the grammar is shared with other
+//! threads; GetCompiledGrammar's own CreateRootMatcher then finds every rule built.
+class SparkMatcherFactory final : public MatcherFactory {
+public:
+	explicit SparkMatcherFactory(CreateMatcherFactoryInput &input)
+	    : MatcherFactory(input.allocator, input.parsed_grammar, input.rules, input.keyword_helper, {}) {
+		// the overrides are added here: CreateRootMatcher moves those given to the constructor at every call
+		// (Identifier is the one override that CreateRootMatcher memoizes)
+		AddPackratMemoizedRule("Identifier");
+		for (auto &entry : input.terminal_rules) {
+			AddRuleOverride(entry.first.c_str(), std::move(entry.second));
+		}
+		auto &program = CreateRootMatcher("Program");
+		ComputeFirstSets(program, input.keyword_helper.GetLiteralTable());
+		input.allocator.InitializeListChains();
+	}
+};
+
+} // namespace
+
+unique_ptr<MatcherFactory> SparkDialect::CreateMatcherFactory(CreateMatcherFactoryInput &input) {
+	return make_uniq<SparkMatcherFactory>(input);
 }
 
 static void LoadInternal(ExtensionLoader &loader) {

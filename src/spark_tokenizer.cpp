@@ -821,6 +821,11 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
 		StorePendingState(behavior.sql);
 	}
+	// a rewrite that edited a token's text or type in place left the class of the original, which rules are skipped by
+	for (auto &token : behavior.tokens) {
+		token.token_class = ComputeMatcherTokenClass(token.type, token.text);
+		token.ResetLiteralInfo();
+	}
 	if (debug_tokens) {
 		string joined;
 		for (auto &token : behavior.tokens) {

@@ -75,7 +75,8 @@ def main():
             ok = ok and parses(con, sql)
         if ok:
             both.append(sql)
-    spark_only = [sql for sql in cases if sql not in both]
+    parsed_by_all = set(both)
+    spark_only = [sql for sql in cases if sql not in parsed_by_all]
     for d in dialects:
         common.set_dialect(con, d)
         total = sum(parse_time(con, sql, args.repeat) for sql in both)

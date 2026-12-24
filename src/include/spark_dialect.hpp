@@ -194,6 +194,7 @@ public:
 	explicit SparkDialect(bool strict);
 	void ApplyGrammarChanges(GrammarChangesInput &input) override;
 	unique_ptr<Tokenizer> CreateTokenizer(CreateTokenizerInput &input) override;
+	unique_ptr<MatcherFactory> CreateMatcherFactory(CreateMatcherFactoryInput &input) override;
 
 private:
 	bool strict;
