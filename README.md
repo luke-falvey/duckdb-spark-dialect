@@ -411,16 +411,9 @@ join's `ON` clause, which the dialect runs with standard semantics.
   Those found have a Spark-checked example in [known_differences.toml](test/fuzz/known_differences.toml) or are listed
   under "Residuals" in [signoff.md](docs/plans/spark-parity/signoff.md).
 
-**Wrong results that are known.** Rare shapes that return a value that differs from Spark's:
-
-- ANSI: `coalesce(array(2, k)[5] + (SELECT 1), id)`, an index outside an array written in place next to a scalar
-  subquery: Spark gives NULL, the dialect the next argument.
-- ANSI or `try_cast`: a `DECIMAL` of 17 or 18 digits cast to `INT` or less, where Spark rounds a computed value through
-  a double (`CAST(CAST('9.99999999999999999' AS DECIMAL(18,17)) AS INT)` is 10) and truncates a stored one (9). The
-  dialect follows both, but gives 9 for a computed value read back from `element_at(map(...), k)`, or from a `UNION ALL`
-  of stored and computed values.
-- `s || CAST(a || b AS STRING)` of arrays, when a `WHERE` above a join reads the cast from a subquery that also has a
-  `rand()` column nothing reads: `'[1, 2]'` where Spark gives `'[1][2]'`.
+**Wrong results that are known.** One rare shape is left: under ANSI or in `try_cast`, a `UNION ALL` whose branches are
+widened to a `DECIMAL` of more than 18 digits, cast to `INT` or less. Spark truncates a value read from a table and
+rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dialect rounds both.
 
 **Syntax and settings.**
 

@@ -213,10 +213,9 @@ this audit. `corpus-settings` was one, and its 1 remaining case is now one mecha
 
 Accepted under the sign-off rule of 2026-12-23 ("Nightly fuzz status"). None of them is an xfail entry.
 
-**Can return a different value.** Spark's `CombineConcats` was not emulated for a `WHERE` pushed through a join into a
-subquery, nor for a window function's input read from a subquery column. Both were added after sign-off
-(`test/cases/combine_concats_join_window.sql`). Left: a `WHERE` above a join over a subquery with a `rand()` column that
-nothing reads (Spark prunes it first), where the dialect can return `'[1, 2]'` for Spark's `'[1][2]'`.
+**Can return a different value.** The shapes listed here at sign-off (`CombineConcats` through a join or into a window)
+were added afterwards: `test/cases/combine_concats_join_window.sql`, `test/cases/decimal_concat_item_plans.sql`. Left: a
+`UNION ALL` widened past 18 digits and cast to `INT` or less (README, "Wrong results that are known").
 
 **Errors, error classes, names and planning time.**
 
@@ -237,12 +236,10 @@ nothing reads (Spark prunes it first), where the dialect can return `'[1, 2]'` f
 - ANSI, inside a branch: `split('a,b', ',')[5]`, and `[5]` of `if(true, array(..), y)`, `if(NULL, y, array(..))` or
   `nvl2(1, array(..), y)`, return NULL; Spark raises.
 
-**Open wrong value (ANSI only, found while fixing sign-off seed 109204).** Spark declares `array(vc)[2]` (an
-out-of-range literal item of the array constructor) not nullable although it is NULL, so `coalesce(upper(array(vc)[2]), g)`
-is NULL and `count(upper(array(vc)[2]))` counts every row. The dialect does the same, since after sign-off also when a
-string or date function reads the item (`test/cases/null_item_calls.sql`), but not beside a scalar subquery
-(`array(2, bi)[5] + (SELECT 1)`): there `coalesce` gives its next argument. Not a known difference: a nightly that finds
-it fails.
+**Open wrong value of sign-off seed 109204: closed afterwards.** Spark declares `array(vc)[2]` (an out-of-range literal
+item of the array constructor) not nullable under ANSI although it is NULL, so `coalesce(upper(array(vc)[2]), g)` is NULL
+and `count(upper(array(vc)[2]))` counts every row. The dialect does the same, also inside string and date functions and
+beside a one-row subquery (`test/cases/null_item_calls.sql`, `test/cases/decimal_concat_item_plans.sql`).
 
 **Dropped from scope:** `slice` count, division operand order, `INTERSECT` scoping, higher-order-function hoisting,
 the remaining phase 4b leftovers.
@@ -356,7 +353,7 @@ constant `if`). No wrong result.
 - A FLOAT cast of an integer column lost its rounding inside a second cast, `CAST(CAST(i AS FLOAT) AS INT)`, and in
   the ANSI remainder (109201, 409203). `test/cases/simplify_casts.sql`.
 - ANSI `coalesce(CAST(array(2, bi)[5] AS BOOLEAN), x)` gave `x` instead of NULL (109204).
-  `test/cases/extract_value_ops.sql`; see "Open wrong value" above for what is left.
+  `test/cases/extract_value_ops.sql`; see "Open wrong value" above.
 - A `CHAR(n)` column of a stored table compared inside a lambda body was not padded, so `transform(ai, x -> ch = 'ab')`
   was false and `array_distinct(CASE ch WHEN 'ab' THEN ai END)` was `[]` (109206; a regression of December).
   `test/cases/char_column_in_lambda.sql`.
