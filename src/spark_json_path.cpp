@@ -961,8 +961,11 @@ void JsonObjectKeysKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 void RegisterSparkJsonPath(ExtensionLoader &loader) {
 	auto text = LogicalType::VARCHAR;
-	// (an index past BIGINT in the path is an error)
-	RegisterFallible(loader, ScalarFunction(Identifier("get_json_object_impl"), {text, text}, text, GetJsonObjectKernel));
+	// an index past BIGINT in the path is an error. SPECIAL_HANDLING (the executor still makes a NULL input NULL): DuckDB's
+	// binder would fold a call over a NULL constant document to NULL and drop the path, which Spark's ConstantFolding folds
+	ScalarFunction get_json_object(Identifier("get_json_object_impl"), {text, text}, text, GetJsonObjectKernel);
+	get_json_object.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, std::move(get_json_object));
 	loader.RegisterFunction(ScalarFunction(Identifier("json_tuple_field_impl"), {text, text}, text, JsonTupleFieldKernel));
 	loader.RegisterFunction(
 	    ScalarFunction(Identifier("json_array_length_impl"), {text}, LogicalType::INTEGER, JsonArrayLengthKernel));
