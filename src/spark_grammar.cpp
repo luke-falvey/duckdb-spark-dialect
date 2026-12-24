@@ -3737,8 +3737,16 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 	if (func.GetQualifiedName().Schema().empty() || (function != "coalesce_value" && function != "ifnull_value")) {
 		return;
 	}
+	// (a.b is a field of a or a column of relation a: known with the FROM clause, which names the item then)
+	bool qualified = false;
+	std::function<void(const ParsedExpression &)> find = [&](const ParsedExpression &e) {
+		qualified = qualified ||
+		            (e.GetExpressionClass() == ExpressionClass::COLUMN_REF && e.Cast<ColumnRefExpression>().IsQualified());
+		ParsedExpressionIterator::EnumerateChildren(e, find);
+	};
+	find(expr);
 	string text;
-	if (SparkNameText(expr, text) && !text.empty()) {
+	if (!qualified && SparkNameText(expr, text) && !text.empty()) {
 		expr.SetAlias(Identifier(text));
 	}
 }
@@ -5441,6 +5449,20 @@ bool HigherOrderRewriteName(const FunctionExpression &func, const string &name, 
 		}
 		return true;
 	}
+	if (name == "struct_extract" && args.size() == 2 && !LambdaNameScope().empty() &&
+	    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+		// x.k of a variable x that the rewrite replaced by its own accessor (InlineLambda): a field of that variable
+		auto &operand = args[0].GetExpression().Cast<FunctionExpression>();
+		auto field = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+		string variable;
+		if (!field.IsNull() && field.type().id() == LogicalTypeId::VARCHAR &&
+		    HigherOrderRewriteName(operand, StringUtil::Lower(operand.FunctionName().GetIdentifierName()), variable) &&
+		    StringUtil::StartsWith(variable, "namedlambdavariable()")) {
+			out = variable + "." + field.ToString();
+			return true;
+		}
+	}
 	if (name == "map_extract_value" && args.size() == 2 && InLambdaScope(args[1].GetExpression())) {
 		out = "namedlambdavariable()";
 		return true;
@@ -5814,11 +5836,14 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return true;
 				}
 			}
-		} else if (column.ColumnNames().size() == 2) {
-			// l.col1 of a lambda variable l: GetStructField of it, printed namedlambdavariable().col1
+		} else {
+			// l.col1.f of a lambda variable l: GetStructFields of it, printed namedlambdavariable().col1.f
 			for (auto &param : LambdaNameScope()) {
 				if (StringUtil::CIEquals(param, column.ColumnNames()[0].GetIdentifierName())) {
-					out = "namedlambdavariable()." + column.ColumnNames()[1].GetIdentifierName();
+					out = "namedlambdavariable()";
+					for (idx_t i = 1; i < column.ColumnNames().size(); i++) {
+						out += "." + column.ColumnNames()[i].GetIdentifierName();
+					}
 					return true;
 				}
 			}

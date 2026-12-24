@@ -393,9 +393,7 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - Duplicate output names of a derived table are kept (`x`, `x`) except in one shape: a `LATERAL` join of subqueries
   that repeat a name through `*` (`join-lateral.sql` 40; upstream U12). A struct field with the empty name keeps a
   placeholder name in the result type (`struct(1 AS ``)`; upstream U4).
-- A lambda that reads a struct field (`transform(sa, v -> v.n.z)`, a two-parameter `zip_with` / `map_filter`), `b.k`
-  nested in an expression, a scalar subquery holding such a lambda, and one `IDENTIFIER()` form (`names-open`)
-  (planned).
+- One `IDENTIFIER()` form (`names-open`, planned).
 
 **Name resolution and error classes.**
 
@@ -413,15 +411,16 @@ join's `ON` clause, which the dialect runs with standard semantics.
   Those found have a Spark-checked example in [known_differences.toml](test/fuzz/known_differences.toml) or are listed
   under "Residuals" in [signoff.md](docs/plans/spark-parity/signoff.md).
 
-**Wrong results that are known.** Three rare shapes return a value that differs from Spark's (planned):
+**Wrong results that are known.** Rare shapes that return a value that differs from Spark's:
 
-- ANSI: `array(a, b)[5]`, an index outside an array written in place, read by a string or date function inside
-  `coalesce` or `count` (`coalesce(upper(array(vc)[2]), g)`): Spark gives NULL, the dialect the next argument.
-- ANSI or `try_cast`: a `DECIMAL` of exactly 18 digits that the same expression computes, cast to an integer
-  (`CAST(CAST('9.99999999999999999' AS DECIMAL(18,17)) AS INT)`): Spark rounds through a double and gives 10, the
-  dialect 9.
-- `s || CAST(a || b AS STRING)` of arrays, when the cast sits in a subquery below a join or feeds a window function:
-  `'[1, 2]'` where Spark gives `'[1][2]'`.
+- ANSI: `coalesce(array(2, k)[5] + (SELECT 1), id)`, an index outside an array written in place next to a scalar
+  subquery: Spark gives NULL, the dialect the next argument.
+- ANSI or `try_cast`: a `DECIMAL` of 17 or 18 digits cast to `INT` or less, where Spark rounds a computed value through
+  a double (`CAST(CAST('9.99999999999999999' AS DECIMAL(18,17)) AS INT)` is 10) and truncates a stored one (9). The
+  dialect follows both, but gives 9 for a computed value read back from `element_at(map(...), k)`, or from a `UNION ALL`
+  of stored and computed values.
+- `s || CAST(a || b AS STRING)` of arrays, when a `WHERE` above a join reads the cast from a subquery that also has a
+  `rand()` column nothing reads: `'[1, 2]'` where Spark gives `'[1][2]'`.
 
 **Syntax and settings.**
 

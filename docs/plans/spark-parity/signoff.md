@@ -213,9 +213,10 @@ this audit. `corpus-settings` was one, and its 1 remaining case is now one mecha
 
 Accepted under the sign-off rule of 2026-12-23 ("Nightly fuzz status"). None of them is an xfail entry.
 
-**Can return a different value.** Spark's `CombineConcats` is not emulated in two shapes: a `WHERE` pushed through a
-join into a subquery, and a window function's input read from a subquery column. In these the dialect can return
-`'[1, 2]'` where Spark returns `'[1][2]'`.
+**Can return a different value.** Spark's `CombineConcats` was not emulated for a `WHERE` pushed through a join into a
+subquery, nor for a window function's input read from a subquery column. Both were added after sign-off
+(`test/cases/combine_concats_join_window.sql`). Left: a `WHERE` above a join over a subquery with a `rand()` column that
+nothing reads (Spark prunes it first), where the dialect can return `'[1, 2]'` for Spark's `'[1][2]'`.
 
 **Errors, error classes, names and planning time.**
 
@@ -223,16 +224,12 @@ join into a subquery, and a window function's input read from a subquery column.
   through its value about 20x, `slice` through its start 10x, the right side of `array_intersect` / `array_except` 6x. `array_intersect(array(si, id),
   array_insert(ai, 2, pmod(pmod(st.a, 3L), st.a)))` (seed 9204: 1.2 to 1.7 s) was fixed after sign-off: `pmod` binds its
   operands once.
-- ANSI: `pmod(NULL, <FLOAT>)` and `pmod(<FLOAT>, NULL)` are DOUBLE, in Spark FLOAT. spark_strict
-  `pmod(<DECIMAL>, <integer>)` returns a value where Spark raises when remainder + divisor overflows the type.
 - A subquery NULL column next to a shared nested `array_insert` over-raises.
 - `concat(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>))` under-raises.
 - `concat(ai, NULL)` with an untyped NULL is accepted in spark_strict; Spark raises
   `DATATYPE_MISMATCH.DATA_DIFF_TYPES`.
 - Planning time: nested `array_repeat` costs about 2x per level (0.15 s at depth 8, was 0.01 s); nested
   `map_zip_with`, `arrays_zip` and `map_concat` cost 4-6x per level (unchanged).
-- Generated column names differ for: `zip_with` / `map_filter` with a two-parameter lambda that reads a field;
-  `transform(sa, v -> v.n.z)`; `b.k` nested in an expression; a scalar subquery holding such a lambda.
 - spark_strict `transform(array(1), v -> v.k)` fails as in Spark but without the class
   `INVALID_EXTRACT_BASE_FIELD_TYPE`.
 - `if(c, k + 1, 1 + k)`: Spark never evaluates `c`; the dialect does, and raises if `c` fails.
@@ -242,10 +239,10 @@ join into a subquery, and a window function's input read from a subquery column.
 
 **Open wrong value (ANSI only, found while fixing sign-off seed 109204).** Spark declares `array(vc)[2]` (an
 out-of-range literal item of the array constructor) not nullable although it is NULL, so `coalesce(upper(array(vc)[2]), g)`
-is NULL and `count(upper(array(vc)[2]))` counts every row. The dialect does the same for the item itself, a cast of it,
-arithmetic and comparisons, but not when a string or date function reads it (`upper`, `lower`, `length`, `trim`, `concat`,
-`reverse`, `substr`, `ascii`, `LIKE`, `year`) or beside a scalar subquery (`array(2, bi)[5] + (SELECT 1)`): there `coalesce` gives its next argument and `count` gives 0. Not a known
-difference: a nightly that finds it fails.
+is NULL and `count(upper(array(vc)[2]))` counts every row. The dialect does the same, since after sign-off also when a
+string or date function reads the item (`test/cases/null_item_calls.sql`), but not beside a scalar subquery
+(`array(2, bi)[5] + (SELECT 1)`): there `coalesce` gives its next argument. Not a known difference: a nightly that finds
+it fails.
 
 **Dropped from scope:** `slice` count, division operand order, `INTERSECT` scoping, higher-order-function hoisting,
 the remaining phase 4b leftovers.
@@ -372,9 +369,9 @@ constant `if`). No wrong result.
 - `'ABC' IN (repeat(s, 5), ch)`: a `CHAR` column in a list with an item that can fail was compared padded (409207).
   `test/cases/char_column_in_lambda.sql`.
 - A checked cast (ANSI or `try_cast`) of a `DECIMAL` of more than 18 digits to `INT` or less goes through a double in
-  Spark, so -0.999999999999999999919 is -1; the dialect gave 0 (209206). `test/cases/simplify_casts.sql`. Left: an
-  18-digit value just computed (not stored) also goes through a double in Spark, `CAST(CAST('9.99999999999999999' AS
-  DECIMAL(18,17)) AS INT)` is 10, here 9.
+  Spark, so -0.999999999999999999919 is -1; the dialect gave 0 (209206). `test/cases/simplify_casts.sql`. A
+  value of 17 or 18 digits does so where Spark holds it as a BigDecimal (computed, not stored); added after sign-off,
+  `test/cases/decimal18_to_integer.sql`.
 
 The other findings are an error where Spark has a value, or a missing analysis error, and are documented in
 `test/fuzz/known_differences.toml`: seeds 9204 and 409205 (`regexp_extract` group index), 109205 and 209201 (items of

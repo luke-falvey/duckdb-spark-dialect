@@ -135,6 +135,31 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `ucase` | CHILDREN | Upper | Upper stringExpressions.scala:446 |
 | `upper` | CHILDREN | Upper | Upper stringExpressions.scala:446 |
 | `xor` | CHILDREN | BitwiseXor | BitwiseXor bitwiseExpressions.scala:133 |
+| `year` | CHILDREN | Year | Year datetimeExpressions.scala:799 |
+| `month` | CHILDREN | Month | Month datetimeExpressions.scala:838 |
+| `day` | CHILDREN | DayOfMonth | DayOfMonth datetimeExpressions.scala:853 |
+| `dayofweek` | CHILDREN | DayOfWeek | DayOfWeek datetimeExpressions.scala:871 |
+| `isodow` | CHILDREN | WeekDay | WeekDay datetimeExpressions.scala:889 |
+| `dayofyear` | CHILDREN | DayOfYear | DayOfYear datetimeExpressions.scala:502 |
+| `quarter` | CHILDREN | Quarter | Quarter datetimeExpressions.scala:822 |
+| `weekofyear` | CHILDREN | WeekOfYear | WeekOfYear datetimeExpressions.scala:907 |
+| `hour` | CHILDREN | Hour | Hour datetimeExpressions.scala:419 |
+| `minute` | CHILDREN | Minute | Minute datetimeExpressions.scala:436 |
+| `date_add_days` | CHILDREN | DateAdd | DateAdd datetimeExpressions.scala:322 |
+| `date_sub_days` | CHILDREN | DateSub | DateSub datetimeExpressions.scala:361 |
+| `date_plus_interval` | CHILDREN | AddMonths | AddMonths datetimeExpressions.scala:1880 |
+| `format_datetime_zone` | CHILDREN | DateFormatClass | DateFormatClass datetimeExpressions.scala:931 |
+| `format_datetime` | CHILDREN | DateFormatClass | DateFormatClass datetimeExpressions.scala:931 |
+| `strftime` | CHILDREN | DateFormatClass | DateFormatClass datetimeExpressions.scala:931 |
+| `kernel:spark_session_wall_to_instant@@` | CHILDREN | DateFormatClass (its instant) | DateFormatClass datetimeExpressions.scala:931 |
+| `spark_session_timezone` | NEVER | the session's time zone (CurrentTimeZone) | the dialect's own |
+| `ascii` | CHILDREN | Ascii | Ascii stringExpressions.scala:2326 |
+| `~~` | CHILDREN | Like | Like regexpExpressions.scala:125 |
+| `regexp_matches` | CHILDREN | RLike | RLike regexpExpressions.scala:445 |
+| `regexp_replace` | CHILDREN | RegExpReplace (also Base64's line breaks) | RegExpReplace regexpExpressions.scala:590 |
+| `strlen` | CHILDREN | OctetLength / BitLength | OctetLength stringExpressions.scala:2114; BitLength stringExpressions.scala:2076 |
+| `to_base64` | CHILDREN | Base64 | Base64 stringExpressions.scala:2422 |
+| `bin` | CHILDREN | Bin | Bin mathExpressions.scala:1027 |
 | `|` | CHILDREN | BitwiseOr | BitwiseOr bitwiseExpressions.scala:86 |
 | `~` | CHILDREN | BitwiseNot | BitwiseNot bitwiseExpressions.scala:178 |
 | `current_date` | NEVER | CurrentDate | CurrentDate datetimeExpressions.scala:136 |

@@ -8555,12 +8555,415 @@ static ExprP FloatToLongExact(Builder &b, ExprP e) {
 	                InternalDoubleCast(b.context, std::move(e), false));
 }
 
-//! A FLOAT / DOUBLE / DECIMAL without its fraction, for the checked (ANSI and TRY) cast to an integral type. A DECIMAL of
-//! more than 18 digits goes through a DOUBLE unless the target is BIGINT (Decimal.roundToNumeric; roundToLong is exact),
-//! so -0.999999999999999999919 is -1 and 127.99999999999999999999 overflows a TINYINT (live 3.5.10, seed 209206)
+//! How Spark holds a DECIMAL of at most 18 digits (Decimal.scala): a value read from a table or an aggregate is an
+//! unscaled LONG; one parsed from a string or a literal, or the result of most arithmetic, is a BigDecimal
+enum class DecimalForm : uint8_t { AS_LONG, AS_BIG_DECIMAL, COLUMN };
+
+static const SparkKernelData *KernelOf(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	return func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+}
+
+//! COLUMN: that of a column or a lambda's variable, known once the plan is (DecimalFormPlan). An expression without a rule here is
+//! read as a LONG, which is the exact conversion
+bool IsSparkConstructor(const Expression &expr);
+static DecimalForm SparkDecimalForm(const Expression &expr);
+
+//! AS_BIG_DECIMAL where every value of the constructor array(...) / map(...) `list` is one
+static DecimalForm DecimalFormOfElements(const Expression &list) {
+	bool any = false;
+	auto all = [&](const Expression &constructor, auto &&self) -> bool {
+		if (constructor.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
+		}
+		for (auto &child : constructor.Cast<BoundFunctionExpression>().GetChildren()) {
+			if (IsDecimal(child->GetReturnType())) {
+				any = true;
+				if (SparkDecimalForm(*child) != DecimalForm::AS_BIG_DECIMAL) {
+					return false;
+				}
+			} else if (child->GetReturnType().id() == LogicalTypeId::LIST && !self(*child, self)) {
+				return false; // a map's keys and values are lists
+			}
+		}
+		return true;
+	};
+	return all(list, all) && any ? DecimalForm::AS_BIG_DECIMAL : DecimalForm::AS_LONG;
+}
+
+static DecimalForm SparkDecimalForm(const Expression &expr) {
+	auto &type = expr.GetReturnType();
+	// more digits than a LONG holds
+	bool big = IsDecimal(type) && DecimalType::GetWidth(type) > 18;
+	auto unknown = big ? DecimalForm::AS_BIG_DECIMAL : DecimalForm::AS_LONG;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return DecimalForm::AS_BIG_DECIMAL; // a literal (an integral value converts the same way in both forms)
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_REF ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA_REF) {
+		return big ? DecimalForm::AS_BIG_DECIMAL : DecimalForm::COLUMN;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// (the two parses of a string's cast, see SparkCast; a user's coalesce is taken apart by FractionDropped)
+		return SparkDecimalForm(*expr.Cast<BoundOperatorExpression>().GetChildren()[0]);
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !IsDecimal(type)) {
+		return unknown;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto &children = func.GetChildren();
+	auto kernel = KernelOf(expr);
+	auto name = kernel ? kernel->key : func.Function().GetName().GetIdentifierName();
+	auto starts = [&](const char *prefix) {
+		return StringUtil::StartsWith(name, prefix);
+	};
+	if (children.empty()) {
+		return unknown;
+	}
+	auto child_type = children[0]->GetReturnType();
+	if (BoundCastExpression::IsCast(expr)) {
+		if (IsDecimal(child_type)) {
+			// (Decimal.changePrecision: a LONG stays one while its digits allow it)
+			return SparkDecimalForm(*children[0]);
+		}
+		if (children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &parsed = children[0]->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+			if (parsed == "to_number_impl" || parsed == "try_to_number_impl") {
+				return DecimalForm::AS_LONG; // ToNumberParser: Decimal(unscaled LONG, precision, scale)
+			}
+		}
+		return IsString(child_type) || IsFloating(child_type) ? DecimalForm::AS_BIG_DECIMAL : DecimalForm::AS_LONG;
+	}
+	if (starts("spark_decimal_add") || starts("spark_decimal_subtract") || (name == "-" && children.size() == 2) ||
+	    name == "+") {
+		// Decimal.+ / -: LONGs of one scale stay a LONG
+		bool as_long = children.size() == 1 || child_type.id() == LogicalTypeId::DECIMAL;
+		bool column = false;
+		int scale = -1;
+		for (auto &child : children) {
+			auto &operand = child->GetReturnType();
+			auto form = SparkDecimalForm(*child);
+			int s = IsDecimal(operand) ? DecimalType::GetScale(operand) : 0;
+			as_long = as_long && form != DecimalForm::AS_BIG_DECIMAL && (scale < 0 || s == scale);
+			column = column || form == DecimalForm::COLUMN;
+			scale = s;
+		}
+		return !as_long ? DecimalForm::AS_BIG_DECIMAL : column ? DecimalForm::COLUMN : DecimalForm::AS_LONG;
+	}
+	if (starts("spark_decimal_multiply") || starts("spark_decimal_divide") || starts("spark_decimal_remainder") ||
+	    name == "%" || name == "*") {
+		return DecimalForm::AS_BIG_DECIMAL;
+	}
+	static const unordered_set<string> SAME = {"-", "abs", "round", "round_even"};
+	if (IsDecimal(child_type) && (SAME.count(name) || starts("spark_cast_error@@") || starts("spark_decimal_result") ||
+	                              starts("spark_nullable_value(") || starts("spark_ansi_null_check(") ||
+	                              starts("spark_not_nullable(") || starts("spark_typed_literal"))) {
+		return SparkDecimalForm(*children[0]);
+	}
+	if (name == "greatest" || name == "least") {
+		for (auto &child : children) {
+			if (SparkDecimalForm(*child) != DecimalForm::AS_BIG_DECIMAL) {
+				return unknown;
+			}
+		}
+		return DecimalForm::AS_BIG_DECIMAL;
+	}
+	if (starts("spark_double_decimal@@")) {
+		return DecimalForm::AS_BIG_DECIMAL;
+	}
+	if ((name == "map_extract_value" || name == "list_extract" || name == "array_extract") && IsSparkConstructor(*children[0])) {
+		// an item of array(...) or map(...): one form where every value has it
+		auto values = DecimalFormOfElements(*children[0]);
+		return values == DecimalForm::AS_BIG_DECIMAL ? values : unknown;
+	}
+	if (name == "struct_extract" && children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return DecimalForm::AS_BIG_DECIMAL;
+	}
+	if (name == "struct_extract" && children.size() == 2 && children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		// named_struct('a', x).a is x (SimplifyExtractValueOps)
+		auto &pack = children[0]->Cast<BoundFunctionExpression>();
+		if (pack.Function().GetName().GetIdentifierName() == "json_transform") {
+			return DecimalForm::AS_BIG_DECIMAL; // from_json parses a BigDecimal
+		}
+		if (pack.Function().GetName().GetIdentifierName() == "struct_pack") {
+			auto field = children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+			for (idx_t i = 0; i < pack.GetChildren().size(); i++) {
+				if (StringUtil::CIEquals(StructType::GetChildName(pack.GetReturnType(), i).GetIdentifierName(), field)) {
+					return SparkDecimalForm(*pack.GetChildren()[i]);
+				}
+			}
+		}
+	}
+	return unknown;
+}
+
+static void DecimalMarkKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
+//! Set once a statement of the connection binds spark_decimal_column: the others skip DecimalFormPlan
+struct SparkDecimalColumnState : public ClientContextState {};
+
+//! `e`, a DECIMAL of 17 or 18 digits, without its fraction, as a value of `type` (a DECIMAL of scale 0)
+static ExprP CompactFractionDropped(Builder &b, ExprP e, const LogicalType &type) {
+	auto through_double = [&](ExprP value) {
+		return b.Cast(b.Call("trunc", InternalDoubleCast(b.context, std::move(value), false)), type);
+	};
+	auto exact = [&](ExprP value) {
+		auto source = value->GetReturnType();
+		if (DecimalType::GetWidth(source) > 18 && value->IsVolatile()) {
+			return through_double(std::move(value));
+		}
+		auto copy = DecimalType::GetWidth(source) > 18 ? value->Copy() : nullptr;
+		auto whole = b.Call("trunc", std::move(value));
+		if (whole->GetReturnType() != type) {
+			whole = b.Cast(std::move(whole), type);
+		}
+		if (!copy) {
+			return whole;
+		}
+		// a sum or a wider scale of LONGs: a LONG while it has at most 18 digits (Decimal.setOrNull)
+		auto bound = Value::DECIMAL(Hugeint::POWERS_OF_TEN[18] - hugeint_t(1), 38, DecimalType::GetScale(source));
+		auto fits = b.Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, b.Call("abs", b.Cast(copy->Copy(), bound.type())),
+		                      b.Constant(bound));
+		return b.Case(std::move(fits), std::move(whole), through_double(std::move(copy)));
+	};
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// (each branch by its own form)
+		auto &case_expr = e->Cast<BoundCaseExpression>();
+		auto result = make_uniq<BoundCaseExpression>(type);
+		for (auto &check : case_expr.CaseChecksMutable()) {
+			BoundCaseCheck item;
+			item.when_expr = std::move(check.when_expr);
+			item.then_expr = CompactFractionDropped(b, std::move(check.then_expr), type);
+			result->CaseChecksMutable().push_back(std::move(item));
+		}
+		result->ElseMutable() = case_expr.ElseExpression()
+		                            ? CompactFractionDropped(b, std::move(case_expr.ElseMutable()), type)
+		                            : b.NullOf(type);
+		return std::move(result);
+	}
+	if (e->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		vector<ExprP> items;
+		for (auto &child : e->Cast<BoundOperatorExpression>().GetChildrenMutable()) {
+			items.push_back(CompactFractionDropped(b, std::move(child), type));
+		}
+		return b.Coalesce(std::move(items));
+	}
+	switch (SparkDecimalForm(*e)) {
+	case DecimalForm::AS_BIG_DECIMAL:
+		return through_double(std::move(e));
+	case DecimalForm::COLUMN: {
+		auto source = e->GetReturnType();
+		b.context.registered_state->GetOrCreate<SparkDecimalColumnState>("spark_decimal_column");
+		ScalarFunction mark(Identifier("spark_decimal_column"), {source}, source, DecimalMarkKernel);
+		mark.SetStatisticsCallback([](ClientContext &, FunctionStatisticsInput &input) {
+			return input.child_stats[0].ToUnique();
+		});
+		return exact(b.Kernel(mark, std::move(e)));
+	}
+	default:
+		return exact(std::move(e));
+	}
+}
+
+//! A FLOAT / DOUBLE / DECIMAL without its fraction, for the checked (ANSI and TRY) cast to an integral type. A DECIMAL
+//! that Spark holds as a BigDecimal goes through a DOUBLE unless the target is BIGINT (Decimal.roundToNumeric;
+//! roundToLong is exact), so -0.999999999999999999919 is -1 and 127.99999999999999999999 overflows a TINYINT (live
+//! 3.5.10, seed 209206). Every DECIMAL of more than 18 digits is one; a DOUBLE holds 16 digits exactly enough
 static ExprP FractionDropped(Builder &b, ExprP e, const LogicalType &source, const LogicalType &target) {
-	bool exact = IsDecimal(source) && (target.id() == LogicalTypeId::BIGINT || DecimalType::GetWidth(source) <= 18);
-	return b.Call("trunc", exact ? std::move(e) : InternalDoubleCast(b.context, std::move(e), false));
+	if (!IsDecimal(source)) {
+		return b.Call("trunc", InternalDoubleCast(b.context, std::move(e), false));
+	}
+	auto width = DecimalType::GetWidth(source), scale = DecimalType::GetScale(source);
+	if (target.id() == LogicalTypeId::BIGINT || width < 17 || (width <= 18 && scale == 0)) {
+		return b.Call("trunc", std::move(e));
+	}
+	if (width > 18 && SparkDecimalForm(*e) == DecimalForm::AS_BIG_DECIMAL) {
+		return b.Call("trunc", InternalDoubleCast(b.context, std::move(e), false));
+	}
+	return CompactFractionDropped(b, std::move(e), LogicalType::DECIMAL(width > 18 ? 38 : 18, 0));
+}
+
+static void CollectColumnRefs(const Expression &expr, vector<ColumnBinding> &out);
+
+//! Whether column `column` of `op` holds BigDecimals (false where one of its values is a LONG)
+static bool ColumnIsBigDecimal(LogicalOperator &op, idx_t column, idx_t depth = 0);
+
+//! `variables`: the enclosing lambda's variables that hold BigDecimals, by their index in its body
+static bool IsBigDecimal(LogicalOperator &op, const Expression &expr, idx_t depth,
+                         const vector<bool> *variables = nullptr) {
+	auto form = SparkDecimalForm(expr);
+	if (form != DecimalForm::COLUMN) {
+		return form == DecimalForm::AS_BIG_DECIMAL;
+	}
+	// a BigDecimal operand makes the sum one; every other operation read as COLUMN has the one operand
+	vector<ColumnBinding> refs;
+	CollectColumnRefs(expr, refs);
+	for (auto &ref : refs) {
+		bool found = false;
+		for (auto &child : op.children) {
+			auto bindings = child->GetColumnBindings();
+			for (idx_t i = 0; i < bindings.size() && !found; i++) {
+				if (bindings[i] == ref) {
+					found = true;
+					if (ColumnIsBigDecimal(*child, i, depth + 1)) {
+						return true;
+					}
+				}
+			}
+		}
+	}
+	bool big_variable = false;
+	std::function<void(const Expression &)> find = [&](const Expression &node) {
+		if (variables && node.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			auto index = node.Cast<BoundReferenceExpression>().Index();
+			big_variable = big_variable || (index < variables->size() && (*variables)[index]);
+		}
+		ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
+	};
+	find(expr);
+	return big_variable;
+}
+
+static bool ColumnIsBigDecimal(LogicalOperator &op, idx_t column, idx_t depth) {
+	if (depth > 64) {
+		return false;
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = op.Cast<LogicalProjection>();
+		return column < projection.expressions.size() && IsBigDecimal(op, *projection.expressions[column], depth);
+	}
+	case LogicalOperatorType::LOGICAL_FILTER: {
+		auto &filter = op.Cast<LogicalFilter>();
+		if (!filter.projection_map.empty()) {
+			if (column >= filter.projection_map.size()) {
+				return false;
+			}
+			column = filter.projection_map[column].GetIndex();
+		}
+		return ColumnIsBigDecimal(*op.children[0], column, depth + 1);
+	}
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET: {
+		// VALUES: every row's literal (a value read as a LONG leaves the column one)
+		auto &get = op.Cast<LogicalExpressionGet>();
+		for (auto &row : get.expressions) {
+			if (column >= row.size() || SparkDecimalForm(*row[column]) != DecimalForm::AS_BIG_DECIMAL) {
+				return false;
+			}
+		}
+		return !get.expressions.empty();
+	}
+	case LogicalOperatorType::LOGICAL_UNION:
+		for (auto &child : op.children) {
+			if (!ColumnIsBigDecimal(*child, column, depth + 1)) {
+				return false;
+			}
+		}
+		return !op.children.empty();
+	default:
+		return false; // a table's, an aggregate's, a join's or a sort's row holds the LONG
+	}
+}
+
+//! Decides the conversions FractionDropped left to the plan: trunc(spark_decimal_column(x)) goes through a DOUBLE where
+//! x's column holds BigDecimals (a projection's computed value, VALUES), and is exact otherwise
+static void DecimalFormExpression(Builder &b, LogicalOperator &op, ExprP &expr, const vector<bool> *variables = nullptr);
+
+//! DecimalFormExpression of what `expr` is made of: its children and its lambda's body, which is in the bind data. The
+//! body's references are the index and the element (invoke's: its arguments, the last one first), then the arguments
+//! after the list (the captures)
+static void DecimalFormChildren(Builder &b, LogicalOperator &op, Expression &expr, const vector<bool> *variables) {
+	ExpressionIterator::EnumerateChildren(expr, [&](ExprP &child) { DecimalFormExpression(b, op, child, variables); });
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto lambda = func.BindInfo() ? dynamic_cast<LambdaFunctionData *>(func.BindInfoMutable().get()) : nullptr;
+	if (!lambda) {
+		return;
+	}
+	auto &args = func.GetChildrenMutable();
+	auto &name = func.Function().GetName().GetIdentifierName();
+	auto list_variable = [&](const Expression &list) {
+		if (!variables || list.GetExpressionClass() != ExpressionClass::BOUND_REF) {
+			return false;
+		}
+		auto index = list.Cast<BoundReferenceExpression>().Index();
+		return index < variables->size() && (*variables)[index];
+	};
+	auto big = [&](const Expression &value) {
+		if (value.GetReturnType().id() == LogicalTypeId::LIST) {
+			return list_variable(value) ||
+			       (IsSparkConstructor(value) && DecimalFormOfElements(value) == DecimalForm::AS_BIG_DECIMAL);
+		}
+		return IsDecimal(value.GetReturnType()) && IsBigDecimal(op, value, 0, variables);
+	};
+	vector<bool> inner;
+	if (name == "invoke") {
+		for (idx_t i = args.size(); i-- > 0;) {
+			if (args[i]->GetReturnType().id() != LogicalTypeId::LAMBDA) {
+				inner.push_back(big(*args[i]));
+			}
+		}
+		auto invoked = lambda->GetLambdaExpression();
+		if (invoked) {
+			DecimalFormChildren(b, op, const_cast<Expression &>(*invoked), &inner);
+		}
+		return;
+	}
+	auto list_lambda = dynamic_cast<ListLambdaBindData *>(lambda);
+	if (!list_lambda || !list_lambda->lambda_expr) {
+		return;
+	}
+	if (name == "list_transform" || name == "list_filter") {
+		if (list_lambda->has_index) {
+			inner.push_back(false);
+		}
+		inner.push_back(big(*args[0]));
+		for (idx_t i = 1; i < args.size(); i++) {
+			if (args[i]->GetReturnType().id() != LogicalTypeId::LAMBDA) {
+				inner.push_back(big(*args[i]));
+			}
+		}
+	}
+	DecimalFormExpression(b, op, list_lambda->lambda_expr, &inner);
+}
+
+static void DecimalFormExpression(Builder &b, LogicalOperator &op, ExprP &expr, const vector<bool> *variables) {
+	DecimalFormChildren(b, op, *expr, variables);
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &children = expr->Cast<BoundFunctionExpression>().GetChildrenMutable();
+	for (auto &child : children) {
+		auto kernel = KernelOf(*child);
+		if (!kernel || !StringUtil::StartsWith(kernel->key, "spark_decimal_column(")) {
+			continue;
+		}
+		auto value = std::move(child->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
+		if (!IsBigDecimal(op, *value, 0, variables)) {
+			child = std::move(value);
+			continue;
+		}
+		auto type = expr->GetReturnType();
+		expr = b.Cast(b.Call("trunc", InternalDoubleCast(b.context, std::move(value), false)), type);
+		return;
+	}
+}
+
+static void DecimalFormPlan(Builder &b, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		DecimalFormPlan(b, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { DecimalFormExpression(b, op, *expr); });
 }
 
 ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
@@ -8577,6 +8980,18 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 		vector<ExprP> sources;
 		sources.push_back(std::move(e));
 		return InvokeBoundValues(b, AnsiCastValue(b, std::move(ref), target, ntz), std::move(sources));
+	}
+	if (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST &&
+	    IsDecimal(ListType::GetChildType(source)) && IsIntegral(ListType::GetChildType(target)) &&
+	    DecimalType::GetWidth(ListType::GetChildType(source)) >= 17 && IsSparkConstructor(*e) &&
+	    DecimalFormOfElements(*e) == DecimalForm::AS_BIG_DECIMAL) {
+		// (each element by itself, for FractionDropped to see how it was computed)
+		vector<ExprP> items;
+		for (auto &item : e->Cast<BoundFunctionExpression>().GetChildrenMutable()) {
+			items.push_back(AnsiCastValue(b, std::move(item), ListType::GetChildType(target)));
+		}
+		FunctionBinder binder(b.context);
+		return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier("list_value"), std::move(items));
 	}
 	if (source != target && !IsNull(source) &&
 	    ((StructType::IsStruct(source.id()) && StructType::IsStruct(target.id()) &&
@@ -11781,6 +12196,29 @@ void NullItemKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
+//! spark_null_item over a NULL of `target`, as CASE WHEN `guard` THEN NULL ELSE NULL END: the guard is false and not
+//! foldable, so that DuckDB's binder does not replace a function call over the item by a NULL constant (upper(<NULL>)
+//! is NULL to it), which would lose that Spark declares the call not nullable
+static ExprP NullItemWithGuard(Builder &b, ExprP guard, const LogicalType &target) {
+	ScalarFunction tag(Identifier("spark_null_item"), {target}, target, NullItemKernel);
+	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	if (!guard) {
+		return b.Kernel(tag, b.NullOf(target));
+	}
+	return b.Kernel(tag, b.Case(std::move(guard), b.NullOf(target), b.NullOf(target)));
+}
+
+//! The guard of an item of the array constructor `list`: CASE WHEN false THEN <element> IS NULL ELSE false END over
+//! an element that is no constant (never evaluated), or nullptr where every such element holds a subquery
+static ExprP NullItemGuard(Builder &b, const Expression &list) {
+	for (auto &element : list.Cast<BoundFunctionExpression>().GetChildren()) {
+		if (!element->IsFoldable() && !element->IsVolatile() && !ContainsSubquery(*element)) {
+			return b.Case(b.Constant(Value::BOOLEAN(false)), b.IsNull(element->Copy()), b.Constant(Value::BOOLEAN(false)));
+		}
+	}
+	return nullptr;
+}
+
 //! spark_out_of_range_item(array): NULL, after its array argument is evaluated. Deliberately no statistics callback:
 //! "always NULL" statistics would let the optimizer fold IS NULL over it to TRUE and skip a raise in the array
 void OutOfRangeItemKernel(DataChunk &, ExpressionState &, Vector &result) {
@@ -12491,10 +12929,13 @@ unique_ptr<Expression> CastSparkNullItem(ClientContext &context, const Expressio
 	if (source == target || !IsSparkNullItem(expr) || SparkModelForceNullable(source, target)) {
 		return nullptr;
 	}
-	ScalarFunction tag(Identifier("spark_null_item"), {target}, target, NullItemKernel);
-	tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	Builder b(context);
-	return b.Kernel(tag, make_uniq<BoundConstantExpression>(Value(target)));
+	auto &null = *expr.Cast<BoundFunctionExpression>().GetChildren()[0];
+	ExprP guard;
+	if (null.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		guard = null.Cast<BoundCaseExpression>().CaseChecks()[0].when_expr->Copy();
+	}
+	return NullItemWithGuard(b, std::move(guard), target);
 }
 
 bool SparkNullable(const Expression &expr, const vector<const Expression *> *sources) {
@@ -16000,6 +16441,49 @@ string FieldAccessNames(ClientContext &context, const Expression &expr, string n
 	return name;
 }
 
+//! `name` with a DATE column plus or minus a number of days, (d + a), spelled as the DateAdd / DateSub Spark's analyzer
+//! makes of it: date_add(d, a), the date first. The parser knows only a DATE literal's or cast's type and an integer
+//! literal's. A sum is rewritten where its operands' texts are the ones of a bound date_add_days / date_sub_days
+static string DateSumNames(const Expression &expr, string name) {
+	auto text_of = [](const Expression &operand) {
+		auto &e = WithoutCasts(operand);
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			return e.GetAlias().empty() ? e.GetName().GetIdentifierName() : e.GetAlias().GetIdentifierName();
+		}
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			auto &value = e.Cast<BoundConstantExpression>().GetValue();
+			if (!value.IsNull()) {
+				return value.type().id() == LogicalTypeId::DATE ? "DATE '" + value.ToString() + "'" : value.ToString();
+			}
+		}
+		return string();
+	};
+	idx_t visited = 0;
+	std::function<void(const Expression &)> walk = [&](const Expression &node) {
+		if (++visited > 4096) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &func = node.Cast<BoundFunctionExpression>();
+			auto &function = func.Function().GetName().GetIdentifierName();
+			bool add = function == "date_add_days";
+			if ((add || function == "date_sub_days") && func.GetChildren().size() == 2) {
+				auto date = text_of(*func.GetChildren()[0]), days = text_of(*func.GetChildren()[1]);
+				if (!date.empty() && !days.empty()) {
+					auto call = string(add ? "date_add(" : "date_sub(") + date + ", " + days + ")";
+					name = StringUtil::Replace(name, "(" + date + (add ? " + " : " - ") + days + ")", call);
+					if (add) {
+						name = StringUtil::Replace(name, "(" + days + " + " + date + ")", call);
+					}
+				}
+			}
+		}
+		ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { walk(child); });
+	};
+	walk(expr);
+	return name;
+}
+
 //! Generated column names that depend on what binding finds (the parser names the statement before any types are
 //! known): a RANGE frame's offset against the ORDER BY key's type; a bare CURRENT_DATE / CURRENT_TIMESTAMP /
 //! CURRENT_USER / USER that resolved to the function, not a column. Only the result's names change, not the plan.
@@ -16095,6 +16579,9 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		// struct's field s['f'] as s.f (GetStructField), also inside the item (CAST(m.k AS STRING))
 		{
 			auto fixed = FieldAccessNames(context, *projection->expressions[i], name);
+			if (name.find(" + ") != string::npos || name.find(" - ") != string::npos) {
+				fixed = DateSumNames(*projection->expressions[i], fixed);
+			}
 			if (fixed != name) {
 				statement.names[i] = Identifier(fixed);
 				name = fixed;
@@ -25421,6 +25908,120 @@ static LogicalProjection *FilteredProducer(UpCastState &state, LogicalOperator &
 	return producer;
 }
 
+//! The input of the joins `op` that a filter's deterministic `condition` moves to (PushPredicateThroughJoin): the side
+//! that has every column it reads, where the join keeps that side's rows. `op` itself where it is no join, nullptr
+//! where the condition stays above
+static LogicalOperator *FilteredJoinSide(ClientContext &context, LogicalOperator &op, const Expression &condition) {
+	auto current = &op;
+	while (true) {
+		bool left = true, right = true, outer = false;
+		switch (current->type) {
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_ANY_JOIN: {
+			auto &join = current->Cast<LogicalJoin>();
+			if (!join.left_projection_map.empty() || !join.right_projection_map.empty()) {
+				return nullptr;
+			}
+			auto type = join.join_type;
+			left = type == JoinType::INNER || type == JoinType::LEFT || type == JoinType::SEMI || type == JoinType::ANTI ||
+			       type == JoinType::MARK || type == JoinType::SINGLE;
+			right = type == JoinType::INNER || type == JoinType::RIGHT;
+			outer = type == JoinType::LEFT || type == JoinType::RIGHT || type == JoinType::OUTER;
+			break;
+		}
+		default:
+			return current;
+		}
+		if (condition.IsVolatile()) {
+			return nullptr;
+		}
+		vector<ColumnBinding> refs;
+		CollectColumnRefs(condition, refs);
+		// (EliminateOuterJoin: a condition that a row of NULLs fails removes the rows an outer join adds for that side)
+		auto rejects_nulls = [&]() {
+			auto over_nulls = condition.Copy();
+			std::function<void(ExprP &)> replace = [&](ExprP &e) {
+				if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					e = make_uniq<BoundConstantExpression>(Value(e->GetReturnType()));
+					return;
+				}
+				ExpressionIterator::EnumerateChildren(*e, replace);
+			};
+			replace(over_nulls);
+			Value value;
+			return over_nulls->IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, *over_nulls, value) &&
+			       (value.IsNull() || (value.type().id() == LogicalTypeId::BOOLEAN && !BooleanValue::Get(value)));
+		};
+		LogicalOperator *side = nullptr;
+		for (idx_t i = 0; i < 2 && !side && !refs.empty(); i++) {
+			auto bindings = current->children[i]->GetColumnBindings();
+			bool all = true;
+			for (auto &ref : refs) {
+				all = all && std::find(bindings.begin(), bindings.end(), ref) != bindings.end();
+			}
+			if (all && ((i == 0 ? left : right) || (outer && rejects_nulls()))) {
+				side = current->children[i].get();
+			}
+		}
+		if (!side) {
+			return nullptr;
+		}
+		current = side;
+	}
+}
+
+//! The projection ExtractWindowExpressions puts below `window`, over its child: the select items without a window
+//! function, the other items' columns, and every partition key, sort key and argument that is no column. The
+//! projection below the window's child that it merges with, or nullptr
+static LogicalProjection *WindowInputProducer(UpCastState &state, LogicalWindow &window, LogicalOperator *parent) {
+	if (!parent || parent->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return nullptr;
+	}
+	vector<ColumnBinding> refs;
+	std::set<std::pair<idx_t, idx_t>> attributes;
+	for (auto &item : parent->expressions) {
+		vector<ColumnBinding> read;
+		CollectColumnRefs(*item, read);
+		bool over_window = item->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+		for (auto &ref : read) {
+			over_window = over_window || ref.table_index == window.window_index;
+		}
+		for (auto &ref : read) {
+			if (ref.table_index == window.window_index) {
+				continue;
+			}
+			if (over_window) {
+				attributes.emplace(ref.table_index.index, idx_t(ref.column_index));
+			} else {
+				refs.push_back(ref);
+			}
+		}
+	}
+	vector<const Expression *> inputs; // (one entry for equal inputs)
+	for (auto &expr : window.expressions) {
+		ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &input) {
+			for (auto &other : inputs) {
+				if (other->Equals(input)) {
+					return;
+				}
+			}
+			inputs.push_back(&input);
+			if (input.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = input.Cast<BoundColumnRefExpression>().Binding();
+				attributes.emplace(ref.table_index.index, idx_t(ref.column_index));
+			} else {
+				CollectColumnRefs(input, refs);
+			}
+		});
+	}
+	for (auto &column : attributes) {
+		refs.emplace_back(TableIndex(column.first), ProjectionIndex(column.second));
+	}
+	return CollapsingProducer(state, *window.children[0], refs);
+}
+
 //! `sort_only`: the columns of this projection that only the ORDER BY above it reads: Spark computes them in the Sort,
 //! from the columns of the projection
 static void CombineConcatsPlan(ConcatState &state, LogicalOperator &op, LogicalOperator *parent,
@@ -25466,6 +26067,25 @@ static void CombineConcatsPlan(ConcatState &state, LogicalOperator &op, LogicalO
 			refs.emplace_back(TableIndex(column.first), ProjectionIndex(column.second));
 		}
 		auto scope = direct;
+		if (direct.child && direct.child->type == LogicalOperatorType::LOGICAL_WINDOW) {
+			// (an item without a window function is computed below the Window, with the window functions' inputs)
+			auto &window = direct.child->Cast<LogicalWindow>();
+			local = PushOverLocalData(*window.children[0]);
+			scope.producer = local ? nullptr : WindowInputProducer(state.up_casts, window, &op);
+			scope.child = window.children[0].get();
+			for (auto &item : projection.expressions) {
+				vector<ColumnBinding> read;
+				CollectColumnRefs(*item, read);
+				bool over_window = false;
+				for (auto &ref : read) {
+					over_window = over_window || ref.table_index == window.window_index;
+				}
+				if (!local) {
+					rewrite(item, over_window ? direct : scope);
+				}
+			}
+			return;
+		}
 		scope.producer = direct.child ? CollapsingProducer(state.up_casts, *direct.child, refs) : nullptr;
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			if (!computed(i)) {
@@ -25501,20 +26121,40 @@ static void CombineConcatsPlan(ConcatState &state, LogicalOperator &op, LogicalO
 	}
 	case LogicalOperatorType::LOGICAL_FILTER:
 		if (!local) {
-			for (auto &expr : op.expressions) {
+			std::function<void(ExprP &)> condition = [&](ExprP &expr) {
+				if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+					for (auto &part : expr->Cast<BoundConjunctionExpression>().GetChildrenMutable()) {
+						condition(part);
+					}
+					return;
+				}
 				auto scope = direct;
 				scope.filter = true;
-				scope.producer = FilteredProducer(state.up_casts, *direct.child, *expr);
+				if (auto side = FilteredJoinSide(state.builder.context, *direct.child, *expr)) {
+					if (side != direct.child && PushOverLocalData(*side)) {
+						return;
+					}
+					scope.child = side;
+					scope.producer = FilteredProducer(state.up_casts, *side, *expr);
+				}
 				rewrite(expr, scope);
+			};
+			for (auto &expr : op.expressions) {
+				condition(expr);
 			}
 		}
 		return;
 	case LogicalOperatorType::LOGICAL_WINDOW:
-	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
-		if (local || op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
-			return;
+		if (!local && direct.child) {
+			auto scope = direct;
+			scope.producer = WindowInputProducer(state.up_casts, op.Cast<LogicalWindow>(), parent);
+			for (auto &expr : op.expressions) {
+				ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &input) { rewrite(input, scope); });
+			}
 		}
-		break;
+		return;
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		return;
 	default:
 		break;
 	}
@@ -25633,6 +26273,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		push_local_ctes = &local_ctes;
 		ResolveMapLookupMarkersPlan(*plan);
 		push_local_ctes = saved;
+	}
+	if (input.context.registered_state->Get<SparkDecimalColumnState>("spark_decimal_column")) {
+		Builder decimals(input.context);
+		DecimalFormPlan(decimals, *plan);
 	}
 	DemoteCallMarksPlan(input.context, *plan);
 	CalendarDistinctPlan(*plan);
@@ -26291,12 +26935,14 @@ ExprP CalendarNumOperation(Builder &b, bool divide, bool exact, ExprP interval, 
 }
 
 //! An untyped NULL next to a TINYINT or SMALLINT is of that type (Spark's NullType widens to the other operand:
-//! 1S + NULL is SMALLINT); DuckDB would widen the pair to INTEGER
-void SmallIntegralNullOperand(FunctionBindExpressionInput &input) {
+//! 1S + NULL is SMALLINT); DuckDB would widen the pair to INTEGER. A FLOAT's stays a FLOAT, also under ANSI, where an
+//! integer next to a FLOAT makes a DOUBLE
+void NarrowNullOperand(FunctionBindExpressionInput &input) {
 	for (idx_t i = 0; i < 2; i++) {
 		auto &other = input.children[1 - i]->GetReturnType();
 		if (IsNull(Normalize(input.children[i]->GetReturnType())) &&
-		    (other.id() == LogicalTypeId::TINYINT || other.id() == LogicalTypeId::SMALLINT)) {
+		    (other.id() == LogicalTypeId::TINYINT || other.id() == LogicalTypeId::SMALLINT ||
+		     other.id() == LogicalTypeId::FLOAT)) {
 			input.children[i] = make_uniq<BoundConstantExpression>(Value(other));
 		}
 	}
@@ -26313,7 +26959,7 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		// NULL + NULL: both untyped operands are DOUBLE in Spark
 		return b.NullOf(LogicalType::DOUBLE);
 	}
-	SmallIntegralNullOperand(input);
+	NarrowNullOperand(input);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
 	if (InSparkDialect(input.context)) {
@@ -27725,7 +28371,7 @@ ExprP BindRemainderImpl(FunctionBindExpressionInput &input) {
 	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
 	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
-	SmallIntegralNullOperand(input);
+	NarrowNullOperand(input);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
 	if (IsNull(left->GetReturnType()) && IsNull(right->GetReturnType())) {
@@ -29686,7 +30332,9 @@ ExprP BindPmod(FunctionBindExpressionInput &input) {
 	auto sum = b.Spark("add", remainder->Copy(), divisor->Copy());
 	auto shifted = b.Spark("remainder", std::move(sum), std::move(divisor));
 	if (shifted->GetReturnType() != type) {
-		shifted = SparkCast(b, std::move(shifted), type);
+		// Pmod's CheckOverflow: a DECIMAL that does not fit the remainder's type raises under ANSI
+		shifted = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(shifted), type)
+		                                     : SparkCast(b, std::move(shifted), type);
 	}
 	return b.Case(std::move(negative), std::move(shifted), std::move(remainder));
 }
@@ -30015,7 +30663,7 @@ ExprP BindPositive(FunctionBindExpressionInput &input) {
 }
 
 ExprP BitwiseOperands(Builder &b, FunctionBindExpressionInput &input, ExprP &right) {
-	SmallIntegralNullOperand(input);
+	NarrowNullOperand(input);
 	auto left = Arg(input, 0);
 	right = Arg(input, 1);
 	auto lt = Normalize(left->GetReturnType());
@@ -31275,9 +31923,8 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 					// IS [NOT] NULL reads it as not nullable (null_test_operand), the dialect's own guards (an ANSI
 					// cast's input check) see the NULL it is
 					auto element = ListType::GetChildType(type);
-					ScalarFunction tag(Identifier("spark_null_item"), {element}, element, NullItemKernel);
-					tag.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-					return b.Kernel(tag, make_uniq<BoundConstantExpression>(Value(element)));
+					auto guard = NullItemGuard(b, *base);
+					return NullItemWithGuard(b, std::move(guard), element);
 				}
 			}
 		}
