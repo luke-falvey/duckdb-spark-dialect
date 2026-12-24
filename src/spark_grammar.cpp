@@ -3055,14 +3055,13 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			                      NumericCast<int32_t>(args.size()));
 		}
 		vector<pair<string, ExprPtr>> fields;
-		bool has_subquery = ContainsSubquery(*args[0]);
 		for (auto &arg : args) {
 			// JsonTuple: every argument must be a string (json_tuple_arg checks the bound type)
 			arg = SparkCall("json_tuple_arg", std::move(arg));
 		}
 		for (idx_t i = 1; i < args.size(); i++) {
 			fields.emplace_back("c" + to_string(i - 1),
-			                    SparkCall(has_subquery ? string("json_tuple_field") + SUBQUERY_MACRO_SUFFIX : "json_tuple_field", args[0]->Copy(), std::move(args[i])));
+			                    SparkCall("json_tuple_field", args[0]->Copy(), std::move(args[i])));
 		}
 		vector<ExprPtr> rows;
 		rows.push_back(StructPack(std::move(fields)));

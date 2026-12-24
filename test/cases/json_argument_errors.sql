@@ -33,3 +33,5 @@ SELECT json_tuple(j, 'a', 'b') AS v FROM VALUES ('{"a": 1}') AS t(j)
 SELECT json_tuple(j, 'a', 'b') AS (v) FROM VALUES ('{"a": 1}') AS t(j)
 
 SELECT json_tuple(j, 'a', 'b') FROM VALUES ('{"a": 1}') AS t(j)
+
+SELECT json_tuple((SELECT '{"a": 1, "b": 2}'), 'a', 'b') AS (x, y), get_json_object((SELECT '{"a": 1'), '$.a') AS bad, json_array_length((SELECT '[1, 2]')) AS n
