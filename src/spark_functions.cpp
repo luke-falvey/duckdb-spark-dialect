@@ -32592,6 +32592,14 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 			    (constant_index.GetValue<int64_t>() < 0 ||
 			     constant_index.GetValue<int64_t>() >=
 			         int64_t(base->Cast<BoundFunctionExpression>().GetChildren().size()));
+			// (array() under legacy.createEmptyCollectionUsingStringType: an empty constant, any index out of range)
+			bool empty_constructor = binding && base->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+			                         ListType::GetChildType(type).id() == LogicalTypeId::VARCHAR &&
+			                         !base->Cast<BoundConstantExpression>().GetValue().IsNull() &&
+			                         ListValue::GetChildren(base->Cast<BoundConstantExpression>().GetValue()).empty();
+			not_nullable = not_nullable || (empty_constructor && idx->IsFoldable() && !idx->IsVolatile() &&
+			                                ExpressionExecutor::TryEvaluateScalar(context, *idx, constant_index) &&
+			                                !constant_index.IsNull());
 			// any other index (a column too) with elements that are not nullable (arrayContainsNull is false)
 			not_nullable = not_nullable || IsListValueOfNonNullable(*base);
 			// (split('a,b', ',')[5] in a branch raises where array('a', 'b')[5] is NULL: only the array constructor is
@@ -32608,7 +32616,8 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 				return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 				       e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value";
 			};
-			bool call = binding && base->IsFoldable() && !base->IsVolatile() && !constructor_or_conditional(*base);
+			bool call = binding && base->IsFoldable() && !base->IsVolatile() && !empty_constructor &&
+			            !constructor_or_conditional(*base);
 			ScalarFunction check(Identifier(call ? "spark_ansi_index_of_call" : "spark_ansi_index"),
 			                     {LogicalType::BIGINT, LogicalType::BIGINT},
 			                     LogicalType::BIGINT, AnsiIndexKernel);
