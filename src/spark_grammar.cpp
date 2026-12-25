@@ -7878,15 +7878,305 @@ void OrderUsingSideStars(SelectNode &select) {
 
 bool IsSparkAggregateName(const string &name);
 
-//! GROUP BY of a query block with nested windows (LiftNestedWindows): the grouping and the aggregates move into a
-//! derived table below the windows, SELECT <group> AS __spark_gN, <aggregate> AS __spark_gM FROM ... GROUP BY <group>.
-//! False, and nothing changed, where the block needs more than its grouping expressions as written (HAVING, GROUPING
-//! SETS, an ordinal, a select alias or ALL as a group, no group at all)
+bool ContainsGroupingFunction(const ParsedExpression &expr);
+
+//! The grouping columns and aggregates of a query block whose grouping moved into a derived table (`below`, the
+//! relation __spark_grouped): Read replaces them, in an expression above it, by the derived table's columns
+struct GroupedColumns {
+	GroupedColumns(SelectNode &below_p, const TableRef *from, idx_t &counter_p) : below(below_p), counter(counter_p) {
+		if (from) {
+			FromQualifiers(*from, relations);
+		}
+		for (auto &item : below.select_list) {
+			auto key = item->Copy();
+			key->ClearAlias();
+			known.emplace_back(std::move(key), item->GetAlias());
+		}
+	}
+
+	SelectNode &below;
+	idx_t &counter;
+	unordered_set<string> relations;
+	vector<pair<ExprPtr, Identifier>> known;
+
+	//! g and t.g, where t is a relation of the FROM clause
+	static bool SameColumn(const ParsedExpression &a, const ParsedExpression &b, const unordered_set<string> &relations) {
+		if (a.GetExpressionClass() != ExpressionClass::COLUMN_REF || b.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			return false;
+		}
+		auto &left = a.Cast<ColumnRefExpression>();
+		auto &right = b.Cast<ColumnRefExpression>();
+		if (left.IsQualified() == right.IsQualified() || !(left.GetColumnName() == right.GetColumnName())) {
+			return false;
+		}
+		auto &names = (left.IsQualified() ? left : right).ColumnNames();
+		return relations.count(StringUtil::Lower(names[names.size() - 2].GetIdentifierName())) > 0;
+	}
+
+	bool Same(const ParsedExpression &a, const ParsedExpression &b) const {
+		return a.Equals(b) || SameColumn(a, b, relations);
+	}
+
+	Identifier Add(ExprPtr expr) {
+		// (a grouping column keeps its name, which ORDER BY may read)
+		bool plain = expr->GetExpressionClass() == ExpressionClass::COLUMN_REF;
+		auto name = plain ? expr->Cast<ColumnRefExpression>().GetColumnName()
+		                  : Identifier("__spark_g" + to_string(counter++));
+		for (auto &entry : known) {
+			if (entry.second == name) {
+				name = Identifier("__spark_g" + to_string(counter++));
+				break;
+			}
+		}
+		auto key = expr->Copy();
+		key->ClearAlias();
+		expr->SetAlias(name);
+		below.select_list.push_back(std::move(expr));
+		known.emplace_back(std::move(key), name);
+		return name;
+	}
+
+	void Read(ExprPtr &expr) {
+		auto alias = expr->GetAlias();
+		expr->ClearAlias();
+		for (auto &entry : known) {
+			if (Same(*entry.first, *expr)) {
+				expr = make_uniq<ColumnRefExpression>(entry.second);
+				expr->SetAlias(alias);
+				return;
+			}
+		}
+		if (expr->GetExpressionType() == ExpressionType::GROUPING_FUNCTION ||
+		    (expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
+		     IsSparkAggregateName(expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName()))) {
+			auto name = Add(std::move(expr));
+			expr = make_uniq<ColumnRefExpression>(name);
+			expr->SetAlias(alias);
+			return;
+		}
+		expr->SetAlias(alias);
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { Read(child); });
+	}
+
+	//! ORDER BY of the block: qualified grouping columns and grouping() (an unqualified name is the select list's or
+	//! the derived table's column; another aggregate stays unresolved, as in Spark)
+	void ReadOrder(ExprPtr &expr) {
+		bool qualified = expr->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		                 expr->Cast<ColumnRefExpression>().IsQualified();
+		if (qualified || expr->GetExpressionType() == ExpressionType::GROUPING_FUNCTION) {
+			Read(expr);
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { ReadOrder(child); });
+	}
+};
+
+//! What a HAVING condition reads (PlaceHaving)
+struct HavingReferences {
+	bool grouping_column = false;    //! a grouping column, by its own name
+	bool select_alias = false;       //! the alias of a select item without an aggregate or grouping()
+	bool aggregate = false;          //! an aggregate call, the alias of an aggregate, grouping_id()
+	bool aggregate_call = false;     //! an aggregate call
+	bool unresolved_argument = false; //! ... that reads a column the aggregated rows do not have
+	bool grouping_call = false;      //! grouping(g)
+	bool window_alias = false;       //! the alias of a window function
+	bool window_call = false;
+	bool unresolved = false; //! a column that is none of these
+	bool unknown = false;    //! something this analysis does not read (a lambda, an ambiguous alias)
+	string unresolved_name;
+};
+
+bool ContainsAggregateCall(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	             IsSparkAggregateName(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { found = found || ContainsAggregateCall(child); });
+	return found;
+}
+
+//! Collect what a HAVING condition reads, and replace the aliases of select items by their expressions
+void ReadHaving(SelectNode &node, ExprPtr &expr, const unordered_set<string> &relations, HavingReferences &refs,
+                bool in_aggregate = false) {
+	switch (expr->GetExpressionClass()) {
+	case ExpressionClass::WINDOW:
+		refs.window_call = true;
+		return;
+	case ExpressionClass::LAMBDA:
+		refs.unknown = true;
+		return;
+	case ExpressionClass::COLUMN_REF: {
+		auto &column = expr->Cast<ColumnRefExpression>();
+		if (!column.IsQualified()) {
+			optional_ptr<ParsedExpression> found;
+			for (auto &item : node.select_list) {
+				if (item->GetAlias().empty() || !(item->GetAlias() == column.GetColumnName())) {
+					continue;
+				}
+				if (found) {
+					refs.unknown = true;
+					return;
+				}
+				found = item.get();
+			}
+			bool itself = found && found->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			              found->Cast<ColumnRefExpression>().GetColumnName() == column.GetColumnName();
+			if (found && !itself) {
+				if (ContainsWindow(*found)) {
+					refs.window_alias = true;
+					refs.unresolved_name = column.GetColumnName().GetIdentifierName();
+					return;
+				}
+				if (ContainsAggregateCall(*found) || ContainsGroupingFunction(*found)) {
+					refs.aggregate = true;
+				} else {
+					refs.select_alias = true;
+				}
+				if (!in_aggregate) {
+					expr = found->Copy();
+					expr->ClearAlias();
+				}
+				return;
+			}
+		}
+		for (auto &group : node.groups.group_expressions) {
+			if (group->Equals(*expr) || GroupedColumns::SameColumn(*group, *expr, relations)) {
+				refs.grouping_column = true;
+				return;
+			}
+		}
+		auto &names = column.ColumnNames();
+		if (!column.IsQualified() || relations.count(StringUtil::Lower(names[0].GetIdentifierName()))) {
+			refs.unresolved = true;
+			refs.unresolved_name = column.GetColumnName().GetIdentifierName();
+		} else {
+			refs.unknown = true; // a struct field, a column of an enclosing query
+		}
+		return;
+	}
+	default:
+		break;
+	}
+	if (expr->GetExpressionType() == ExpressionType::GROUPING_FUNCTION) {
+		refs.aggregate = true;
+		refs.grouping_call = true;
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto name = expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+		if (StringUtil::CIEquals(name, "grouping_id_result")) {
+			refs.aggregate = true;
+			return;
+		}
+		if (IsSparkAggregateName(name)) {
+			refs.aggregate = true;
+			refs.aggregate_call = true;
+			HavingReferences argument;
+			ParsedExpressionIterator::EnumerateChildren(
+			    *expr, [&](ExprPtr &child) { ReadHaving(node, child, relations, argument, true); });
+			refs.grouping_column = refs.grouping_column || argument.grouping_column;
+			refs.unknown = refs.unknown || argument.unknown;
+			if (argument.unresolved) {
+				refs.unresolved_argument = true;
+				refs.unresolved_name = argument.unresolved_name;
+			}
+			return;
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](ExprPtr &child) { ReadHaving(node, child, relations, refs, in_aggregate); });
+}
+
+//! HAVING of a query block with window functions. Spark filters the aggregated rows below the windows, except over
+//! GROUPING SETS, ROLLUP or CUBE: a condition without an aggregate or grouping_id() is resolved after the windows are
+//! extracted and filters their result (live 3.5.10: SELECT g, sum(sum(x)) OVER (ORDER BY g) FROM t GROUP BY ROLLUP(g)
+//! HAVING g > 1 counts the removed rows). It becomes a QUALIFY here. With nested windows the condition is resolved
+//! against the aggregated columns only: an aggregate call in it is an error.
+void PlaceHaving(SelectNode &node, bool grouping_sets, bool nested) {
+	if (!node.having || (!nested && !grouping_sets)) {
+		return;
+	}
+	unordered_set<string> relations;
+	if (node.from_table) {
+		FromQualifiers(*node.from_table, relations);
+	}
+	HavingReferences refs;
+	auto condition = node.having->Copy();
+	ReadHaving(node, condition, relations, refs);
+	if (nested) {
+		if (refs.window_call) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1034] It is not allowed to use window functions inside HAVING clause.");
+		}
+		if (refs.unknown) {
+			throw ParserException("[UNSUPPORTED_FEATURE] spark_dialect does not support this HAVING condition in a query "
+			                      "with a window function inside a window definition; compute the inner window in a "
+			                      "subquery");
+		}
+		if (refs.unresolved && node.groups.group_expressions.empty()) {
+			throw BinderException("[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or turn "
+			                      "it into the window functions using OVER clauses.");
+		}
+		if (refs.unresolved || (!grouping_sets && (refs.unresolved_argument || refs.window_alias))) {
+			throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
+			                      "cannot be resolved.",
+			                      refs.unresolved_name);
+		}
+		if (refs.grouping_call) {
+			throw BinderException("[GROUPING_COLUMN_MISMATCH] Column of grouping can't be found in grouping columns.");
+		}
+		if (grouping_sets && refs.grouping_column && refs.aggregate) {
+			throw BinderException("[MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_APPEAR_IN_OPERATION] The HAVING condition reads "
+			                      "a grouping column and an aggregate, in a query with a window function inside a window "
+			                      "definition over GROUPING SETS, ROLLUP or CUBE.");
+		}
+		if (refs.window_alias || refs.unresolved_argument) {
+			throw BinderException("[MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT] Resolved attribute(s) \"%s\" "
+			                      "missing from the input of the HAVING condition.",
+			                      refs.unresolved_name);
+		}
+		if (refs.aggregate_call) {
+			throw BinderException("[INVALID_WHERE_CONDITION] The WHERE condition \"%s\" contains invalid expressions.",
+			                      node.having->ToString());
+		}
+		node.having = condition->Copy();
+	}
+	bool above = grouping_sets && !refs.aggregate && !refs.window_alias && !refs.window_call && !refs.unresolved &&
+	             !refs.unknown && (refs.grouping_column || refs.select_alias);
+	if (!above) {
+		return;
+	}
+	node.having.reset();
+	node.qualify = node.qualify ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+	                                                               std::move(node.qualify), std::move(condition))
+	                            : std::move(condition);
+}
+
+//! PlaceHaving for a query block whose select list has window functions
+void PlaceWindowHaving(SelectNode &node, bool grouping_sets) {
+	if (!node.having) {
+		return;
+	}
+	bool window = false, nested = false;
+	for (auto &item : node.select_list) {
+		window = window || ContainsWindow(*item);
+		nested = nested || ContainsNestedWindow(*item);
+	}
+	if (window) {
+		PlaceHaving(node, grouping_sets, nested);
+	}
+}
+
+//! GROUP BY of a query block with nested windows (LiftNestedWindows): the grouping, its HAVING and the aggregates move
+//! into a derived table below the windows, SELECT <group> AS __spark_gN, <aggregate> AS __spark_gM FROM ... GROUP BY
+//! <group>. False, and nothing changed, where the block needs more than its grouping expressions as written (a select
+//! alias or ALL as a group)
 bool GroupBelowWindows(SelectNode &node, vector<ExprPtr> &lifted, idx_t &local) {
 	auto &groups = node.groups.group_expressions;
 	// GROUP BY 1: the select item, where no window is in it
 	for (auto &group : groups) {
-		if (group->GetExpressionClass() != ExpressionClass::CONSTANT || node.groups.grouping_sets.size() > 1) {
+		if (group->GetExpressionClass() != ExpressionClass::CONSTANT) {
 			continue;
 		}
 		auto value = group->Cast<ConstantExpression>().GetLiteral().ToValue();
@@ -7901,13 +8191,18 @@ bool GroupBelowWindows(SelectNode &node, vector<ExprPtr> &lifted, idx_t &local) 
 		group = item->Copy();
 		group->ClearAlias();
 	}
-	if (node.having || node.groups.grouping_sets.size() > 1 || groups.empty() || !node.from_table ||
-	    node.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
+	if (!node.from_table || node.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
 		return false;
 	}
-	for (auto &group : groups) {
+	for (idx_t i = 0; i < groups.size(); i++) {
+		auto &group = groups[i];
 		if (group->GetExpressionClass() == ExpressionClass::CONSTANT || group->HasSubquery()) {
 			return false;
+		}
+		for (idx_t k = 0; k < i && node.groups.grouping_sets.size() > 1; k++) {
+			if (groups[k]->Equals(*group)) {
+				return false; // (the sets name two columns: ROLLUP(1, g))
+			}
 		}
 		if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
 		    !group->Cast<ColumnRefExpression>().IsQualified()) {
@@ -7930,64 +8225,50 @@ bool GroupBelowWindows(SelectNode &node, vector<ExprPtr> &lifted, idx_t &local) 
 		}
 	}
 	auto below = make_uniq<SelectNode>();
-	vector<pair<ExprPtr, Identifier>> known;
-	auto column = [&](ExprPtr expr) {
-		// (a grouping column keeps its name, which ORDER BY may read)
-		bool plain = expr->GetExpressionClass() == ExpressionClass::COLUMN_REF;
-		auto name = plain ? expr->Cast<ColumnRefExpression>().GetColumnName()
-		                  : Identifier("__spark_g" + to_string(local++));
-		for (auto &entry : known) {
-			if (entry.second == name) {
-				name = Identifier("__spark_g" + to_string(local++));
-				break;
-			}
-		}
-		auto key = expr->Copy();
-		key->ClearAlias();
-		expr->SetAlias(name);
-		below->select_list.push_back(std::move(expr));
-		known.emplace_back(std::move(key), name);
-		return name;
-	};
+	GroupedColumns columns(*below, node.from_table.get(), local);
 	for (auto &group : groups) {
-		column(group->Copy());
+		columns.Add(group->Copy());
 	}
-	std::function<void(ExprPtr &)> read = [&](ExprPtr &expr) {
-		auto alias = expr->GetAlias();
-		expr->ClearAlias();
-		for (auto &entry : known) {
-			if (ParsedExpression::Equals(entry.first, expr)) {
-				expr = make_uniq<ColumnRefExpression>(entry.second);
-				expr->SetAlias(alias);
-				return;
-			}
-		}
-		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
-		    IsSparkAggregateName(expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
-			auto name = column(std::move(expr));
-			expr = make_uniq<ColumnRefExpression>(name);
-			expr->SetAlias(alias);
-			return;
-		}
-		expr->SetAlias(alias);
-		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { read(child); });
-	};
 	for (auto &item : node.select_list) {
 		auto name = item->GetName();
-		read(item);
+		columns.Read(item);
 		if (item->GetAlias().empty()) {
 			item->SetAlias(Identifier(name));
 		}
 	}
 	for (auto &window : lifted) {
-		read(window);
+		columns.Read(window);
 	}
 	if (node.qualify) {
-		read(node.qualify);
+		columns.Read(node.qualify);
+	}
+	if (groups.empty()) {
+		// an aggregate without GROUP BY: every column is inside an aggregate
+		std::function<void(const ParsedExpression &)> check = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::LAMBDA) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			    !StringUtil::StartsWith(expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), "__spark_")) {
+				throw BinderException("[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or turn "
+				                      "it into the window functions using OVER clauses.");
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, check);
+		};
+		for (auto &item : node.select_list) {
+			check(*item);
+		}
+		for (auto &window : lifted) {
+			check(*window);
+		}
+		if (below->select_list.empty()) {
+			columns.Add(make_uniq<FunctionExpression>(Identifier("count_star"), vector<ExprPtr>())); // (HAVING alone)
+		}
 	}
 	below->from_table = std::move(node.from_table);
 	below->where_clause = std::move(node.where_clause);
 	below->groups = std::move(node.groups);
+	below->having = std::move(node.having);
 	node.groups = GroupByNode();
 	auto statement = make_uniq<SelectStatement>();
 	statement->node = std::move(below);
@@ -8006,9 +8287,15 @@ void LiftNestedWindows(SelectNode &node) {
 		return;
 	}
 	bool grouped = !node.groups.group_expressions.empty() || !node.groups.grouping_sets.empty() || node.having;
+	for (auto &item : node.select_list) {
+		grouped = grouped || ContainsAggregateCall(*item);
+	}
+	for (auto &window : lifted) {
+		grouped = grouped || ContainsAggregateCall(*window);
+	}
 	if (grouped && !GroupBelowWindows(node, lifted, local)) {
 		throw ParserException("[UNSUPPORTED_FEATURE] spark_dialect does not support a window function inside a window "
-		                      "definition in a query with GROUP BY or HAVING; compute the inner window in a subquery");
+		                      "definition with this GROUP BY; compute the inner window in a subquery");
 	}
 	// the outer query reads the source's columns through the derived table: it keeps the source's alias
 	Identifier alias;
@@ -8056,9 +8343,39 @@ void LiftNestedWindows(SelectNode &node) {
 	ExcludeHelperColumns(node, names);
 }
 
+//! ORDER BY of a query block whose grouping moved below its nested windows (GroupBelowWindows)
+void LiftGroupedOrderBy(SelectNode &node) {
+	if (node.modifiers.empty()) {
+		return;
+	}
+	auto *source = node.from_table.get();
+	SelectNode *below = nullptr;
+	while (source && source->type == TableReferenceType::SUBQUERY && source->alias == Identifier("__spark_grouped")) {
+		auto &query = source->Cast<SubqueryRef>().subquery;
+		if (!query || !query->node || query->node->type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		below = &query->node->Cast<SelectNode>();
+		source = below->from_table.get();
+	}
+	if (!below) {
+		return;
+	}
+	idx_t local = NextHelperRange();
+	GroupedColumns columns(*below, below->from_table.get(), local);
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				columns.ReadOrder(order.expression);
+			}
+		}
+	}
+}
+
 //! ORDER BY of a query block that LiftNestedWindows split over a join: its qualified references go through helper
 //! columns too (ORDER BY is attached to the query block after the block itself is transformed)
 void LiftOrderByReferences(SelectNode &node) {
+	LiftGroupedOrderBy(node);
 	if (node.modifiers.empty() || !node.from_table || node.from_table->type != TableReferenceType::SUBQUERY ||
 	    !node.from_table->alias.empty()) {
 		return;
@@ -10655,7 +10972,8 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			names_state->NoteAliases();
 		}
 		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
-		LiftNestedWindows(statement->node->Cast<SelectNode>());
+		PlaceWindowHaving(select, grouping_sets_syntax);
+		LiftNestedWindows(select);
 	}
 	return statement;
 }

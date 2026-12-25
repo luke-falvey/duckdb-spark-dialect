@@ -192,7 +192,7 @@ of them is an xfail entry, so a regression in them would not fail CI.
 | `INSERT` into a `USING parquet` table: CTAS is not checked for ancient datetimes, and `LEGACY` rebase is not emulated | PR #39, README |
 | `decorrelateSubqueryLegacyIncorrectCountHandling.enabled`: three shapes the rewrite does not cover | PR #36 |
 | `quotedRegexColumnNames`: further gaps listed in `test/settings/inventory.toml` | PR #41 |
-| A window function inside a window definition in a query with `HAVING`, `ROLLUP`, `CUBE` or `GROUPING SETS` raises UNSUPPORTED_FEATURE (a plain `GROUP BY` works); a correlated subquery over a join in that rewrite | README |
+| A window function inside a window definition in a query grouped by a select alias raises UNSUPPORTED_FEATURE (other `GROUP BY`, `HAVING` and `GROUPING SETS` forms work); a correlated subquery over a join in that rewrite | README |
 | A `*` argument (`concat(*)`) inside a correlated subquery whose `FROM` is itself a correlated subquery raises UNSUPPORTED_FEATURE; Spark rejects the statement too, with another class | `test/cases/star_arguments.sql` covers the rest |
 | A view body's `IN` subquery takes the ANSI string widening only when the outer statement has it too | README |
 | Under `legacy.timeParserPolicy=LEGACY`: Julian-calendar week fields before 1582-10-15 | README |

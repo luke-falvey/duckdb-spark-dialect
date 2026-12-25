@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "spark_catalog.hpp"
 #include <regex>
 #include <cmath>
 #include <cstdlib>
@@ -6326,6 +6327,27 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			SparkCreateMeta meta;
 			meta.items = injected_meta;
 			auto as_position = StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"), &meta);
+			if (WordAt(ts, i, "TABLE")) {
+				// CREATE TABLE t USING parquet LOCATION '...' without columns: Spark reads the schema from the files
+				idx_t k = i + 1;
+				if (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS")) {
+					k += 3;
+				}
+				RelationName(ts, k);
+				for (auto &item : meta.items) {
+					bool location = item.first == "location";
+					if (item.first == "options") {
+						for (auto &option : SparkMetaPairs(item.second)) {
+							location = location || StringUtil::CIEquals(option.first, "path");
+						}
+					}
+					if (location && (k == ts.size() || WordAt(ts, k, "USING")) && !OpAt(ts, k, "(") && as_position >= ts.size()) {
+						throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: CREATE TABLE without a column "
+						                      "list over a LOCATION or path (its schema comes from the files); out of scope of the "
+						                      "Spark dialects (docs/plans/full-parity-then-performance.md, section 2).");
+					}
+				}
+			}
 			if (WordAt(ts, i, "TABLE") && as_position < ts.size() && !WordAt(ts, as_position, "AS")) {
 				// CREATE TABLE t USING parquet SELECT ...: Spark's AS is optional before the query
 				MatcherToken as("AS", ts[as_position].offset, TokenType::KEYWORD);

@@ -88,6 +88,30 @@ def tuple_label_checks():
 
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
+_FILES = Path(__file__).resolve().parent / "cases"  # a directory with files
+_NEW = "create table t (id int) using parquet location '/nonexistent/spark_dialect_location'"
+_LOCATION_ERROR = ("error", "[UNSUPPORTED_FEATURE] The feature is not supported: ")
+LOCATION = [
+    ("existing_files", [], f"create table t (id int) using csv location '{_FILES}'", _LOCATION_ERROR),
+    ("existing_file_uri", [], f"create table t (id int) using csv location 'file://{_FILES}/arrays.sql'"
+     if (_FILES / "arrays.sql").exists() else f"create table t (id int) using csv location 'file://{_FILES}'",
+     _LOCATION_ERROR),
+    ("existing_path_option", [], f"create table t (id int) using csv options (header 'true', path '{_FILES}')",
+     _LOCATION_ERROR),
+    ("as_select", [], "create table t using parquet location '/nonexistent/x' as select 1 as id", _LOCATION_ERROR),
+    ("no_columns", [], "create table t using parquet location '/nonexistent/x'", _LOCATION_ERROR),
+    ("no_columns_path", [], "create table t using parquet options (path '/nonexistent/x')", _LOCATION_ERROR),
+    ("definition", [_NEW], "show columns in t", [["id"]]),
+    ("select", [_NEW], "select * from t", _LOCATION_ERROR),
+    ("subquery", [_NEW], "select 1 where exists (select * from t)", _LOCATION_ERROR),
+    ("insert", [_NEW], "insert into t values (1)", _LOCATION_ERROR),
+    ("insert_overwrite", [_NEW], "insert overwrite t values (1)", _LOCATION_ERROR),
+    ("view", [_NEW, "create temporary view v as select * from t"], "select * from v", _LOCATION_ERROR),
+    ("if_not_exists", ["create table t (id int) using parquet", "insert into t values (1)",
+                       f"create table if not exists t (id int) using parquet location '{_FILES}'"], "select * from t", [[1]]),
+    ("none", ["create table t (id int) using parquet", "insert into t values (1)"], "select * from t", [[1]]),
+]
+
 CHECKS = [
     *tuple_label_checks(),
     # the tokenizer's pending state is kept per tokenized text: a statement that parses other SQL while the outer text
@@ -591,6 +615,9 @@ CHECKS = [
     ("table_argument_many", None, ("script", ["reset current_dialect", "create table t as select 1 as c1",
      "set current_dialect='spark_strict'"], "select * from " + ", ".join(["range(table(t))"] * 300)),
      ("error", "[UNEXPECTED_INPUT_TYPE] Parameter 2 of function `range`"), ["spark_strict"]),
+    # a table with a LOCATION or path keeps its definition only (plan section 2, D1): never an empty table in place of the
+    # files. Spark runs these, so they have no golden
+    *((f"location_{name}", None, ("script", list(setup), sql), expected) for name, setup, sql, expected in LOCATION),
     # EXTRACT('year' FROM d): the Spark dialects take only an identifier as the field (PARSE_SYNTAX_ERROR at FROM);
     # their grammar change must leave DuckDB's default dialect, which also accepts a string field, as it is
     ("extract_string_field_default_dialect", None,

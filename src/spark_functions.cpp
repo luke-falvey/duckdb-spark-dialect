@@ -9,6 +9,7 @@
 #include "duckdb/common/operator/add.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "spark_dialect.hpp"
+#include "spark_catalog.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "spark_jdk17_fold.hpp"
@@ -17228,6 +17229,7 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	}
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
+		SparkCheckLocationPlan(input.context, *statement.plan);
 		Builder b(input.context);
 		if (statement.plan->type != LogicalOperatorType::LOGICAL_UPDATE &&
 		    statement.plan->type != LogicalOperatorType::LOGICAL_DELETE) {
