@@ -5350,19 +5350,10 @@ static void ApplyDeferredTokenEdits(Tokens &ts, vector<DeferredTokenEdit> &edits
 	edits.clear();
 }
 
-//! spark_strict: TABLE t / TABLE(t) as an argument of a table-valued function in FROM (`range(TABLE(t))`,
-//! `explode(collection => TABLE(v))`). Spark 3.5 passes the relation's rows as a struct, which range and the
-//! generators reject once the relation resolves (Spark expert, live 3.5.10): range's UNEXPECTED_INPUT_TYPE, a
-//! generator's DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; a relation no catalog has is TABLE_OR_VIEW_NOT_FOUND first.
-//! The call becomes spark_table_command_error(relation, message), which resolves the relation and raises: an edit in
-//! `edits`, applied after the scan (ts is unchanged here). `end` is the index of the call's ')'. Not for TABLE(query)
-//! (no relation to resolve) or another function. `comma_from` caches, per ',' already looked at, whether the item
-//! after it is a FROM item (the walk back stops at such a comma: linear in a list of many).
-template <class ENCLOSING>
-static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t &end,
-                                vector<DeferredTokenEdit> &edits, unordered_map<idx_t, bool> &comma_from) {
-	auto open = enclosing(i);
-	if (open == DConstants::INVALID_INDEX || open < 2 || !IsNameToken(ts[open - 1])) {
+//! Whether the call whose '(' is `open` is an item of a FROM clause. `comma_from` caches, per ',' already looked at,
+//! whether the item after it is one (the walk back stops at such a comma: linear in a list of many)
+static bool IsFromItemCall(const Tokens &ts, idx_t open, unordered_map<idx_t, bool> &comma_from) {
+	if (open < 2) {
 		return false;
 	}
 	bool from_item = WordAt(ts, open - 2, "FROM") || WordAt(ts, open - 2, "JOIN") || WordAt(ts, open - 2, "LATERAL");
@@ -5396,7 +5387,24 @@ static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing,
 		}
 		comma_from[open - 2] = from_item;
 	}
-	if (!from_item) {
+	return from_item;
+}
+
+//! spark_strict: TABLE t / TABLE(t) as an argument of a table-valued function in FROM (`range(TABLE(t))`,
+//! `explode(collection => TABLE(v))`). Spark 3.5 passes the relation's rows as a struct, which range and the
+//! generators reject once the relation resolves (Spark expert, live 3.5.10): range's UNEXPECTED_INPUT_TYPE, a
+//! generator's DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; a relation no catalog has is TABLE_OR_VIEW_NOT_FOUND first.
+//! The call becomes spark_table_command_error(relation, message), which resolves the relation and raises: an edit in
+//! `edits`, applied after the scan (ts is unchanged here). `end` is the index of the call's ')'. Not for TABLE(query)
+//! (no relation to resolve) of these. Another function is UNRESOLVABLE_TABLE_VALUED_FUNCTION.
+template <class ENCLOSING>
+static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t &end,
+                                vector<DeferredTokenEdit> &edits, unordered_map<idx_t, bool> &comma_from) {
+	auto open = enclosing(i);
+	if (open == DConstants::INVALID_INDEX || open < 2 || !IsNameToken(ts[open - 1])) {
+		return false;
+	}
+	if (!IsFromItemCall(ts, open, comma_from)) {
 		return false;
 	}
 	auto function = StringUtil::Lower(LiteralText(ts[open - 1]));
@@ -5404,7 +5412,13 @@ static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing,
 	                                               "inline",  "inline_outer",  "stack",      "json_tuple"};
 	bool range = function == "range";
 	if (!range && !GENERATORS.count(function)) {
-		return false;
+		if (OpAt(ts, open - 2, ".")) {
+			return false;
+		}
+		throw BinderException("[UNRESOLVABLE_TABLE_VALUED_FUNCTION] Could not resolve `%s` to a table-valued function. "
+		                      "Please make sure that `%s` is defined as a table-valued function and that all required "
+		                      "parameters are provided correctly.",
+		                      function, function);
 	}
 	// the relation: TABLE name or TABLE(name) (RelationName: quoted parts, spark_catalog dropped)
 	idx_t k = i + 1;
@@ -5419,14 +5433,18 @@ static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing,
 	if (relation.empty() || OpAt(ts, k, ".") || (parenthesized && !OpAt(ts, k, ")"))) {
 		return false;
 	}
-	if (range && !OpAt(ts, i - 1, "(")) {
-		return false; // (a table argument after another argument: its parameter number is not reproduced)
+	if (!parenthesized) {
+		throw ParserException("[INVALID_SQL_SYNTAX.INVALID_TABLE_FUNCTION_IDENTIFIER_ARGUMENT_MISSING_PARENTHESES] Invalid "
+		                      "SQL syntax: Syntax error: call to table-valued function is invalid because parentheses are "
+		                      "missing around the provided TABLE argument `%s`; please surround this with parentheses and "
+		                      "try again.",
+		                      relation);
 	}
 	if (!OpAt(ts, open, "(")) {
 		return false;
 	}
 	auto close = SkipParens(ts, open);
-	auto message = range ? "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range` requires the \"BIGINT\" type, "
+	auto message = range ? "[UNEXPECTED_INPUT_TYPE] Parameter 2 of function `range` requires the \"BIGINT\" type, "
 	                       "however the table argument {table} has the type \"STRUCT\"."
 	                     : "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"" + function +
 	                           "\" due to data type mismatch: the table argument {table} has the type \"STRUCT\".";
@@ -5464,6 +5482,7 @@ void StrictSparkSyntax(Tokens &ts) {
 		throw ParserException(QueryLocation(ts[i].offset, text.size()), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
 		                      text);
 	};
+	unordered_map<idx_t, bool> table_comma_from;
 	for (idx_t i = 1; i + 1 < ts.size(); i++) {
 		// table(t) in an expression is a call of a function `table` (TABLE is no reserved word in Spark); a table-valued
 		// function's argument (FROM f(TABLE(t))) is not
@@ -5478,8 +5497,7 @@ void StrictSparkSyntax(Tokens &ts) {
 					break;
 				}
 			}
-			if (open >= 3 && (WordAt(ts, open - 3, "FROM") || WordAt(ts, open - 3, "JOIN") ||
-			                  WordAt(ts, open - 3, "LATERAL") || WordAt(ts, open - 3, "VIEW"))) {
+			if (open >= 3 && (IsFromItemCall(ts, open - 1, table_comma_from) || WordAt(ts, open - 3, "VIEW"))) {
 				continue;
 			}
 			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
