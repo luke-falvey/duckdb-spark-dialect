@@ -450,7 +450,8 @@ def null_literal_rows(data):
     arguments of the probe (aggregate's zero against the probe's merge function)."""
     rows = []
     for fn, entry in sorted(data.items()):
-        if fn in NULL_SKIP or not re.fullmatch(r"[a-z_][a-z_0-9]*", fn):
+        # (sequence: an untyped NULL step is wrong for dates only, BindSequence checks it)
+        if fn in NULL_SKIP or fn == "sequence" or not re.fullmatch(r"[a-z_][a-z_0-9]*", fn):
             continue
         for arity, positions in sorted(entry.get("verdicts", {}).items(), key=lambda kv: int(kv[0])):
             slots = entry.get("arities", {}).get(arity, [])

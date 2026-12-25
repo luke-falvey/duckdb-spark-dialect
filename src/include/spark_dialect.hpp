@@ -69,6 +69,12 @@ idx_t SparkTokenizedStatements();
 //! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
 //! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
 bool SparkStatementSpan(const string *source, idx_t start, idx_t &end);
+//! The span of the tokenized statement `offset` lies in
+bool SparkEnclosingStatementSpan(const string *source, idx_t offset, idx_t &start, idx_t &end);
+//! The statement `text` parsed in the connection's dialect while a statement of kind `type` is bound (its text with a
+//! function's `*` argument written out as columns, spark_semantics.cpp ExpandStarCalls)
+unique_ptr<SQLStatement> SparkParseExpandedStatement(ClientContext &context, const string &text, StatementType type,
+                                                     const set<idx_t> &star_columns);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
 //! Runs `fn` on a thread with a stack of `stack_size` bytes (mapped lazily) and waits for it, rethrowing its

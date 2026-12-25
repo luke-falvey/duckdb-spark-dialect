@@ -404,8 +404,7 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - `SELECT ?` / `SELECT :p` without parameters raise `UNBOUND_SQL_PARAMETER` in `spark_strict`; the lenient dialect has
   DuckDB's missing-parameter error and does not parse `:p`.
 - `arr.f` of an array of structs (the array of each element's field) works for the columns of tables, views,
-  subqueries, CTEs and `VALUES`, also read from a correlated or `LATERAL` subquery. Beside a table function in the same
-  `FROM` clause it is still DuckDB's binder error.
+  subqueries, CTEs and `VALUES`, also read from a correlated or `LATERAL` subquery, or beside a table function.
 - `spark_strict` error classes differ from Spark's in 16 of 42,884 tested cases.
 - Errors that depend on the shape of the query: rare combinations raise where Spark returns a value, or the reverse.
   Those found have a Spark-checked example in [known_differences.toml](test/fuzz/known_differences.toml) or are listed
@@ -424,7 +423,6 @@ rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dia
 - `spark.sql.ansi.doubleQuotedIdentifiers` applies to qualified names too (`"t"."a"`, `t."a"`, `"t".*`).
 - With that setting off, `spark_strict` still accepts a double-quoted name after `FROM` / `JOIN` / `INTO` /
   `TABLE`, because DuckDB's Python client generates such statements (upstream U18, a duckdb-python change).
-- `TABLE(t)` as a function argument is a syntax error; Spark raises a type error (planned).
 - Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2. The owner decided
   against a second regex engine (D4), so these are accepted.
 - Every semantic setting the dialect does not emulate is rejected by `SET` with `SPARK_DIALECT_UNSUPPORTED_CONF`

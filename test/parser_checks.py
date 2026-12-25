@@ -590,7 +590,7 @@ CHECKS = [
     # many table arguments in one FROM list (linear: the parse scaling check's table_args shape)
     ("table_argument_many", None, ("script", ["reset current_dialect", "create table t as select 1 as c1",
      "set current_dialect='spark_strict'"], "select * from " + ", ".join(["range(table(t))"] * 300)),
-     ("error", "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range`"), ["spark_strict"]),
+     ("error", "[UNEXPECTED_INPUT_TYPE] Parameter 2 of function `range`"), ["spark_strict"]),
     # EXTRACT('year' FROM d): the Spark dialects take only an identifier as the field (PARSE_SYNTAX_ERROR at FROM);
     # their grammar change must leave DuckDB's default dialect, which also accepts a string field, as it is
     ("extract_string_field_default_dialect", None,

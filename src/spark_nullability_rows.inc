@@ -21,7 +21,8 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of an integral (Math.multiplyExact raises)"},
     {"kernel:spark_decimal64_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of a decimal (longValueExact raises)"},
     {"kernel:spark_decimal_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of a decimal (longValueExact raises)"},
-    {"list_concat", SparkNullRule::ANY, "the dialect's array_insert body (DuckDB's list_concat skips a NULL list)"},
+    {"list_concat", SparkNullRule::ANY, "DuckDB's list_concat skips a NULL list"},
+    {"array_insert_at", SparkNullRule::NEVER, "ArrayInsert over a non-NULL array and position (its macro's CASE tests both)"},
     // string
     {"||", SparkNullRule::CHILDREN, "Concat"},
     {"concat", SparkNullRule::CHILDREN, "Concat"},
@@ -180,5 +181,5 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     // the dialect's plumbing
     {"kernel:spark_to_string@@", SparkNullRule::CUSTOM, "Cast(_, StringType)"},
     {"invoke", SparkNullRule::CUSTOM, "the dialect's evaluate-once wrapper: its lambda over the arguments"},
-    {"error", SparkNullRule::CUSTOM, "ArrayInsert's index-0 branch (the dialect's raise)"},
+    {"error", SparkNullRule::CUSTOM, "Slice's error branches (the dialect's raise)"},
 };
