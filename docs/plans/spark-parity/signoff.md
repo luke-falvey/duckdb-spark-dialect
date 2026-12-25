@@ -192,9 +192,8 @@ of them is an xfail entry, so a regression in them would not fail CI.
 | `INSERT` into a `USING parquet` table: CTAS is not checked for ancient datetimes, and `LEGACY` rebase is not emulated | PR #39, README |
 | `decorrelateSubqueryLegacyIncorrectCountHandling.enabled`: three shapes the rewrite does not cover | PR #36 |
 | `quotedRegexColumnNames`: further gaps listed in `test/settings/inventory.toml` | PR #41 |
-| A window function inside a window definition in a query with `GROUP BY` / `HAVING` raises UNSUPPORTED_FEATURE; a correlated subquery over a join in that rewrite | README |
-| `agg(*)` (e.g. `collect_set(*)`) is not expanded to the table's columns | README |
-| `(x AS n, y)` row constructors are not parsed; `INSERT ... BY NAME` matches nested structs by position | README |
+| A window function inside a window definition in a query with `HAVING`, `ROLLUP`, `CUBE` or `GROUPING SETS` raises UNSUPPORTED_FEATURE (a plain `GROUP BY` works); a correlated subquery over a join in that rewrite | README |
+| A `*` argument (`concat(*)`) inside a correlated subquery whose `FROM` is itself a correlated subquery raises UNSUPPORTED_FEATURE; Spark rejects the statement too, with another class | `test/cases/star_arguments.sql` covers the rest |
 | A view body's `IN` subquery takes the ANSI string widening only when the outer statement has it too | README |
 | Under `legacy.timeParserPolicy=LEGACY`: Julian-calendar week fields before 1582-10-15 | README |
 | `CHAR` padding in an `IN` list that mixes CHAR columns with other strings pads per pair | README |
@@ -219,19 +218,26 @@ were added afterwards: `test/cases/combine_concats_join_window.sql`, `test/cases
 
 **Errors, error classes, names and planning time.**
 
-- Planning time, per level of nesting: `array_insert` through its position about 70x (0.3 s at depth 2, 20 s at 3) and
-  through its value about 20x, `slice` through its start 10x, the right side of `array_intersect` / `array_except` 6x. `array_intersect(array(si, id),
+- Planning time, per level of nesting: `slice` through its start 10x, the right side of `array_intersect` /
+  `array_except` 6x (`array_insert`, once 70x, is a native function since 2026-12-25: 0.04 s at depth 8). `array_intersect(array(si, id),
   array_insert(ai, 2, pmod(pmod(st.a, 3L), st.a)))` (seed 9204: 1.2 to 1.7 s) was fixed after sign-off: `pmod` binds its
   operands once.
-- A subquery NULL column next to a shared nested `array_insert` over-raises.
 - Planning time: nested `array_repeat` costs about 2x per level (0.15 s at depth 8, was 0.01 s); nested
   `map_zip_with`, `arrays_zip` and `map_concat` cost 4-6x per level (unchanged).
-- `scalarsubquery(...)` names a struct path of the enclosing query (`(SELECT st.a.b)`) without its column.
+- Two shapes still raise where Spark returns a value, because Spark's plan skips the evaluation:
+  `size(map(CAST(s AS TIMESTAMP), 2))` above a join, and under ANSI a `CASE` with equal branches that read a column,
+  inside `array_distinct` or a set function (both in `known_differences.toml`).
 
 Closed after sign-off (`test/cases/equal_branches_and_call_items.sql`, `test/cases/array_fields_outer_scope.sql`):
 `concat(ai, NULL)` in spark_strict, `concat(array_insert(ai, 0, 0), CAST(NULL AS ARRAY<INT>))`, the class of
 `transform(array(1), v -> v.k)`, `if(c, k + 1, 1 + k)` (equal canonicalized branches), ANSI `some(b AND x)`, the ANSI
 item of a folded call inside a branch (`split('a,b', ',')[5]`), and `arr.f` of a correlated or `LATERAL` column.
+
+Closed on 2026-12-25 (`test/cases/star_arguments.sql`, `evaluation_order_and_using_keys.sql`,
+`array_insert_windows_and_names.sql`, `operands_never_evaluated.sql`): a `*` among a function's arguments, repeated
+`USING` / `NATURAL` keys, `INSERT ... BY NAME` of nested structs, `(x AS n, y)`, windows nested in window definitions
+under `GROUP BY`, `arr.f` beside a table function, names of struct paths in scalar subqueries, `sequence(NULL, NULL)`,
+and 14 shapes in which the dialect evaluated, and raised in, an operand Spark never evaluates.
 
 **Open wrong value of sign-off seed 109204: closed afterwards.** Spark declares `array(vc)[2]` (an out-of-range literal
 item of the array constructor) not nullable under ANSI although it is NULL, so `coalesce(upper(array(vc)[2]), g)` is NULL

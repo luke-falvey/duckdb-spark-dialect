@@ -3860,22 +3860,101 @@ string SparkResolveRegexColumnNames(const string &name) {
 	}
 }
 
-//! raise_shared(message): raises `message` on every row it is evaluated on. error() without VOLATILE: a lambda body
-//! that calls error() makes its invoke() volatile (DuckDB's PropagateLambdaProperties), which folds, CSE and filter
-//! pushdown then skip; array_insert_shared (spark_macros.cpp), bound inside an invoke, raises through this instead.
-//! Constant folding of a constant call raises and is caught (TryEvaluateScalar), so the call stays for run time.
-static void RaiseSharedKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	UnifiedVectorFormat message;
-	args.data[0].ToUnifiedFormat(args.size(), message);
-	auto messages = UnifiedVectorFormat::GetData<string_t>(message);
-	for (idx_t i = 0; i < args.size(); i++) {
-		auto index = message.sel->get_index(i);
-		if (message.validity.RowIsValid(index)) {
-			throw InvalidInputException(messages[index].GetString());
+//! array_insert_at(a, p, v, legacy): ArrayInsert.nullSafeEval over a non-NULL array and position (the array_insert macro
+//! tests both for NULL first, so that neither the position nor the value is evaluated for a NULL array). `legacy`:
+//! spark.sql.legacy.negativeIndexInArrayInsert, a negative position counts from before the last element.
+static void ArrayInsertKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	static constexpr int64_t MAX_LENGTH = 2147483632; // ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+	auto count = args.size();
+	UnifiedVectorFormat lists, positions, legacy;
+	args.data[0].ToUnifiedFormat(count, lists);
+	args.data[1].ToUnifiedFormat(count, positions);
+	args.data[3].ToUnifiedFormat(count, legacy);
+	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(lists);
+	auto position_data = UnifiedVectorFormat::GetData<int64_t>(positions);
+	auto legacy_data = UnifiedVectorFormat::GetData<bool>(legacy);
+	auto constant = args.AllConstant();
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto result_entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	idx_t total = 0;
+	for (idx_t i = 0; i < count; i++) {
+		auto l = lists.sel->get_index(i), p = positions.sel->get_index(i), n = legacy.sel->get_index(i);
+		if (!lists.validity.RowIsValid(l) || !positions.validity.RowIsValid(p)) {
+			validity.SetInvalid(i);
+			result_entries[i] = list_entry_t(total, 0);
+			continue;
+		}
+		auto position = position_data[p];
+		if (position < 0 && legacy.validity.RowIsValid(n) && legacy_data[n]) {
+			position--;
+		}
+		if (position > MAX_LENGTH || position < -MAX_LENGTH) {
+			throw InvalidInputException("[_LEGACY_ERROR_TEMP_2159] Unsuccessful try to concat arrays with %lld elements due "
+			                            "to exceeding the array size limit %lld.",
+			                            (long long)(position < 0 ? -position : position), (long long)MAX_LENGTH);
+		}
+		if (position == 0) {
+			throw InvalidInputException("[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be either < 0 or "
+			                            "> 0 (the first element has index 1).");
+		}
+		auto size = position < 0 ? idx_t(-position) : idx_t(position);
+		auto length = MaxValue<idx_t>(entries[l].length + 1, size);
+		result_entries[i] = list_entry_t(total, length);
+		total += length;
+	}
+	ListVector::Reserve(result, total);
+	auto &target = ListVector::GetChildMutable(result);
+	// the elements, then the values, then one NULL, in one vector that the result picks from
+	auto &elements = ListVector::GetChild(args.data[0]);
+	auto element_count = ListVector::GetListSize(args.data[0]);
+	Vector source(ListType::GetChildType(result.GetType()), element_count + count + 1);
+	if (element_count > 0) {
+		VectorOperations::Copy(elements, source, element_count, 0, 0);
+	}
+	if (count > 0) {
+		VectorOperations::Copy(args.data[2], source, count, 0, element_count);
+	}
+	auto null_index = element_count + count;
+	FlatVector::SetNull(source, null_index, true);
+	SelectionVector pick(MaxValue<idx_t>(total, 1));
+	for (idx_t i = 0; i < count; i++) {
+		if (!validity.RowIsValid(i)) {
+			continue;
+		}
+		auto l = lists.sel->get_index(i), n = legacy.sel->get_index(i);
+		auto position = position_data[positions.sel->get_index(i)];
+		if (position < 0 && legacy.validity.RowIsValid(n) && legacy_data[n]) {
+			position--;
+		}
+		auto &entry = entries[l];
+		auto &out = result_entries[i];
+		// where the value goes, and where the array's first element goes (elements after the value move by one)
+		auto at = position > 0 ? idx_t(position - 1) : out.length - idx_t(-position);
+		auto pad = position < 0 ? out.length - entry.length - 1 : 0;
+		for (idx_t j = 0; j < out.length; j++) {
+			idx_t from = null_index;
+			if (j == at) {
+				from = element_count + i;
+			} else if (position > 0) {
+				auto element = j < at ? j : j - 1;
+				from = element < entry.length ? entry.offset + element : null_index;
+			} else if (at == 0) {
+				// (before the first element: the value, NULLs, the array)
+				from = j > pad ? entry.offset + (j - pad - 1) : null_index;
+			} else {
+				from = entry.offset + (j < at ? j : j - 1);
+			}
+			pick.set_index(out.offset + j, from);
 		}
 	}
-	result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	ConstantVector::SetNull(result, true);
+	if (total > 0) {
+		VectorOperations::Copy(source, target, pick, total, 0, 0);
+	}
+	ListVector::SetListSize(result, total);
+	if (constant) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 void RegisterSparkLibrary(ExtensionLoader &loader) {
@@ -3890,10 +3969,12 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	};
 	RegisterSparkStringKernels(loader);
 	{
-		ScalarFunction raise_shared(Identifier("raise_shared"), {LogicalType::VARCHAR}, LogicalType::SQLNULL,
-		                            RaiseSharedKernel);
-		raise_shared.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-		reg_fallible(std::move(raise_shared));
+		auto element = LogicalType::TEMPLATE("T");
+		ScalarFunction array_insert(Identifier("array_insert_at"),
+		                            {LogicalType::LIST(element), LogicalType::BIGINT, element, LogicalType::BOOLEAN},
+		                            LogicalType::LIST(element), ArrayInsertKernel);
+		array_insert.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		reg_fallible(std::move(array_insert));
 	}
 	{
 		ScalarFunction regex_column(Identifier("regex_column_match"),

@@ -912,6 +912,34 @@ ExprPtr TransformChain(PEGTransformer &t, ParseResult &pr, BUILD build) {
 	return result;
 }
 
+//! `a AND (false AND e)`: the parenthesized operand is decided by its leading literal, and Spark's ConstantFolding
+//! evaluates it whole, never e. DuckDB flattens the conjunctions, where e would be folded on its own (as Spark folds it
+//! in `a AND false AND e`), so the operand is kept as decided_conjunction(false, e): e is bound, not evaluated
+ExprPtr DecidedConjunction(ExprPtr operand, ExpressionType type) {
+	if (operand->GetExpressionClass() != ExpressionClass::CONJUNCTION || operand->GetExpressionType() != type) {
+		return operand;
+	}
+	auto &children = operand->Cast<ConjunctionExpression>().GetChildrenMutable();
+	auto &first = *children[0];
+	if (first.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return operand;
+	}
+	auto value = first.Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (value.IsNull() || value.type().id() != LogicalTypeId::BOOLEAN ||
+	    value.GetValue<bool>() != (type == ExpressionType::CONJUNCTION_OR)) {
+		return operand;
+	}
+	for (auto &child : children) {
+		if (child->HasSubquery() || child->IsWindow() || child->IsAggregate()) {
+			return operand;
+		}
+	}
+	auto location = operand->GetQueryLocation();
+	auto result = SparkCall("decided_conjunction", std::move(children));
+	result->SetQueryLocation(location);
+	return result;
+}
+
 //! a OR b OR ... / a AND b AND ...: one conjunction built from all operands (folding pairwise re-moves the left
 //! side's children at every step, quadratic in the chain length)
 ExprPtr TransformConjunctionChain(PEGTransformer &t, ParseResult &pr, ExpressionType type) {
@@ -925,7 +953,7 @@ ExprPtr TransformConjunctionChain(PEGTransformer &t, ParseResult &pr, Expression
 	operands.reserve(tails.size() + 1);
 	operands.push_back(std::move(first));
 	for (auto &tail_ref : tails) {
-		operands.push_back(Expr(t, AsList(tail_ref.get()).GetChild(1)));
+		operands.push_back(DecidedConjunction(Expr(t, AsList(tail_ref.get()).GetChild(1)), type));
 	}
 	return make_uniq<ConjunctionExpression>(type, std::move(operands));
 }
@@ -1625,6 +1653,36 @@ ExprPtr TransformExprMain(PEGTransformer &t, ParseResult &pr) {
 	return std::move(lambda);
 }
 
+ExprPtr StarCall(PEGTransformer &t, ParseResult &pr, ParsedExpression &expr);
+
+//! array(*), map(*), struct(*, 1): the constructor call with its stars (StarCall); nullptr without a star
+ExprPtr StarConstructor(PEGTransformer &t, ParseResult &pr, const char *name, const vector<ExprPtr> &args) {
+	bool star = false;
+	for (auto &arg : args) {
+		star = star || arg->GetExpressionClass() == ExpressionClass::STAR;
+	}
+	if (!star) {
+		return nullptr;
+	}
+	vector<ExprPtr> copies;
+	for (auto &arg : args) {
+		copies.push_back(arg->Copy());
+	}
+	FunctionExpression call(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(name)),
+	                        std::move(copies));
+	return StarCall(t, pr, call);
+}
+
+//! SpNullIfStar <- 'NULLIF' '(' StarExpression ')': nullif(*) over two columns
+ExprPtr TransformNullIfStar(PEGTransformer &t, ParseResult &pr) {
+	vector<ExprPtr> args;
+	args.push_back(Expr(t, AsList(pr).GetChild(2)));
+	if (auto star = StarConstructor(t, pr, "nullif", args)) {
+		return star;
+	}
+	throw ParserException(pr.GetLocation(), "[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid usage of '*' in nullif.");
+}
+
 //! SpArrayCtor <- 'ARRAY' '(' List(SpExpression)? ')'
 ExprPtr TransformArrayCtor(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
@@ -1633,6 +1691,9 @@ ExprPtr TransformArrayCtor(PEGTransformer &t, ParseResult &pr) {
 		for (auto &item : ListItems(OptionalValue(list.GetChild(2)))) {
 			args.push_back(Expr(t, item.get()));
 		}
+	}
+	if (auto star = StarConstructor(t, pr, "array", args)) {
+		return star;
 	}
 	return SparkCall("array", std::move(args));
 }
@@ -1646,8 +1707,13 @@ ExprPtr TransformMapCtor(PEGTransformer &t, ParseResult &pr) {
 			args.push_back(Expr(t, item.get()));
 		}
 	}
+	if (auto star = StarConstructor(t, pr, "map", args)) {
+		return star;
+	}
 	if (args.size() % 2 != 0) {
-		throw BinderException("map expects a positive even number of arguments");
+		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `map` requires 2n (n > 0) parameters but the "
+		                      "actual number is %llu.",
+		                      (unsigned long long)args.size());
 	}
 	vector<ExprPtr> keys, values;
 	for (idx_t i = 0; i < args.size(); i += 2) {
@@ -2235,6 +2301,13 @@ void NameRows(ExprPtr &expr) {
 	ParsedExpressionIterator::EnumerateChildren(*expr, [](ExprPtr &child) { NameRows(child); });
 }
 
+//! Where the statement text being parsed again has a column that stands for a star with the column before it
+//! (SparkParseExpandedStatement)
+static set<idx_t> &ExpandedStarColumns() {
+	static thread_local set<idx_t> columns;
+	return columns;
+}
+
 //! SpStructCtor <- 'STRUCT' '(' List(SpStructArg)? ')' ; SpStructArg <- SpExpression SpAsAlias?
 ExprPtr TransformStructCtor(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
@@ -2251,7 +2324,11 @@ ExprPtr TransformStructCtor(PEGTransformer &t, ParseResult &pr) {
 				name = DefaultFieldName(*expr, index);
 			}
 			fields.emplace_back(name, std::move(expr));
-			index++;
+			// (Spark names a field colN by its place among the arguments as written, where a star is one)
+			auto location = item_ref.get().GetLocation();
+			if (!location.IsValid() || !ExpandedStarColumns().count(location.offset)) {
+				index++;
+			}
 		}
 	}
 	// (a repeated name, struct(x, x) or struct(1 AS a, 2 AS a), is Spark's too: CreateStruct keeps both fields; each
@@ -2264,7 +2341,17 @@ ExprPtr TransformStructCtor(PEGTransformer &t, ParseResult &pr) {
 	for (idx_t i = 0; i < fields.size(); i++) {
 		fields[i].first = names[i];
 	}
-	return StructPack(std::move(fields));
+	bool star = false;
+	for (auto &field : fields) {
+		star = star || field.second->GetExpressionClass() == ExpressionClass::STAR;
+	}
+	auto packed = StructPack(std::move(fields));
+	if (star) {
+		if (auto call = StarCall(t, pr, *packed)) {
+			return call;
+		}
+	}
+	return packed;
 }
 
 //===----------------------------------------------------------------------===//
@@ -4730,6 +4817,33 @@ void CollectOuterReferences(const ParsedExpression &expr, vector<unordered_set<s
 			}
 			return;
 		}
+		if (resolver && names.size() >= 2) {
+			// st.a, t.st.a: a field of a struct column st, the outer reference is the column
+			auto first = StringUtil::Lower(names[0].GetIdentifierName());
+			bool own_relation = false;
+			for (auto &scope : scopes) {
+				own_relation = own_relation || scope.count(first);
+			}
+			if (own_relation) {
+				return;
+			}
+			bool relation = EnclosingQualifiers() && EnclosingQualifiers()->count(first);
+			if (relation && names.size() >= 3 && HasColumn(resolver->enclosing, names[1].GetIdentifierName())) {
+				outer.push_back(names[1].GetIdentifierName());
+				return;
+			}
+			if (!relation) {
+				for (auto &own : resolver->own) {
+					if (HasColumn(own, first)) {
+						return;
+					}
+				}
+				if (HasColumn(resolver->enclosing, first)) {
+					outer.push_back(names[0].GetIdentifierName());
+					return;
+				}
+			}
+		}
 		if (names.size() != 2) {
 			return; // a bare column (taken as the subquery's own) or a longer path
 		}
@@ -5926,42 +6040,65 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (parts.empty()) {
 			return false;
 		}
-		// Spark's parser makes a chain of one operator a balanced tree (AstBuilder.visitLogicalBinary); DuckDB flattens
-		// the chain, parenthesized groups included, so the tree is rebuilt only for a chain written without groups:
-		// between each child's position and the next one's the parentheses balance
-		bool flat = parts.size() >= 4;
-		auto tokens = NamingTokens();
-		for (idx_t k = 0; flat && k + 1 < conjunction.GetChildren().size(); k++) {
-			auto from = WrittenTokenIndex(*conjunction.GetChildren()[k]);
-			auto to = WrittenTokenIndex(*conjunction.GetChildren()[k + 1]);
-			if (!tokens || !from.IsValid() || !to.IsValid() || from.GetIndex() >= to.GetIndex()) {
-				flat = false;
-				break;
-			}
-			idx_t depth = 0;
-			for (idx_t t = from.GetIndex(); flat && t < to.GetIndex(); t++) {
-				auto &token = tokens->GetToken(t).text;
-				if (token == "(") {
-					depth++;
-				} else if (token == ")") {
-					flat = depth > 0;
-					depth -= flat ? 1 : 0;
+		// Spark's parser makes a chain of one operator a balanced tree (AstBuilder.visitLogicalBinary) and keeps a
+		// parenthesized group as one operand; DuckDB flattens both, so the tree is rebuilt from the written operators:
+		// an operator deeper in parentheses than its neighbours belongs to a group (depths[k]: of the one after child k)
+		vector<int64_t> depths;
+		if (auto tokens = NamingTokens()) {
+			auto word = StringUtil::Upper(keyword);
+			StringUtil::Trim(word);
+			auto &children = conjunction.GetChildren();
+			auto last = WrittenTokenIndex(*children[0]);
+			int64_t depth = 0;
+			for (idx_t k = 1; k < children.size(); k++) {
+				auto to = WrittenTokenIndex(*children[k]);
+				if (!last.IsValid() || !to.IsValid() || last.GetIndex() >= to.GetIndex()) {
+					break;
 				}
+				bool found = false;
+				int64_t lowest = 0;
+				for (idx_t i = last.GetIndex(); i < to.GetIndex(); i++) {
+					auto &token = tokens->GetToken(i).text;
+					depth += token == "(" ? 1 : token == ")" ? -1 : 0;
+					if (StringUtil::CIEquals(token, word) && (!found || depth < lowest)) {
+						found = true;
+						lowest = depth;
+					}
+				}
+				if (!found) {
+					break;
+				}
+				depths.push_back(lowest);
+				last = to;
 			}
-			flat = flat && depth == 0;
 		}
-		std::function<string(idx_t, idx_t)> balanced = [&](idx_t low, idx_t high) -> string {
+		std::function<string(const vector<string> &, idx_t, idx_t)> balanced = [&](const vector<string> &operands, idx_t low,
+		                                                                          idx_t high) -> string {
+			if (low == high) {
+				return operands[low];
+			}
+			auto mid = low + (high - low) / 2;
+			return "(" + balanced(operands, low, mid) + keyword + balanced(operands, mid + 1, high) + ")";
+		};
+		std::function<string(idx_t, idx_t)> grouped = [&](idx_t low, idx_t high) -> string {
 			if (low == high) {
 				return parts[low];
 			}
-			if (high == low + 1) {
-				return "(" + parts[low] + keyword + parts[high] + ")";
+			auto lowest = *std::min_element(depths.begin() + NumericCast<int64_t>(low),
+			                                depths.begin() + NumericCast<int64_t>(high));
+			vector<string> operands;
+			auto start = low;
+			for (idx_t k = low; k < high; k++) {
+				if (depths[k] == lowest) {
+					operands.push_back(grouped(start, k));
+					start = k + 1;
+				}
 			}
-			auto mid = low + (high - low) / 2;
-			return "(" + balanced(low, mid) + keyword + balanced(mid + 1, high) + ")";
+			operands.push_back(grouped(start, high));
+			return balanced(operands, 0, operands.size() - 1);
 		};
-		if (flat) {
-			out = balanced(0, parts.size() - 1);
+		if (depths.size() + 1 == parts.size()) {
+			out = grouped(0, parts.size() - 1);
 			return true;
 		}
 		string text;
@@ -6280,7 +6417,22 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "null_test_operand", "hof_null_guard",
 			                                               "json_tuple_arg", "spark_nondeterministic_value",
 			                                               "spark_nondeterministic_nullable", "null_type_literal"};
+			if (name == "decided_conjunction" && args.size() >= 2) {
+				// (DecidedConjunction: named as the conjunction written)
+				vector<ExprPtr> operands;
+				for (auto &arg : args) {
+					operands.push_back(arg.GetExpression().Copy());
+				}
+				bool decided = operands[0]->Cast<ConstantExpression>().GetLiteral().ToValue().GetValue<bool>();
+				ConjunctionExpression written(
+				    decided ? ExpressionType::CONJUNCTION_OR : ExpressionType::CONJUNCTION_AND, std::move(operands));
+				return SparkNameText(written, out);
+			}
 			if (name == "as_string" && WrittenReflectName(func, out)) {
+				return true;
+			}
+			if (name == "null_type_literal" && NamedCall(WithoutArgumentCheck(args[0].GetExpression()), "void_subscript", 2)) {
+				out = "NULL"; // (BindNullTypeLiteral: array()[2] became a NULL literal)
 				return true;
 			}
 			if (wrappers.count(name) && !args.empty()) {
@@ -6751,7 +6903,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					}
 					// - -1: a negative literal under a minus stays UnaryMinus: (- -1)
 				}
-				out = name == "negative" ? "(- " + child + ")" : name == "positive" ? "(+ " + child + ")" : "~" + child;
+				out = name == "negative" ? "(- " + child + ")" : name == "positive" ? "(+ " + child + ")"
+				      : NamedCall(args[0].GetExpression(), "void_subscript", 2) ? "~NULL" : "~" + child;
 				return true;
 			}
 			static const unordered_map<string, string> operators = {
@@ -7034,7 +7187,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// own names
 			string plain, named, aliased, tuple_named;
 			bool generated = true;
+			idx_t place = 0; // among the arguments as written, where a star is one
 			for (idx_t i = 0; i < args.size(); i++) {
+				auto location = args[i].GetExpression().GetQueryLocation();
+				place += location.IsValid() && ExpandedStarColumns().count(location.offset) ? 0 : 1;
 				string part;
 				if (!SparkNameText(args[i].GetExpression(), part)) {
 					return false;
@@ -7053,15 +7209,15 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				bool column = value.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
 				              StringUtil::CIEquals(value.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), field);
 				// a field named as CreateStruct names it by itself (colN, a column's or an extracted field's name)
-				bool own = field == "col" + to_string(i + 1) || column ||
-				           (value.GetAlias().empty() && field == DefaultFieldName(value, i));
+				bool own = field == "col" + to_string(place) || column ||
+				           (value.GetAlias().empty() && field == DefaultFieldName(value, place - 1));
 				generated = generated && own;
 				plain += (i ? ", " : "") + part;
 				aliased += (i ? ", " : "") + part + (own ? "" : " AS " + (field == SPARK_EMPTY_NAME ? string("``") : field));
 				named += (i ? ", " : "") + SparkVisibleName(field) + ", " + part;
 				// a row constructor's aliased value keeps its Alias in the sql: (1 AS x) is named_struct(x, 1 AS x)
 				tuple_named += (i ? ", " : "") + field + ", " + part +
-				               (value.GetExpressionClass() == ExpressionClass::COLUMN_REF || field == DefaultFieldName(value, i) ||
+				               (column || field == DefaultFieldName(value, i) ||
 				                        StringUtil::StartsWith(part, "namedlambdavariable()") // a NamedLambdaVariable: its name
 				                    ? ""
 				                    : " AS " + field);
@@ -7720,6 +7876,125 @@ void OrderUsingSideStars(SelectNode &select) {
 	select.select_list = std::move(list);
 }
 
+bool IsSparkAggregateName(const string &name);
+
+//! GROUP BY of a query block with nested windows (LiftNestedWindows): the grouping and the aggregates move into a
+//! derived table below the windows, SELECT <group> AS __spark_gN, <aggregate> AS __spark_gM FROM ... GROUP BY <group>.
+//! False, and nothing changed, where the block needs more than its grouping expressions as written (HAVING, GROUPING
+//! SETS, an ordinal, a select alias or ALL as a group, no group at all)
+bool GroupBelowWindows(SelectNode &node, vector<ExprPtr> &lifted, idx_t &local) {
+	auto &groups = node.groups.group_expressions;
+	// GROUP BY 1: the select item, where no window is in it
+	for (auto &group : groups) {
+		if (group->GetExpressionClass() != ExpressionClass::CONSTANT || node.groups.grouping_sets.size() > 1) {
+			continue;
+		}
+		auto value = group->Cast<ConstantExpression>().GetLiteral().ToValue();
+		auto position = value.type().IsIntegral() && !value.IsNull() ? value.GetValue<int64_t>() : 0;
+		if (position < 1 || position > NumericCast<int64_t>(node.select_list.size())) {
+			return false;
+		}
+		auto &item = node.select_list[NumericCast<idx_t>(position - 1)];
+		if (item->GetExpressionClass() == ExpressionClass::STAR || item->IsWindow()) {
+			return false;
+		}
+		group = item->Copy();
+		group->ClearAlias();
+	}
+	if (node.having || node.groups.grouping_sets.size() > 1 || groups.empty() || !node.from_table ||
+	    node.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
+		return false;
+	}
+	for (auto &group : groups) {
+		if (group->GetExpressionClass() == ExpressionClass::CONSTANT || group->HasSubquery()) {
+			return false;
+		}
+		if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    !group->Cast<ColumnRefExpression>().IsQualified()) {
+			auto &name = group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+			if (StringUtil::CIEquals(name, "all")) {
+				return false;
+			}
+			for (auto &item : node.select_list) {
+				bool itself = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+				              item->Cast<ColumnRefExpression>().GetColumnName() == name;
+				if (!itself && StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), name)) {
+					return false;
+				}
+			}
+		}
+	}
+	for (auto &item : node.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::STAR || item->HasSubquery()) {
+			return false;
+		}
+	}
+	auto below = make_uniq<SelectNode>();
+	vector<pair<ExprPtr, Identifier>> known;
+	auto column = [&](ExprPtr expr) {
+		// (a grouping column keeps its name, which ORDER BY may read)
+		bool plain = expr->GetExpressionClass() == ExpressionClass::COLUMN_REF;
+		auto name = plain ? expr->Cast<ColumnRefExpression>().GetColumnName()
+		                  : Identifier("__spark_g" + to_string(local++));
+		for (auto &entry : known) {
+			if (entry.second == name) {
+				name = Identifier("__spark_g" + to_string(local++));
+				break;
+			}
+		}
+		auto key = expr->Copy();
+		key->ClearAlias();
+		expr->SetAlias(name);
+		below->select_list.push_back(std::move(expr));
+		known.emplace_back(std::move(key), name);
+		return name;
+	};
+	for (auto &group : groups) {
+		column(group->Copy());
+	}
+	std::function<void(ExprPtr &)> read = [&](ExprPtr &expr) {
+		auto alias = expr->GetAlias();
+		expr->ClearAlias();
+		for (auto &entry : known) {
+			if (ParsedExpression::Equals(entry.first, expr)) {
+				expr = make_uniq<ColumnRefExpression>(entry.second);
+				expr->SetAlias(alias);
+				return;
+			}
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    IsSparkAggregateName(expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+			auto name = column(std::move(expr));
+			expr = make_uniq<ColumnRefExpression>(name);
+			expr->SetAlias(alias);
+			return;
+		}
+		expr->SetAlias(alias);
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { read(child); });
+	};
+	for (auto &item : node.select_list) {
+		auto name = item->GetName();
+		read(item);
+		if (item->GetAlias().empty()) {
+			item->SetAlias(Identifier(name));
+		}
+	}
+	for (auto &window : lifted) {
+		read(window);
+	}
+	if (node.qualify) {
+		read(node.qualify);
+	}
+	below->from_table = std::move(node.from_table);
+	below->where_clause = std::move(node.where_clause);
+	below->groups = std::move(node.groups);
+	node.groups = GroupByNode();
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(below);
+	node.from_table = make_uniq<SubqueryRef>(std::move(statement), Identifier("__spark_grouped"));
+	return true;
+}
+
 void LiftNestedWindows(SelectNode &node) {
 	idx_t local = NextHelperRange();
 	vector<unique_ptr<ParsedExpression>> lifted;
@@ -7730,7 +8005,8 @@ void LiftNestedWindows(SelectNode &node) {
 	if (lifted.empty()) {
 		return;
 	}
-	if (!node.groups.group_expressions.empty() || !node.groups.grouping_sets.empty() || node.having) {
+	bool grouped = !node.groups.group_expressions.empty() || !node.groups.grouping_sets.empty() || node.having;
+	if (grouped && !GroupBelowWindows(node, lifted, local)) {
 		throw ParserException("[UNSUPPORTED_FEATURE] spark_dialect does not support a window function inside a window "
 		                      "definition in a query with GROUP BY or HAVING; compute the inner window in a subquery");
 	}
@@ -10662,6 +10938,7 @@ unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, uniqu
 	}
 	return statement;
 }
+
 template <class T>
 T NestedStatementPost(PEGTransformer &t, ParseResult &, T result, idx_t) {
 	if (t.options.context) {
@@ -12701,8 +12978,114 @@ void CheckFormatOptions(const ParsedExpression &expr) {
 
 bool CheckFoldableArguments(ParsedExpression &expr);
 
+//! f(*), f(t.*), f(x, *): Spark's analyzer writes the star out as the columns before it resolves the function
+//! (expandStarExpression), so the arity checks and rewrites of the call and its generated name see the columns. The
+//! columns are only known when the statement is bound: the call becomes spark.star_call(statement text, 'offset:length
+//! ...' of its stars, function name[, the call as DuckDB reads it]), which ExpandStarCalls (spark_semantics.cpp)
+//! replaces by parsing the text again. nullptr for a call without a star (count(*), count(t.*) have their own rules).
+ExprPtr StarCall(PEGTransformer &t, ParseResult &pr, ParsedExpression &expr) {
+	auto is_star = [](const ParsedExpression &child) {
+		return child.GetExpressionClass() == ExpressionClass::STAR && !child.Cast<StarExpression>().IsColumns();
+	};
+	bool written = false, empty = false;
+	string name;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION || expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		bool window = expr.GetExpressionClass() == ExpressionClass::WINDOW;
+		auto &args = window ? expr.Cast<WindowExpression>().GetArguments() : expr.Cast<FunctionExpression>().GetArguments();
+		// (DuckDB's transformer drops a single unqualified star: count(*) is count())
+		empty = args.empty();
+		for (auto &arg : args) {
+			written = written || is_star(arg.GetExpression());
+		}
+		if (!written && !empty) {
+			return nullptr;
+		}
+		name = StringUtil::Lower((window ? expr.Cast<WindowExpression>().FunctionName()
+		                                 : expr.Cast<FunctionExpression>().FunctionName())
+		                             .GetIdentifierName());
+		if (name == "count_star" || (name == "count" && args.size() <= 1) || StringUtil::StartsWith(name, "__spark_")) {
+			return nullptr;
+		}
+	} else if (expr.GetExpressionClass() == ExpressionClass::OPERATOR || expr.GetExpressionClass() == ExpressionClass::CASE) {
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { written = written || is_star(child); });
+		if (!written) {
+			return nullptr;
+		}
+	} else {
+		return nullptr;
+	}
+	auto source = t.token_iterator.Source();
+	if (!source) {
+		return nullptr;
+	}
+	vector<string> tokens;
+	vector<QueryLocation> locations;
+	CollectTokens(pr, tokens, &locations);
+	idx_t open = 0;
+	while (open < tokens.size() && tokens[open] != "(") {
+		open++;
+	}
+	if (open + 1 >= tokens.size() || locations.size() != tokens.size() || (empty && tokens[open + 1] != "*")) {
+		return nullptr;
+	}
+	if (open > 0 && (name.empty() || name == "struct_pack")) {
+		name = StringUtil::Lower(tokens[open - 1]);
+	}
+	string stars;
+	idx_t depth = 0, statement_start = 0, statement_end = 0;
+	for (idx_t i = open; i < tokens.size(); i++) {
+		if (tokens[i] == "(" || tokens[i] == "[") {
+			depth++;
+		} else if (tokens[i] == ")" || tokens[i] == "]") {
+			if (--depth == 0) {
+				break;
+			}
+		} else if (depth == 1 && tokens[i] == "*" && i + 1 < tokens.size() &&
+		           (tokens[i + 1] == "," || tokens[i + 1] == ")")) {
+			auto begin = i;
+			// t.*, db.t.* (CollectTokens leaves the dots out)
+			auto after_dot = [&](idx_t token) {
+				auto at = locations[token].IsValid() ? MinValue<idx_t>(locations[token].offset, source->size()) : 0;
+				while (at > 0 && StringUtil::CharacterIsSpace((*source)[at - 1])) {
+					at--;
+				}
+				return at > 0 && (*source)[at - 1] == '.';
+			};
+			while (begin > open + 1 && after_dot(begin)) {
+				begin--;
+			}
+			auto first = locations[begin].offset, last = locations[i].offset;
+			if (!locations[begin].IsValid() || !locations[i].IsValid() || last >= source->size() ||
+			    (*source)[last] != '*' || first > last ||
+			    !(stars.empty() ? SparkEnclosingStatementSpan(source.get(), first, statement_start, statement_end)
+			                    : first >= statement_start && last < statement_end)) {
+				return nullptr;
+			}
+			stars += (stars.empty() ? "" : " ") + to_string(first - statement_start) + ":" + to_string(last + 1 - first);
+		}
+	}
+	if (stars.empty()) {
+		return nullptr;
+	}
+	auto end = MinValue<idx_t>(statement_end, source->size());
+	vector<ExprPtr> args;
+	args.push_back(ConstantExpression::String(source->substr(statement_start, end - statement_start)));
+	args.push_back(ConstantExpression::String(stars));
+	args.push_back(ConstantExpression::String(name));
+	if (written) {
+		args.push_back(expr.Copy());
+	}
+	auto result = SparkCall("star_call", std::move(args));
+	result->SetQueryLocation(pr.GetLocation());
+	return result;
+}
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	if (auto star_call = StarCall(t, pr, *expr)) {
+		return star_call;
+	}
 	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION && pr.Name() == "FunctionExpression") {
 		// iff is not a Spark 3.5 function (FunctionRegistry has only `if`): UNRESOLVED_ROUTINE, as spark_strict reports
 		// it (CheckSparkFunctionName), in the lenient dialect too
@@ -13218,6 +13601,17 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 
 ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	if (auto star_call = StarCall(t, pr, *expr)) {
+		return star_call;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION && expr->Cast<FunctionExpression>().GetArguments().empty()) {
+		auto name = StringUtil::Lower(expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+		if (name == "hash" || name == "xxhash64") {
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires > 0 parameters but the actual "
+			                      "number is 0.",
+			                      name);
+		}
+	}
 	expr = KeepIfnullIdentity(pr, std::move(expr));
 	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 		// Spark 3.5's WITHIN GROUP is percentile_cont / percentile_disc's only (mode() WITHIN GROUP is 4.0)
@@ -14301,12 +14695,13 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubscript <- '[' SpExpression ']'", nullptr},
 	    {"SpField <- '.' ColLabel", nullptr},
 	    {"SpCast <- '::' Type", nullptr},
-	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPositionNot / "
+	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpNullIfStar / SpPositionNot / "
 	     "SpPosition / SpKeywordFunction / SpCastFunction / "
 	     "SpSubstrFrom / "
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},
 	    {"SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')'", ExprProcess<TransformExistsQuery>},
+	    {"SpNullIfStar <- 'NULLIF' '(' StarExpression ')'", ExprProcess<TransformNullIfStar>},
 	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction<false>>},
 	    // POSITION is not here: SpPosition parses every form of it (see TransformPosition)
 	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'CHAR' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
@@ -14595,6 +14990,45 @@ bool SparkTimestampTypeSuppressed() {
 
 bool SparkRunOnLargeStack(const std::function<void()> &fn, idx_t stack_size) {
 	return RunOnLargeStack(fn, stack_size);
+}
+
+unique_ptr<SQLStatement> SparkParseExpandedStatement(ClientContext &context, const string &text, StatementType type,
+                                                     const set<idx_t> &star_columns) {
+	Parser parser(context);
+	{
+		struct Restore {
+			set<idx_t> saved;
+			~Restore() {
+				ExpandedStarColumns() = std::move(saved);
+			}
+		} restore {ExpandedStarColumns()};
+		ExpandedStarColumns() = star_columns;
+		SparkPendingStateGuard pending;
+		parser.ParseQuery(text);
+	}
+	auto names = context.registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names");
+	unique_ptr<SQLStatement> result;
+	for (auto &parsed : parser.statements) {
+		// (the statement being bound keeps its own entry)
+		names->NestedStatementParsed();
+		auto statement = std::move(parsed);
+		while (statement && statement->type != type) {
+			if (statement->type == StatementType::PREPARE_STATEMENT) {
+				statement = std::move(statement->Cast<PrepareStatement>().statement);
+			} else if (statement->type == StatementType::EXPLAIN_STATEMENT) {
+				statement = std::move(statement->Cast<ExplainStatement>().stmt);
+			} else {
+				statement = nullptr;
+			}
+		}
+		if (statement) {
+			if (result) {
+				return nullptr; // a statement the tokenizer splits into several of this kind
+			}
+			result = std::move(statement);
+		}
+	}
+	return result;
 }
 
 } // namespace duckdb

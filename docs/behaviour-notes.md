@@ -358,7 +358,6 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   select list's read columns and for `WHERE` / `HAVING` conditions (And / Or left-associative as Spark parses them);
   foldable parts of join conditions, `GROUP BY` / `ORDER BY` keys and aggregate arguments still fail only when a row
   reaches them, and a SQL `PREPARE` leaves them to `EXECUTE`.
-- `agg(*)` (for example `collect_set(*)`) is not expanded to the table's columns as Spark does.
 - Seeded `rand` / `randn` draw from Spark's `XORShiftRandom(hashSeed(seed + partitionIndex))` (`java.util.Random`'s
   `nextDouble` / `nextGaussian`), so a query whose rows reach the expression in one partition, in order (one
   thread), gets Spark's values; Spark's values depend on the partition and the row's position in it, and every

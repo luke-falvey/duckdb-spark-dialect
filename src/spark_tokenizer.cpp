@@ -599,7 +599,8 @@ static void StorePendingState(const string &source) {
 	statement_spans.clear();
 }
 
-//! the statement whose span starts at start (spans are recorded in source order, only for SQL with a `${`)
+//! the statement whose span starts at start (spans are recorded in source order, only for SQL with a `${` and for
+//! statements with a star argument, f(*))
 bool SparkStatementSpan(const string *source, idx_t start, idx_t &end) {
 	auto state = PendingStateOf(source);
 	if (!state) {
@@ -613,6 +614,21 @@ bool SparkStatementSpan(const string *source, idx_t start, idx_t &end) {
 	}
 	end = it->second;
 	return true;
+}
+
+bool SparkEnclosingStatementSpan(const string *source, idx_t offset, idx_t &start, idx_t &end) {
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return false;
+	}
+	for (auto &span : state->spans) {
+		if (span.first <= offset && offset < span.second) {
+			start = span.first;
+			end = span.second;
+			return true;
+		}
+	}
+	return false;
 }
 
 //! the number of non-empty statements in the last tokenized SQL
@@ -5181,6 +5197,23 @@ bool GeneratedRelationStatement(const Tokens &ts) {
 	return false;
 }
 
+//! Does the statement have a star among a call's arguments: f(*), f(x, *), f(t.*), f(DISTINCT *)? (not count(*), nor a
+//! multiplication, whose next token is an operand)
+bool HasStarArgument(const Tokens &ts) {
+	for (idx_t i = 2; i + 1 < ts.size(); i++) {
+		if (!OpAt(ts, i, "*") || !(OpAt(ts, i + 1, ",") || OpAt(ts, i + 1, ")"))) {
+			continue;
+		}
+		if (OpAt(ts, i - 1, "(") && WordAt(ts, i - 2, "COUNT") && OpAt(ts, i + 1, ")")) {
+			continue;
+		}
+		// (a select list's own star: SELECT *, a or SELECT a, * ... never ends in `)` outside a subquery; recording a
+		// span too many costs nothing but its entry)
+		return true;
+	}
+	return false;
+}
+
 //! A generated statement (GeneratedRelationStatement): every double-quoted text becomes the quoted identifier it is
 //! to DuckDB (both dialects; the client writes names with quote(), so the text as written is the identifier's)
 void GeneratedQuotedIdentifiers(Tokens &ts) {
@@ -5431,6 +5464,29 @@ void StrictSparkSyntax(Tokens &ts) {
 		throw ParserException(QueryLocation(ts[i].offset, text.size()), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
 		                      text);
 	};
+	for (idx_t i = 1; i + 1 < ts.size(); i++) {
+		// table(t) in an expression is a call of a function `table` (TABLE is no reserved word in Spark); a table-valued
+		// function's argument (FROM f(TABLE(t))) is not
+		if (IsWord(ts[i], "TABLE") && OpAt(ts, i + 1, "(") &&
+		    (WordAt(ts, i - 1, "SELECT") || WordAt(ts, i - 1, "WHERE") || ts[i - 1].type == TokenType::OPERATOR) &&
+		    !OpAt(ts, i - 1, ";") && !OpAt(ts, i - 1, ".")) {
+			idx_t open = i;
+			for (idx_t depth = 0; open > 0; open--) {
+				if (OpAt(ts, open - 1, ")")) {
+					depth++;
+				} else if (OpAt(ts, open - 1, "(") && depth-- == 0) {
+					break;
+				}
+			}
+			if (open >= 3 && (WordAt(ts, open - 3, "FROM") || WordAt(ts, open - 3, "JOIN") ||
+			                  WordAt(ts, open - 3, "LATERAL") || WordAt(ts, open - 3, "VIEW"))) {
+				continue;
+			}
+			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+			                      "[UNRESOLVED_ROUTINE] Cannot resolve function `TABLE` on search path "
+			                      "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`].");
+		}
+	}
 	// (a statement DuckDB's relation API generated has no double-quoted texts left: GeneratedQuotedIdentifiers)
 	auto double_quoted = [&](idx_t i) {
 		// (not the names in statements DuckDB and its clients generate: "__duckdb_source_...", the Python relation
@@ -6701,9 +6757,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				ts.insert(ts.end(), wrapped.begin(), wrapped.end());
 			}
 		}
-		// INSERT INTO t (c1, c2) SELECT ...: Spark matches nested struct fields by name (spark_semantics.cpp,
+		// INSERT INTO t (c1, c2) SELECT ... and INSERT INTO t BY NAME: Spark matches nested struct fields by name (spark_semantics.cpp,
 		// InsertByName), so the values keep their field names
-		bool column_list = InsertColumnListAt(ts, name_end);
+		bool column_list = InsertColumnListAt(ts, name_end) ||
+		                   (WordAt(ts, name_end, "BY") && WordAt(ts, name_end + 1, "NAME"));
 		for (idx_t k = name_end; k + 1 < ts.size() && !column_list; k++) {
 			if (IsWord(ts[k], "named_struct") && OpAt(ts, k + 1, "(")) {
 				// Spark stores struct values by position: named_struct('x', 1, 'y', 2) is ROW(1, 2) here
@@ -7973,7 +8030,7 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 		bool at_eof = i == tokens.size() || tokens[i].type != TokenType::TERMINATOR;
 		tokenized_statements += statement.empty() ? 0 : 1;
 		if (!(incomplete_tail && at_eof) && (statement.empty() || !statement.back().unterminated)) {
-			if (any_variable && !statement.empty() && current_sql) {
+			if (current_sql && !statement.empty() && (any_variable || HasStarArgument(statement))) {
 				statement_spans.emplace_back(statement.front().offset,
 				                             i < tokens.size() ? tokens[i].offset : current_sql->size());
 			}
