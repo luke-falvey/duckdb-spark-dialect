@@ -393,9 +393,7 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - Duplicate output names of a derived table are kept (`x`, `x`) except in one shape: a `LATERAL` join of subqueries
   that repeat a name through `*` (`join-lateral.sql` 40; upstream U12). A struct field with the empty name keeps a
   placeholder name in the result type (`struct(1 AS ``)`; upstream U4).
-- A lambda that reads a struct field (`transform(sa, v -> v.n.z)`, a two-parameter `zip_with` / `map_filter`), `b.k`
-  nested in an expression, a scalar subquery holding such a lambda, and one `IDENTIFIER()` form (`names-open`)
-  (planned).
+- One `IDENTIFIER()` form (`names-open`, planned).
 
 **Name resolution and error classes.**
 
@@ -406,22 +404,16 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - `SELECT ?` / `SELECT :p` without parameters raise `UNBOUND_SQL_PARAMETER` in `spark_strict`; the lenient dialect has
   DuckDB's missing-parameter error and does not parse `:p`.
 - `arr.f` of an array of structs (the array of each element's field) works for the columns of tables, views,
-  subqueries, CTEs and `VALUES`. Of a correlated or `LATERAL` subquery's column it is still DuckDB's binder error
-  (planned).
+  subqueries, CTEs and `VALUES`, also read from a correlated or `LATERAL` subquery. Beside a table function in the same
+  `FROM` clause it is still DuckDB's binder error.
 - `spark_strict` error classes differ from Spark's in 16 of 42,884 tested cases.
 - Errors that depend on the shape of the query: rare combinations raise where Spark returns a value, or the reverse.
   Those found have a Spark-checked example in [known_differences.toml](test/fuzz/known_differences.toml) or are listed
   under "Residuals" in [signoff.md](docs/plans/spark-parity/signoff.md).
 
-**Wrong results that are known.** Three rare shapes return a value that differs from Spark's (planned):
-
-- ANSI: `array(a, b)[5]`, an index outside an array written in place, read by a string or date function inside
-  `coalesce` or `count` (`coalesce(upper(array(vc)[2]), g)`): Spark gives NULL, the dialect the next argument.
-- ANSI or `try_cast`: a `DECIMAL` of exactly 18 digits that the same expression computes, cast to an integer
-  (`CAST(CAST('9.99999999999999999' AS DECIMAL(18,17)) AS INT)`): Spark rounds through a double and gives 10, the
-  dialect 9.
-- `s || CAST(a || b AS STRING)` of arrays, when the cast sits in a subquery below a join or feeds a window function:
-  `'[1, 2]'` where Spark gives `'[1][2]'`.
+**Wrong results that are known.** One rare shape is left: under ANSI or in `try_cast`, a `UNION ALL` whose branches are
+widened to a `DECIMAL` of more than 18 digits, cast to `INT` or less. Spark truncates a value read from a table and
+rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dialect rounds both.
 
 **Syntax and settings.**
 

@@ -8019,8 +8019,9 @@ void StrictValuesSubquery(QueryNode &node, idx_t depth = 0) {
 //===----------------------------------------------------------------------===//
 // arr.f of an array of structs (Spark's GetArrayStructFields): the array of the field of each element. DuckDB resolves
 // a dotted name through structs only and rejects a LIST on the way; where the FROM clause's columns are known from the
-// catalog (tables and views), the reference becomes list_transform(arr, x -> x.f). A reference that crosses no array,
-// or a FROM clause with a subquery, a table function or a CTE, is left to DuckDB as it was.
+// catalog (tables and views) or from binding a subquery or CTE, the reference becomes list_transform(arr, x -> x.f); a
+// name the query lacks is looked up in the enclosing ones (a correlated or LATERAL subquery). A reference that crosses no
+// array, or a FROM clause with a table function, is left to DuckDB as it was.
 //===----------------------------------------------------------------------===//
 namespace {
 
@@ -8040,10 +8041,16 @@ struct ArrayFieldScope {
 	//! relations whose columns come from a query (a subquery, VALUES, a CTE): bound on demand (LoadDerived), only
 	//! when a reference is not resolved by the tables
 	vector<pair<string, TableRef *>> derived;
+	vector<vector<TableRef *>> derived_left; // the relations to the left of each, which a LATERAL one can read
+	vector<TableRef *> left;
 	vector<CommonTableExpressionMap *> cte_maps; // outermost first
 	ClientContext *context = nullptr;
 	bool derived_loaded = false;
 	bool derived_failed = false;
+	//! the enclosing query's columns (a correlated subquery), or those to the left of a LATERAL one; nullptr at the top
+	const ArrayFieldScope *parent = nullptr;
+	//! this scope's own FROM clause, or nullptr
+	TableRef *from = nullptr;
 
 	void AddRelation(const string &name, case_insensitive_map_t<LogicalType> relation_columns) {
 		for (auto &column : relation_columns) {
@@ -8060,8 +8067,14 @@ struct ArrayFieldScope {
 	}
 
 	//! The derived relations' columns, from binding SELECT * FROM <relation> on its own (with the CTEs in scope); a
-	//! relation that does not bind alone (a correlated or LATERAL subquery) leaves the whole scope unresolved
+	//! relation that does not bind alone (a correlated or LATERAL subquery) is bound beside the FROM clauses in scope; one
+	//! that does not bind there either leaves the whole scope unresolved
 	bool LoadDerived();
+	//! Whether every relation of the scope is known (known: ArrayFieldFromScope), so a name it lacks is an outer one
+	bool complete = false;
+	bool Has(const string &name) const {
+		return relations.count(name) || columns.count(name) || ambiguous.count(name);
+	}
 };
 
 bool ArrayFieldScope::LoadDerived() {
@@ -8069,19 +8082,58 @@ bool ArrayFieldScope::LoadDerived() {
 		return !derived_failed;
 	}
 	derived_loaded = true;
-	for (auto &entry : derived) {
-		auto probe = make_uniq<SelectStatement>();
-		auto node = make_uniq<SelectNode>();
-		node->select_list.push_back(make_uniq<StarExpression>());
-		node->from_table = entry.second->Copy();
-		for (auto map : cte_maps) {
-			for (auto &cte : map->map) {
-				node->cte_map.map[cte.first] = cte.second->Copy();
+	for (idx_t d = 0; d < derived.size(); d++) {
+		auto &entry = derived[d];
+		auto bind = [&](unique_ptr<TableRef> from_table, const string &relation) {
+			auto probe = make_uniq<SelectStatement>();
+			auto node = make_uniq<SelectNode>();
+			node->select_list.push_back(relation.empty() ? make_uniq<StarExpression>()
+			                                             : make_uniq<StarExpression>(Identifier(relation)));
+			node->from_table = std::move(from_table);
+			for (auto map : cte_maps) {
+				for (auto &cte : map->map) {
+					node->cte_map.map[cte.first] = cte.second->Copy();
+				}
 			}
-		}
-		probe->node = std::move(node);
+			probe->node = std::move(node);
+			return ProbeBind(*context, *probe);
+		};
 		try {
-			auto bound = ProbeBind(*context, *probe);
+			BoundStatement bound;
+			try {
+				bound = bind(entry.second->Copy(), string());
+			} catch (std::exception &ex) {
+				RethrowFatalProbeError(ex);
+				// (a subquery that reads an enclosing FROM clause: <the enclosing ones>, LATERAL <it>)
+				unique_ptr<TableRef> beside;
+				auto add_before = [&](TableRef &from_table) {
+					auto outer = from_table.Copy();
+					if (beside) {
+						auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+						join->left = std::move(outer);
+						join->right = std::move(beside);
+						outer = std::move(join);
+					}
+					beside = std::move(outer);
+				};
+				for (idx_t i = derived_left[d].size(); i-- > 0;) {
+					add_before(*derived_left[d][i]);
+				}
+				for (auto scope = parent; scope; scope = scope->parent) {
+					if (scope->from && scope->from->type != TableReferenceType::EMPTY_FROM) {
+						add_before(*scope->from);
+					}
+				}
+				if (!beside || entry.second->type != TableReferenceType::SUBQUERY) {
+					throw;
+				}
+				auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+				join->left = std::move(beside);
+				join->right = entry.second->Copy();
+				string name = "__spark_probe";
+				join->right->alias = Identifier(name);
+				bound = bind(std::move(join), name);
+			}
 			case_insensitive_map_t<LogicalType> relation_columns;
 			for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
 				if (relation_columns.count(bound.names[i].GetIdentifierName())) {
@@ -8209,7 +8261,8 @@ unique_ptr<ParsedExpression> ArrayFieldReference(const ColumnRefExpression &ref,
 	return nullptr; // no array on the way: DuckDB's own resolution
 }
 
-void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes ctes, idx_t depth);
+void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes ctes, idx_t depth,
+                       const ArrayFieldScope *parent = nullptr);
 
 void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpression> &expr,
                                    const ArrayFieldScope *scope, const ArrayFieldCtes &ctes, idx_t depth,
@@ -8223,7 +8276,20 @@ void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpr
 			return;
 		}
 		auto &ref = expr->Cast<ColumnRefExpression>();
-		auto rewritten = ArrayFieldReference(ref, *scope);
+		if (ref.ColumnNames().size() < 2) {
+			return;
+		}
+		unique_ptr<ParsedExpression> rewritten;
+		for (auto level = scope; level && level->complete; level = level->parent) {
+			rewritten = ArrayFieldReference(ref, *level);
+			// (a name this query lacks is the enclosing one's: a correlated subquery, a LATERAL one)
+			auto &names = ref.ColumnNames();
+			if (rewritten || level->derived_failed || level->Has(names[0].GetIdentifierName()) ||
+			    (names.size() >= 3 && level->relations.count(names[1].GetIdentifierName())) ||
+			    (!level->derived.empty() && !level->derived_loaded)) {
+				break;
+			}
+		}
 		if (!rewritten) {
 			return;
 		}
@@ -8238,7 +8304,7 @@ void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpr
 	case ExpressionClass::SUBQUERY: {
 		auto &subquery = expr->Cast<SubqueryExpression>();
 		if (subquery.Subquery() && subquery.Subquery()->node) {
-			ArrayStructFields(context, *subquery.SubqueryMutable()->node, ctes, depth + 1);
+			ArrayStructFields(context, *subquery.SubqueryMutable()->node, ctes, depth + 1, scope);
 		}
 		if (subquery.GetChild()) {
 			ArrayStructFieldsInExpression(context, subquery.GetChildMutable(), scope, ctes, depth + 1, false);
@@ -8255,13 +8321,21 @@ void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpr
 //! The relations and columns of a FROM clause of tables and views only (no CTE name among them)
 bool ArrayFieldFromScope(ClientContext &context, TableRef &ref, const ArrayFieldCtes &ctes,
                          ArrayFieldScope &scope) {
+	if (ref.type == TableReferenceType::EMPTY_FROM) {
+		return true;
+	}
 	if (ref.type == TableReferenceType::JOIN) {
 		auto &join = ref.Cast<JoinRef>();
 		if (join.ref_type == JoinRefType::DEPENDENT) {
 			return false;
 		}
-		return join.left && join.right && ArrayFieldFromScope(context, *join.left, ctes, scope) &&
-		       ArrayFieldFromScope(context, *join.right, ctes, scope);
+		if (!join.left || !join.right || !ArrayFieldFromScope(context, *join.left, ctes, scope)) {
+			return false;
+		}
+		scope.left.push_back(join.left.get());
+		bool known = ArrayFieldFromScope(context, *join.right, ctes, scope);
+		scope.left.pop_back();
+		return known;
 	}
 	if (ref.type == TableReferenceType::SUBQUERY || ref.type == TableReferenceType::EXPRESSION_LIST ||
 	    (ref.type == TableReferenceType::BASE_TABLE &&
@@ -8272,6 +8346,7 @@ bool ArrayFieldFromScope(ClientContext &context, TableRef &ref, const ArrayField
 			name = ref.Cast<BaseTableRef>().Table().GetIdentifierName();
 		}
 		scope.derived.emplace_back(name, &ref);
+		scope.derived_left.push_back(scope.left);
 		return true;
 	}
 	if (ref.type != TableReferenceType::BASE_TABLE) {
@@ -8292,24 +8367,45 @@ bool ArrayFieldFromScope(ClientContext &context, TableRef &ref, const ArrayField
 	return true;
 }
 
-void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const ArrayFieldCtes &ctes, idx_t depth) {
+//! Whether a FROM clause has a subquery (one that could be LATERAL)
+bool HasSubqueryRef(const TableRef &ref) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		return (join.left && HasSubqueryRef(*join.left)) || (join.right && HasSubqueryRef(*join.right));
+	}
+	return ref.type == TableReferenceType::SUBQUERY;
+}
+
+void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const ArrayFieldCtes &ctes, idx_t depth,
+                            const ArrayFieldScope *parent) {
 	if (ref.type == TableReferenceType::SUBQUERY) {
 		auto &subquery = ref.Cast<SubqueryRef>();
 		if (subquery.subquery && subquery.subquery->node) {
-			ArrayStructFields(context, *subquery.subquery->node, ctes, depth + 1);
+			ArrayStructFields(context, *subquery.subquery->node, ctes, depth + 1, parent);
 		}
 	} else if (ref.type == TableReferenceType::JOIN) {
 		auto &join = ref.Cast<JoinRef>();
 		if (join.left) {
-			ArrayStructFieldsInRef(context, *join.left, ctes, depth + 1);
+			ArrayStructFieldsInRef(context, *join.left, ctes, depth + 1, parent);
 		}
 		if (join.right) {
-			ArrayStructFieldsInRef(context, *join.right, ctes, depth + 1);
+			// a LATERAL subquery reads the relations to its left
+			ArrayFieldScope left;
+			if (join.left && HasSubqueryRef(*join.right)) {
+				left.context = &context;
+				left.cte_maps = ctes.maps;
+				left.parent = parent;
+				left.from = join.left.get();
+				left.complete = ArrayFieldFromScope(context, *join.left, ctes, left);
+				parent = &left;
+			}
+			ArrayStructFieldsInRef(context, *join.right, ctes, depth + 1, parent);
 		}
 	}
 }
 
-void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes ctes, idx_t depth) {
+void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes ctes, idx_t depth,
+                       const ArrayFieldScope *parent) {
 	if (depth > 64) {
 		return;
 	}
@@ -8327,7 +8423,7 @@ void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes c
 	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		for (auto &child : node.Cast<SetOperationNode>().children) {
 			if (child) {
-				ArrayStructFields(context, *child, ctes, depth + 1);
+				ArrayStructFields(context, *child, ctes, depth + 1, parent);
 			}
 		}
 		return;
@@ -8337,13 +8433,16 @@ void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes c
 	}
 	auto &select = node.Cast<SelectNode>();
 	if (select.from_table) {
-		ArrayStructFieldsInRef(context, *select.from_table, ctes, depth);
+		ArrayStructFieldsInRef(context, *select.from_table, ctes, depth, parent);
 	}
 	ArrayFieldScope scope;
 	scope.context = &context;
 	scope.cte_maps = ctes.maps;
-	bool known = select.from_table && ArrayFieldFromScope(context, *select.from_table, ctes, scope);
-	auto *active = known ? &scope : nullptr;
+	scope.parent = parent;
+	scope.from = select.from_table.get();
+	// (a SELECT without FROM reads the enclosing query only)
+	scope.complete = !select.from_table || ArrayFieldFromScope(context, *select.from_table, ctes, scope);
+	auto *active = scope.complete ? &scope : nullptr;
 	for (auto &item : select.select_list) {
 		ArrayStructFieldsInExpression(context, item, active, ctes, depth, true);
 	}
