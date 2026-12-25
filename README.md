@@ -431,7 +431,9 @@ rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dia
 **Out of scope** (plan section 2; owner: D1). These raise `UNSUPPORTED_FEATURE` in both dialects:
 
 - file-based tables (`USING parquet ... LOCATION`, `LOAD DATA`, `INSERT OVERWRITE DIRECTORY`, a temporary view over
-  files);
+  files). `CREATE TABLE` raises where the `LOCATION` or `path` has files, with `AS SELECT` and without a column list;
+  over a new location it stores the definition (for `SHOW CREATE TABLE`, `DESCRIBE`, ...), and reading or writing the
+  table raises;
 - Hive tables and SerDes;
 - JVM UDFs (`CREATE FUNCTION ... USING JAR`, `ADD JAR`);
 - script `TRANSFORM`.

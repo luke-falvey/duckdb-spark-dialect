@@ -32,6 +32,9 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
@@ -318,6 +321,100 @@ void SparkApplyCreateMeta(CreateInfo &info, const vector<pair<string, string>> &
 		if (partitions != info.tags.end()) {
 			MovePartitionColumnsLast(info.Cast<CreateTableInfo>(), SparkMetaList(partitions->second));
 		}
+	}
+}
+
+//===----------------------------------------------------------------------===//
+// Tables with a LOCATION (or OPTIONS (path ...)): Spark reads and writes the files there, which the dialects do not
+// (plan section 2, D1). The definition is kept for SHOW CREATE TABLE, DESCRIBE, ...; the data is never the empty table
+// DuckDB would hold in its place.
+//===----------------------------------------------------------------------===//
+[[noreturn]] static void ThrowLocationTable(const string &what) {
+	throw BinderException("[UNSUPPORTED_FEATURE] The feature is not supported: %s; out of scope of the Spark dialects "
+	                      "(docs/plans/full-parity-then-performance.md, section 2).",
+	                      what);
+}
+
+//! Whether a local directory holds a data file (Spark skips names that start with _ or .), or the path is a file
+static bool HasDataFiles(FileSystem &fs, const string &path, idx_t depth = 0) {
+	if (!fs.DirectoryExists(path)) {
+		return depth == 0 && fs.FileExists(path);
+	}
+	bool found = false;
+	vector<string> directories;
+	fs.ListFiles(path, [&](const string &name, bool is_directory) {
+		if (name.empty() || name[0] == '.' || (name[0] == '_' && name.find('=') == string::npos)) {
+			return;
+		}
+		if (is_directory) {
+			directories.push_back(fs.JoinPath(path, name));
+		} else {
+			found = true;
+		}
+	});
+	for (auto &directory : directories) {
+		found = found || (depth < 64 && HasDataFiles(fs, directory, depth + 1));
+	}
+	return found;
+}
+
+static void CheckLocationTable(optional_ptr<const CatalogEntry> table) {
+	if (table && table->type == CatalogType::TABLE_ENTRY && table->tags.find("spark.location") != table->tags.end()) {
+		ThrowLocationTable("reading or writing the file-based table `" + table->name.GetIdentifierName() +
+		                   "` (its LOCATION is " + table->tags.at("spark.location") + ")");
+	}
+}
+
+static void CheckLocationCreate(ClientContext &context, LogicalCreateTable &create) {
+	auto &info = create.info->Base();
+	auto location = info.tags.find("spark.location");
+	if (location == info.tags.end()) {
+		return;
+	}
+	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT &&
+	    create.schema.GetEntry(create.schema.GetCatalogTransaction(context), CatalogType::TABLE_ENTRY,
+	                           info.Cast<CreateTableInfo>().GetQualifiedName().Name())) {
+		return; // IF NOT EXISTS: nothing is created
+	}
+	if (!create.children.empty()) {
+		ThrowLocationTable("CREATE TABLE ... LOCATION ... AS SELECT (writing files)");
+	}
+	// a local path; the files of another file system are not looked at (the table cannot be read either way)
+	auto path = location->second;
+	if (!StringUtil::StartsWith(path, "file:/")) {
+		return;
+	}
+	path = path.substr(5);
+	while (StringUtil::StartsWith(path, "//")) {
+		path = path.substr(1);
+	}
+	bool data = false;
+	try {
+		data = HasDataFiles(FileSystem::GetFileSystem(context), path);
+	} catch (const std::exception &) {
+		// no access (enable_external_access, permissions)
+	}
+	if (data) {
+		ThrowLocationTable("CREATE TABLE over the existing files of " + location->second);
+	}
+}
+
+void SparkCheckLocationPlan(ClientContext &context, LogicalOperator &plan) {
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		CheckLocationTable(plan.Cast<LogicalGet>().GetTable().get());
+		break;
+	case LogicalOperatorType::LOGICAL_INSERT:
+		CheckLocationTable(&plan.Cast<LogicalInsert>().table);
+		break;
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+		CheckLocationCreate(context, plan.Cast<LogicalCreateTable>());
+		break;
+	default:
+		break;
+	}
+	for (auto &child : plan.children) {
+		SparkCheckLocationPlan(context, *child);
 	}
 }
 

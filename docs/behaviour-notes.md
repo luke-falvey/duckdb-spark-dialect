@@ -211,9 +211,14 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   time forward like a top-level field.
 - A window function inside a window definition (`rank() OVER (ORDER BY sum(x) OVER (PARTITION BY g))`, also through
   a named `WINDOW`) is computed in a derived table first, like Spark. Over a join, the table-qualified references of the
-  query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not
-  supported: the same in a query with `GROUP BY` / `HAVING` (raises `[UNSUPPORTED_FEATURE]`; compute the inner window
-  in a subquery), and, over a join, a correlated subquery that references the joined tables.
+  query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. In a
+  query with `GROUP BY` (also `ROLLUP`, `CUBE`, `GROUPING SETS`) or aggregates, the grouping moves into a derived table
+  below the windows; its `HAVING` reads grouping columns and aliases, an aggregate call in it is an error, like in
+  Spark. Not supported: a select alias as the grouping expression (raises `[UNSUPPORTED_FEATURE]`) and, over a join, a
+  correlated subquery that references the joined tables.
+- `HAVING` over `GROUPING SETS`, `ROLLUP` or `CUBE` in a query with window functions: a condition on grouping columns
+  only filters after the windows (`sum(sum(x)) OVER (ORDER BY g) ... GROUP BY ROLLUP(g) HAVING g > 1` counts the removed
+  rows), one that reads an aggregate or `grouping_id()` before them, like in Spark 3.5.10.
 - Regular expressions are DuckDB's RE2 (with a `std::regex` fallback for lookahead and backreferences in `split`):
   Java's lookbehind (`(?<=...)`, `(?<!...)`) is not supported (`regex-lookbehind`). A constant pattern that does not
   compile raises `INVALID_PARAMETER_VALUE.PATTERN` only for a non-NULL subject, like Spark.

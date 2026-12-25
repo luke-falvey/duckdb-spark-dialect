@@ -28,5 +28,8 @@ vector<string> SparkCommandStatements(const vector<string> &args);
 
 //! The pairs of the tokenizer's SPARK_META clause into the CREATE's tags and comments (also gives it a spark.id)
 void SparkApplyCreateMeta(CreateInfo &info, const vector<pair<string, string>> &items);
+//! Tables with a LOCATION or path hold their definition only: raises where a bound statement would read or write one,
+//! or create one over existing files
+void SparkCheckLocationPlan(ClientContext &context, LogicalOperator &plan);
 
 } // namespace duckdb
