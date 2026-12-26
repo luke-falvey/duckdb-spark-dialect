@@ -117,11 +117,11 @@ const SparkMacro SPARK_MACROS[] = {
     {"mask", "(s) AS " S "mask_impl(s, 'X', 'x', 'n', NULL), (s, u) AS " S "mask_impl(s, u, 'x', 'n', NULL), "
              "(s, u, l) AS " S "mask_impl(s, u, l, 'n', NULL), (s, u, l, d) AS " S "mask_impl(s, u, l, d, NULL), "
              "(s, u, l, d, o) AS " S "mask_impl(s, u, l, d, o)"},
-    {"overlay", "(s, r, p) AS " S "substr_impl(" S "as_text_or_binary(s), 1, " S "int_wrap(CAST(p AS BIGINT) - 1)) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), " S "int_wrap(CAST(p AS BIGINT) + " S "overlay_length(r, s)), 2147483647), "
-                "(s, r, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), 1, " S "int_wrap(CAST(p AS BIGINT) - 1)) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), " S "int_wrap(CAST(p AS BIGINT) + CAST(CASE WHEN l < 0 THEN " S "overlay_length(r, s) ELSE l END AS BIGINT)), 2147483647)"},
+    {"overlay", "(s, r, p) AS " S "substr_impl(" S "as_text_or_binary(s), 1, " S "int_wrap(CAST(p AS BIGINT) - 1)) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(" S "reread(s)), " S "int_wrap(CAST(" S "reread(p) AS BIGINT) + " S "overlay_length(" S "reread(r), s)), 2147483647), "
+                "(s, r, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), 1, " S "int_wrap(CAST(p AS BIGINT) - 1)) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(" S "reread(s)), " S "int_wrap(CAST(" S "reread(p) AS BIGINT) + CAST(CASE WHEN l < 0 THEN " S "overlay_length(" S "reread(r), s) ELSE l END AS BIGINT)), 2147483647)"},
     // Java's Matcher.find / appendReplacement (regexp_replace_java), not DuckDB's regexp_replace
     {"regexp_replace", "(s, p, r) AS " S "regexp_replace_java(" S "as_string(s), p, r), "
-                       "(s, p, r, pos) AS substring(" S "as_string(s), 1, CAST(" S "check_arg(pos, 'regexp_replace:3:4') AS BIGINT) - 1) || " S "regexp_replace_java(substring(" S "as_string(s), CAST(pos AS BIGINT)), p, r)"},
+                       "(s, p, r, pos) AS substring(" S "as_string(s), 1, CAST(" S "check_arg(pos, 'regexp_replace:3:4') AS BIGINT) - 1) || " S "regexp_replace_java(substring(" S "as_string(" S "reread(s)), CAST(" S "reread(pos) AS BIGINT)), p, r)"},
     {"regexp_count", "(s, p) AS CAST(len(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'))) AS INTEGER)"},
     // (Spark's replacement is NullIf(RegExpExtract(..), ''): a conditional, bound through case_when so the fold model
     // sees one)
