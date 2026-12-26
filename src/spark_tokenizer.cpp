@@ -2234,8 +2234,32 @@ static bool InFromList(const Tokens &ts, idx_t i) {
 }
 
 
+//! The name of Spark's range (a column id) for the call range(...) at ts[i], by its number of arguments; empty for
+//! none it takes
+Tokens RangeFunctionName(const Tokens &ts, idx_t i) {
+	auto close = SkipParens(ts, i + 1);
+	idx_t args = 0, depth = 0;
+	for (idx_t k = i + 2; k + 1 < close; k++) {
+		if (OpAt(ts, k, "(")) {
+			depth++;
+		} else if (OpAt(ts, k, ")")) {
+			depth--;
+		} else if (depth == 0 && OpAt(ts, k, ",")) {
+			args++;
+		}
+	}
+	args = close > i + 3 ? args + 1 : 0;
+	if (args < 1 || args > 4) {
+		return {};
+	}
+	return Lex("system . spark . spark_range_" + to_string(args), ts[i].offset);
+}
+
+void RewriteRangeCalls(Tokens &ts);
+
 void RewriteQueryClauses(Tokens &ts, bool strict) {
 	RewriteWindowSpecs(ts);
+	RewriteRangeCalls(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// the INTERVAL rewrites below leave ts[i] unchanged unless they replace it and continue
 		const bool is_interval = WordAt(ts, i, "INTERVAL");
@@ -2581,21 +2605,9 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 		if (WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(") &&
 		    (WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN") || WordAt(ts, i, "LATERAL") ||
 		     (OpAt(ts, i, ",") && InFromList(ts, i)))) {
-			auto offset = ts[i + 1].offset;
-			auto close = SkipParens(ts, i + 2);
-			idx_t args = 0, depth = 0;
-			for (idx_t k = i + 3; k + 1 < close; k++) {
-				if (OpAt(ts, k, "(")) {
-					depth++;
-				} else if (OpAt(ts, k, ")")) {
-					depth--;
-				} else if (depth == 0 && OpAt(ts, k, ",")) {
-					args++;
-				}
-			}
-			args = close > i + 4 ? args + 1 : 0;
-			if (args >= 1 && args <= 4) {
-				Replace(ts, i + 1, i + 2, Lex("system . spark . spark_range_" + to_string(args), offset));
+			auto name = RangeFunctionName(ts, i + 1);
+			if (!name.empty()) {
+				Replace(ts, i + 1, i + 2, std::move(name));
 			}
 			continue;
 		}
@@ -4740,14 +4752,21 @@ void RewriteRowConstructors(Tokens &ts) {
 		vector<Item> items;
 		idx_t item_start;
 		idx_t item_as = DConstants::INVALID_INDEX;
+		//! Whether `->` follows the group (once an item asks): its items are the parameters of a lambda
+		optional_idx lambda;
 	};
 	struct Rewrite {
+		//! A row of VALUES, or one compared with rows: without names
 		bool values_row;
 		vector<Item> items;
 	};
 	// the rewritten groups by the index of their opening parenthesis; the VALUES rows by their closing one
 	unordered_map<idx_t, Rewrite> rewrites;
 	unordered_set<idx_t> values_rows;
+	// the rows compared with rows, by their opening parenthesis
+	unordered_set<idx_t> compared_rows;
+	// every row inside a row: the opening parentheses of both
+	unordered_map<idx_t, idx_t> outer_row;
 	// `e name`, an item without AS: its name's index ([start, end) is the item)
 	auto bare_name = [&](idx_t start, idx_t end) {
 		if (end < start + 2 || (!IsWord(ts[end - 1]) && ts[end - 1].type != TokenType::IDENTIFIER) ||
@@ -4768,6 +4787,54 @@ void RewriteRowConstructors(Tokens &ts) {
 		}
 		return end - 1;
 	};
+	// ts[in], the word IN, has a row on its left and only rows in its list: (a, b) IN ((1, 2), (3, 4)); with a struct
+	// column or a query on either side the names of the fields count
+	auto compares_rows = [&](idx_t in) {
+		idx_t k = in > 0 && WordAt(ts, in - 1, "NOT") ? in - 1 : in;
+		if (k == 0 || !OpAt(ts, k - 1, ")") || !OpAt(ts, in + 1, "(")) {
+			return false;
+		}
+		int64_t depth = 0;
+		while (k-- > 0) {
+			depth += IsOp(ts[k], ")") ? 1 : IsOp(ts[k], "(") ? -1 : 0;
+			if (depth == 0) {
+				break;
+			}
+		}
+		if (depth != 0 || (k > 0 && EndsOperand(ts, k - 1))) {
+			return false;
+		}
+		auto end = SkipParens(ts, in + 1);
+		if (WordAt(ts, in + 2, "SELECT")) {
+			// a query of several columns, each of them compared with an item of the row
+			depth = 0;
+			for (k = in + 3; k + 1 < end && !(depth == 0 && WordAt(ts, k, "FROM")); k++) {
+				depth += OpAt(ts, k, "(") || OpAt(ts, k, "[") ? 1 : OpAt(ts, k, ")") || OpAt(ts, k, "]") ? -1 : 0;
+				if (depth == 0 && OpAt(ts, k, ",")) {
+					return true;
+				}
+			}
+			return false;
+		}
+		for (k = in + 2; k < end; k++) {
+			if (!OpAt(ts, k, "(") || WordAt(ts, k + 1, "SELECT") || WordAt(ts, k + 1, "WITH")) {
+				return false;
+			}
+			k = SkipParens(ts, k);
+			if (k < end && !OpAt(ts, k, ",") && !OpAt(ts, k, ")")) {
+				return false;
+			}
+		}
+		return true;
+	};
+	unordered_map<idx_t, bool> comparisons; // (by the index of IN: each row of a long list asks)
+	auto rows_compared = [&](idx_t in) {
+		auto known = comparisons.find(in);
+		if (known == comparisons.end()) {
+			known = comparisons.emplace(in, compares_rows(in)).first;
+		}
+		return known->second;
+	};
 	// none without an item `e AS name` or `e name` before `,` / `)` (most statements): nothing to do
 	bool alias_item = false;
 	for (idx_t k = 0; !alias_item && k + 2 < ts.size(); k++) {
@@ -4778,6 +4845,22 @@ void RewriteRowConstructors(Tokens &ts) {
 	if (!alias_item) {
 		return;
 	}
+	auto name_item = [&](Group &group, idx_t end) {
+		if (group.item_as != DConstants::INVALID_INDEX) {
+			return;
+		}
+		auto name = bare_name(group.item_start, end);
+		if (name == DConstants::INVALID_INDEX) {
+			return;
+		}
+		if (!group.lambda.IsValid()) {
+			group.lambda = OpAt(ts, SkipParens(ts, group.open), "->") ? 1 : 0;
+		}
+		if (group.lambda.GetIndex() == 0) {
+			group.item_as = name;
+			group.aliased = true;
+		}
+	};
 	vector<Group> stack;
 	for (idx_t i = 0; i < ts.size(); i++) {
 		if (IsOp(ts[i], "(")) {
@@ -4805,11 +4888,7 @@ void RewriteRowConstructors(Tokens &ts) {
 		auto &top = stack.back();
 		if (IsOp(ts[i], ",")) {
 			if (top.eligible) {
-				// (the parameters of a lambda are no items)
-				if (top.item_as == DConstants::INVALID_INDEX && !OpAt(ts, SkipParens(ts, top.open), "->")) {
-					top.item_as = bare_name(top.item_start, i);
-					top.aliased = top.aliased || top.item_as != DConstants::INVALID_INDEX;
-				}
+				name_item(top, i);
 				top.items.push_back({top.item_start, i, top.item_as});
 			}
 			top.item_start = i + 1;
@@ -4820,19 +4899,26 @@ void RewriteRowConstructors(Tokens &ts) {
 			top.aliased = true;
 		} else if (IsOp(ts[i], ")")) {
 			if (top.eligible) {
-				// (the parameters of a lambda are no items)
-				if (top.item_as == DConstants::INVALID_INDEX && !OpAt(ts, SkipParens(ts, top.open), "->")) {
-					top.item_as = bare_name(top.item_start, i);
-					top.aliased = top.aliased || top.item_as != DConstants::INVALID_INDEX;
-				}
+				name_item(top, i);
 				top.items.push_back({top.item_start, i, top.item_as});
 			}
 			auto open = top.open;
 			// a row of VALUES: after VALUES, or after `,` following a row of the same VALUES
-			// (as in x IN (row, ...), which compares the rows by position)
-			bool compared = WordAt(ts, i + 1, "IN") || (WordAt(ts, i + 1, "NOT") && WordAt(ts, i + 2, "IN")) ||
-			                (stack.size() >= 2 && stack[stack.size() - 2].open > 0 &&
-			                 WordAt(ts, stack[stack.size() - 2].open - 1, "IN"));
+			// (as in row IN (row, ...), which compares the rows by position)
+			idx_t parent = stack.size() >= 2 ? stack[stack.size() - 2].open : DConstants::INVALID_INDEX;
+			if (top.eligible && top.items.size() >= 2) {
+				idx_t in = WordAt(ts, i + 1, "NOT") ? i + 2 : i + 1;
+				bool compared = WordAt(ts, in, "IN") && rows_compared(in);
+				if (!compared && parent != DConstants::INVALID_INDEX && parent > 0 &&
+				    (OpAt(ts, open - 1, "(") || OpAt(ts, open - 1, ","))) {
+					compared = WordAt(ts, parent - 1, "IN") && !WordAt(ts, parent + 1, "SELECT") && rows_compared(parent - 1);
+				}
+				if (compared) {
+					compared_rows.insert(open);
+				} else if (parent != DConstants::INVALID_INDEX && stack[stack.size() - 2].eligible) {
+					outer_row[open] = parent;
+				}
+			}
 			bool values_row = WordAt(ts, open - 1, "VALUES") ||
 			                  (open >= 2 && OpAt(ts, open - 1, ",") && OpAt(ts, open - 2, ")") &&
 			                   values_rows.count(open - 2));
@@ -4840,7 +4926,7 @@ void RewriteRowConstructors(Tokens &ts) {
 				values_rows.insert(i);
 			}
 			if (top.eligible && top.aliased && top.items.size() >= 2) {
-				rewrites[open] = Rewrite {values_row || compared, std::move(top.items)};
+				rewrites[open] = Rewrite {values_row, std::move(top.items)};
 			}
 			stack.pop_back();
 		}
@@ -4856,6 +4942,13 @@ void RewriteRowConstructors(Tokens &ts) {
 	unordered_set<idx_t> skip;
 	for (auto &entry : rewrites) {
 		auto &rewrite = entry.second;
+		// (a row inside a compared row is compared by position too)
+		auto row = entry.first;
+		for (auto outer = outer_row.find(row); !compared_rows.count(row) && outer != outer_row.end();
+		     outer = outer_row.find(row)) {
+			row = outer->second;
+		}
+		rewrite.values_row = rewrite.values_row || compared_rows.count(row) > 0;
 		for (idx_t n = 0; n < rewrite.items.size(); n++) {
 			auto &item = rewrite.items[n];
 			idx_t expr_end = item.as == DConstants::INVALID_INDEX ? item.end : item.as;
@@ -6040,6 +6133,21 @@ static bool IsFromItemCall(const Tokens &ts, idx_t open, unordered_map<idx_t, bo
 		comma_from[open - 2] = from_item;
 	}
 	return from_item;
+}
+
+//! The range(...) calls of FROM clauses in one pass (RewriteQueryClauses takes those left, one at a time)
+void RewriteRangeCalls(Tokens &ts) {
+	unordered_map<idx_t, bool> comma_from;
+	vector<DeferredTokenEdit> edits;
+	for (idx_t i = 1; i + 1 < ts.size(); i++) {
+		if (IsWord(ts[i], "range") && OpAt(ts, i + 1, "(") && IsFromItemCall(ts, i + 1, comma_from)) {
+			auto name = RangeFunctionName(ts, i);
+			if (!name.empty()) {
+				edits.push_back({i, i + 1, std::move(name)});
+			}
+		}
+	}
+	ApplyDeferredTokenEdits(ts, edits);
 }
 
 //! spark_strict: TABLE t / TABLE(t) as an argument of a table-valued function in FROM (`range(TABLE(t))`,

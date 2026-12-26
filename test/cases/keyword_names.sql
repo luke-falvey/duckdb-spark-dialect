@@ -610,6 +610,12 @@ SELECT (INTERVAL '1' DAY a, INTERVAL '1-2' YEAR TO MONTH, CASE WHEN id = 1 THEN 
 
 SELECT (1 a, 2) IN ((1 b, 2), (3, 4)) AS r, (1 a, 2) NOT IN ((1, 2)) AS n;
 
+SELECT r IN ((1 AS a, 2 AS b)) AS x, (1 a, 2 b) IN (r) AS y, r NOT IN ((1 a, 3 b), (2 a, 2 b)) AS z FROM (SELECT struct(1 AS a, 2 AS b) AS r);
+
+SELECT r IN (SELECT (1 a, 2 b)) AS x, (1 a, 2 b) IN (SELECT r) AS y FROM (SELECT struct(1 AS a, 2 AS b) AS r);
+
+SELECT (1 a, 2) IN (SELECT 1, 2) AS w, (1, (1 a, 2 b)) IN (SELECT 1, (1 a, 2 b)) AS x, ((1 a, 2), 3) IN (((1 b, 2), 3)) AS y;
+
 SELECT default, default + 1, upper(default), t.default FROM (SELECT id AS default FROM kw_t) t ORDER BY default;
 
 SELECT id FROM (SELECT id, id AS default FROM kw_t) WHERE default = 1 GROUP BY id, default HAVING default > 0;
