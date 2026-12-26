@@ -25022,6 +25022,15 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 			CseCount(*func.GetChildren()[0], counts);
 			return;
 		}
+		// (and months_between outside UTC, months_between_impl(a, b, round, shift(a), shift(b)), reads both timestamps
+		// again for their zone shifts: x <= months_between(timestamp_seconds(n), t) computes nothing for a NULL x; live
+		// 3.5.10, conf-fuzz seed 6001)
+		if (func.Function().GetName().GetIdentifierName() == "months_between_impl" && func.GetChildren().size() > 3) {
+			for (idx_t i = 0; i < 3; i++) {
+				CseCount(*func.GetChildren()[i], counts);
+			}
+			return;
+		}
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CseCount(child, counts); });
 }

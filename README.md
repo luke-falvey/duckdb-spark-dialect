@@ -425,6 +425,11 @@ error is enough; D8).
   proves not nullable still builds the map in the dialect, which Spark does not.
 - `%s` of a binary in `format_string` / `printf` / `to_csv`, which Spark prints as the JVM's `[B@<hash>`.
 
+**An argument evaluated beside a NULL.** `NULL || f(x)` never computes `f(x)` in Spark, so an `x` that would raise for that
+row does not. For `overlay`, `regexp_replace` with a position, `reverse` of an array, `array_distinct`, `array_union`,
+`array_intersect` and `array_except`, which read an argument more than once, the dialect can compute `x` all the same and
+raise its error. Closed by: planned.
+
 **Spark 3.5.10 bugs.** Where Spark 3.5.10 fails deterministically with an unclassified exception or `INTERNAL_ERROR`,
 `spark_strict` reproduces the failure (owner decision D7) and the lenient dialect gives the result or error Spark
 intends:
