@@ -28307,6 +28307,28 @@ ExprP SparkExactDecimalMultiply(Builder &b, ExprP left, const LogicalType &lt, E
 //! powers of ten and add the stored integers. Nothing can overflow or need rounding.
 template <class A, class B, class OUT, bool SUBTRACT>
 void ExactDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result, __int128 scale_a, __int128 scale_b) {
+	if constexpr (!std::is_same<OUT, hugeint_t>::value && !std::is_same<A, hugeint_t>::value &&
+	              !std::is_same<B, hugeint_t>::value) {
+		// the result fits 64 bits, so arithmetic modulo 2^64 gives it exactly, whatever the steps between hold
+		const auto sa = uint64_t(scale_a), sb = uint64_t(scale_b);
+		if (sa == 1 && sb == 1) {
+			BinaryExecutor::Execute<A, B, OUT>(args.data[0], args.data[1], result, args.size(), [](A a, B b) -> OUT {
+				auto x = uint64_t(int64_t(a)), y = uint64_t(int64_t(b));
+				return OUT(int64_t(SUBTRACT ? x - y : x + y));
+			});
+		} else if (sb == 1) {
+			BinaryExecutor::Execute<A, B, OUT>(args.data[0], args.data[1], result, args.size(), [sa](A a, B b) -> OUT {
+				auto x = uint64_t(int64_t(a)) * sa, y = uint64_t(int64_t(b));
+				return OUT(int64_t(SUBTRACT ? x - y : x + y));
+			});
+		} else {
+			BinaryExecutor::Execute<A, B, OUT>(args.data[0], args.data[1], result, args.size(), [sa, sb](A a, B b) -> OUT {
+				auto x = uint64_t(int64_t(a)) * sa, y = uint64_t(int64_t(b)) * sb;
+				return OUT(int64_t(SUBTRACT ? x - y : x + y));
+			});
+		}
+		return;
+	}
 	BinaryExecutor::Execute<A, B, OUT>(args.data[0], args.data[1], result, args.size(), [&](A a, B b) -> OUT {
 		__int128 x = To128(a) * scale_a, y = To128(b) * scale_b;
 		return From128<OUT>(SUBTRACT ? x - y : x + y);
@@ -33271,6 +33293,39 @@ bool SparkTupleFieldNames(const Expression &expr, vector<string> &names) {
 	return true;
 }
 
+//! date IN ('2024-01-01', ...), id IN ('1', '2'): Spark compares the value's text with the strings. Where every string
+//! is the text of a value of the operand's type, comparing the values gives the same answer, and a scan can filter by
+//! it (each value has one text). Any other string keeps the comparison of texts
+void TextItemsAsValues(vector<ExprP> &args) {
+	auto type = args[0]->GetReturnType();
+	bool date = type.id() == LogicalTypeId::DATE;
+	if (type.HasAlias() || args.size() < 2 ||
+	    !(date || type.id() == LogicalTypeId::INTEGER || type.id() == LogicalTypeId::BIGINT)) {
+		return;
+	}
+	vector<Value> values;
+	for (idx_t i = 1; i < args.size(); i++) {
+		if (args[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+		    args[i]->GetReturnType() != LogicalType::VARCHAR) {
+			return;
+		}
+		auto &text = args[i]->Cast<BoundConstantExpression>().GetValue();
+		if (text.IsNull()) {
+			values.emplace_back(type);
+			continue;
+		}
+		auto value = text.DefaultTryCastAs(type);
+		if (!value || value->IsNull() ||
+		    (date ? SparkDateString(value->GetValue<date_t>()) : value->ToString()) != StringValue::Get(text)) {
+			return;
+		}
+		values.push_back(std::move(*value));
+	}
+	for (idx_t i = 1; i < args.size(); i++) {
+		args[i] = make_uniq<BoundConstantExpression>(values[i - 1]);
+	}
+}
+
 //! value IN (items...) after the common type of all operands. Structs compare by position like Spark; operands of
 //! different kinds (a struct with a scalar, an array with a struct, ...) are Spark's analysis error, never a
 //! comparison of mismatched types.
@@ -33321,6 +33376,7 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 		}
 	}
 	if (!nested) {
+		TextItemsAsValues(args);
 		CastToCommonType(b, args, true);
 	} else {
 		// operands of the same field types compare as they are (field names do not matter); once a cast is needed,
