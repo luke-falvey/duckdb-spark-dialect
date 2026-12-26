@@ -22,6 +22,7 @@
 #include "spark_dialect.hpp"
 #include "spark_type_coercion.hpp"
 #include "spark_catalog.hpp"
+#include "spark_files.hpp"
 
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
@@ -9297,6 +9298,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		// (a probe of unreferenced CTEs is made of nodes this hook has already rewritten)
 		return;
 	}
+	SparkEnableFileQueries(input.context);
 	ExpandStarCalls(input.context, statement);
 	{
 		// the statement's text and the text of the views it reads (UndoDuplicateNameSuffixes: names they spell are
@@ -9332,6 +9334,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	if (statement.type == StatementType::CREATE_STATEMENT &&
 	    statement.Cast<CreateStatement>().info->type == CatalogType::TABLE_ENTRY) {
 		SparkCreateLike(input.context, statement.Cast<CreateStatement>().info->Cast<CreateTableInfo>());
+		SparkCreateFromFiles(input.context, statement.Cast<CreateStatement>().info->Cast<CreateTableInfo>());
 	}
 	if (statement.type == StatementType::DROP_STATEMENT) {
 		// DROP TABLE v of a temporary view: Spark drops the view (ResolveSessionCatalog turns DropTable of a temp view

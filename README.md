@@ -167,6 +167,33 @@ Operators compile to calls such as `system.spark.add(a, b)` whose bind step pick
 argument types, so `int + int` wraps on overflow like Spark (non-ANSI), `/` by zero is `NULL`,
 decimals follow Spark's precision rules, and `CAST` has Spark's non-ANSI semantics.
 
+## Files
+
+The Spark dialects read local Parquet files the way Spark does:
+
+```sql
+SELECT * FROM parquet.`/data/events`;                        -- a file, a directory or a glob
+CREATE TEMPORARY VIEW v USING parquet OPTIONS (path '/data/events', mergeSchema 'true');
+CREATE TABLE t USING parquet LOCATION '/data/events';        -- the schema comes from the files
+MSCK REPAIR TABLE t;                                         -- registers the partition directories, as in Spark
+CREATE TABLE u (id INT, v STRING) USING parquet LOCATION '/data/other';
+```
+
+- `key=value` directories become columns, with Spark's type inference; a partitioned table reads its registered
+  partitions only. Names that start with `_` or `.` are skipped.
+- The schema is the first file's, or all files' with `mergeSchema`. Columns are matched by name; a declared type that
+  Spark's reader accepts is converted as Spark does (`INT` to `TINYINT` keeps the low bits, a missing column is `NULL`).
+- Dates and timestamps of Spark 2 (the hybrid calendar) are converted, by the files' metadata or the `datetimeRebaseMode`
+  option and settings. Files of other writers that hold dates before 1582-10-15 raise Spark's `READ_ANCIENT_DATETIME`.
+- `input_file_name()` gives the file's name, above filters, projections, sorts and limits of a scan.
+- A table is a definition: DuckDB stores no rows for it, and its files are listed again for every query.
+
+These raise `UNSUPPORTED_FEATURE` instead of a result that could differ: writing, other formats, other file systems than
+the local one, `input_file_name()` above a join or an aggregate, `input_file_block_start()`, timestamps before 1900 that
+Spark 2 wrote in a time zone other than UTC, partition directories whose names differ in case, a table without
+`PARTITIONED BY` over partition directories whose last columns are not the partition columns, and a declared type where
+Spark's reader fails too (`INT` as `BIGINT`).
+
 ## Testing: differential against Apache Spark 3.5
 
 ```
@@ -430,10 +457,9 @@ rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dia
 
 **Out of scope** (plan section 2; owner: D1). These raise `UNSUPPORTED_FEATURE` in both dialects:
 
-- file-based tables (`USING parquet ... LOCATION`, `LOAD DATA`, `INSERT OVERWRITE DIRECTORY`, a temporary view over
-  files). `CREATE TABLE` raises where the `LOCATION` or `path` has files, with `AS SELECT` and without a column list;
-  over a new location it stores the definition (for `SHOW CREATE TABLE`, `DESCRIBE`, ...), and reading or writing the
-  table raises. `ALTER TABLE ... ADD PARTITION ... LOCATION` raises where the location has files;
+- writing files (`INSERT` into a table with a `LOCATION`, `CREATE TABLE ... LOCATION ... AS SELECT`,
+  `INSERT OVERWRITE DIRECTORY`, `LOAD DATA`, `ALTER TABLE ... SET LOCATION`) and reading files of other formats than
+  Parquet (see "Files");
 - Hive tables (`STORED AS`, `USING hive`) and SerDes;
 - JVM UDFs (`CREATE FUNCTION ... USING JAR`, `ADD JAR`);
 - script `TRANSFORM`.

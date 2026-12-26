@@ -1,4 +1,5 @@
 #include "spark_dialect.hpp"
+#include "spark_files.hpp"
 
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -64,6 +65,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterSparkConf(loader);
 	RegisterSparkSemantics(loader);
 	RegisterSparkCatalog(loader);
+	RegisterSparkFiles(loader);
 	RegisterSparkMacros(loader);
 	FreezeSparkOverrides();
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());

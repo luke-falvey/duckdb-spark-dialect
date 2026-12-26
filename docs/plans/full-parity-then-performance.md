@@ -53,7 +53,8 @@ accepts that is meaningful without a cluster, every built-in function, all type 
 every semantic setting, result rows, result types, column names, and for errors the phase, error class and
 SQLSTATE.
 
-**Out of scope.** The DataFrame API, Spark Connect, Structured Streaming, MLlib, Hive SerDes, JVM UDFs
+**Out of scope** (file-based tables and Hive tables were added later, see D1). The DataFrame API, Spark Connect,
+Structured Streaming, MLlib, Hive SerDes, JVM UDFs
 (`CREATE FUNCTION ... USING JAR`, `ADD JAR`), cluster and execution settings, and error message text beyond the
 class. Statements in these areas must raise a named `UNSUPPORTED_FEATURE` error in both dialects, never
 succeed with a different meaning.
@@ -435,7 +436,8 @@ goldens runs here.
     message text out?
   - Are file-based tables in (`USING parquet ... LOCATION`, with Spark's options, schema inference and Parquet
     datetime rebase)? This is a large area that no test covers today. The plan assumes **out**, with a named
-    error, until you say otherwise.
+    error, until you say otherwise. **Changed on 26 December 2026: in** (Parquet, CSV, JSON, text, writing files and
+    Hive tables; Parquet reads are done, see README "Files"). JVM UDFs and script `TRANSFORM` stay out.
   - Should the lenient `spark` dialect keep DuckDB's `UPDATE` / `MERGE` / `DELETE` where Spark 3.5 raises an
     error? The plan assumes yes; `spark_strict` raises.
 - **D2. Patched DuckDB.** May the extension require a patched DuckDB build for the section 6 items while upstream decides,
