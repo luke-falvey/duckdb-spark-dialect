@@ -235,13 +235,13 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   is `file:/spark-warehouse/<table>`, partition and table statistics (`numFiles`, `totalSize`, bytes after `ANALYZE
   TABLE`) are absent (`parquet-file-statistics`). Session-catalog (v1) tables reject what Spark's reject, in both
   dialects: `RENAME COLUMN`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` to another type, a `NOT NULL` change, a column
-  position, partition transforms, generated columns, Hive tables (`STORED AS`, `ROW FORMAT`, `USING hive`);
+  position, partition transforms, generated columns, and without `spark_hive_support` Hive tables (`STORED AS`, `ROW FORMAT`,
+  `USING hive`);
   `spark_strict` also rejects a data source Spark does not include (`USING delta`: `DATA_SOURCE_NOT_FOUND`) and `UPDATE`, `DELETE` and `MERGE`, which the lenient dialect runs as DuckDB's. Partition existence checks
   (`DESC ... PARTITION`, `ADD` / `DROP` / `RENAME PARTITION`) read the table through a connection of their own (a bind
   cannot query its own context): inside an open explicit transaction they do not see its uncommitted rows. Out of
   scope (plan section 2) and rejected with `[UNSUPPORTED_FEATURE]` in both dialects: `CREATE FUNCTION`, `ADD` /
-  `LIST JAR | FILE | ARCHIVE`, `ALTER ... SET SERDE`, `LOAD DATA`,
-  script `TRANSFORM`.
+  `LIST JAR | FILE | ARCHIVE`, script `TRANSFORM`.
 - Parquet files (`src/spark_files.cpp`, README "Files"): a query over files is rewritten to `read_parquet` with one
   `SELECT` for each schema and calendar of the files, below a projection that gives Spark's types. The files' metadata
   is read when the query is bound, through a connection of its own. DuckDB's `hive_partitioning` only supplies the text
@@ -262,6 +262,15 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   differences: the number of files; a file is not written for a task without rows except the first; the error of a
   failing row is that row's, not wrapped in Spark's `TASK_WRITE_FAILED`; an `INSERT` that leaves out a `VARCHAR(n)`
   column of a Parquet table works (Spark 3.5.10: `IllegalStateException: Unsupported data type VarcharType`).
+- Hive tables (`src/spark_hive.cpp`, README "Hive tables"): the storage of a table (SerDe, formats, properties) is kept in its
+  tags. `LOAD DATA` is rewritten to an `INSERT` whose source is `system.spark.spark_load_data`; for a table with a `LOCATION`
+  the operator copies or moves the files. `test/hive_spark_check.py` runs `test/hive/*.sql` and random lines in Spark with
+  Hive support and in the dialect. Known differences (marked `-- differs:` in those files): Spark reads a timestamp in the
+  JVM's time zone and shows it in the session's, the dialect uses the session's for both; `SHOW CREATE TABLE` of a `CREATE
+  TABLE AS` does not print the query's `NOT NULL`; `NULL` partition values of a managed table stay `NULL`
+  (`__HIVE_DEFAULT_PARTITION__` for a STRING column in Spark); the wording of some errors.
+- `default` in `default.t` is DuckDB's schema `main`. An existing DuckDB schema named `default` cannot be reached from the
+  Spark dialects.
 - Spark 3.5.10's vectorized reader refuses a Parquet page whose last bit-packed run is padded by more than seven values;
   DuckDB's writer pads it to 256. So the extension cuts the row groups itself (a remainder of fewer than 249 rows joins
   the row group before it), and a file of fewer than 249 rows, or of very large values, is written uncompressed whatever

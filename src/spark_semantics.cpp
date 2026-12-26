@@ -23,6 +23,7 @@
 #include "spark_type_coercion.hpp"
 #include "spark_catalog.hpp"
 #include "spark_files.hpp"
+#include "spark_hive.hpp"
 
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
@@ -6255,9 +6256,27 @@ void SparkCreateLike(ClientContext &context, CreateTableInfo &table) {
 		}
 	}
 	table.columns = std::move(columns);
+	bool own_provider = table.tags.find("spark.provider") != table.tags.end();
+	if (SparkIsHiveTable(entry->tags) && !own_provider) {
+		for (auto key : {"spark.hive_serde", "spark.hive_input", "spark.hive_output", "spark.not_null"}) {
+			auto found = entry->tags.find(key);
+			if (found != entry->tags.end()) {
+				table.tags[key] = found->second;
+			}
+		}
+		auto properties = SparkMetaPairs(table.tags.find("spark.tblproperties") == table.tags.end() ? string()
+		                                                                                    : table.tags.at("spark.tblproperties"));
+		properties.emplace_back("transient_lastDdlTime",
+		                        to_string(Timestamp::GetEpochSeconds(Timestamp::GetCurrentTimestamp())));
+		table.tags["spark.tblproperties"] = SparkMetaPairsJson(properties);
+	}
+	own_provider = own_provider && SparkIsHiveTable(entry->tags);
 	// storage facts of the source unless this statement gives its own (USING p: the provider)
 	for (auto key : {"spark.provider", "spark.partition_columns", "spark.bucket_columns", "spark.sort_columns",
 	                 "spark.num_buckets", "spark.options", "spark.column_defaults"}) {
+		if (own_provider && string(key) == "spark.options") {
+			continue; // (the source's SerDe properties)
+		}
 		auto source_tag = entry->tags.find(key);
 		if (source_tag != entry->tags.end() && table.tags.find(key) == table.tags.end()) {
 			table.tags[key] = source_tag->second;
@@ -6873,6 +6892,9 @@ ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref,
 		if (StringUtil::CIEquals(option.first, "partitionOverwriteMode")) {
 			mode = option.second;
 		}
+	}
+	if (SparkIsHiveTable(entry->tags)) {
+		mode = "DYNAMIC"; // (an INSERT OVERWRITE of a Hive table replaces only the partitions it writes)
 	}
 	if (partition_columns.empty() || !StringUtil::CIEquals(mode, "DYNAMIC")) {
 		return ConstantExpression::Boolean(true);

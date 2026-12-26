@@ -2888,10 +2888,6 @@ vector<string> ColumnNameList(const Tokens &ts, idx_t open, bool *has_transform 
 	return result;
 }
 
-static const char *HIVE_TABLE_ERROR =
-    "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable "
-    "it, please set \"spark.sql.catalogImplementation\" to \"hive\".";
-
 //! Spark metadata of a CREATE TABLE / VIEW / DATABASE statement that DuckDB's catalog has no field for, collected
 //! from the options the tokenizer removes (see docs/plans/spark-parity: the metadata store). Handed to the grammar as
 //! one clause `SPARK_META ( 'key' 'value' , ... )`; the CREATE hook moves it into the entry's tags and comments.
@@ -2922,6 +2918,148 @@ struct SparkCreateMeta {
 	}
 };
 
+//! ROW FORMAT ... and STORED AS ... of CREATE TABLE and INSERT OVERWRITE DIRECTORY: the items SparkHiveStorageOf reads
+struct HiveClauses {
+	vector<pair<string, string>> items;
+	bool row_format = false, delimited = false, stored = false;
+	string stored_as;
+
+	bool Any() const {
+		return row_format || stored;
+	}
+
+	//! The clause at ts[i], if there is one: `end` is the token after it
+	bool Read(const Tokens &ts, idx_t i, idx_t &end) {
+		auto literal = [&](idx_t at) {
+			if (at >= ts.size() || ts[at].type != TokenType::STRING_LITERAL) {
+				auto &found = ts[MinValue<idx_t>(at, ts.size() - 1)];
+				throw ParserException(QueryLocation(found.offset, found.text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", found.text);
+			}
+			return LiteralText(ts[at]);
+		};
+		auto check_once = [&](bool &seen, const char *clause) {
+			if (seen) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "[DUPLICATE_CLAUSES] Found duplicate clauses: %s. Please, remove one of them.", clause);
+			}
+			seen = true;
+		};
+		if (WordAt(ts, i, "STORED") && WordAt(ts, i + 1, "BY")) {
+			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: STORED BY.");
+		}
+		if (WordAt(ts, i, "STORED") && WordAt(ts, i + 1, "AS")) {
+			check_once(stored, "STORED AS/BY");
+			if (WordAt(ts, i + 2, "INPUTFORMAT") && i + 3 < ts.size() && ts[i + 3].type == TokenType::STRING_LITERAL) {
+				items.emplace_back("input", literal(i + 3));
+				if (!WordAt(ts, i + 4, "OUTPUTFORMAT")) {
+					literal(ts.size());
+				}
+				items.emplace_back("output", literal(i + 5));
+				end = i + 6;
+				return true;
+			}
+			if (i + 2 >= ts.size() || !IsWord(ts[i + 2])) {
+				literal(i + 2);
+			}
+			stored_as = LiteralText(ts[i + 2]);
+			items.emplace_back("stored_as", stored_as);
+			end = i + 3;
+			return true;
+		}
+		if (!WordAt(ts, i, "ROW") || !WordAt(ts, i + 1, "FORMAT")) {
+			return false;
+		}
+		check_once(row_format, "ROW FORMAT");
+		if (WordAt(ts, i + 2, "SERDE")) {
+			items.emplace_back("serde", literal(i + 3));
+			end = i + 4;
+			if (WordAt(ts, end, "WITH") && WordAt(ts, end + 1, "SERDEPROPERTIES")) {
+				for (auto &item : PropertyPairs(PropertyList(ts, end + 2))) {
+					items.emplace_back("p:" + item.first, item.second);
+				}
+				end = SkipParens(ts, end + 2);
+			}
+			return true;
+		}
+		if (!WordAt(ts, i + 2, "DELIMITED")) {
+			literal(i + 2);
+		}
+		delimited = true;
+		end = i + 3;
+		if (WordAt(ts, end, "FIELDS") && WordAt(ts, end + 1, "TERMINATED") && WordAt(ts, end + 2, "BY")) {
+			auto value = literal(end + 3);
+			items.emplace_back("p:field.delim", value);
+			items.emplace_back("p:serialization.format", value);
+			end += 4;
+			if (WordAt(ts, end, "ESCAPED") && WordAt(ts, end + 1, "BY")) {
+				items.emplace_back("p:escape.delim", literal(end + 2));
+				end += 3;
+			}
+		}
+		if (WordAt(ts, end, "COLLECTION") && WordAt(ts, end + 1, "ITEMS") && WordAt(ts, end + 2, "TERMINATED") &&
+		    WordAt(ts, end + 3, "BY")) {
+			items.emplace_back("p:colelction.delim", literal(end + 4)); // (Hive's spelling)
+			end += 5;
+		}
+		if (WordAt(ts, end, "MAP") && WordAt(ts, end + 1, "KEYS") && WordAt(ts, end + 2, "TERMINATED") &&
+		    WordAt(ts, end + 3, "BY")) {
+			items.emplace_back("p:mapkey.delim", literal(end + 4));
+			end += 5;
+		}
+		if (WordAt(ts, end, "LINES") && WordAt(ts, end + 1, "TERMINATED") && WordAt(ts, end + 2, "BY")) {
+			auto value = literal(end + 3);
+			if (value != "\n") {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "LINES TERMINATED BY only supports newline '\\n' right now: %s.", value);
+			}
+			items.emplace_back("p:line.delim", value);
+			end += 4;
+		}
+		if (WordAt(ts, end, "NULL") && WordAt(ts, end + 1, "DEFINED") && WordAt(ts, end + 2, "AS")) {
+			literal(end + 3); // (Spark ignores it)
+			end += 4;
+		}
+		return true;
+	}
+
+	//! AstBuilder.validateRowFormatFileFormat; `using_text`: of a statement with a USING clause too
+	void Check(const char *using_text) const {
+		if (row_format && !stored_as.empty()) {
+			auto format = StringUtil::Lower(stored_as);
+			if (delimited && format != "textfile") {
+				throw ParserException("[_LEGACY_ERROR_TEMP_0035] Operation not allowed: ROW FORMAT DELIMITED is only "
+				                      "compatible with 'textfile', not '%s'.",
+				                      format);
+			}
+			if (!delimited && format != "textfile" && format != "sequencefile" && format != "rcfile") {
+				throw ParserException("[_LEGACY_ERROR_TEMP_0035] Operation not allowed: ROW FORMAT SERDE is incompatible with "
+				                      "format '%s', which also specifies a serde.",
+				                      format);
+			}
+		}
+		if (using_text && Any()) {
+			// SerdeInfo.describe
+			string text = stored_as.empty() ? string() : "STORED AS " + stored_as;
+			for (auto &item : items) {
+				if (item.first == "input") {
+					text = "INPUTFORMAT " + item.second;
+				} else if (item.first == "output") {
+					text += " OUTPUTFORMAT " + item.second;
+				}
+			}
+			text += " ";
+			for (auto &item : items) {
+				if (item.first == "serde") {
+					text += "SERDE " + item.second;
+				}
+			}
+			throw ParserException("[_LEGACY_ERROR_TEMP_0035] Operation not allowed: %s ... USING ... %s.", using_text, text);
+		}
+	}
+};
+
 //! Removes Spark table/view/database options that have no DuckDB meaning, recording them in `meta` (when given).
 //! USING provider of CREATE TABLE stays: the grammar parses it (SpUsingClause) and spark_strict decides from it.
 //! Returns the index of the top-level AS (the query of CREATE ... AS), or ts.size().
@@ -2945,9 +3083,34 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 	vector<pair<string, string>> column_comments;
 	vector<pair<string, string>> column_defaults;
 	vector<pair<string, string>> options, properties, db_properties;
+	HiveClauses hive;
+	bool typed_partition = false, has_columns = false;
 	auto finish = [&](idx_t as_position) {
 		if (!meta) {
 			return as_position;
+		}
+		if (keep_using) {
+			bool like = false, has_provider = false;
+			for (auto &item : meta->items) {
+				like = like || item.first == "like";
+				has_provider = has_provider || item.first == "provider";
+			}
+			hive.Check(!has_provider ? nullptr : like ? "CREATE TABLE LIKE" : "CREATE TABLE");
+			if (like && hive.row_format && !hive.stored && !hive.delimited) {
+				throw ParserException("[_LEGACY_ERROR_TEMP_0047] 'ROW FORMAT' must be used with 'STORED AS'.");
+			}
+			if (hive.Any()) {
+				meta->Add("hive_clause", JsonPairs(hive.items));
+			}
+			if ((typed_partition || (hive.Any() && WordAt(ts, as_position, "AS") && OpAt(ts, as_position - 1, ")"))) &&
+			    as_position < ts.size()) {
+				if (has_columns || !typed_partition) {
+					throw ParserException("[_LEGACY_ERROR_TEMP_0035] Operation not allowed: Schema may not be specified in a "
+					                      "Create Table As Select (CTAS) statement.");
+				}
+				throw ParserException("[_LEGACY_ERROR_TEMP_0035] Operation not allowed: Partition column types may not be "
+				                      "specified in Create Table As Select (CTAS).");
+			}
 		}
 		if (!options.empty()) {
 			meta->Add("options", JsonPairs(options));
@@ -2966,7 +3129,15 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 		}
 		return as_position;
 	};
-	for (idx_t i = start; i < ts.size();) {
+	auto first = start;
+	if (start > 0) {
+		// (the name may be a clause's word: CREATE TABLE options, CREATE DATABASE location)
+		if (WordAt(ts, first, "IF") && WordAt(ts, first + 1, "NOT") && WordAt(ts, first + 2, "EXISTS")) {
+			first += 3;
+		}
+		RelationName(ts, first);
+	}
+	for (idx_t i = first; i < ts.size();) {
 		auto &t = ts[i];
 		if (IsOp(t, "(")) {
 			depth++;
@@ -3064,18 +3235,10 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 			throw ParserException(QueryLocation(t.offset, t.text.size()),
 			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TABLE ... SKEWED BY.");
 		}
-		if (meta && keep_using && ((IsWord(t, "STORED") && WordAt(ts, i + 1, "BY")) ||
-		                           (IsWord(t, "ROW") && WordAt(ts, i + 1, "FORMAT")))) {
-			if (IsWord(t, "STORED")) {
-				throw ParserException(QueryLocation(t.offset, t.text.size()),
-				                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: STORED BY.");
-			}
-			throw ParserException(QueryLocation(t.offset, t.text.size()), HIVE_TABLE_ERROR);
-		}
-		if (meta && keep_using && IsWord(t, "STORED") && WordAt(ts, i + 1, "AS")) {
-			// a Hive table: Spark without Hive support rejects it (also in the lenient dialect: it would be a table
-			// of another meaning, plan section 2)
-			throw ParserException(QueryLocation(t.offset, t.text.size()), HIVE_TABLE_ERROR);
+		idx_t hive_end;
+		if (meta && keep_using && hive.Read(ts, i, hive_end)) {
+			Erase(ts, i, hive_end);
+			continue;
 		}
 		if ((IsWord(t, "USING") || IsWord(t, "STORED")) && i + 1 < ts.size()) {
 			auto skip = IsWord(t, "STORED") ? 3 : 2;
@@ -3131,6 +3294,8 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 					}
 				}
 			}
+			typed_partition = typed_partition || !typed_columns.empty();
+			has_columns = has_columns || OpAt(ts, i - 1, ")"); // (the clauses before it are taken out)
 			Erase(ts, i, end);
 			idx_t list = start;
 			if (WordAt(ts, list, "IF") && WordAt(ts, list + 1, "NOT") && WordAt(ts, list + 2, "EXISTS")) {
@@ -3620,14 +3785,26 @@ bool OverwriteDirectory(Tokens &ts, idx_t offset) {
 	if (has_path) {
 		path = LiteralText(ts[i++]);
 	}
-	if (!WordAt(ts, i, "USING")) {
-		throw BinderException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] INSERT OVERWRITE DIRECTORY with the Hive "
-		                      "format is not supported, if you want to enable it, please set "
-		                      "\"spark.sql.catalogImplementation\" to \"hive\".");
+	bool hive = !WordAt(ts, i, "USING");
+	string format = hive ? "hive" : "";
+	vector<pair<string, string>> options;
+	if (hive) {
+		// [ROW FORMAT ...] [STORED AS ...]
+		HiveClauses clauses;
+		idx_t end;
+		while (clauses.Read(ts, i, end)) {
+			i = end;
+		}
+		clauses.Check(nullptr);
+		if (!has_path || path.empty()) {
+			throw ParserException("[_LEGACY_ERROR_TEMP_0035] Operation not allowed: INSERT OVERWRITE DIRECTORY must be "
+			                      "accompanied by path.");
+		}
+		options = clauses.items;
+	} else {
+		i++;
 	}
-	i++;
-	string format;
-	while (i < ts.size() && IsWord(ts[i])) {
+	while (!hive && i < ts.size() && IsWord(ts[i])) {
 		format += LiteralText(ts[i++]);
 		if (!OpAt(ts, i, ".")) {
 			break;
@@ -3635,8 +3812,7 @@ bool OverwriteDirectory(Tokens &ts, idx_t offset) {
 		format += ".";
 		i++;
 	}
-	vector<pair<string, string>> options;
-	if (WordAt(ts, i, "OPTIONS") && OpAt(ts, i + 1, "(")) {
+	if (!hive && WordAt(ts, i, "OPTIONS") && OpAt(ts, i + 1, "(")) {
 		for (auto &option : PropertyPairs(PropertyList(ts, i + 1))) {
 			if (!StringUtil::CIEquals(option.first, "path")) {
 				options.push_back(option);
@@ -3680,6 +3856,41 @@ bool OverwriteDirectory(Tokens &ts, idx_t offset) {
 	result.insert(result.end(), ts.begin() + NumericCast<int64_t>(end), ts.end());
 	ts = std::move(result);
 	return true;
+}
+
+//! LOAD DATA [LOCAL] INPATH 'path' [OVERWRITE] INTO TABLE t [PARTITION (...)] as an INSERT of the files' rows
+//! (spark_load_data); for a table over files the plan copies or moves the files (spark_write.cpp)
+void LoadData(Tokens &ts, idx_t offset) {
+	idx_t i = 2;
+	bool local = WordAt(ts, i, "LOCAL");
+	i += local ? 1 : 0;
+	if (!WordAt(ts, i, "INPATH") || i + 1 >= ts.size() || ts[i + 1].type != TokenType::STRING_LITERAL) {
+		return;
+	}
+	auto path = LiteralText(ts[i + 1]);
+	i += 2;
+	bool overwrite = WordAt(ts, i, "OVERWRITE");
+	i += overwrite ? 1 : 0;
+	if (!WordAt(ts, i, "INTO") || !WordAt(ts, i + 1, "TABLE")) {
+		return;
+	}
+	i += 2;
+	auto name_start = i;
+	auto name = RelationName(ts, i);
+	if (name.empty()) {
+		return;
+	}
+	bool partition = WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(");
+	auto end = partition ? SkipParens(ts, i + 1) : i;
+	if (end != ts.size()) {
+		return;
+	}
+	auto spec = partition ? DuckStringLiteral(PartitionSpecJson(ts, i + 1)) : string("NULL");
+	auto result = Lex(overwrite ? "INSERT OVERWRITE TABLE" : "INSERT INTO TABLE", offset);
+	result.insert(result.end(), ts.begin() + NumericCast<int64_t>(name_start), ts.end());
+	Append(result, CatalogCall("spark_load_data",
+	                           {DuckStringLiteral(name), DuckStringLiteral(path), local ? "true" : "false", spec}, offset));
+	ts = std::move(result);
 }
 
 //! ALTER TABLE / VIEW / DATABASE and COMMENT ON commands that change Spark metadata; false: not one of them
@@ -3782,6 +3993,25 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 		                      "configured by \"spark.sql.catalog\".",
 		                      SparkTableText(name));
 	}
+	if (WordAt(ts, i, "RENAME") && WordAt(ts, i + 1, "TO") && i + 5 == ts.size() && OpAt(ts, i + 3, ".")) {
+		// RENAME TO db.t: DuckDB takes a name without its database
+		auto database = LiteralText(ts[i + 2]);
+		if (OpAt(ts, 3, ".")) {
+			auto source = LiteralText(ts[i - 3]);
+			if (!StringUtil::CIEquals(source, database)) {
+				auto shown = [](const string &text) { return StringUtil::CIEquals(text, "main") ? string("default") : text; };
+				throw BinderException("[_LEGACY_ERROR_TEMP_1073] RENAME TABLE source and destination databases do not match: "
+				                      "'%s' != '%s'.",
+				                      shown(source), shown(database));
+			}
+		} else {
+			// (the current database is not known here: a table of another one is not found)
+			ts.insert(ts.begin() + 2, ts.begin() + NumericCast<int64_t>(i) + 2, ts.begin() + NumericCast<int64_t>(i) + 4);
+			i += 2;
+		}
+		Erase(ts, i + 2, i + 4);
+		return false;
+	}
 	if (WordAt(ts, 1, "TABLE") && WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(")) {
 		// ALTER TABLE t PARTITION (spec) RENAME TO PARTITION (spec2)
 		auto from_end = SkipParens(ts, i + 1);
@@ -3801,6 +4031,26 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 			auto location = LiteralText(ts[set + 2]);
 			ts = partition ? SparkCommand({"set_partition_location", name, PartitionSpecJson(ts, i + 1), location}, offset, &ts)
 			               : SparkCommand({"set_location", name, location}, offset);
+			return true;
+		}
+	}
+	if (WordAt(ts, 1, "TABLE") && WordAt(ts, i, "SET") && (WordAt(ts, i + 1, "SERDE") || WordAt(ts, i + 1, "SERDEPROPERTIES"))) {
+		// ALTER TABLE t SET SERDE 'class' [WITH SERDEPROPERTIES (...)] | SET SERDEPROPERTIES (...)
+		string serde;
+		auto k = i + 2;
+		if (WordAt(ts, i + 1, "SERDE") && k < ts.size() && ts[k].type == TokenType::STRING_LITERAL) {
+			serde = LiteralText(ts[k++]);
+			if (WordAt(ts, k, "WITH") && WordAt(ts, k + 1, "SERDEPROPERTIES")) {
+				k += 2;
+			}
+		}
+		vector<pair<string, string>> properties;
+		if (OpAt(ts, k, "(")) {
+			properties = PropertyPairs(PropertyList(ts, k));
+			k = SkipParens(ts, k);
+		}
+		if (k == ts.size() && (!serde.empty() || !properties.empty())) {
+			ts = SparkCommand({"set_serde", name, serde, JsonPairs(properties)}, offset);
 			return true;
 		}
 	}
@@ -4093,6 +4343,17 @@ void RewriteQualifiers(Tokens &ts) {
 		    i + 3 < ts.size() && OpAt(ts, i + 3, ".")) {
 			Erase(ts, i, i + 2);
 			i--; // the database part is read next
+			continue;
+		}
+		// `default.t`, `default.t.c`, `default.f(...)`: the database default is DuckDB's schema main. Not `default.c`
+		// of an expression (the field of a column or the column of a relation of that name)
+		if (is_identifier && StringUtil::CIEquals(LiteralText(ts[i]), "default") && OpAt(ts, i + 1, ".") &&
+		    (ts[i + 2].type == TokenType::IDENTIFIER || ts[i + 2].type == TokenType::KEYWORD) &&
+		    (OpAt(ts, i + 3, ".") || OpAt(ts, i + 3, "(") || GlobalTempAllowed(ts, i) || (i > 0 && (IsWord(ts[i - 1], "USING") ||
+		    IsWord(ts[i - 1], "LIKE") || IsWord(ts[i - 1], "TO") || IsWord(ts[i - 1], "FUNCTION") || IsWord(ts[i - 1], "REFRESH"))))) {
+			auto length = ts[i].length;
+			ts[i] = MatcherToken("\"main\"", ts[i].offset, TokenType::IDENTIFIER);
+			ts[i].length = length;
 			continue;
 		}
 		// `global_temp.v.c` in an expression: the column c of the global temporary view v, which a FROM clause reads
@@ -6156,20 +6417,6 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				    table_error(2, StringUtil::Format(TABLE_OPERATION, "REPLACE COLUMNS"))) {
 					return true;
 				}
-				if (WordAt(ts, after, "SET") && WordAt(ts, after + 1, "SERDE") &&
-				    table_error(2, "[_LEGACY_ERROR_TEMP_1248] Operation not allowed: ALTER TABLE SET SERDE is not "
-				                   "supported for tables created with the datasource API.")) {
-					return true;
-				}
-			}
-		}
-		if (WordAt(ts, 0, "LOAD") && WordAt(ts, 1, "DATA")) {
-			for (idx_t k = 2; k + 2 < ts.size(); k++) {
-				if (WordAt(ts, k, "INTO") && WordAt(ts, k + 1, "TABLE") &&
-				    table_error(k + 2, "[_LEGACY_ERROR_TEMP_1261] LOAD DATA is not supported for datasource tables: "
-				                       "{table}.")) {
-					return true;
-				}
 			}
 		}
 		if ((WordAt(ts, 0, "CREATE") || WordAt(ts, 0, "DROP")) && WordAt(ts, 1, "INDEX")) {
@@ -6243,9 +6490,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			feature = "ADD JAR / FILE / ARCHIVE (JVM resources)";
 		} else if (WordAt(ts, 0, "ALTER") && ts.size() >= 4) {
 			for (idx_t k = 2; k + 1 < ts.size(); k++) {
-				if (WordAt(ts, k, "SET") && ((WordAt(ts, k + 1, "LOCATION") && !WordAt(ts, 1, "TABLE")) || WordAt(ts, k + 1, "SERDE") ||
-				                             WordAt(ts, k + 1, "SERDEPROPERTIES") || WordAt(ts, k + 1, "FILEFORMAT"))) {
-					feature = "ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables)";
+				if (WordAt(ts, k, "SET") && ((WordAt(ts, k + 1, "LOCATION") && !WordAt(ts, 1, "TABLE")) || (k > 2 && OpAt(ts, k - 1, ")") && (WordAt(ts, k + 1, "SERDE") ||
+				                             WordAt(ts, k + 1, "SERDEPROPERTIES"))) || WordAt(ts, k + 1, "FILEFORMAT"))) {
+					feature = "ALTER ... SET LOCATION of a view, SET SERDE of a partition, SET FILEFORMAT";
 					break;
 				}
 			}
@@ -6255,7 +6502,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				return false;
 			}
 		} else if (WordAt(ts, 0, "LOAD") && WordAt(ts, 1, "DATA")) {
-			feature = "LOAD DATA (reading files into a table)";
+			LoadData(ts, offset);
 		}
 		// a script transform has USING '<script>': only then look for TRANSFORM / MAP / REDUCE (one pass)
 		bool using_literal = false;
@@ -6360,7 +6607,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		if (WordAt(ts, i, "EXTERNAL")) {
 			bool location = false;
-			for (idx_t k = i + 1; k < ts.size() && !WordAt(ts, k, "AS"); k++) {
+			for (idx_t k = i + 1; k < ts.size() && (!WordAt(ts, k, "AS") || WordAt(ts, k - 1, "STORED") ||
+			                                        WordAt(ts, k - 1, "DEFINED"));
+			     k++) {
 				location = location || WordAt(ts, k, "LOCATION");
 			}
 			if (!location) {
@@ -6373,6 +6622,24 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		if (WordAt(ts, i, "DATABASE") || WordAt(ts, i, "NAMESPACE")) {
 			ts[i] = MatcherToken("SCHEMA", ts[i].offset, TokenType::KEYWORD);
+		}
+		if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
+			// CREATE TABLE default.t: DEFAULT is a reserved word of DuckDB, the session database's name in Spark
+			idx_t k = i + 1;
+			if (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS")) {
+				k += 3;
+			}
+			for (idx_t part = 0; part < 3; part++, k += 2) {
+				if (WordAt(ts, k, "DEFAULT")) {
+					auto length = ts[k].length;
+					auto name = WordAt(ts, i, "SCHEMA") ? string("main") : ts[k].text;
+					ts[k] = MatcherToken("\"" + name + "\"", ts[k].offset, TokenType::IDENTIFIER);
+					ts[k].length = length;
+				}
+				if (!OpAt(ts, k + 1, ".")) {
+					break;
+				}
+			}
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
@@ -6627,6 +6894,13 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	// ---- DROP DATABASE ----
 	if (WordAt(ts, 0, "DROP") && (WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "NAMESPACE"))) {
 		ts[1] = MatcherToken("SCHEMA", ts[1].offset, TokenType::KEYWORD);
+	}
+	if (WordAt(ts, 0, "DROP") && WordAt(ts, 1, "SCHEMA")) {
+		idx_t name = WordAt(ts, 2, "IF") && WordAt(ts, 3, "EXISTS") ? 4 : 2;
+		if (name < ts.size() && !OpAt(ts, name + 1, ".") && StringUtil::CIEquals(LiteralText(ts[name]), "default")) {
+			throw BinderException("[UNSUPPORTED_FEATURE.DROP_DATABASE] The feature is not supported: Drop the default database "
+			                      "`default`.");
+		}
 		return false;
 	}
 	// ---- USE default ----

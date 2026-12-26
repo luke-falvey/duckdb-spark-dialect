@@ -1,5 +1,6 @@
 #include "spark_dialect.hpp"
 #include "spark_files.hpp"
+#include "spark_hive.hpp"
 #include "spark_text_files.hpp"
 #include "spark_write.hpp"
 
@@ -70,12 +71,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterSparkFiles(loader);
 	RegisterSparkTextFiles(loader);
 	RegisterSparkWrite(loader);
+	RegisterSparkHive(loader);
 	RegisterSparkMacros(loader);
 	FreezeSparkOverrides();
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	// SET spark.sql.ansi.enabled = true/false (rewritten to this setting by the tokenizer)
 	config.AddExtensionOption(Identifier("spark_ansi_enabled"), "Spark ANSI mode: runtime errors for overflow, invalid "
 	                                                            "casts, division by zero and invalid array indexes",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption(Identifier("spark_hive_support"),
+	                          "Spark dialects: Hive tables (STORED AS, ROW FORMAT, LOAD DATA), as with Spark's "
+	                          "enableHiveSupport(); set it before current_dialect",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	DialectExtension::Register(config, make_shared_ptr<SparkDialect>(false));
 	DialectExtension::Register(config, make_shared_ptr<SparkDialect>(true));

@@ -18,6 +18,11 @@ void SparkWriteFilesPlan(Binder &binder, ClientContext &context, unique_ptr<Logi
 //! it (true); spark_overwrite_probe(spec) in the INSERT it binds first is false. The marks (aliases of the constants):
 static constexpr const char *SPARK_OVERWRITE_MARK = "__spark_file_overwrite:";
 static constexpr const char *SPARK_OVERWRITE_PROBE = "__spark_overwrite_probe:";
+//! LOAD DATA: spark_load_mark(<JSON pairs: copy or move, file>) in its INSERT is true
+static constexpr const char *SPARK_LOAD_MARK = "__spark_load:";
+//! Raises where Hive refuses an INSERT with dynamic partitions
+void SparkCheckHivePartitions(ClientContext &context, const InsertionOrderPreservingMap<string> &tags,
+                              const vector<pair<string, string>> &static_values);
 //! The text after a mark in the plan's expressions; false: not there
 bool SparkFindMark(LogicalOperator &plan, const string &mark, string &text);
 //! The query the DELETE becomes: the next INSERT INTO the table in this statement replaces its files

@@ -365,6 +365,11 @@ jobs:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: python test/files_spark_check.py
 
+      - name: Hive tables as in Spark with Hive support
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/hive_spark_check.py
+
       - name: Mutation fuzzing (crashes, hangs, internal errors)
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension

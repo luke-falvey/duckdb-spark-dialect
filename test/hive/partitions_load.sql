@@ -1,0 +1,215 @@
+-- Partitions, LOAD DATA, CREATE TABLE forms and CTAS
+
+CREATE TABLE p1 (a INT, B STRING) PARTITIONED BY (k INT, j STRING) STORED AS PARQUET LOCATION '$W/p1';
+
+INSERT INTO p1 VALUES (1,'x',1,'q');
+
+INSERT INTO p1 PARTITION (k=1, j) VALUES (1,'x','q'),(2,'y',NULL);
+
+SELECT * FROM p1;
+
+INSERT OVERWRITE p1 PARTITION (k=1, j) VALUES (3,'z','new');
+
+SELECT * FROM p1;
+
+SHOW PARTITIONS p1;
+
+SET hive.exec.dynamic.partition.mode=nonstrict;
+
+INSERT OVERWRITE p1 VALUES (4,'w',7,'q');
+
+SELECT * FROM p1;
+
+LS $W/p1;
+
+DESCRIBE EXTENDED p1;
+
+SHOW CREATE TABLE p1;
+
+SHOW CREATE TABLE p1 AS SERDE;
+
+SHOW TBLPROPERTIES p1;
+
+CREATE TABLE tt (a INT, b STRING) PARTITIONED BY (k INT) LOCATION '$W/tt';
+
+INSERT INTO tt VALUES (1,'x',1),(2,'y',2),(3,'n',NULL);
+
+SELECT * FROM tt;
+
+INSERT OVERWRITE tt VALUES (9,'z',2);
+
+SELECT * FROM tt;
+
+INSERT INTO tt PARTITION (k=5) SELECT 1,'e' WHERE false;
+
+SHOW PARTITIONS tt;
+
+LS $W/tt;
+
+-- differs: the wording of the error
+INSERT INTO tt SELECT 1;
+
+-- differs: the wording of the error
+INSERT INTO tt PARTITION (k=5) SELECT 1;
+
+-- differs: the wording of the error
+INSERT INTO tt PARTITION (z=5) SELECT 1, 'a';
+
+CREATE TABLE l1 (a INT, b STRING) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',';
+
+INSERT OVERWRITE LOCAL DIRECTORY '$W/src1' ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' SELECT 1, 'a';
+
+LOAD DATA LOCAL INPATH '$W/src1' INTO TABLE l1;
+
+LOAD DATA LOCAL INPATH '$W/src1/part*' INTO TABLE l1;
+
+SELECT * FROM l1;
+
+LS $W/src1;
+
+LOAD DATA LOCAL INPATH '$W/src1' OVERWRITE INTO TABLE l1;
+
+SELECT * FROM l1;
+
+LOAD DATA INPATH '$W/src1' INTO TABLE l1;
+
+SELECT * FROM l1;
+
+-- differs: a managed table takes a copy of the files, and has none of its own
+LS $W/src1;
+
+LOAD DATA LOCAL INPATH '$W/nope' INTO TABLE l1;
+
+LOAD DATA INPATH '$W/nope' INTO TABLE l1;
+
+LOAD DATA LOCAL INPATH '$W/nope' INTO TABLE nope;
+
+CREATE TABLE ds (a INT) USING csv;
+
+LOAD DATA LOCAL INPATH '$W/src1' INTO TABLE ds;
+
+INSERT OVERWRITE LOCAL DIRECTORY '$W/src2' ROW FORMAT DELIMITED SELECT 5, 'five';
+
+LOAD DATA LOCAL INPATH '$W/src2' INTO TABLE tt;
+
+LOAD DATA LOCAL INPATH '$W/src2' INTO TABLE tt PARTITION (k=8);
+
+LOAD DATA LOCAL INPATH '$W/src2' INTO TABLE l1 PARTITION (k=8);
+
+SELECT * FROM tt WHERE k=8;
+
+-- differs: a managed table takes a copy of the files, and has none of its own
+LS $W/tt/k=8;
+
+CREATE TABLE e1 (a INT) STORED AS NOPE;
+
+CREATE TABLE e2 (a INT) USING parquet STORED AS TEXTFILE;
+
+CREATE TABLE e3 (a INT) ROW FORMAT DELIMITED STORED AS PARQUET;
+
+CREATE TABLE e4 (a INT) ROW FORMAT SERDE 'nope.Serde';
+
+CREATE TABLE e5 (a INT) ROW FORMAT DELIMITED LINES TERMINATED BY '|';
+
+CREATE TABLE e6 (a INT) STORED AS INPUTFORMAT 'org.apache.hadoop.mapred.TextInputFormat' OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat' LOCATION '$W/e6';
+
+DESCRIBE EXTENDED e6;
+
+CREATE EXTERNAL TABLE e7 (a INT);
+
+CREATE EXTERNAL TABLE e8 (a INT) USING parquet LOCATION '$W/e8';
+
+CREATE EXTERNAL TABLE e9 (a INT) USING parquet;
+
+CREATE TABLE e10 (a INT, b STRING) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde' STORED AS PARQUET;
+
+CREATE TABLE ct1 ROW FORMAT DELIMITED FIELDS TERMINATED BY '\t' LOCATION '$W/ct1' AS SELECT 1 a, 'x' b, array(1,2) c;
+
+LS $W/ct1;
+
+CREATE TABLE ct2 PARTITIONED BY (b) AS SELECT 1 a, 'x' b;
+
+-- differs: the columns of a CTAS are nullable
+SHOW CREATE TABLE ct2 AS SERDE;
+
+CREATE TABLE ct3 (k INT) PARTITIONED BY (b STRING) AS SELECT 1 k, 'x' b;
+
+CREATE TABLE ct4 STORED AS PARQUET LOCATION '$W/ct4' AS SELECT 1 a, 'x' b;
+
+LS $W/ct4;
+
+CREATE TABLE lk LIKE l1;
+
+SHOW CREATE TABLE lk AS SERDE;
+
+CREATE TABLE lk2 LIKE l1 STORED AS PARQUET;
+
+SHOW CREATE TABLE lk2 AS SERDE;
+
+CREATE TABLE lk3 LIKE l1 ROW FORMAT DELIMITED FIELDS TERMINATED BY ';' STORED AS TEXTFILE LOCATION '$W/lk3';
+
+SHOW CREATE TABLE lk3 AS SERDE;
+
+-- differs: refused for a managed table with rows and a table with partitions
+ALTER TABLE l1 SET SERDEPROPERTIES ('field.delim'=';');
+
+-- differs: after the refused SET SERDE
+SHOW CREATE TABLE l1 AS SERDE;
+
+-- differs: after the refused SET SERDE
+SELECT * FROM l1;
+
+-- differs: refused for a managed table with rows and a table with partitions
+ALTER TABLE l1 SET SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde' WITH SERDEPROPERTIES ('separatorChar'=',');
+
+-- differs: after the refused SET SERDE
+SELECT * FROM l1;
+
+-- differs: after the refused SET SERDE
+DESCRIBE l1;
+
+ALTER TABLE l1 SET FILEFORMAT PARQUET;
+
+ALTER TABLE l1 ADD COLUMNS (z INT);
+
+-- differs: after the refused SET SERDE
+SELECT * FROM l1;
+
+CREATE TABLE cols (a INT, b CHAR(3), c VARCHAR(3)) LOCATION '$W/cols';
+
+INSERT INTO cols VALUES (1,'a','abcd');
+
+INSERT INTO cols VALUES (1,'a','abc');
+
+ALTER TABLE cols ADD COLUMNS (z INT);
+
+SELECT * FROM cols;
+
+CREATE TABLE ty1 (a INTERVAL DAY TO SECOND);
+
+CREATE TABLE ty2 (a VOID);
+
+CREATE TABLE ty3 (a TIMESTAMP_NTZ);
+
+CREATE TABLE ty4 AS SELECT NULL a;
+
+CREATE TABLE nn (a INT NOT NULL, b INT DEFAULT 5);
+
+INSERT INTO nn VALUES (NULL, 1);
+
+INSERT INTO nn (a) VALUES (1);
+
+SELECT * FROM nn;
+
+SHOW CREATE TABLE nn;
+
+-- differs: after the refused SET SERDE
+INSERT INTO l1 VALUES ('x', 'b', 1);
+
+CREATE TABLE up1 (Aa INT, bB STRING) PARTITIONED BY (Kk INT);
+
+DESCRIBE up1;
+
+SELECT AA, KK FROM up1;
+
+SHOW CREATE TABLE up1;

@@ -1,0 +1,19 @@
+x\"y,b
+a"b"c,d
+"a"b,c
+ "a",b
+ab "cd" ef,g
+"a\,b",c
+a\,b,c
+"a""b",c
+a""b,c
+"a\\",c
+a\\b,c
+"",x
+,
+"a" ,"b"
+  "q r" ,z
+a,  "q",z
+a,"b
+c"d,e"
+last,"open

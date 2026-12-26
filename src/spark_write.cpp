@@ -12,6 +12,7 @@
 #include "spark_catalog.hpp"
 #include "spark_dialect.hpp"
 #include "spark_files.hpp"
+#include "spark_hive.hpp"
 #include "spark_json.hpp"
 #include "spark_text_files.hpp"
 
@@ -51,6 +52,7 @@
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
@@ -117,6 +119,9 @@ struct WriteJob {
 	string extension;
 	//! INSERT OVERWRITE DIRECTORY
 	bool overwrite_directory = false;
+	//! LOAD DATA: these files (copy or move, path) are the new ones
+	bool loads = false;
+	vector<pair<string, string>> load;
 
 	// Parquet
 	optional_ptr<const CopyFunction> copy;
@@ -784,7 +789,7 @@ public:
 		if (job.overwrite_directory) {
 			replaces = true;
 		}
-		if (replaces && !scope.dynamic) {
+		if (replaces && !scope.dynamic && !job.loads) {
 			DeleteReplaced(job);
 		}
 		fs.CreateDirectoriesRecursive(root);
@@ -799,8 +804,8 @@ public:
 	//! a new file of the job, below its temporary directory
 	string NewFile(const WriteJob &job, const PartitionValues &partition, idx_t task, idx_t number) {
 		auto directory = partition.values.empty() ? string() : partition.Directory();
-		auto name = StringUtil::Format("part-%05d-%s%sc%03d%s", task, id, directory.empty() ? "-" : ".", number,
-		                               job.extension);
+		bool dynamic = !directory.empty() && !(SparkIsHiveText(job.format) && IsStatic(job));
+		auto name = StringUtil::Format("part-%05d-%s%sc%03d%s", task, id, dynamic ? "." : "-", number, job.extension);
 		lock_guard<mutex> guard(lock);
 		auto folder = root;
 		if (!directory.empty()) {
@@ -811,6 +816,59 @@ public:
 		}
 		files.push_back({folder + "/" + name, name, partition});
 		return files.back().temporary;
+	}
+
+	//! every partition column has a static value
+	static bool IsStatic(const WriteJob &job) {
+		return !job.static_values.empty() && job.static_values.size() == job.partition_columns.size();
+	}
+	static PartitionValues StaticPartition(const WriteJob &job) {
+		PartitionValues result;
+		result.values = Ordered(job, job.static_values);
+		return result;
+	}
+
+	//! LOAD DATA (Hive.copyFiles, Hive.replaceFiles)
+	void Load(ClientContext &context, const WriteJob &job) {
+		auto partition = StaticPartition(job);
+		auto key = partition.Key();
+		auto target = partition.values.empty() ? job.path : job.path + "/" + partition.Directory();
+		bool found = partition.values.empty();
+		for (auto &item : registered) {
+			PartitionValues values;
+			values.values = Ordered(job, item.values);
+			if (values.Key() == key) {
+				found = true;
+				target = item.location.empty() ? target : SparkLocalPath(item.location);
+			}
+		}
+		for (auto &file : job.load) {
+			if (StringUtil::StartsWith(file.second, target + "/")) {
+				ThrowUnsupported("LOAD DATA of files that are in the table's own directory");
+			}
+		}
+		Cleanup();
+		if (replaces) {
+			DeleteContents(target);
+		}
+		fs.CreateDirectoriesRecursive(target);
+		for (auto &file : job.load) {
+			auto name = file.second.substr(file.second.rfind('/') + 1);
+			auto dot = name.rfind('.');
+			auto base = name.substr(0, dot);
+			auto extension = dot == string::npos || dot + 1 == name.size() ? string() : name.substr(dot);
+			auto path = target + "/" + name;
+			for (idx_t i = 1; fs.FileExists(path); i++) {
+				path = target + "/" + base + "_copy_" + to_string(i) + extension;
+			}
+			CopyFile(file.second, path);
+			if (file.first == "move") {
+				fs.RemoveFile(file.second);
+			}
+		}
+		if (!found) {
+			SparkRegisterPartitions(context, *job.table, {{key, Value("1")}});
+		}
 	}
 
 	//! InsertIntoHadoopFsRelationCommand after its job
@@ -834,7 +892,7 @@ public:
 				auto directory = file.partition.values.empty() ? string() : "/" + file.partition.Directory();
 				target = targets.emplace(key, place == custom.end() ? job.path + directory : place->second).first;
 				if (scope.dynamic) {
-					DeleteTree(fs, target->second);
+					DeleteContents(target->second);
 				}
 				fs.CreateDirectoriesRecursive(target->second);
 				if (!file.partition.values.empty() && !known.count(key)) {
@@ -853,7 +911,14 @@ public:
 			}
 		}
 		Cleanup();
-		fs.OpenFile(job.path + "/_SUCCESS", FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW)->Close();
+		string marked = job.path;
+		if (SparkIsHiveText(job.format) && !job.overwrite_directory) {
+			// (Hive moves the files out of the job's directory, for a static partition the directory itself)
+			marked = IsStatic(job) ? targets.begin()->second : string();
+		}
+		if (!marked.empty()) {
+			fs.OpenFile(marked + "/_SUCCESS", FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW)->Close();
+		}
 		if (replaces && !scope.dynamic) {
 			// the replaced partitions that got no rows are gone
 			for (auto &partition : registered) {
@@ -907,6 +972,36 @@ private:
 			}
 		}
 		return true;
+	}
+
+	//! Everything in a directory but the files this job wrote
+	void DeleteContents(const string &path) {
+		if (!fs.DirectoryExists(path)) {
+			return;
+		}
+		vector<string> names;
+		fs.ListFiles(path, [&](const string &name, bool) {
+			if (name != "_temporary") {
+				names.push_back(name);
+			}
+		});
+		for (auto &name : names) {
+			DeleteTree(fs, path + "/" + name);
+		}
+	}
+
+	void CopyFile(const string &from, const string &to) {
+		auto input = fs.OpenFile(from, FileFlags::FILE_FLAGS_READ);
+		auto output = fs.OpenFile(to, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+		string buffer(idx_t(1) << 20, '\0');
+		while (true) {
+			auto size = input->Read(&buffer[0], buffer.size());
+			if (size <= 0) {
+				break;
+			}
+			output->Write(&buffer[0], NumericCast<idx_t>(size));
+		}
+		output->Close();
 	}
 
 	//! InsertIntoHadoopFsRelationCommand.deleteMatchingPartitions
@@ -1108,9 +1203,14 @@ public:
 	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &context,
 	                          OperatorSinkFinalizeInput &input) const override {
 		auto &global = input.global_state.Cast<WriteGlobalState>();
-		if (global.files.empty() && job->partition_columns.empty()) {
+		if (job->loads) {
+			global.Load(context, *job);
+			return SinkFinalizeType::READY;
+		}
+		bool hive_static = SparkIsHiveText(job->format) && WriteGlobalState::IsStatic(*job);
+		if (global.files.empty() && (job->partition_columns.empty() || hive_static)) {
 			// a job without rows writes one file (it holds the schema or the header)
-			auto path = global.NewFile(*job, PartitionValues(), 0, 0);
+			auto path = global.NewFile(*job, WriteGlobalState::StaticPartition(*job), 0, 0);
 			auto file = OpenOutput(context, *job, path);
 			if (job->format == "parquet") {
 				static_cast<ParquetOutputFile &>(*file).CloseEmpty(context);
@@ -1355,18 +1455,18 @@ unique_ptr<LogicalOperator> PlanJob(Binder &binder, ClientContext &context, shar
 		PrepareParquet(context, *job, data_names, data);
 	} else {
 		job->file_types.push_back(LogicalType::VARCHAR);
-		if (HasOption(job->options, "lineSep")) {
+		if (!SparkIsHiveText(job->format) && HasOption(job->options, "lineSep")) {
 			job->line_separator = Option(job->options, "lineSep");
 			if (job->line_separator.empty()) {
 				throw InvalidInputException("requirement failed: 'lineSep' cannot be an empty string.");
 			}
 		}
-		job->gzip = !TextCodec(job->options).empty();
-		job->extension = job->format == "text" ? ".txt" : "." + job->format;
+		job->gzip = !SparkIsHiveText(job->format) && !TextCodec(job->options).empty();
+		job->extension = SparkIsHiveText(job->format) ? "" : job->format == "text" ? ".txt" : "." + job->format;
 		if (job->gzip) {
 			job->extension += ".gz";
 		}
-		if (job->format != "text") {
+		if (job->format != "text" && !SparkIsHiveText(job->format)) {
 			job->charset = StringUtil::Upper(Option(job->options, "encoding"));
 			if (job->charset.empty()) {
 				job->charset = StringUtil::Upper(Option(job->options, "charset"));
@@ -1384,7 +1484,10 @@ unique_ptr<LogicalOperator> PlanJob(Binder &binder, ClientContext &context, shar
 		}
 		string line = "c0";
 		auto options = SqlOptions(job->options);
-		if (job->format == "json") {
+		if (SparkIsHiveText(job->format)) {
+			line = SparkHiveLineSql(job->format, job->options,
+			                        vector<LogicalType>(types.begin(), types.begin() + NumericCast<int64_t>(columns)));
+		} else if (job->format == "json") {
 			line = spark + "to_json(struct_pack(" + StringUtil::Join(fields, ", ") + "), " + options + ")";
 		} else if (job->format == "csv") {
 			line = spark + "to_csv(struct_pack(" + StringUtil::Join(fields, ", ") + "), " + options + ")";
@@ -1448,17 +1551,22 @@ void CheckWritable(ClientContext &context, const string &format, const string &l
 unique_ptr<LogicalOperator> PlanInsert(Binder &binder, ClientContext &context, LogicalInsert &insert) {
 	auto &table = insert.table;
 	auto job = make_shared_ptr<WriteJob>();
-	job->format = StringUtil::Lower(SparkTag(table, "spark.provider"));
+	job->format = SparkTableFormat(table.tags);
 	auto location = SparkTag(table, "spark.location");
 	CheckWritable(context, job->format, location);
 	if (insert.return_chunk || insert.on_conflict_info.action_type != OnConflictAction::THROW) {
 		ThrowUnsupported("RETURNING and ON CONFLICT for a file-based table");
 	}
 	job->path = SparkLocalPath(location);
-	job->options = SparkMetaPairs(SparkTag(table, "spark.options"));
+	job->options = SparkTableOptions(table.tags);
 	job->partition_columns = SparkMetaList(SparkTag(table, "spark.partition_columns"));
 	job->table = table;
 	job->static_values = SparkStaticPartitionValues(*insert.children[0]);
+	string load;
+	if (SparkFindMark(*insert.children[0], SPARK_LOAD_MARK, load)) {
+		job->loads = true;
+		job->load = SparkMetaPairs(load);
+	}
 	auto input = ChildColumns(*insert.children[0]);
 	vector<unique_ptr<Expression>> values;
 	vector<Identifier> names;
@@ -1487,7 +1595,11 @@ unique_ptr<LogicalOperator> PlanInsert(Binder &binder, ClientContext &context, L
 			job->not_null.emplace_back(index, table.name.GetIdentifierName() + "." + names[index].GetIdentifierName());
 		}
 	}
-	return PlanJob(binder, context, std::move(job), std::move(insert.children[0]), std::move(values), names);
+	auto child = std::move(insert.children[0]);
+	if (job->loads) {
+		child = make_uniq<LogicalEmptyResult>(std::move(child)); // (the files are taken as they are)
+	}
+	return PlanJob(binder, context, std::move(job), std::move(child), std::move(values), names);
 }
 
 unique_ptr<LogicalOperator> PlanCreate(Binder &binder, ClientContext &context, LogicalCreateTable &create) {
@@ -1497,11 +1609,11 @@ unique_ptr<LogicalOperator> PlanCreate(Binder &binder, ClientContext &context, L
 		return entry == info.tags.end() ? string() : entry->second;
 	};
 	auto job = make_shared_ptr<WriteJob>();
-	job->format = StringUtil::Lower(tag("spark.provider"));
+	job->format = SparkTableFormat(info.tags);
 	auto location = tag("spark.location");
 	CheckWritable(context, job->format, location);
 	job->path = SparkLocalPath(location);
-	job->options = SparkMetaPairs(tag("spark.options"));
+	job->options = SparkTableOptions(info.tags);
 	job->partition_columns = SparkMetaList(tag("spark.partition_columns"));
 	auto values = ChildColumns(*create.children[0]);
 	vector<Identifier> names;
@@ -1568,7 +1680,18 @@ BoundStatement DirectoryPlan(Binder &binder, CopyStatement &statement) {
 	};
 	job->format = StringUtil::Lower(option("spark_format"));
 	job->options = SparkMetaPairs(option("spark_options"));
-	SparkCheckDataSource(job->format);
+	if (job->format == "hive") {
+		if (!SparkHiveSupport(&context)) {
+			throw BinderException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] INSERT OVERWRITE DIRECTORY with the Hive "
+			                      "format is not supported, if you want to enable it, please set "
+			                      "\"spark.sql.catalogImplementation\" to \"hive\".");
+		}
+		auto storage = SparkHiveStorageOf(context, job->options, true);
+		job->format = storage.Format();
+		job->options = storage.properties;
+	} else {
+		SparkCheckDataSource(job->format);
+	}
 	auto location = info.file_path;
 	job->path = SparkLocalPath(location);
 	CheckWritable(context, job->format, "file:" + job->path);
@@ -1598,6 +1721,10 @@ unique_ptr<Expression> MarkBind(FunctionBindExpressionInput &input, bool value, 
 
 unique_ptr<Expression> OverwriteMarkBind(FunctionBindExpressionInput &input) {
 	return MarkBind(input, true, SPARK_OVERWRITE_MARK);
+}
+
+unique_ptr<Expression> LoadMarkBind(FunctionBindExpressionInput &input) {
+	return MarkBind(input, true, SPARK_LOAD_MARK);
 }
 
 unique_ptr<Expression> OverwriteProbeBind(FunctionBindExpressionInput &input) {
@@ -1653,13 +1780,42 @@ string SparkBeginOverwriteSql(const string &table_id, const string &spec, bool d
 }
 
 bool SparkDynamicOverwrite(ClientContext &context, const CatalogEntry &table, const string &spec) {
-	auto mode = SparkConfGet(context, "spark.sql.sources.partitionOverwriteMode");
+	if (SparkIsHiveText(SparkTableFormat(table.tags))) {
+		return true; // (Hive replaces what is there when the new files are written)
+	}
+	auto mode = SparkIsHiveTable(table.tags) ? string("DYNAMIC")
+	                                         : SparkConfGet(context, "spark.sql.sources.partitionOverwriteMode");
 	auto options = SparkMetaPairs(SparkTag(table, "spark.options"));
 	if (HasOption(options, "partitionOverwriteMode")) {
 		mode = Option(options, "partitionOverwriteMode");
 	}
 	return StringUtil::CIEquals(mode, "DYNAMIC") &&
 	       SparkMetaPairs(spec).size() < SparkMetaList(SparkTag(table, "spark.partition_columns")).size();
+}
+
+void SparkCheckHivePartitions(ClientContext &context, const InsertionOrderPreservingMap<string> &tags,
+                              const vector<pair<string, string>> &static_values) {
+	auto partition_tag = tags.find("spark.partition_columns");
+	if (partition_tag == tags.end() || SparkTableFormat(tags) == "parquet") {
+		return;
+	}
+	bool dynamic = false;
+	for (auto &column : SparkMetaList(partition_tag->second)) {
+		bool found = false;
+		for (auto &item : static_values) {
+			found = found || StringUtil::CIEquals(item.first, column);
+		}
+		if (found && dynamic) {
+			throw InvalidInputException("Dynamic partition cannot be the parent of a static "
+			                            "partition.");
+		}
+		dynamic = dynamic || !found;
+	}
+	if (dynamic && static_values.empty() &&
+	    !StringUtil::CIEquals(SparkConfGet(context, "hive.exec.dynamic.partition.mode"), "nonstrict")) {
+		throw InvalidInputException("Dynamic partition strict mode requires at least one static "
+		                            "partition column. To turn this off set hive.exec.dynamic.partition.mode=nonstrict");
+	}
 }
 
 void SparkCheckOverwrite(LogicalOperator &plan, const string &path, const string &table) {
@@ -1688,13 +1844,13 @@ void SparkCheckWriteTypes(const string &format, const child_list_t<LogicalType> 
 		if (TypeVisitor::Contains(column.second, LogicalTypeId::SQLNULL)) {
 			throw BinderException("[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The Parquet datasource doesn't support the column "
 			                      "`%s` of the type \"%s\".",
-			                      column.first, SparkTypeSQL(column.second));
+			                      column.first.GetIdentifierName(), SparkTypeSQL(column.second));
 		}
 		int start, end;
 		if (column.second.id() == LogicalTypeId::INTERVAL && !SparkIntervalRange(column.second, start, end)) {
 			throw BinderException("[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The Parquet datasource doesn't support the column "
 			                      "`%s` of the type \"%s\".",
-			                      column.first, SparkTypeSQL(column.second));
+			                      column.first.GetIdentifierName(), SparkTypeSQL(column.second));
 		}
 		if (column.second.id() != LogicalTypeId::INTERVAL && TypeVisitor::Contains(column.second, LogicalTypeId::INTERVAL)) {
 			ThrowUnsupported("writing Parquet files with nested INTERVAL values");
@@ -1748,6 +1904,9 @@ void RegisterSparkWrite(ExtensionLoader &loader) {
 	loader.RegisterFunction(begin);
 	ScalarFunction mark(Identifier("spark_file_overwrite"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, NeverRuns);
 	mark.SetBindExpressionCallback(OverwriteMarkBind);
+	ScalarFunction load(Identifier("spark_load_mark"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, NeverRuns);
+	load.SetBindExpressionCallback(LoadMarkBind);
+	loader.RegisterFunction(load);
 	loader.RegisterFunction(mark);
 	ScalarFunction probe(Identifier("spark_overwrite_probe"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, NeverRuns);
 	probe.SetBindExpressionCallback(OverwriteProbeBind);

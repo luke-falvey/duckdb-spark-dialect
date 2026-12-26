@@ -28,6 +28,9 @@ struct SparkFilePartition {
 string SparkFileTableSql(ClientContext &context, const string &format, const string &path,
                          const vector<pair<string, string>> &options, const child_list_t<LogicalType> &schema,
                          const vector<string> &partition_columns, const vector<SparkFilePartition> &registered);
+//! The rows of these files as `schema` (LOAD DATA)
+string SparkFilesSql(ClientContext &context, const string &format, vector<string> files,
+                     const vector<pair<string, string>> &options, const child_list_t<LogicalType> &schema);
 //! The partition directories below a table's location (MSCK REPAIR TABLE)
 vector<SparkFilePartition> SparkPartitionDirectories(ClientContext &context, const string &path,
                                                      const vector<string> &partition_columns);

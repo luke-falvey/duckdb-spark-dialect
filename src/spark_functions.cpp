@@ -11,6 +11,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 #include "spark_files.hpp"
+#include "spark_hive.hpp"
 #include "spark_write.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -10427,7 +10428,7 @@ void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
 	for (idx_t i = 0; i < names.size(); i++) {
 		rewriter.Rewrite(projection.expressions[i], projection, names[i]);
 	}
-	if (StringUtil::CIEquals(SparkTag(insert.table, "spark.provider"), "parquet")) {
+	if (SparkTableFormat(insert.table.tags) == "parquet") {
 		auto mode = [&](const char *key) {
 			return StringUtil::Upper(SparkConfGet(context, key)) == "EXCEPTION";
 		};
@@ -40379,6 +40380,21 @@ void NondeterministicValueKernel(DataChunk &args, ExpressionState &, Vector &res
 	result.Reference(args.data[0]);
 }
 
+//! input_file_name() and the input_file_block functions are '' and -1 until the plan is known (SparkResolveInputFileName):
+//! DuckDB must not fold them into the calls over them before that. Folding evaluates without an input chunk, and an
+//! argument that raises then stays as it is.
+void UnfoldedValueKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto executor = state.root.executor;
+	if (executor && !executor->chunk && args.size() == 1) {
+		auto value = args.data[0].GetValue(0);
+		if (!value.IsNull() && (value.type().id() == LogicalTypeId::VARCHAR ? StringValue::Get(value).empty()
+		                        : value.type().id() == LogicalTypeId::BIGINT && value.GetValue<int64_t>() == -1)) {
+			throw InvalidInputException("input_file_name() is not a constant");
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterSparkTestHooks(loader);
 	{
@@ -40389,7 +40405,12 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		for (auto name : {"spark_nondeterministic_value", "spark_nondeterministic_nullable"}) {
 			ScalarFunctionSet set {Identifier(string(name))};
 			for (auto &type : {LogicalType::INTEGER, LogicalType::BIGINT, LogicalType::VARCHAR}) {
-				set.AddFunction(ScalarFunction({type}, type, NondeterministicValueKernel));
+				bool unfolded = string(name) == "spark_nondeterministic_value" && type != LogicalTypeId::INTEGER;
+				ScalarFunction function({type}, type, unfolded ? UnfoldedValueKernel : NondeterministicValueKernel);
+				if (unfolded) {
+					function.SetFallible();
+				}
+				set.AddFunction(std::move(function));
 			}
 			loader.RegisterFunction(set);
 		}

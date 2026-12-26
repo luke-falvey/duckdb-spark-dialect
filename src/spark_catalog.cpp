@@ -14,6 +14,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 #include "spark_files.hpp"
+#include "spark_hive.hpp"
 #include "spark_write.hpp"
 #include "spark_text_files.hpp"
 
@@ -458,7 +459,7 @@ static void CheckLocationTable(optional_ptr<const CatalogEntry> table) {
 
 static bool IsFileTable(const CreateInfo &info) {
 	auto provider = info.tags.find("spark.provider");
-	return provider != info.tags.end() && SparkIsFileFormat(StringUtil::Lower(provider->second));
+	return provider != info.tags.end() && SparkIsFileFormat(SparkTableFormat(info.tags));
 }
 
 //! The statement writes the files of the table: a pass before the optimizers plans it, in the Spark dialects
@@ -479,7 +480,25 @@ static void CheckLocationCreate(Binder &binder, ClientContext &context, LogicalC
 	auto &info = create.info->Base();
 	auto provider = info.tags.find("spark.provider");
 	if (provider != info.tags.end()) {
-		auto format = StringUtil::Lower(provider->second);
+		auto format = SparkTableFormat(info.tags);
+		if (SparkIsHiveTable(info.tags)) {
+			child_list_t<LogicalType> schema;
+			for (auto &column : info.Cast<CreateTableInfo>().columns.Logical()) {
+				schema.emplace_back(column.Name(), column.Type());
+			}
+			SparkCheckHiveTypes("`spark_catalog`.`" + SparkDatabaseName(create.schema.name.GetIdentifierName()) + "`.`" +
+			                        StringUtil::Lower(info.Cast<CreateTableInfo>().GetQualifiedName().Name().GetIdentifierName()) +
+			                        "`",
+			                    schema, format == "hivetext");
+			if (!create.children.empty()) {
+				SparkCheckHivePartitions(context, info.tags, {});
+				for (auto &column : schema) {
+					if (format == "hivecsv" && column.second.id() != LogicalTypeId::VARCHAR) {
+						ThrowLocationTable("CREATE TABLE AS SELECT with OpenCSVSerde and columns other than STRING");
+					}
+				}
+			}
+		}
 		if (format == "text" || format == "csv") {
 			auto partition_tag = info.tags.find("spark.partition_columns");
 			auto partitions = SparkMetaList(partition_tag == info.tags.end() ? string() : partition_tag->second);
@@ -522,6 +541,10 @@ static void CheckLocationCreate(Binder &binder, ClientContext &context, LogicalC
 		return;
 	}
 	if (!IsFileTable(info) && LocationHasFiles(context, location->second)) {
+		auto serde = info.tags.find("spark.hive_serde");
+		if (serde != info.tags.end()) {
+			ThrowLocationTable("CREATE TABLE over existing files with the SerDe " + serde->second);
+		}
 		ThrowLocationTable("CREATE TABLE over the existing files of " + location->second);
 	}
 }
@@ -537,7 +560,7 @@ static void ReplaceLocationScan(Binder &binder, ClientContext &context, unique_p
 	}
 	auto &table = entry->Cast<TableCatalogEntry>();
 	auto location = SparkTag(table, "spark.location");
-	auto format = StringUtil::Lower(SparkTag(table, "spark.provider"));
+	auto format = SparkTableFormat(table.tags);
 	if (!SparkIsFileFormat(format) || !StringUtil::StartsWith(location, "file:/")) {
 		CheckLocationTable(&table);
 	}
@@ -550,7 +573,7 @@ static void ReplaceLocationScan(Binder &binder, ClientContext &context, unique_p
 	if (!partition_columns.empty()) {
 		registered = RegisteredPartitions(context, table);
 	}
-	auto ref = SparkQueryRef(SparkFileTableSql(context, format, location, SparkMetaPairs(SparkTag(table, "spark.options")),
+	auto ref = SparkQueryRef(SparkFileTableSql(context, format, location, SparkTableOptions(table.tags),
 	                                           schema, partition_columns, registered));
 	auto scan_binder = Binder::CreateBinder(context, &binder);
 	auto bound = scan_binder->Bind(*ref);
@@ -583,6 +606,21 @@ static void ReplaceLocationScan(Binder &binder, ClientContext &context, unique_p
 }
 
 static constexpr const char *DROPPED_PARTITION = "__spark_dropped_partition";
+
+static bool ReadsTable(LogicalOperator &plan, TableCatalogEntry &table) {
+	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
+		auto entry = plan.Cast<LogicalGet>().GetTable();
+		if (entry && entry.get() == &table) {
+			return true;
+		}
+	}
+	for (auto &child : plan.children) {
+		if (ReadsTable(*child, table)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static bool DropsPartition(LogicalOperator &plan) {
 	bool found = false;
@@ -638,6 +676,9 @@ void SparkCheckLocationPlan(Binder &binder, ClientContext &context, unique_ptr<L
 		return;
 	case LogicalOperatorType::LOGICAL_INSERT: {
 		auto &table = plan->Cast<LogicalInsert>().table;
+		if (SparkIsHiveTable(table.tags)) {
+			SparkCheckHivePartitions(context, table.tags, SparkStaticPartitionValues(*plan->children[0]));
+		}
 		if (SparkHasTag(table, "spark.location")) {
 			// (the pre-optimizer pass writes the files, SparkWriteFilesPlan)
 			CheckCanWrite(binder, context, &table);
@@ -653,6 +694,20 @@ void SparkCheckLocationPlan(Binder &binder, ClientContext &context, unique_ptr<L
 				                        "`.`" + StringUtil::Lower(table.name.GetIdentifierName()) + "`");
 				return;
 			}
+		}
+		string spec;
+		if (!SparkHasTag(table, "spark.location") && SparkFindMark(*plan, SPARK_OVERWRITE_PROBE, spec) && spec != "exists" &&
+		    ReadsTable(*plan, table)) {
+			// (the DELETE would come before the query reads the rows)
+			auto name = "`spark_catalog`.`" + SparkDatabaseName(table.ParentSchema().name.GetIdentifierName()) + "`.`" +
+			            StringUtil::Lower(table.name.GetIdentifierName()) + "`";
+			auto format = SparkTableFormat(table.tags);
+			if (SparkDynamicOverwrite(context, table, spec) || (SparkIsHiveTable(table.tags) && format != "parquet")) {
+				ThrowLocationTable("INSERT OVERWRITE of the managed table " + name + " with a query that reads it");
+			}
+			throw BinderException("[UNSUPPORTED_OVERWRITE.TABLE] Can't overwrite the target that is also being read from. The "
+			                      "target table is %s.",
+			                      name);
 		}
 		break;
 	}
@@ -1061,6 +1116,16 @@ static void DescribeColumnRows(RowsBuilder &rows, ClientContext &context, SparkR
 	                      column_name);
 }
 
+//! DESCRIBE's rows about a Hive table's storage
+static vector<pair<string, string>> HiveStorageRows(const CatalogEntry &entry) {
+	if (!SparkIsHiveTable(entry.tags)) {
+		return {};
+	}
+	return {{"Serde Library", SparkTag(entry, "spark.hive_serde")},
+	        {"InputFormat", SparkTag(entry, "spark.hive_input")},
+	        {"OutputFormat", SparkTag(entry, "spark.hive_output")}};
+}
+
 //! CatalogTable.toLinkedHashMap without Partition Columns / Schema: (key, SQL expression of the value; NULL: no
 //! entry) in Spark's order
 static vector<pair<string, string>> DetailedTableInfo(ClientContext &context, SparkRelation &relation) {
@@ -1126,11 +1191,14 @@ static vector<pair<string, string>> DetailedTableInfo(ClientContext &context, Sp
 	if (!relation.is_view) {
 		info.emplace_back("Location",
 		                  lit(location.empty() ? "file:/spark-warehouse/" + relation.name : location));
+		for (auto &item : HiveStorageRows(entry)) {
+			info.emplace_back(item.first, lit(item.second));
+		}
 		auto options = SparkMetaPairs(SparkTag(entry, "spark.options"));
 		if (!options.empty()) {
 			info.emplace_back("Storage Properties", lit(SparkPropsText(options, false)));
 		}
-		if (!partition_columns.empty()) {
+		if (!partition_columns.empty() || SparkIsHiveTable(entry.tags)) {
 			info.emplace_back("Partition Provider", lit("Catalog"));
 		}
 	}
@@ -1197,6 +1265,9 @@ static unique_ptr<TableRef> DescribeTableBind(ClientContext &context, TableFunct
 		rows.AddLiterals({"Table", relation.name, ""});
 		rows.AddLiterals({"Partition Values", "[" + StringUtil::Join(partition_values, ", ") + "]", ""});
 		rows.AddLiterals({"Location", location + "/" + StringUtil::Join(partition_values, "/"), ""});
+		for (auto &item : HiveStorageRows(entry)) {
+			rows.AddLiterals({item.first, item.second, ""});
+		}
 		auto partition_options = SparkMetaPairs(SparkTag(entry, "spark.options"));
 		if (!partition_options.empty()) {
 			rows.AddLiterals({"Storage Properties", SparkPropsText(partition_options, false), ""});
@@ -1219,6 +1290,9 @@ static unique_ptr<TableRef> DescribeTableBind(ClientContext &context, TableFunct
 			rows.AddLiterals({"Sort Columns", quoted(SparkMetaList(SparkTag(entry, "spark.sort_columns"))), ""});
 		}
 		rows.AddLiterals({"Location", location, ""});
+		for (auto &item : HiveStorageRows(entry)) {
+			rows.AddLiterals({item.first, item.second, ""});
+		}
 		auto options = SparkMetaPairs(SparkTag(entry, "spark.options"));
 		if (!options.empty()) {
 			rows.AddLiterals({"Storage Properties", SparkPropsText(options, false), ""});
@@ -1524,7 +1598,7 @@ static string QuoteIfNeeded(const string &name) {
 }
 
 static string EscapeSingleQuoted(const string &value) {
-	return StringUtil::Replace(StringUtil::Replace(value, "\\", "\\\\"), "'", "\\'");
+	return StringUtil::Replace(value, "'", "\\'");
 }
 
 //! DataType.sql: the type as Spark writes it in DDL (`INT`, `ARRAY<STRING>`, `STRUCT<a: INT>`, `CHAR(5)`)
@@ -1548,6 +1622,66 @@ string SparkSqlTypeName(const LogicalType &type) {
 	default:
 		return StringUtil::Upper(SparkTypeNameOf(type));
 	}
+}
+
+//! SHOW CREATE TABLE ... AS SERDE of a Hive table, without TBLPROPERTIES
+static string HiveCreateText(SparkRelation &relation, const string &database) {
+	auto &entry = *relation.entry;
+	auto partitions = SparkMetaList(SparkTag(entry, "spark.partition_columns"));
+	vector<string> data, last;
+	for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+		auto line = QuoteIfNeeded(column.Name().GetIdentifierName()) + " " + SparkSqlTypeName(column.Type());
+		for (auto &name : SparkMetaList(SparkTag(entry, "spark.not_null"))) {
+			if (StringUtil::CIEquals(name, column.Name().GetIdentifierName())) {
+				line += " NOT NULL";
+			}
+		}
+		if (!column.Comment().IsNull()) {
+			line += " COMMENT '" + EscapeSingleQuoted(column.Comment().ToString()) + "'";
+		}
+		bool partition = false;
+		for (auto &name : partitions) {
+			partition = partition || StringUtil::CIEquals(name, column.Name().GetIdentifierName());
+		}
+		(partition ? last : data).push_back(line);
+	}
+	auto location = SparkTag(entry, "spark.location");
+	string text = location.empty() ? "CREATE TABLE " : "CREATE EXTERNAL TABLE ";
+	text += QuoteIfNeeded(database) + "." + QuoteIfNeeded(relation.name) + " (\n  " + StringUtil::Join(data, ",\n  ") + ")\n";
+	if (!entry.comment.IsNull()) {
+		text += "COMMENT '" + EscapeSingleQuoted(entry.comment.ToString()) + "'\n";
+	}
+	if (!last.empty()) {
+		text += "PARTITIONED BY (" + StringUtil::Join(last, ", ") + ")\n";
+	}
+	auto buckets = SparkMetaList(SparkTag(entry, "spark.bucket_columns"));
+	if (!buckets.empty()) {
+		text += "CLUSTERED BY (" + StringUtil::Join(buckets, ", ") + ")\n";
+		auto sorts = SparkMetaList(SparkTag(entry, "spark.sort_columns"));
+		if (!sorts.empty()) {
+			text += "SORTED BY (" + StringUtil::Join(sorts, ", ") + ")\n";
+		}
+		text += "INTO " + SparkTag(entry, "spark.num_buckets") + " BUCKETS\n";
+	}
+	text += "ROW FORMAT SERDE '" + SparkTag(entry, "spark.hive_serde") + "'\n";
+	auto options = SparkMetaPairs(SparkTag(entry, "spark.options"));
+	std::stable_sort(options.begin(), options.end(),
+	                 [](const pair<string, string> &a, const pair<string, string> &b) { return a.first < b.first; });
+	vector<string> parts;
+	for (auto &option : options) {
+		parts.push_back("'" + EscapeSingleQuoted(option.first) + "' = '" +
+		                EscapeSingleQuoted(SparkRedacted(option.first, option.second) ? "*********(redacted)" : option.second) +
+		                "'");
+	}
+	if (!parts.empty()) {
+		text += "WITH SERDEPROPERTIES (\n  " + StringUtil::Join(parts, ",\n  ") + ")\n";
+	}
+	text += "STORED AS\n  INPUTFORMAT '" + SparkTag(entry, "spark.hive_input") + "'\n  OUTPUTFORMAT '" +
+	        SparkTag(entry, "spark.hive_output") + "'\n";
+	if (!location.empty()) {
+		text += "LOCATION '" + EscapeSingleQuoted(location) + "'\n";
+	}
+	return text;
 }
 
 static unique_ptr<TableRef> ShowCreateTableBind(ClientContext &context, TableFunctionBindInput &input) {
@@ -1592,10 +1726,44 @@ static unique_ptr<TableRef> ShowCreateTableBind(ClientContext &context, TableFun
 			                      database, relation.name);
 		}
 	}
-	text = "CREATE TABLE spark_catalog." + QuoteIfNeeded(database) + "." + QuoteIfNeeded(relation.name) + " ";
+	bool hive = SparkIsHiveTable(entry.tags);
+	if (hive && serde) {
+		return QueryRef("SELECT " + SparkSqlString(HiveCreateText(relation, database)) +
+		                " || system.spark.spark_meta_create_props(" + props + ", false) AS createtab_stmt");
+	}
+	if (hive) {
+		// (the data source that reads the same files)
+		auto storage = SparkTag(entry, "spark.hive_serde") + " " + SparkTag(entry, "spark.hive_input");
+		static const vector<pair<string, string>> SOURCES = {
+		    {"LazySimpleSerDe org.apache.hadoop.mapred.TextInputFormat", "text"},
+		    {"ParquetHiveSerDe org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat", "parquet"},
+		    {"OrcSerde org.apache.hadoop.hive.ql.io.orc.OrcInputFormat", "orc"},
+		    {"AvroSerDe org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat", "avro"}};
+		provider.clear();
+		for (auto &source : SOURCES) {
+			if (StringUtil::EndsWith(storage, "." + source.first)) {
+				provider = source.second;
+			}
+		}
+		if (provider.empty()) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1273] Failed to execute SHOW CREATE TABLE against table %s, which is "
+			                      "created by Hive and uses the following unsupported serde configuration\n SERDE: %s "
+			                      "INPUTFORMAT: %s OUTPUTFORMAT: %s\nPlease use `SHOW CREATE TABLE %s AS SERDE` to show Hive DDL "
+			                      "instead.",
+			                      relation.name, SparkTag(entry, "spark.hive_serde"), SparkTag(entry, "spark.hive_input"),
+			                      SparkTag(entry, "spark.hive_output"), relation.name);
+		}
+	}
+	text = (hive ? "CREATE TABLE " : "CREATE TABLE spark_catalog.") + QuoteIfNeeded(database) + "." +
+	       QuoteIfNeeded(relation.name) + " ";
 	auto defaults = SparkMetaPairs(SparkTag(entry, "spark.column_defaults"));
 	for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
 		auto line = QuoteIfNeeded(column.Name().GetIdentifierName()) + " " + SparkSqlTypeName(column.Type());
+		for (auto &name : SparkMetaList(SparkTag(entry, "spark.not_null"))) {
+			if (StringUtil::CIEquals(name, column.Name().GetIdentifierName())) {
+				line += " NOT NULL";
+			}
+		}
 		for (auto &constraint : entry.Cast<TableCatalogEntry>().GetConstraints()) {
 			if (constraint->type == ConstraintType::NOT_NULL &&
 			    constraint->Cast<NotNullConstraint>().index == column.Logical()) {
@@ -1615,7 +1783,7 @@ static unique_ptr<TableRef> ShowCreateTableBind(ClientContext &context, TableFun
 	text += "(\n  " + StringUtil::Join(lines, ",\n  ") + ")\n";
 	text += "USING " + (provider.empty() ? string("hive") : provider) + "\n";
 	auto options = SparkMetaPairs(SparkTag(entry, "spark.options"));
-	if (!options.empty()) {
+	if (!options.empty() && !hive) {
 		std::stable_sort(options.begin(), options.end(),
 		                 [](const pair<string, string> &a, const pair<string, string> &b) { return a.first < b.first; });
 		vector<string> parts;
@@ -1965,6 +2133,17 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 		                     "system.spark.spark_set_location(" + SparkSqlString(name) + ", " + SparkSqlString(arg(2)) + ")");
 		return statements;
 	}
+	if (kind == "set_serde") {
+		// arguments: table, the SerDe class (or empty), the properties
+		auto &name = arg(1);
+		auto side = SideTableFor(name);
+		EnsureSideTable(statements, side);
+		// (the call replaces the table's entry; no row is inserted)
+		statements.push_back("INSERT INTO " + side + " SELECT NULL, NULL, NULL, NULL, NULL WHERE "
+		                     "system.spark.spark_set_serde(" + SparkSqlString(name) + ", " + SparkSqlString(arg(2)) + ", " +
+		                     SparkSqlString(arg(3)) + ")");
+		return statements;
+	}
 	if (kind == "set_partition_location") {
 		// arguments: table, the partition's spec, the location
 		auto &name = arg(1);
@@ -2168,7 +2347,7 @@ static void SetLocationFunction(DataChunk &args, ExpressionState &state, Vector 
 		ThrowLocationTable("SET LOCATION with the relative or remote path " + location);
 	}
 	bool files = SparkHasTag(table, "spark.location");
-	if (!SparkIsFileFormat(StringUtil::Lower(SparkTag(table, "spark.provider")))) {
+	if (!SparkIsFileFormat(SparkTableFormat(table.tags))) {
 		ThrowLocationTable("SET LOCATION of a table that has no file format of this extension");
 	}
 	if (!files && (!table.IsDuckTable() || table.Cast<DuckTableEntry>().GetStorage().GetTotalRows() != 0 ||
@@ -2198,6 +2377,160 @@ static void SetLocationFunction(DataChunk &args, ExpressionState &state, Vector 
 	auto &catalog = Catalog::GetCatalog(context, table.ParentCatalog().GetName());
 	catalog.CreateTable(context, std::move(info));
 	result.Reference(Value::BOOLEAN(false), count_t(args.size()));
+}
+
+//! spark_set_serde(table, serde, properties): ALTER TABLE ... SET SERDE / SERDEPROPERTIES
+static void SetSerdeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto entry = CommandEntry(context, args.data[0].GetValue(0).ToString(), "relation");
+	auto serde = args.data[1].GetValue(0).ToString();
+	auto properties = SparkMetaPairs(args.data[2].GetValue(0).ToString());
+	auto name = StringUtil::Format("`spark_catalog`.`%s`.`%s`",
+	                               SparkDatabaseName(entry->ParentSchema().name.GetIdentifierName()), entry->name);
+	if (entry->type != CatalogType::TABLE_ENTRY) {
+		throw BinderException("[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'ALTER TABLE ... SET [SERDE|SERDEPROPERTIES]' expects a "
+		                      "table but %s is a view.",
+		                      name);
+	}
+	auto &table = entry->Cast<TableCatalogEntry>();
+	bool hive = SparkIsHiveTable(table.tags);
+	if (!serde.empty() && !hive) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1248] Operation not allowed: ALTER TABLE SET SERDE is not supported for "
+		                      "tables created with the datasource API.");
+	}
+	if (hive) {
+		// Spark reads the files that are there with the new SerDe, but the partitions with their own
+		if (!SparkMetaList(SparkTag(table, "spark.partition_columns")).empty() && table.IsDuckTable() &&
+		    (!RegisteredPartitions(context, table).empty() ||
+		     table.Cast<DuckTableEntry>().GetStorage().GetTotalRows() != 0)) {
+			ThrowLocationTable("SET SERDE / SERDEPROPERTIES of a Hive table with partitions");
+		}
+		if (!SparkHasTag(table, "spark.location") &&
+		    (!table.IsDuckTable() || table.Cast<DuckTableEntry>().GetStorage().GetTotalRows() != 0)) {
+			ThrowLocationTable("SET SERDE / SERDEPROPERTIES of a managed Hive table with rows");
+		}
+	}
+	auto info = unique_ptr_cast<CreateInfo, CreateTableInfo>(table.GetInfo());
+	auto options = SparkMetaPairs(SparkTag(table, "spark.options"));
+	for (auto &property : properties) {
+		bool found = false;
+		for (auto &option : options) {
+			if (option.first == property.first) {
+				option.second = property.second;
+				found = true;
+			}
+		}
+		if (!found) {
+			options.push_back(property);
+		}
+	}
+	info->tags["spark.options"] = SparkMetaPairsJson(options);
+	if (!serde.empty()) {
+		SparkSetHiveSerde(*info, serde);
+	}
+	info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+	Catalog::GetCatalog(context, table.ParentCatalog().GetName()).CreateTable(context, std::move(info));
+	result.Reference(Value::BOOLEAN(false), count_t(args.size()));
+}
+
+//! The files of LOAD DATA (FileSystem.globStatus, and Hive's listing of the directories among them)
+static vector<string> LoadFiles(ClientContext &context, const string &path) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	auto local = SparkLocalPath(path);
+	vector<string> found;
+	if (fs.DirectoryExists(local) || fs.FileExists(local)) {
+		found.push_back(local);
+	} else if (local.find_first_of("*?[{") != string::npos) {
+		if (local.find('{') != string::npos) {
+			ThrowLocationTable("LOAD DATA with the path pattern " + path);
+		}
+		for (auto &file : fs.GlobFiles(local, FileGlobOptions::ALLOW_EMPTY)) {
+			found.push_back(file.path);
+		}
+	}
+	if (found.empty()) {
+		throw BinderException("[LOAD_DATA_PATH_NOT_EXISTS] LOAD DATA input path does not exist: %s.", path);
+	}
+	vector<string> files;
+	for (auto &item : found) {
+		if (!fs.DirectoryExists(item)) {
+			files.push_back(item);
+			continue;
+		}
+		fs.ListFiles(item, [&](const string &name, bool directory) {
+			if (name.empty() || name[0] == '.' || name[0] == '_') {
+				return;
+			}
+			if (directory) {
+				ThrowLocationTable("LOAD DATA of a directory with subdirectories (" + item + ")");
+			}
+			files.push_back(fs.JoinPath(item, name));
+		});
+	}
+	std::sort(files.begin(), files.end());
+	return files;
+}
+
+//! spark_load_data(table, path, local, spec): the rows of the files as the table's data columns, with the mark that lets
+//! a table over files take the files themselves
+static unique_ptr<TableRef> LoadDataBind(ClientContext &context, TableFunctionBindInput &input) {
+	auto relation = ResolveRelation(context, input, input.inputs[0].GetValue<string>());
+	auto path = input.inputs[1].GetValue<string>();
+	bool local = input.inputs[2].GetValue<bool>();
+	auto &entry = *relation.entry;
+	auto name = "`spark_catalog`.`" + SparkDatabaseName(relation.schema) + "`.`" + relation.name + "`";
+	if (relation.is_view) {
+		throw BinderException("[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'LOAD DATA' expects a table but %s is a view.", name);
+	}
+	auto partitions = SparkMetaList(SparkTag(entry, "spark.partition_columns"));
+	vector<pair<string, string>> spec;
+	if (!input.inputs[3].IsNull()) {
+		spec = SparkMetaPairs(input.inputs[3].GetValue<string>());
+	}
+	for (auto &item : spec) {
+		bool found = false;
+		for (auto &column : partitions) {
+			found = found || StringUtil::CIEquals(column, item.first);
+		}
+		if (!found) {
+			throw BinderException("%s is not a valid partition column in table %s.", item.first, name);
+		}
+		if (item.second.find("\x01" "dynamic") != string::npos) {
+			ThrowLocationTable("LOAD DATA with a partition column without a value");
+		}
+	}
+	if (!SparkIsHiveTable(entry.tags)) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1261] LOAD DATA is not supported for datasource tables: %s.", name);
+	}
+	if (!partitions.empty() && spec.empty()) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1262] LOAD DATA target table %s is partitioned, but no partition spec is "
+		                      "provided.",
+		                      name);
+	}
+	if (partitions.size() != spec.size()) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1263] LOAD DATA target table %s is partitioned, but number of columns in "
+		                      "provided partition spec (%d) do not match number of partitioned columns in table (%d).",
+		                      name, int(spec.size()), int(partitions.size()));
+	}
+	auto files = LoadFiles(context, path);
+	child_list_t<LogicalType> schema;
+	for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+		bool partition = false;
+		for (auto &item : partitions) {
+			partition = partition || StringUtil::CIEquals(item, column.Name().GetIdentifierName());
+		}
+		if (!partition) {
+			schema.emplace_back(column.Name(), column.Type());
+		}
+	}
+	vector<pair<string, string>> mark;
+	for (auto &file : files) {
+		mark.emplace_back(local ? "copy" : "move", file);
+	}
+	auto sql = SparkFilesSql(context, SparkTableFormat(entry.tags), files,
+	                         SparkTableOptions(entry.tags), schema);
+	return QueryRef("SELECT * FROM (" + sql + ") WHERE system.spark.spark_load_mark(" +
+	                SparkSqlString(SparkMetaPairsJson(mark)) + ")");
 }
 
 //! spark_dropped_partition(): true, in the DELETE of DROP PARTITION (SparkCheckLocationPlan finds it by its alias)
@@ -2306,7 +2639,8 @@ vector<pair<string, string>> SparkStaticPartitionValues(const LogicalOperator &p
 			return get.bind_data->Cast<StaticPartitionData>().values;
 		}
 	}
-	return plan.children.size() == 1 && plan.type != LogicalOperatorType::LOGICAL_INSERT
+	// (IF NOT EXISTS joins the rows with the table's)
+	return !plan.children.empty() && plan.type != LogicalOperatorType::LOGICAL_INSERT
 	           ? SparkStaticPartitionValues(*plan.children[0])
 	           : vector<pair<string, string>>();
 }
@@ -3226,6 +3560,11 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	set_location.SetVolatile();
 	set_location.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
 	loader.RegisterFunction(set_location);
+	ScalarFunction set_serde(Identifier("spark_set_serde"), {varchar, varchar, varchar}, LogicalType::BOOLEAN,
+	                         SetSerdeFunction);
+	set_serde.SetVolatile();
+	set_serde.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
+	loader.RegisterFunction(set_serde);
 	ScalarFunction escape_path(Identifier("spark_escape_path"), {varchar}, varchar,
 	                           [](DataChunk &args, ExpressionState &, Vector &result) {
 		                           UnaryExecutor::Execute<string_t, string_t>(
@@ -3296,6 +3635,8 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	               ShowTableExtendedBind);
 	table_function("spark_show_partitions", {{"relation", varchar}, {"spec", varchar}}, ShowPartitionsBind);
 	table_function("spark_table_command_error", {{"relation", varchar}, {"message", varchar}}, TableCommandErrorBind);
+	table_function("spark_load_data",
+	               {{"relation", varchar}, {"path", varchar}, {"local", LogicalType::BOOLEAN}, {"spec", varchar}}, LoadDataBind);
 	table_function("spark_bind_error", {{"message", varchar}}, BindErrorBind);
 	table_function("spark_repair_table", {{"relation", varchar}, {"mode", varchar}}, RepairTableBind);
 	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}}, ShowFunctionsBind);

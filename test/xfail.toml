@@ -193,7 +193,7 @@ id = "grammar-out-of-scope"
 reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as recorded in the audit (docs/plans/spark-parity/grammar_audit.md)"
 file = "grammar_audit.sql"
 config = ""
-cases = [102, 132, 182, "184-185", "226-228"]
+cases = [132, 182, "184-185", "226-228"]
 
 [[xfail]]
 id = "grammar-lenient-dml"
