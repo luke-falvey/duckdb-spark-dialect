@@ -21311,10 +21311,51 @@ static void FalseForNotInWithNull(ClientContext &context, unique_ptr<Expression>
 	}
 }
 
+//! Whether FalseForNotInWithNull asks if the predicate's folding fails: an operand of its AND / ORs is a literal, a
+//! CASE or a NOT, or a comparison UnwrapCastFold may decide
+static bool PredicateReadsFold(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (PredicateReadsFold(*child)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	if (UncastConstant(expr).GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ||
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	    expr.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !BoundComparisonExpression::IsComparison(expr)) {
+		return false;
+	}
+	bool foldable = true;
+	bool cast = false;
+	for (auto &child : expr.Cast<BoundFunctionExpression>().GetChildren()) {
+		bool child_folds = child->IsFoldable();
+		foldable = foldable && child_folds;
+		cast = cast || (!child_folds && BoundCastExpression::IsCast(*child));
+	}
+	return foldable || cast;
+}
+
 //! A predicate's root: the NULL-to-false rewrite and BooleanSimplification only where ConstantFolding, which runs first
 //! in Spark, does not fail on a part of it (vc = split_part('a,b', ',', 0) AND NULL raises INVALID_INDEX_OF_ZERO)
 static void FalseForNullInPredicate(ClientContext &context, unique_ptr<Expression> &expr) {
-	FalseForNotInWithNull(context, expr, !FoldFails(context, *expr));
+	bool reads_fold = PredicateReadsFold(*expr);
+#ifdef SPARK_VERIFY_SKIPS
+	if (!reads_fold) {
+		auto with = expr->Copy(), without = expr->Copy();
+		FalseForNotInWithNull(context, with, true);
+		FalseForNotInWithNull(context, without, false);
+		auto path = std::getenv("SPARK_SKIP_LOG");
+		if (path && !with->Equals(*without)) {
+			std::ofstream(path, std::ios::app) << "PredicateFold " << expr->ToString() << "\n";
+		}
+	}
+#endif
+	FalseForNotInWithNull(context, expr, reads_fold && !FoldFails(context, *expr));
 }
 
 //! ReplaceNullWithFalseInPredicate also rewrites the conditions of If / CaseWhen in every operator (a projection's
