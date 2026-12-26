@@ -478,15 +478,43 @@ struct SparkAsciiCaseOperator {
 	template <class INPUT_TYPE, class RESULT_TYPE>
 	static RESULT_TYPE Operation(INPUT_TYPE input, StringHeap &heap) {
 		auto size = input.GetSize();
+		if (size <= string_t::INLINE_LENGTH) {
+			// the 12 inlined bytes (zero past the end) as two words
+			auto result = input;
+			auto out = result.GetDataWriteable();
+			uint64_t head;
+			uint32_t tail;
+			memcpy(&head, out, sizeof(head));
+			memcpy(&tail, out + sizeof(head), sizeof(tail));
+			head = Map(head);
+			tail = uint32_t(Map(tail));
+			memcpy(out, &head, sizeof(head));
+			memcpy(out + sizeof(head), &tail, sizeof(tail));
+			return result;
+		}
 		auto data = input.GetData();
 		auto target = heap.EmptyString(size);
 		auto out = target.GetDataWriteable();
-		for (idx_t i = 0; i < size; i++) {
-			out[i] = char(UPPER ? StringUtil::ASCII_TO_UPPER_MAP[uint8_t(data[i])]
-			                    : StringUtil::ASCII_TO_LOWER_MAP[uint8_t(data[i])]);
+		idx_t i = 0;
+		for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t)) {
+			uint64_t word;
+			memcpy(&word, data + i, sizeof(word));
+			word = Map(word);
+			memcpy(out + i, &word, sizeof(word));
+		}
+		for (; i < size; i++) {
+			out[i] = char(Map(uint8_t(data[i])));
 		}
 		target.Finalize();
 		return target;
+	}
+
+	//! Flips the case bit of each letter among eight ASCII bytes (no byte's sum carries into the next)
+	static uint64_t Map(uint64_t word) {
+		static constexpr uint64_t ONES = 0x0101010101010101ULL;
+		auto from_first = word + ONES * uint64_t(0x80 - (UPPER ? 'a' : 'A'));
+		auto past_last = word + ONES * uint64_t(0x80 - (UPPER ? 'z' : 'Z') - 1);
+		return word ^ ((from_first & ~past_last & (ONES * 0x80)) >> 2);
 	}
 };
 
@@ -542,6 +570,48 @@ void SparkCaseKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		}
 		return mapped;
 	});
+}
+
+//! list_range(a, from, to): the elements from..to (1-based, from >= 1, to < from: none) of each array, as entries into
+//! the array's own elements (DuckDB's list_slice copies the vector first)
+void ListRangeKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	auto &input = args.data[0];
+	UnifiedVectorFormat list, from, to;
+	input.ToUnifiedFormat(list);
+	args.data[1].ToUnifiedFormat(from);
+	args.data[2].ToUnifiedFormat(to);
+	auto lists = UnifiedVectorFormat::GetData<list_entry_t>(list);
+	auto froms = UnifiedVectorFormat::GetData<int64_t>(from);
+	auto tos = UnifiedVectorFormat::GetData<int64_t>(to);
+	bool constant = args.AllConstant();
+	auto size = ListVector::GetListSize(input);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto list_index = list.sel->get_index(i);
+		auto from_index = from.sel->get_index(i);
+		auto to_index = to.sel->get_index(i);
+		if (!list.validity.RowIsValid(list_index) || !from.validity.RowIsValid(from_index) ||
+		    !to.validity.RowIsValid(to_index)) {
+			validity.SetInvalid(i);
+			entries[i] = list_entry_t(0, 0);
+			continue;
+		}
+		auto &entry = lists[list_index];
+		auto begin = MaxValue<int64_t>(froms[from_index], 1) - 1;
+		auto end = MinValue<int64_t>(tos[to_index], int64_t(entry.length));
+		entries[i] = begin < end ? list_entry_t(entry.offset + idx_t(begin), idx_t(end - begin)) : list_entry_t(0, 0);
+	}
+	if (size > 0) {
+		ListVector::Reserve(result, size);
+		ListVector::GetChildMutable(result).Reference(ListVector::GetChild(input));
+	}
+	ListVector::SetListSize(result, size);
+	if (constant) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 //! levenshtein over code points, like Spark (DuckDB's counts bytes)
@@ -4084,6 +4154,10 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   LocateKernel));
 	reg(ScalarFunction(Identifier("translate_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                   LogicalType::VARCHAR, TranslateKernel));
+	{
+		auto list = LogicalType::LIST(LogicalType::TEMPLATE("T"));
+		reg(ScalarFunction(Identifier("list_range"), {list, LogicalType::BIGINT, LogicalType::BIGINT}, list, ListRangeKernel));
+	}
 	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                   LogicalType::INTEGER, LevenshteinKernel));
 	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER},

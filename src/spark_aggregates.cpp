@@ -915,6 +915,34 @@ struct DecimalAvgOperation : public ClusteredCopy {
 	static bool DivideRounded(const hugeint_t &sum, int64_t count, int shift, hugeint_t &result) {
 		bool negative = sum < hugeint_t(0);
 		hugeint_t magnitude = negative ? -sum : sum;
+#if defined(__SIZEOF_INT128__)
+		if (shift >= 0 && shift <= 18) {
+			// the remainder is below count <= 2^63 and 10^18 < 2^60: all the digits at once
+			using uint128 = unsigned __int128;
+			auto power = uint64_t(Pow10Wide(shift));
+			auto divisor = uint64_t(count);
+			uint128 total = uint128(uint64_t(magnitude.upper)) << 64 | magnitude.lower;
+			uint128 quotient, rest;
+			if (total <= NumericLimits<uint64_t>::Maximum() / power) {
+				auto scaled = uint64_t(total) * power;
+				quotient = scaled / divisor;
+				rest = scaled % divisor;
+			} else {
+				quotient = total / divisor;
+				rest = (total - quotient * divisor) * power;
+				if (quotient > Pow10Wide(38) / power) {
+					return false; // more than 38 digits
+				}
+				auto digits = rest / divisor;
+				quotient = quotient * power + digits;
+				rest -= digits * divisor;
+			}
+			quotient += rest * 2 >= divisor ? 1 : 0;
+			hugeint_t value(int64_t(uint64_t(quotient >> 64)), uint64_t(quotient));
+			result = negative ? -value : value;
+			return true;
+		}
+#endif
 		hugeint_t divisor = Hugeint::Convert(count);
 		hugeint_t quotient = magnitude / divisor;
 		hugeint_t remainder = magnitude % divisor;

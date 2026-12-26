@@ -83,7 +83,7 @@ def main():
         common.set_dialect(con, None)
         try:
             expected = [[normalize(v) for v in r] for r in con.execute(native_sql).fetchall()]
-            row["native"] = common.timeit(lambda: con.execute(native_sql).fetchall(), runs=args.runs)
+            row["native"] = common.timeit(lambda: common.consume(con, native_sql), runs=args.runs)
         except Exception as e:  # noqa: BLE001
             row["native_error"] = str(e).split("\n")[0][:200]
             results.append(row)
@@ -95,7 +95,7 @@ def main():
             try:
                 got = [[normalize(v) for v in r] for r in con.execute(spark_sql).fetchall()]
                 row[f"{d}_same_result"] = results_equal(expected, got, ordered=True)
-                row[d] = common.timeit(lambda: con.execute(spark_sql).fetchall(), runs=args.runs)
+                row[d] = common.timeit(lambda: common.consume(con, spark_sql), runs=args.runs)
                 row[f"{d}_ratio"] = row[d]["median"] / row["native"]["median"]
             except Exception as e:  # noqa: BLE001
                 row[f"{d}_error"] = str(e).split("\n")[0][:200]

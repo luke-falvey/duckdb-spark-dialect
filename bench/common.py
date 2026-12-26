@@ -13,6 +13,7 @@ import statistics
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parent
@@ -40,6 +41,15 @@ def set_dialect(con, dialect):
         con.execute("RESET current_dialect")
     else:
         con.execute(f"SET current_dialect = '{dialect}'")
+
+
+def consume(con, sql):
+    """Runs a query and takes its whole result as an Arrow table. fetchall() would build a Python object per value and
+    count that in the query's time; it is several times slower for DECIMAL than for DOUBLE, and Spark's division
+    returns DECIMAL where DuckDB's returns DOUBLE (TPC-DS Q02: 2,513 rows of seven ratios took 10 ms of the 58)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # (con.sql(), which the client suggests, would bind twice)
+        return con.execute(sql).to_arrow_table()
 
 
 def timeit(fn, runs=5, warmup=1, max_runs=15, cv_limit=0.05):

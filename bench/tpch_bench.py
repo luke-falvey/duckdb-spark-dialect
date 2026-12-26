@@ -68,7 +68,7 @@ def main():
         row = {"query": q}
         common.set_dialect(con, None)
         expected = normalized(con.execute(sql).fetchall())
-        row["native"] = common.timeit(lambda: con.execute(sql).fetchall(), runs=args.runs)
+        row["native"] = common.timeit(lambda: common.consume(con, sql), runs=args.runs)
         for d in dialects:
             common.set_dialect(con, d)
             try:
@@ -76,7 +76,7 @@ def main():
                 # informational: native DuckDB's DOUBLE avg / division differ from Spark's DECIMAL results by
                 # design (checked against Spark by test/cases/tpch_small.sql); only errors fail the run
                 row[f"{d}_same_result"] = results_equal(expected, got, ordered=True)
-                row[d] = common.timeit(lambda: con.execute(sql).fetchall(), runs=args.runs)
+                row[d] = common.timeit(lambda: common.consume(con, sql), runs=args.runs)
                 row[f"{d}_ratio"] = row[d]["median"] / row["native"]["median"]
             except Exception as e:  # noqa: BLE001
                 row[f"{d}_error"] = str(e).split("\n")[0][:200]

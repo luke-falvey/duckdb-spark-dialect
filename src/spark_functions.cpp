@@ -66,6 +66,7 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/optimizer/rule/list_comprehension_rewrite.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_dependent_join.hpp"
@@ -3489,7 +3490,7 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 			    return finish(q);
 		    }
 		    auto q = ua / ub;
-		    auto r = ua % ub;
+		    auto r = ua - q * ub;
 		    // the next decimal digit of r / ub, without overflowing: 10 * r = digit * ub + rest
 		    auto next_digit = [&]() {
 			    U128 acc(0);
@@ -3505,8 +3506,26 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 			    return digit;
 		    };
 		    if (shift >= 0) {
+			    // long division, as many digits a step as r * 10^step < ub * 10^step fits (19 for a 64-bit divisor)
+			    idx_t step = 19;
+			    while (step > 0 && ub > ~U128(0) / PowerOfTen(step)) {
+				    step--;
+			    }
+			    auto left = idx_t(shift);
+			    while (step > 0 && left > 0) {
+				    auto digits = MinValue<idx_t>(step, left);
+				    auto power = PowerOfTen(digits);
+				    if (q > (limit - U128(1)) / power) {
+					    return overflow();
+				    }
+				    auto n = r * power;
+				    auto next = n / ub;
+				    r = n - next * ub;
+				    q = q * power + next;
+				    left -= digits;
+			    }
 			    // another digit is past `precision` digits once q has precision - 1 of them
-			    for (int64_t i = 0; i < shift; i++) {
+			    for (idx_t i = 0; i < left; i++) {
 				    if (q >= digit_limit) {
 					    return overflow();
 				    }
@@ -3527,6 +3546,46 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 		    }
 		    return finish(q);
 	    });
+}
+
+//! DecimalDivideKernel where the scaled dividend has at most 18 digits: all of it in 64 bits
+void DecimalDivideNarrowKernel(DataChunk &args, ExpressionState &, Vector &result, idx_t precision,
+                               const string &overflow_message) {
+	auto s1 = DecimalType::GetScale(args.data[0].GetType());
+	auto s2 = DecimalType::GetScale(args.data[1].GetType());
+	auto factor = uint64_t(NumericHelper::POWERS_OF_TEN[s2 + DecimalType::GetScale(result.GetType()) - s1]);
+	auto limit = uint64_t(NumericHelper::POWERS_OF_TEN[MinValue<idx_t>(precision, 18)]);
+	BinaryExecutor::Execute<int64_t, int64_t, int64_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](int64_t a, int64_t b) -> optional<int64_t> {
+		    if (b == 0) {
+			    return optional<int64_t>();
+		    }
+		    auto n = uint64_t(a < 0 ? -a : a) * factor;
+		    auto divisor = uint64_t(b < 0 ? -b : b);
+		    auto q = n / divisor;
+		    auto r = n - q * divisor;
+		    q += r >= divisor - r;
+		    if (q >= limit) {
+			    return DecimalOverflow<int64_t>(overflow_message);
+		    }
+		    return (a < 0) != (b < 0) ? -int64_t(q) : int64_t(q);
+	    });
+}
+
+//! round(d, digits) of a DECIMAL(38, s), 0 <= digits < s, HALF_UP: DuckDB's divides its portable 128-bit integers
+void DecimalRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto power = PowerOfTen(idx_t(DecimalType::GetScale(args.data[0].GetType()) - DecimalType::GetScale(result.GetType())));
+	UnaryExecutor::Execute<hugeint_t, hugeint_t>(args.data[0], result, args.size(), [&](hugeint_t v) {
+		bool negative = v < hugeint_t(0);
+		auto n = ToU128(negative ? -v : v);
+		auto q = n / power;
+		auto r = n - q * power;
+		if (r >= power - r) {
+			q += U128(1);
+		}
+		auto rounded = FromU128(q);
+		return negative ? -rounded : rounded;
+	});
 }
 
 void DoubleDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -3691,6 +3750,11 @@ void DoubleToIntegralKernel(DataChunk &args, ExpressionState &, Vector &result) 
 template <bool CEIL>
 void FloorCeilToLongKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, int64_t>(args.data[0], result, args.size(), [](double d) -> int64_t {
+		if (DUCKDB_LIKELY(std::fabs(d) < 9.0e18)) {
+			// the truncated value, one further where that went past d (std::floor is a library call)
+			auto truncated = int64_t(d);
+			return CEIL ? truncated + (double(truncated) < d) : truncated - (double(truncated) > d);
+		}
 		if (std::isnan(d)) {
 			return 0;
 		}
@@ -3700,7 +3764,7 @@ void FloorCeilToLongKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		if (d <= double(NumericLimits<int64_t>::Minimum())) {
 			return NumericLimits<int64_t>::Minimum();
 		}
-		return int64_t(CEIL ? std::ceil(d) : std::floor(d));
+		return int64_t(d); // (a double this large has no fraction)
 	});
 }
 
@@ -3973,8 +4037,42 @@ void StringToBooleanKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! 'yyyy-mm-dd' of an existing day; false for every other text (ParseSparkDate reads or rejects it)
+inline bool ParseIsoDate(const string_t &input, date_t &result) {
+	if (input.GetSize() != 10) {
+		return false;
+	}
+	auto data = const_data_ptr_cast(input.GetData());
+	bool valid = data[4] == '-' && data[7] == '-';
+	auto digit = [&](idx_t i) {
+		uint32_t value = uint32_t(data[i]) - '0';
+		valid = valid && value <= 9;
+		return value;
+	};
+	uint32_t year = digit(0) * 1000 + digit(1) * 100 + digit(2) * 10 + digit(3);
+	uint32_t month = digit(5) * 10 + digit(6);
+	uint32_t day = digit(8) * 10 + digit(9);
+	if (!valid || month < 1 || month > 12 || day < 1) {
+		return false;
+	}
+	static const uint8_t DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+	if (day > uint32_t(DAYS[month - 1]) + (month == 2 && leap)) {
+		return false;
+	}
+	// days of the years that start in March, from 0000-03-01 (year 0's January and February: one era earlier)
+	uint32_t shifted = year + 400 - (month <= 2);
+	uint32_t day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+	uint32_t days = shifted * 365 + shifted / 4 - shifted / 100 + shifted / 400 + day_of_year;
+	result = date_t(int32_t(days) - 146097 - 719468);
+	return true;
+}
+
 //! Spark's DateTimeUtils.stringToDate: yyyy, yyyy-[m]m, yyyy-[m]m-[d]d, followed by ' ' or 'T' and anything
 bool ParseSparkDate(string_t input, date_t &result) {
+	if (ParseIsoDate(input, result)) {
+		return true;
+	}
 	auto s = TrimView(input);
 	auto str = s.GetString();
 	int32_t segments[3] = {1, 1, 1};
@@ -8856,7 +8954,7 @@ static DecimalForm SparkDecimalForm(const Expression &expr, bool wide_columns) {
 		return DecimalForm::AS_BIG_DECIMAL;
 	}
 	static const unordered_set<string> SAME = {"-", "abs", "round", "round_even"};
-	if (IsDecimal(child_type) && (SAME.count(name) || starts("spark_cast_error@@") || starts("spark_decimal_result") ||
+	if (IsDecimal(child_type) && (SAME.count(name) || starts("spark_decimal_round") || starts("spark_cast_error@@") || starts("spark_decimal_result") ||
 	                              starts("spark_nullable_value(") || starts("spark_ansi_null_check(") ||
 	                              starts("spark_not_nullable(") || starts("spark_typed_literal"))) {
 		return SparkDecimalForm(*children[0], wide_columns);
@@ -23880,7 +23978,23 @@ static unordered_set<idx_t> LocalOnceCtes(LogicalOperator &plan) {
 	return local;
 }
 
+//! Whether every expression of the operator is a column of its input as it is
+static bool OnlyPassesColumns(LogicalOperator &op) {
+	bool only = true;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		only = only && (*expr)->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+	});
+	return only;
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
+	if (OnlyPassesColumns(op)) {
+		// none of the rewrites below changes a column
+		for (auto &child : op.children) {
+			NullPropagationPlan(context, *child);
+		}
+		return;
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
 			FalseForNullInPredicate(context, expr);
@@ -25579,6 +25693,14 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 			vector<unique_ptr<Expression>> parts;
 			parts.push_back(std::move(expr));
 			LogicalFilter::SplitPredicates(parts);
+			if (std::none_of(parts.begin(), parts.end(),
+			                 [](const unique_ptr<Expression> &part) { return SubtreeCanThrow(*part); })) {
+				// nothing to guard
+				for (auto &part : parts) {
+					conjuncts.push_back(std::move(part));
+				}
+				continue;
+			}
 			vector<unique_ptr<Expression>> before;
 			bool volatile_before = false;
 			for (auto &part : parts) {
@@ -26997,6 +27119,30 @@ static void AlignCharVarcharBranchesPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { AlignCharVarcharBranches(*expr); });
 }
 
+//! Whether a list function with a lambda (list_transform, list_filter, ...) is in the plan
+static bool HasListLambda(LogicalOperator &op) {
+	bool found = false;
+	std::function<void(const Expression &)> look = [&](const Expression &expr) {
+		if (found) {
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+			auto lambda = info ? dynamic_cast<const ListLambdaBindData *>(info.get()) : nullptr;
+			if (lambda) {
+				found = true;
+				return;
+			}
+		}
+		ExpressionIterator::EnumerateChildren(expr, look);
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { look(**expr); });
+	for (auto &child : op.children) {
+		found = found || HasListLambda(*child);
+	}
+	return found;
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -27018,6 +27164,16 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 			push_local_ctes = saved;
 		}
 		return;
+	}
+	if (!HasListLambda(*plan)) {
+		// DuckDB's rewrite of [f(x) FOR x IN l IF p] looks up every function of the plan by its name in the system
+		// catalog, and tries to autoload the ones that are not there: the dialect's own
+		auto &rules = input.optimizer.rewriter.rules;
+		rules.erase(std::remove_if(rules.begin(), rules.end(),
+		                           [](const unique_ptr<Rule> &rule) {
+			                           return dynamic_cast<const ListComprehensionRewriteRule *>(rule.get()) != nullptr;
+		                           }),
+		            rules.end());
 	}
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
 		CartesianProductErrorPlan(input.context, *plan);
@@ -28981,11 +29137,26 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 			    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
 			    DecimalType::GetWidth(result_type), DecimalType::GetScale(result_type));
 		}
+		auto wide_result = LogicalType::DECIMAL(38, DecimalType::GetScale(result_type));
+		// 64-bit operands whose scaled dividend stays below 10^18 (so does the quotient)
+		int shift = DecimalType::GetScale(right_type) + DecimalType::GetScale(result_type) - DecimalType::GetScale(left_type);
+		bool narrow = DecimalType::GetWidth(left_type) <= 18 && DecimalType::GetWidth(right_type) <= 18 &&
+		              DecimalType::GetScale(result_type) <= 18 && shift >= 0 &&
+		              DecimalType::GetWidth(left_type) + shift <= 18;
+		if (narrow) {
+			wide_left = LogicalType::DECIMAL(18, DecimalType::GetScale(left_type));
+			wide_right = LogicalType::DECIMAL(18, DecimalType::GetScale(right_type));
+			wide_result = LogicalType::DECIMAL(18, DecimalType::GetScale(result_type));
+		}
 		ScalarFunction divide(Identifier("spark_decimal_divide@@" + to_string(precision) +
 		                                 (overflow_message.empty() ? "" : "@@ansi")),
-		                      {wide_left, wide_right}, LogicalType::DECIMAL(38, DecimalType::GetScale(result_type)),
-		                      [precision, overflow_message](DataChunk &args, ExpressionState &state, Vector &out) {
-			                      DecimalDivideKernel(args, state, out, precision, overflow_message);
+		                      {wide_left, wide_right}, wide_result,
+		                      [precision, overflow_message, narrow](DataChunk &args, ExpressionState &state, Vector &out) {
+			                      if (narrow) {
+				                      DecimalDivideNarrowKernel(args, state, out, precision, overflow_message);
+			                      } else {
+				                      DecimalDivideKernel(args, state, out, precision, overflow_message);
+			                      }
 		                      });
 		if (!overflow_message.empty()) {
 			divide.SetFallible();
@@ -31410,7 +31581,22 @@ ExprP BindLikeOperator(FunctionBindExpressionInput &input) {
 	}
 	if (simple) {
 		const char *name = NEGATE ? (CASE_INSENSITIVE ? "!~~*" : "!~~") : (CASE_INSENSITIVE ? "~~*" : "~~");
-		return b.Call(name, std::move(subject), std::move(pattern), true);
+		ExprP like = b.Call(name, std::move(subject), pattern->Copy(), true);
+		if (like->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && !like->Cast<BoundFunctionExpression>().BindInfo()) {
+			// DuckDB prepares a constant pattern only when no argument has a collation, not even the binary one: the
+			// prepared pattern comes from the same operator over plain strings (none under a default_collation)
+			vector<ExprP> plain;
+			plain.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, storage_t(0)));
+			plain.push_back(b.Constant(Value(ExpressionExecutor::EvaluateScalar(input.context, *pattern).ToString())));
+			auto prepared = FunctionBinder(input.context)
+			                    .BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier(name), std::move(plain), true);
+			if (prepared->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    prepared->Cast<BoundFunctionExpression>().BindInfo()) {
+				like->Cast<BoundFunctionExpression>().BindInfoMutable() =
+				    prepared->Cast<BoundFunctionExpression>().BindInfo()->Copy();
+			}
+		}
+		return like;
 	}
 	vector<ExprP> args;
 	args.push_back(std::move(subject));
@@ -34724,13 +34910,27 @@ void ExplodeRowsKernel(DataChunk &args, ExpressionState &state, Vector &result) 
 	auto input_child_size = ListVector::GetListSize(input);
 
 	idx_t total = 0;
+	bool any_empty = false;
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = format.sel->get_index(i);
 		bool valid = format.validity.RowIsValid(idx);
 		idx_t length = valid ? entries[idx].length : 0;
+		any_empty = any_empty || length == 0;
 		total += (length == 0 && info.outer) ? 1 : length;
 	}
 	result.SetVectorType(VectorType::FLAT_VECTOR);
+	if (!is_map && !info.pos && !(info.outer && any_empty) && total > 0) {
+		// explode(array): the array's own elements as the one field, not copied
+		auto flat_entries = FlatVector::GetDataMutable<list_entry_t>(result);
+		for (idx_t i = 0; i < count; i++) {
+			auto idx = format.sel->get_index(i);
+			flat_entries[i] = format.validity.RowIsValid(idx) ? entries[idx] : list_entry_t(0, 0);
+		}
+		ListVector::Reserve(result, input_child_size);
+		StructVector::GetEntries(ListVector::GetChildMutable(result))[0].Reference(input_child);
+		ListVector::SetListSize(result, input_child_size);
+		return;
+	}
 	ListVector::Reserve(result, total);
 	auto &result_child = ListVector::GetChildMutable(result);
 	auto &fields = StructVector::GetEntries(result_child);
@@ -35415,6 +35615,11 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 		if (IsDecimal(type) && ConstantScale(input.context, *scale, digits)) {
 			// Spark's result type: one more integral digit, the scale cut to the rounding scale
 			auto target = SparkRoundDecimalType(type, digits);
+			if (!HALF_EVEN && digits >= 0 && digits < DecimalType::GetScale(type) &&
+			    type.InternalType() == PhysicalType::INT128 && target.InternalType() == PhysicalType::INT128) {
+				return b.Kernel(ScalarFunction(Identifier("spark_decimal_round"), {type}, target, DecimalRoundKernel),
+				                std::move(value));
+			}
 			auto rounded = b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
 			return SparkDecimalResult(b, std::move(rounded), target);
 		}
