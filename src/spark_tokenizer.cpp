@@ -2618,7 +2618,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				}
 				return false;
 			};
-			if (!is_stop(k)) {
+			// (a clause word before AS is the relation's name: explode(a) order AS b)
+			if (!is_stop(k) || (k < ts.size() && IsWord(ts[k]) && !WordAt(ts, k, "AS") && WordAt(ts, k + 1, "AS"))) {
 				table_alias.push_back(ts[k]);
 				k++;
 			}
@@ -4767,6 +4768,22 @@ bool InLambdaParameters(const Tokens &ts, idx_t i) {
 	return false;
 }
 
+//! ts[i], the word JOIN, is a name (Spark reserves none: SELECT join FROM t): no relation ends before it, or none starts
+//! after it
+bool JoinIsName(const Tokens &ts, idx_t i) {
+	for (auto word : {"SELECT", "FROM", "AS", "BY", "WHERE", "AND", "OR", "NOT", "TABLE", "VIEW", "INTO", "UPDATE", "COLUMN",
+	                  "HAVING", "ON", "WHEN", "THEN", "ELSE", "BETWEEN", "DISTINCT", "WITH"}) {
+		if (i > 0 && WordAt(ts, i - 1, word)) {
+			return true;
+		}
+	}
+	if (i == 0 || (ts[i - 1].type == TokenType::OPERATOR && !IsOp(ts[i - 1], ")"))) {
+		return true;
+	}
+	return i + 1 >= ts.size() || IsEnd(ts[i + 1]) || WordAt(ts, i + 1, "FROM") ||
+	       (ts[i + 1].type == TokenType::OPERATOR && !IsOp(ts[i + 1], "("));
+}
+
 void RewriteGrammarForms(Tokens &ts, bool strict) {
 	bool seen_with = false;
 	RewriteRowConstructors(ts);
@@ -4934,11 +4951,13 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 		// x FROM FROM t: Spark's FROM is not reserved (spark.sql.ansi.enforceReservedKeywords=false), so the first is
 		// an implicit alias of x (sql-compatibility-functions.sql: count(*) FROM from tempView1)
 		// (after an expression's last token: an identifier, a literal or `)`; not `*`, SELECT, DISTINCT, ALL, DELETE)
-		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "FROM") && i > 0 &&
+		// and only where a relation follows: in SELECT a FROM from it is the table
+		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "FROM") && i > 0 && i + 2 < ts.size() && !IsEnd(ts[i + 2]) &&
+		    (IsWord(ts[i + 2]) || ts[i + 2].type == TokenType::IDENTIFIER || IsOp(ts[i + 2], "(")) &&
 		    (OpAt(ts, i - 1, ")") || ts[i - 1].type == TokenType::IDENTIFIER ||
 		     ts[i - 1].type == TokenType::STRING_LITERAL || ts[i - 1].type == TokenType::NUMBER_LITERAL ||
 		     (IsWord(ts[i - 1]) && !WordAt(ts, i - 1, "SELECT") && !WordAt(ts, i - 1, "DISTINCT") &&
-		      !WordAt(ts, i - 1, "ALL") && !WordAt(ts, i - 1, "DELETE")))) {
+		      !WordAt(ts, i - 1, "ALL") && !WordAt(ts, i - 1, "DELETE") && !WordAt(ts, i - 1, "AS")))) {
 			Tokens alias = Lex("AS", ts[i].offset);
 			alias.emplace_back("\"" + ts[i].text + "\"", ts[i].offset, TokenType::IDENTIFIER);
 			alias.back().length = ts[i].length;
@@ -5223,7 +5242,7 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	vector<pair<idx_t, string>> inserts;
 	idx_t self_aliases = 0;
 	for (idx_t i = 1; i < ts.size(); i++) {
-		if (!WordAt(ts, i, "JOIN")) {
+		if (!WordAt(ts, i, "JOIN") || JoinIsName(ts, i)) {
 			continue;
 		}
 		// not NATURAL / POSITIONAL / ASOF joins (with only join-type words between): they take no condition, or

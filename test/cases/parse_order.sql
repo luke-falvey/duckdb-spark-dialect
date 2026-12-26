@@ -236,10 +236,8 @@ SELECT CAST(1 AS long), CAST(1 AS short), CAST(1 AS byte), long.a FROM VALUES (1
 
 SELECT 1 string, 2 int, 3 integer, 4 bigint, 5 date, 6 timestamp, 7 boolean, 8 decimal, 9 map, 10 struct, 11 interval;
 
--- @xfail parser-reserved-bare-label DuckDB only takes an unreserved keyword as a bare label: BINARY is a DuckDB type-name keyword
 SELECT 1 binary;
 
--- @xfail parser-reserved-bare-label DuckDB only takes an unreserved keyword as a bare label: ARRAY is reserved in DuckDB
 SELECT 1 array;
 
 -- ===== hooks on DuckDB's rules (plan item 10): the rules keep DuckDB's recipe, the dialect post-processes =====

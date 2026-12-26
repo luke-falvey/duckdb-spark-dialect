@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "duckdb/parser/peg/matcher.hpp"
 #include "duckdb.hpp"
 #include "duckdb/parser/peg/dialect_extension.hpp"
 #include "duckdb/parser/peg/tokenizer/tokenizer.hpp"
@@ -192,6 +193,15 @@ public:
 
 private:
 	idx_t sequence;
+};
+
+//! The matcher of the TopLevelStatement rule (SparkStatementMatcher, spark_grammar.cpp): `inner` is the grammar's own
+//! rule, SpTopLevelStatement, set when the matchers are built (SparkMatcherFactory)
+class SparkStatementMatcherBase : public AtomicMatcher {
+public:
+	SparkStatementMatcherBase() : AtomicMatcher(MatcherType::CUSTOM) {
+	}
+	optional_ptr<const Matcher> inner;
 };
 
 class SparkDialect final : public DialectExtension {

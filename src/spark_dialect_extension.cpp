@@ -33,11 +33,21 @@ public:
 		// the overrides are added here: CreateRootMatcher moves those given to the constructor at every call
 		// (Identifier is the one override that CreateRootMatcher memoizes)
 		AddPackratMemoizedRule("Identifier");
+		optional_ptr<SparkStatementMatcherBase> statement;
 		for (auto &entry : input.terminal_rules) {
+			if (StringUtil::CIEquals(entry.first, "TopLevelStatement")) {
+				statement = static_cast<SparkStatementMatcherBase &>(*entry.second);
+			}
 			AddRuleOverride(entry.first.c_str(), std::move(entry.second));
 		}
-		auto &program = CreateRootMatcher("Program");
-		ComputeFirstSets(program, input.keyword_helper.GetLiteralTable());
+		if (!statement) {
+			throw InternalException("the Spark dialect requires its TopLevelStatement matcher");
+		}
+		// (Program reaches the statements through that matcher only)
+		auto &top_level = CreateRootMatcher("SpTopLevelStatement");
+		statement->inner = top_level;
+		CreateRootMatcher("Program");
+		ComputeFirstSets(top_level, input.keyword_helper.GetLiteralTable());
 		input.allocator.InitializeListChains();
 	}
 };
