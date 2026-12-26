@@ -14934,28 +14934,89 @@ bool SparkLateralOuterName(const ParsedExpression &expr, const vector<std::tuple
 	return named && !resolver.failed;
 }
 
-//! A statement Spark's grammar does not accept is Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without
-//! a class and offers a dialect no hook for its text (PEGTransformerFactory::TransformTopLevelStatement); this matcher
-//! is the last alternative of TopLevelStatement's terminator, tried only where both terminators failed, i.e. where
-//! DuckDB raises the syntax error (PEG parser expert's design). It raises the same error for the same token
-//! (MatchState::GetMaxTokenIndex), with Spark's class. Statements that parse never reach it.
-class SparkSyntaxErrorMatcher : public AtomicMatcher {
+//! A statement: SpTopLevelStatement (the grammar's own TopLevelStatement), and where that fails
+//! 1. the statement again with a keyword read as a name. Spark reserves no word (without
+//!    spark.sql.ansi.enforceReservedKeywords): SELECT order, to FROM table is a query. The grammar reserves some eighty,
+//!    so the word where it failed, or one shortly before it, is replaced by its quoted form and the statement matched
+//!    again, for as long as that gets further. A statement that parses as it is never comes here, so none changes its
+//!    meaning; one with no such reading fails with the error of the first attempt.
+//! 2. Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without a class and offers a dialect no hook for its text
+//!    (PEGTransformerFactory::TransformTopLevelStatement); the same error is raised here for the same token
+//!    (MatchState::GetMaxTokenIndex), with Spark's class.
+class SparkStatementMatcher final : public SparkStatementMatcherBase {
 public:
-	static constexpr MatcherType TYPE = MatcherType::CUSTOM;
-	SparkSyntaxErrorMatcher() : AtomicMatcher(TYPE) {
+	SparkStatementMatcher(const PEGKeywordHelper &keywords_p, bool strict_p) : keywords(keywords_p), strict(strict_p) {
 	}
+
 	MatcherResult MatchAtomic(MatchState &state) const override {
 		if (!state.BuildParseResult()) {
 			// autocomplete matches in RECOGNIZE_ONLY mode: no error there
-			return MatcherResult::Failure();
+			return inner->MatchParseResult(state);
 		}
-		auto &tokens = state.token_iterator;
-		if (tokens.Size() == 0) {
-			return MatcherResult::Failure();
+		MatchState first(state);
+		auto result = inner->MatchParseResult(first);
+		auto start = state.token_iterator.Position();
+		auto failed_at = state.GetMaxTokenIndex();
+		if (result.IsSuccess() && !MissingListItem(state.token_iterator, start, first.token_iterator.Position(), failed_at)) {
+			state.token_iterator.SetPosition(first.token_iterator);
+			return result;
 		}
-		idx_t index = MinValue<idx_t>(state.GetMaxTokenIndex(), tokens.Size() - 1);
-		bool at_end = tokens.GetToken(index).type == TokenType::END_OF_INPUT ||
-		              tokens.GetToken(index).type == TokenType::END_OF_INPUT_AUTOCOMPLETE;
+		if (state.token_iterator.Size() == 0) {
+			return result;
+		}
+		// the reading with the fewest names first: SELECT DISTINCT from FROM order has the column `from`, not `DISTINCT`
+		NameSearch search(state, start);
+		for (idx_t names : {1, 2, 3, 100000}) {
+			search.failed_attempts = 0;
+			search.max_names = names;
+			search.limited = false;
+			if (ReadKeywordsAsNames(search, failed_at)) {
+				state.token_iterator.SetPosition(search.end);
+				return search.result;
+			}
+			if (!search.limited) {
+				break;
+			}
+		}
+		if (result.IsSuccess()) {
+			// (DuckDB's error for the missing list)
+			state.token_iterator.SetPosition(first.token_iterator);
+			return result;
+		}
+		ThrowSyntaxError(state.token_iterator, failed_at);
+	}
+	SuggestionType AddSuggestionInternal(MatchState &state) const override {
+		return inner->AddSuggestion(state);
+	}
+	string ToString() const override {
+		return "TopLevelStatement";
+	}
+
+private:
+	//! How far before the token where the match failed the keyword can be: SELECT * FROM table fails at the end
+	static constexpr idx_t LOOK_BACK = 5;
+	//! The most matches of one statement that got no further than the one before, and the tokens all its matches may visit
+	//! together: what a statement with a syntax error costs at most (some tenths of a second)
+	static constexpr idx_t MAX_FAILED_ATTEMPTS = 512;
+	static constexpr idx_t MAX_VISITED_TOKENS = 200000;
+
+	struct NameSearch {
+		NameSearch(MatchState &state_p, idx_t start_p) : state(state_p), start(start_p) {
+		}
+		MatchState &state;
+		idx_t start;
+		idx_t failed_attempts = 0;
+		idx_t visited_tokens = 0;
+		//! The most keywords read as names, and whether the search left one out for it
+		idx_t max_names = 0;
+		bool limited = false;
+		MatcherResult result = MatcherResult::Failure();
+		idx_t end = 0;
+	};
+
+	[[noreturn]] static void ThrowSyntaxError(const TokenIterator &tokens, idx_t failed_at) {
+		idx_t index = MinValue<idx_t>(failed_at, tokens.Size() - 1);
+		bool at_end = IsEnd(tokens.GetToken(index));
 		if (at_end && index > 0) {
 			index--;
 		}
@@ -14965,29 +15026,222 @@ public:
 		throw ParserException::SyntaxError(string(), "[PARSE_SYNTAX_ERROR] Syntax error at or near " + near,
 		                                   QueryLocation(token.offset, token.length));
 	}
-	SuggestionType AddSuggestionInternal(MatchState &) const override {
-		return SuggestionType::MANDATORY;
+
+	static bool IsEnd(const MatcherToken &token) {
+		return token.type == TokenType::END_OF_INPUT || token.type == TokenType::END_OF_INPUT_AUTOCOMPLETE;
 	}
-	string ToString() const override {
-		return "SparkSyntaxError";
+
+	//! A keyword of the grammar written without quotes
+	bool IsBareKeyword(const MatcherToken &token) const {
+		if (token.type == TokenType::STRING_LITERAL || token.text.empty() ||
+		    !(StringUtil::CharacterIsAlpha(token.text[0]) || token.text[0] == '_')) {
+			return false;
+		}
+		return keywords.IsKeyword(token.text);
 	}
+
+	//! Whether the statement that matches the tokens [start, end) does so only by a form the grammar takes beyond Spark's,
+	//! where Spark reads the word after it as a name: a SELECT without a list (SELECT from FROM t), a query of a set
+	//! operation that starts with FROM and has no SELECT (SELECT 1 union FROM t), and in spark_strict a list that ends with
+	//! a comma (SELECT a, FROM t). `at` is that word's token
+	bool MissingListItem(const TokenIterator &tokens, idx_t start, idx_t end, idx_t &at) const {
+		static const case_insensitive_set_t AFTER_LIST = {"FROM",  "WHERE", "GROUP",  "HAVING", "ORDER",  "LIMIT",  "OFFSET",
+		                                                  "UNION", "MINUS", "EXCEPT", "WINDOW", "QUALIFY", "INTERSECT"};
+		static const case_insensitive_set_t SET_OPERATIONS = {"UNION", "MINUS", "EXCEPT", "INTERSECT"};
+		auto is = [&](idx_t i, const char *word) { return StringUtil::CIEquals(tokens.GetToken(i).text, word); };
+		for (idx_t i = start; i < end; i++) {
+			auto &text = tokens.GetToken(i).text;
+			bool select = text.size() == 6 && (text[0] == 's' || text[0] == 'S') && StringUtil::CIEquals(text, "SELECT");
+			bool from = text.size() == 4 && (text[0] == 'f' || text[0] == 'F') && StringUtil::CIEquals(text, "FROM");
+			if (from && i > start + 1) {
+				idx_t before = i - 1;
+				if (is(before, "ALL") || is(before, "DISTINCT")) {
+					before--;
+				}
+				bool operation = SET_OPERATIONS.count(tokens.GetToken(before).text) > 0 && before > start &&
+				                 !is(before - 1, "AS") && tokens.GetToken(before - 1).text != ".";
+				if (operation || (strict && tokens.GetToken(i - 1).text == ",")) {
+					at = i;
+					return true;
+				}
+			}
+			if (!select || (i > start && (tokens.GetToken(i - 1).text == "." || is(i - 1, "AS")))) {
+				continue; // (after AS or a dot it is a name itself)
+			}
+			idx_t next = i + 1;
+			if (next < end && (is(next, "DISTINCT") || is(next, "ALL"))) {
+				next++;
+			}
+			if (next < tokens.Size() && (next >= end || IsEnd(tokens.GetToken(next)) || tokens.GetToken(next).text == ";" ||
+			                             tokens.GetToken(next).text == ")" || AFTER_LIST.count(tokens.GetToken(next).text))) {
+				at = next;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! Whether Spark reads the word at `index` as no name: as a table alias (strictIdentifier) it takes none of
+	//! strictNonReserved, the words that continue a relation (FROM t left is a syntax error, SELECT a left is not)
+	static bool RefusedAsTableAlias(const TokenIterator &tokens, idx_t start, idx_t index) {
+		static const case_insensitive_set_t STRICT_NON_RESERVED = {
+		    "ANTI", "CROSS", "EXCEPT", "FULL",  "INNER", "INTERSECT", "JOIN",  "LATERAL",
+		    "LEFT", "NATURAL", "ON",   "RIGHT", "SEMI",  "MINUS",     "UNION", "USING"};
+		if (index <= start || !STRICT_NON_RESERVED.count(tokens.GetToken(index).text)) {
+			return false;
+		}
+		// the words after which a name starts a relation or an operand rather than follows one
+		static const case_insensitive_set_t OPENS = {"FROM", "JOIN", "ON", "WHERE", "BY", "SELECT", "TABLE",
+		                                             "AND",  "OR",   "NOT", "HAVING", "INTO", "UPDATE", "USING",
+		                                             "OVER", "WINDOW", "VIEW"};
+		auto &previous = tokens.GetToken(index - 1);
+		bool lateral = StringUtil::CIEquals(tokens.GetToken(index).text, "LATERAL");
+		if (lateral && StringUtil::CIEquals(previous.text, "JOIN")) {
+			return true; // the relation's keyword
+		}
+		if (previous.text == "," || previous.text == "." || previous.text == "(" || OPENS.count(previous.text)) {
+			return false;
+		}
+		static const case_insensitive_set_t CLAUSES = {"SELECT", "WHERE", "BY", "HAVING", "SET", "ON", "WINDOW"};
+		static const case_insensitive_set_t RELATIONS = {"FROM", "JOIN", "INTO", "UPDATE"};
+		idx_t depth = 0;
+		for (idx_t i = index; i-- > start;) {
+			auto &text = tokens.GetToken(i).text;
+			if (text == ")") {
+				depth++;
+			} else if (text == "(") {
+				if (depth == 0) {
+					return false;
+				}
+				depth--;
+			} else if (depth == 0 && RELATIONS.count(text)) {
+				return true;
+			} else if (depth == 0 && CLAUSES.count(text)) {
+				return false;
+			}
+		}
+		return false;
+	}
+
+	//! The statement matched from its start with the tokens as they are now: true when it matches, else `failed_at`
+	bool Attempt(NameSearch &search, idx_t &failed_at) const {
+		{
+			ParseResultAllocator discarded;
+			if (!Match(search, discarded, failed_at)) {
+				return false;
+			}
+		}
+		// (again for the caller, whose allocator keeps every parse result until the statement is transformed)
+		return Match(search, search.state.context.allocator, failed_at);
+	}
+
+	bool Match(NameSearch &search, ParseResultAllocator &allocator, idx_t &failed_at) const {
+		auto &context = search.state.context;
+		// (what a match caches holds for its tokens only)
+		ArenaAllocator process_allocator(Allocator::DefaultAllocator());
+		ArenaAllocator packrat_allocator(Allocator::DefaultAllocator());
+		ParserPackratCache packrat_cache(packrat_allocator, search.start, search.state.token_iterator.Size());
+		idx_t max_token_index = search.start;
+		MatchContext match_context(context.suggestions, allocator, process_allocator, max_token_index, context.mode,
+		                           context.identifier_case_mode, &packrat_cache);
+		TokenIterator tokens(search.state.token_iterator);
+		tokens.SetPosition(search.start);
+		MatchState match(tokens, match_context);
+		auto result = inner->MatchParseResult(match);
+		search.visited_tokens += max_token_index - search.start + 1;
+		if (result.IsSuccess() &&
+		    !MissingListItem(tokens, search.start, match.token_iterator.Position(), max_token_index)) {
+			search.result = result;
+			search.end = match.token_iterator.Position();
+			return true;
+		}
+		failed_at = max_token_index;
+		return false;
+	}
+
+	//! The statement fails at token `failed_at`: whether it matches with keywords there read as names (the tokens then
+	//! stay replaced, and `search` holds the match)
+	bool ReadKeywordsAsNames(NameSearch &search, idx_t failed_at) const {
+		// (every replacement is undone unless the statement matches: a stack, a long statement can use a word often)
+		struct Level {
+			idx_t failed_at;
+			idx_t next = 0;
+			idx_t replaced = DConstants::INVALID_INDEX;
+			MatcherToken original = MatcherToken(string(), 0, TokenType::IDENTIFIER);
+		};
+		auto &tokens = search.state.token_iterator;
+		// (the tokens belong to the parse of this text, whose later steps are to read the same names)
+		auto token_at = [&](idx_t index) -> MatcherToken & {
+			return const_cast<MatcherToken &>(tokens.GetToken(index));
+		};
+		vector<Level> levels;
+		auto push = [&](idx_t at) {
+			Level level;
+			level.failed_at = MinValue<idx_t>(at, tokens.Size() - 1);
+			levels.push_back(std::move(level));
+		};
+		push(failed_at);
+		while (!levels.empty()) {
+			auto &level = levels.back();
+			if (level.replaced != DConstants::INVALID_INDEX) {
+				token_at(level.replaced) = std::move(level.original);
+				level.replaced = DConstants::INVALID_INDEX;
+			}
+			if (level.next > LOOK_BACK || level.failed_at < search.start + level.next ||
+			    search.failed_attempts >= MAX_FAILED_ATTEMPTS || search.visited_tokens >= MAX_VISITED_TOKENS) {
+				// (a match that got further, but to no end, is one that failed)
+				search.failed_attempts++;
+				levels.pop_back();
+				continue;
+			}
+			auto index = level.failed_at - level.next++;
+			auto &token = token_at(index);
+			if (!IsBareKeyword(token) || RefusedAsTableAlias(tokens, search.start, index)) {
+				continue;
+			}
+			level.replaced = index;
+			level.original = token;
+			MatcherToken name("`" + token.text + "`", token.offset, TokenType::IDENTIFIER);
+			name.length = token.length;
+			name.preceded_by_newline = token.preceded_by_newline;
+			name.preceded_by_block_comment = token.preceded_by_block_comment;
+			token = std::move(name);
+			idx_t next_failure = 0;
+			if (Attempt(search, next_failure)) {
+				return true;
+			}
+			// (one that still fails there can be a step as well: FROM by by needs both)
+			if (next_failure > level.failed_at || (next_failure == level.failed_at && index < level.failed_at)) {
+				if (levels.size() >= search.max_names) {
+					search.limited = true;
+					continue;
+				}
+				push(next_failure);
+			} else {
+				search.failed_attempts++;
+			}
+		}
+		return false;
+	}
+
+	const PEGKeywordHelper &keywords;
+	bool strict;
 };
 
 void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	auto &g = input.parsed_grammar;
 
-	// syntax errors carry Spark's class (SparkSyntaxErrorMatcher)
+	// a statement that fails: keywords as names, Spark's syntax error (SparkStatementMatcher, the TopLevelStatement
+	// rule; SparkMatcherFactory hands it the grammar's own, SpTopLevelStatement)
 	{
 		auto top_level = g.GetRule("TopLevelStatement");
 		if (!top_level) {
 			throw InternalException("the Spark dialect requires a TopLevelStatement rule");
 		}
-		auto transform = top_level->transform_process;
-		g.AddRule("SparkSyntaxError <- Identifier");
-		g.AddTerminalRuleOverride("SparkSyntaxError", [](const PEGKeywordHelper &) -> unique_ptr<Matcher> {
-			return make_uniq<SparkSyntaxErrorMatcher>();
+		g.AddRule("SpTopLevelStatement <- Statement? (';'+ / EndOfInput)", top_level->transform_process);
+		g.AddTerminalRuleOverride("TopLevelStatement", [strict = strict](const PEGKeywordHelper &keywords) -> unique_ptr<Matcher> {
+			return make_uniq<SparkStatementMatcher>(keywords, strict);
 		});
-		g.ReplaceRule("TopLevelStatement <- Statement? (';'+ / EndOfInput / SparkSyntaxError)", transform);
 	}
 
 	// new words must stay usable as identifiers

@@ -425,6 +425,12 @@ error is enough; D8).
   proves not nullable still builds the map in the dialect, which Spark does not.
 - `%s` of a binary in `format_string` / `printf` / `to_csv`, which Spark prints as the JVM's `[B@<hash>`.
 
+**Keywords as names.** Spark reserves no word unless `spark.sql.ansi.enforceReservedKeywords` is on, and the dialects read
+an unquoted keyword as a name wherever the statement parses no other way (`SELECT order, to FROM table`). A few places
+still need backticks: a column named `default` in an expression, a table named `table` after `INSERT INTO`, the lambda
+parameters `true`, `false` and `null`, a window named `from`, `join` or `minus`, and the join and set operation words as a
+`LATERAL VIEW`'s name. A statement that uses keywords as names hundreds of times can fail to parse too. Closed by: not planned.
+
 **Spark 3.5.10 bugs.** Where Spark 3.5.10 fails deterministically with an unclassified exception or `INTERNAL_ERROR`,
 `spark_strict` reproduces the failure (owner decision D7) and the lenient dialect gives the result or error Spark
 intends:
