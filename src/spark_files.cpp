@@ -11,6 +11,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 #include "spark_files.hpp"
+#include "spark_text_files.hpp"
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -975,6 +976,16 @@ string TypeSql(const LogicalType &type) {
 	return type.ToString();
 }
 
+//! CharVarcharCodegenUtils.readSidePadding for a CHAR(n) column
+string PaddedSql(const string &text, const LogicalType &type) {
+	auto length = SparkCharLength(type);
+	if (length <= 0) {
+		return text;
+	}
+	return "CASE WHEN \"system\".main.length(" + text + ") < " + to_string(length) + " THEN \"system\".main.rpad(" + text +
+	       ", " + to_string(length) + ", ' ') ELSE " + text + " END";
+}
+
 struct ConversionSql {
 	const ParquetGroup &group;
 	idx_t depth = 0;
@@ -1119,13 +1130,7 @@ private:
 			auto text = column.type.id() == LogicalTypeId::BLOB
 			                ? "\"system\".spark.cast_value(" + own + ", CAST(NULL AS VARCHAR))"
 			                : own;
-			auto length = SparkCharLength(type);
-			if (length > 0) {
-				// CharVarcharCodegenUtils.readSidePadding
-				text = "CASE WHEN " + Main("length") + "(" + text + ") < " + to_string(length) + " THEN " + Main("rpad") +
-				       "(" + text + ", " + to_string(length) + ", ' ') ELSE " + text + " END";
-			}
-			return text;
+			return PaddedSql(text, type);
 		}
 		if (column.type.id() == LogicalTypeId::VARCHAR && type.id() == LogicalTypeId::BLOB) {
 			return Main("encode") + "(" + own + ")";
@@ -1203,16 +1208,106 @@ child_list_t<LogicalType> InferredColumns(const ParquetMetadata &metadata, const
 
 } // namespace
 
+bool SparkIsFileFormat(const string &format) {
+	return format == "parquet" || SparkIsRecordFormat(format);
+}
+
 namespace {
 
 string SourceName(const string &format) {
-	return format == "parquet" ? "Parquet" : StringUtil::Upper(format);
+	return format == "parquet" ? "Parquet" : format == "text" ? "Text" : StringUtil::Upper(format);
 }
 
 void CheckReadable(const string &format) {
-	if (format != "parquet") {
+	if (!SparkIsFileFormat(format)) {
 		ThrowUnsupported("reading " + format + " files");
 	}
+}
+
+//! The value of a partition column: a registered partition's (`constants`), or `value`, the text of the directory's name
+string PartitionSql(const string &name, const LogicalType &type, optional_ptr<const PartitionValues> constants,
+                    string value) {
+	if (constants) {
+		for (auto &item : *constants) {
+			if (StringUtil::CIEquals(item.first, name)) {
+				value = item.second == DEFAULT_PARTITION ? "CAST(NULL AS VARCHAR)" : SparkSqlString(item.second);
+			}
+		}
+	}
+	if (type.id() == LogicalTypeId::SQLNULL) {
+		return "NULL";
+	}
+	if (type.id() != LogicalTypeId::VARCHAR) {
+		return "\"system\".spark.cast_value(" + value + ", CAST(NULL AS " + TypeSql(type) + "))";
+	}
+	return value;
+}
+
+string TextListSql(const vector<string> &texts) {
+	vector<string> items;
+	for (auto &text : texts) {
+		items.push_back(SparkSqlString(text));
+	}
+	return "[" + StringUtil::Join(items, ", ") + "]";
+}
+
+//! The rows of CSV, JSON and text files. `data`: the data source's own columns, by position
+string RecordQuery(const string &format, const vector<string> &files, const vector<pair<string, string>> &options,
+                   const child_list_t<LogicalType> &data, const vector<PartitionColumn> &partitions,
+                   optional_ptr<const PartitionValues> constants, const child_list_t<LogicalType> &schema) {
+	vector<string> names, types, raw, select;
+	for (idx_t i = 0; i < data.size(); i++) {
+		names.push_back(data[i].first.GetIdentifierName());
+		// (CHAR and VARCHAR columns are read as strings)
+		auto &type = data[i].second;
+		types.push_back("c" + to_string(i) + " " + (type.id() == LogicalTypeId::VARCHAR ? "VARCHAR" : TypeSql(type)));
+	}
+	for (auto &partition : partitions) {
+		raw.push_back(partition.name);
+	}
+	for (auto &wanted : schema) {
+		auto name = wanted.first.GetIdentifierName();
+		string value;
+		for (idx_t i = 0; i < partitions.size(); i++) {
+			if (StringUtil::CIEquals(partitions[i].name, name)) {
+				value = PartitionSql(name, wanted.second, constants, "__spark_files.p" + to_string(i));
+			}
+		}
+		for (idx_t i = 0; value.empty() && i < data.size(); i++) {
+			if (names[i] == name) {
+				value = "__spark_files.c" + to_string(i);
+				if (data[i].second.id() == LogicalTypeId::VARCHAR) {
+					value = PaddedSql(value, data[i].second);
+				} else if (data[i].second.id() == LogicalTypeId::TIMESTAMP_TZ) {
+					value = "\"system\".spark.instant_wall(" + value + ")";
+				}
+			}
+		}
+		select.push_back(value + " AS " + SparkSqlIdentifier(name));
+	}
+	if (select.empty()) {
+		ThrowUnsupported("files without columns");
+	}
+	return "SELECT " + StringUtil::Join(select, ", ") + " FROM \"system\".spark.spark_read_records(" +
+	       SparkSqlString(format) + ", " + TextListSql(files) + ", " + SparkSqlString(SparkMetaPairsJson(options)) + ", " +
+	       TextListSql(names) + ", " +
+	       (types.empty() ? string("NULL") : "CAST(NULL AS STRUCT(" + StringUtil::Join(types, ", ") + "))") + ", " +
+	       TextListSql(raw) + ") AS __spark_files";
+}
+
+//! A declared schema's own columns: those that are no partition columns
+child_list_t<LogicalType> DataColumns(const child_list_t<LogicalType> &schema, const vector<PartitionColumn> &partitions) {
+	child_list_t<LogicalType> result;
+	for (auto &column : schema) {
+		bool partition = false;
+		for (auto &item : partitions) {
+			partition = partition || StringUtil::CIEquals(column.first.GetIdentifierName(), item.name);
+		}
+		if (!partition) {
+			result.push_back(column);
+		}
+	}
+	return result;
 }
 
 //! The rows of a listing as `schema` (which names every partition column): one SELECT for each schema of the files.
@@ -1242,19 +1337,7 @@ void ScanQueries(const ParquetMetadata &metadata, const vector<string> &files, c
 				if (!StringUtil::CIEquals(partition.name, name)) {
 					continue;
 				}
-				value = "__spark_files." + SparkSqlIdentifier(partition.name);
-				if (constants) {
-					for (auto &item : *constants) {
-						if (StringUtil::CIEquals(item.first, name)) {
-							value = item.second == DEFAULT_PARTITION ? "CAST(NULL AS VARCHAR)" : SparkSqlString(item.second);
-						}
-					}
-				}
-				if (type.id() == LogicalTypeId::SQLNULL) {
-					value = "NULL";
-				} else if (type.id() != LogicalTypeId::VARCHAR) {
-					value = "\"system\".spark.cast_value(" + value + ", CAST(NULL AS " + TypeSql(type) + "))";
-				}
+				value = PartitionSql(name, type, constants, "__spark_files." + SparkSqlIdentifier(partition.name));
 			}
 			if (value.empty()) {
 				auto column = ConversionSql::Find(group.columns, name);
@@ -1330,6 +1413,21 @@ string EmptyScan(const child_list_t<LogicalType> &schema) {
 
 } // namespace
 
+bool SparkFilePartitionValue(const string &file, const string &column, string &value) {
+	auto end = file.rfind('/');
+	while (end != string::npos && end > 0) {
+		auto start = file.rfind('/', end - 1);
+		auto name = file.substr(start == string::npos ? 0 : start + 1, end - (start == string::npos ? 0 : start + 1));
+		auto equals = name.find('=');
+		if (equals != string::npos && StringUtil::CIEquals(UnescapePathName(name.substr(0, equals)), column)) {
+			value = UnescapePathName(name.substr(equals + 1));
+			return value != DEFAULT_PARTITION;
+		}
+		end = start;
+	}
+	return false;
+}
+
 string SparkFileScanSql(ClientContext &context, const string &format, const string &path,
                         const vector<pair<string, string>> &option_list,
                         optional_ptr<const child_list_t<LogicalType>> declared) {
@@ -1341,6 +1439,21 @@ string SparkFileScanSql(ClientContext &context, const string &format, const stri
 			ThrowNoSchema(SourceName(format));
 		}
 		return EmptyScan(DeclaredWithPartitions(*declared, listing.partitions));
+	}
+	if (SparkIsRecordFormat(format)) {
+		if (declared) {
+			auto data = DataColumns(*declared, listing.partitions);
+			SparkCheckRecordTypes(format, data);
+			return RecordQuery(format, listing.files, option_list, data, listing.partitions, nullptr,
+			                   DeclaredWithPartitions(*declared, listing.partitions));
+		}
+		auto data = SparkRecordSchema(context, format, listing.files, option_list);
+		auto raw = data;
+		if (format == "binaryfile") {
+			raw[1].second = LogicalType::TIMESTAMP_TZ;
+		}
+		return RecordQuery(format, listing.files, option_list, raw, listing.partitions, nullptr,
+		                   WithPartitions(data, listing.partitions));
 	}
 	auto metadata = ReadParquetMetadata(context, listing.files, options);
 	auto schema = declared ? DeclaredWithPartitions(*declared, listing.partitions)
@@ -1363,11 +1476,14 @@ void SparkFileSchema(ClientContext &context, const string &format, const string 
 	CheckReadable(format);
 	FileOptions options(context, option_list);
 	auto listing = ListFiles(context, path, options, false);
-	if (listing.files.empty()) {
+	if (listing.files.empty() && format != "text") {
 		ThrowNoSchema(SourceName(format));
 	}
-	auto metadata = ReadParquetMetadata(context, listing.files, options);
-	columns = InferredColumns(metadata, options);
+	if (SparkIsRecordFormat(format)) {
+		columns = SparkRecordSchema(context, format, listing.files, option_list);
+	} else {
+		columns = InferredColumns(ReadParquetMetadata(context, listing.files, options), options);
+	}
 	for (auto &partition : listing.partitions) {
 		if (partition.type.id() == LogicalTypeId::SQLNULL) {
 			ThrowUnsupported("a table whose partition column `" + partition.name + "` has no value");
@@ -1403,6 +1519,10 @@ string SparkFileTableSql(ClientContext &context, const string &format, const str
 		}
 		if (listing.files.empty()) {
 			return EmptyScan(schema);
+		}
+		if (SparkIsRecordFormat(format)) {
+			return RecordQuery(format, listing.files, option_list, DataColumns(schema, listing.partitions),
+			                   listing.partitions, nullptr, schema);
 		}
 		auto metadata = ReadParquetMetadata(context, listing.files, options);
 		ScanQueries(metadata, listing.files, listing.partitions, nullptr, schema, queries);
@@ -1455,11 +1575,18 @@ string SparkFileTableSql(ClientContext &context, const string &format, const str
 	if (all.empty()) {
 		return EmptyScan(schema);
 	}
-	auto metadata = ReadParquetMetadata(context, all, options);
 	vector<PartitionColumn> partitions;
 	for (auto &column : partition_columns) {
 		partitions.push_back({column, LogicalType::VARCHAR});
 	}
+	if (SparkIsRecordFormat(format)) {
+		for (auto &group : groups) {
+			queries.push_back(RecordQuery(format, group.files, option_list, DataColumns(schema, partitions), partitions,
+			                              &group.values, schema));
+		}
+		return StringUtil::Join(queries, " UNION ALL ");
+	}
+	auto metadata = ReadParquetMetadata(context, all, options);
 	for (auto &group : groups) {
 		ScanQueries(metadata, group.files, partitions, &group.values, schema, queries);
 	}
@@ -1623,8 +1750,11 @@ namespace {
 //===----------------------------------------------------------------------===//
 
 bool IsFileScan(const LogicalOperator &op) {
-	return op.type == LogicalOperatorType::LOGICAL_GET &&
-	       StringUtil::CIEquals(op.Cast<LogicalGet>().function.GetName().GetIdentifierName(), "read_parquet");
+	if (op.type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto name = op.Cast<LogicalGet>().function.GetName().GetIdentifierName();
+	return StringUtil::CIEquals(name, "read_parquet") || StringUtil::CIEquals(name, "spark_read_records");
 }
 
 bool ReadsFiles(const LogicalOperator &op) {
@@ -1637,6 +1767,14 @@ bool ReadsFiles(const LogicalOperator &op) {
 		}
 	}
 	return false;
+}
+
+//! A relation of one row that reads nothing (the wrapper of a view's query)
+bool IsOneRow(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		return IsOneRow(*op.children[0]);
+	}
+	return op.type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
 }
 
 //! The file name as an output of `op`, or nothing where its rows are not those of one scan
@@ -1661,6 +1799,10 @@ bool ExposeFileName(LogicalOperator &op, ColumnBinding &binding) {
 	}
 	case LogicalOperatorType::LOGICAL_LIMIT:
 		return ExposeFileName(*op.children[0], binding);
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		return IsOneRow(*op.children[0])   ? ExposeFileName(*op.children[1], binding)
+		       : IsOneRow(*op.children[1]) ? ExposeFileName(*op.children[0], binding)
+		                                   : false;
 	case LogicalOperatorType::LOGICAL_PROJECTION: {
 		ColumnBinding child;
 		if (!ExposeFileName(*op.children[0], child)) {

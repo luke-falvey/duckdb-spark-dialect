@@ -169,7 +169,7 @@ decimals follow Spark's precision rules, and `CAST` has Spark's non-ANSI semanti
 
 ## Files
 
-The Spark dialects read local Parquet files the way Spark does:
+The Spark dialects read local Parquet, CSV, JSON, text and binary files the way Spark does:
 
 ```sql
 SELECT * FROM parquet.`/data/events`;                        -- a file, a directory or a glob
@@ -177,11 +177,16 @@ CREATE TEMPORARY VIEW v USING parquet OPTIONS (path '/data/events', mergeSchema 
 CREATE TABLE t USING parquet LOCATION '/data/events';        -- the schema comes from the files
 MSCK REPAIR TABLE t;                                         -- registers the partition directories, as in Spark
 CREATE TABLE u (id INT, v STRING) USING parquet LOCATION '/data/other';
+SELECT * FROM json.`/data/log.json`;                         -- also csv, text and binaryFile
+CREATE TEMPORARY VIEW c USING csv OPTIONS (path '/data/in.csv', header 'true', inferSchema 'true');
 ```
 
 - `key=value` directories become columns, with Spark's type inference; a partitioned table reads its registered
   partitions only. Names that start with `_` or `.` are skipped.
-- The schema is the first file's, or all files' with `mergeSchema`. Columns are matched by name; a declared type that
+- CSV and JSON have parsers of their own that follow Spark's (univocity, Jackson), not DuckDB's: the same options,
+  modes (`PERMISSIVE` with its corrupt record column, `DROPMALFORMED`, `FAILFAST`), encodings, inferred types and
+  errors. `.gz` files are decompressed.
+- The schema of Parquet files is the first file's, or all files' with `mergeSchema`. Columns are matched by name; a declared type that
   Spark's reader accepts is converted as Spark does (`INT` to `TINYINT` keeps the low bits, a missing column is `NULL`).
 - Dates and timestamps of Spark 2 (the hybrid calendar) are converted, by the files' metadata or the `datetimeRebaseMode`
   option and settings. Files of other writers that hold dates before 1582-10-15 raise Spark's `READ_ANCIENT_DATETIME`.
@@ -189,7 +194,8 @@ CREATE TABLE u (id INT, v STRING) USING parquet LOCATION '/data/other';
 - A table is a definition: DuckDB stores no rows for it, and its files are listed again for every query.
 
 These raise `UNSUPPORTED_FEATURE` instead of a result that could differ: writing, other formats, other file systems than
-the local one, `input_file_name()` above a join or an aggregate, `input_file_block_start()`, timestamps before 1900 that
+the local one, CSV and JSON files in a `timeZone` other than the session's, compression other than gzip, CSV and JSON
+files without any column, `input_file_name()` above a join or an aggregate, `input_file_block_start()`, timestamps before 1900 that
 Spark 2 wrote in a time zone other than UTC, partition directories whose names differ in case, a table without
 `PARTITIONED BY` over partition directories whose last columns are not the partition columns, and a declared type where
 Spark's reader fails too (`INT` as `BIGINT`).

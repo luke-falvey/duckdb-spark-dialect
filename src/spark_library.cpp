@@ -4,6 +4,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "spark_json.hpp"
 #include "mbedtls_wrapper.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_config.hpp"
@@ -5263,6 +5264,10 @@ string SparkJavaUpperCase(const string &s) {
 	out.reserve(s.size());
 	SparkUpperInto(s.data(), s.size(), out);
 	return out;
+}
+
+string SparkDecodeText(const string &bytes, const string &charset) {
+	return DecodeCharset(bytes, ParseCharset(charset, "encoding"));
 }
 
 } // namespace duckdb

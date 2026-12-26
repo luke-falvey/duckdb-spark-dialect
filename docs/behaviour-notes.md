@@ -246,6 +246,13 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   `SELECT` for each schema and calendar of the files, below a projection that gives Spark's types. The files' metadata
   is read when the query is bound, through a connection of its own. DuckDB's `hive_partitioning` only supplies the text
   of the directories; the listing, the hidden files and the partition types are the extension's.
+- CSV, JSON, text and binary files (`src/spark_text_files.cpp`): the table function `system.spark.spark_read_records`
+  reads them, one file per thread, with the parsers of `from_csv` and `from_json` (`src/spark_csv.cpp`, a port of
+  univocity's parser as Spark configures it; `SparkJsonSanitizer`). DuckDB's `read_csv` / `read_json` are not used:
+  they split records, trim, infer types and treat bad records by other rules. Known differences: schema inference
+  always reads every record (`samplingRatio` only decides in Spark which records are looked at); an option given twice
+  takes the last value (Spark: `DUPLICATE_KEY`); a file without any column (an empty CSV file) raises
+  `UNSUPPORTED_FEATURE`, since DuckDB has no relation without columns.
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
   names and aliases; for `session_window` over `JOIN ... USING`, a query cannot both qualify a column with a joined
   table, `b.s`, and refer to the `USING` column unqualified, `k`: that `k` is then ambiguous).

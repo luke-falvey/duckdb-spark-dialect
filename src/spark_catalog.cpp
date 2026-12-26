@@ -14,6 +14,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 #include "spark_files.hpp"
+#include "spark_text_files.hpp"
 
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/common/types/uuid.hpp"
@@ -426,13 +427,32 @@ static void CheckLocationTable(optional_ptr<const CatalogEntry> table) {
 	}
 }
 
-static bool IsParquetTable(const CreateInfo &info) {
+static bool IsFileTable(const CreateInfo &info) {
 	auto provider = info.tags.find("spark.provider");
-	return provider != info.tags.end() && StringUtil::CIEquals(provider->second, "parquet");
+	return provider != info.tags.end() && SparkIsFileFormat(StringUtil::Lower(provider->second));
 }
 
 static void CheckLocationCreate(ClientContext &context, LogicalCreateTable &create) {
 	auto &info = create.info->Base();
+	auto provider = info.tags.find("spark.provider");
+	if (provider != info.tags.end()) {
+		auto format = StringUtil::Lower(provider->second);
+		if (format == "text" || format == "csv") {
+			auto partition_tag = info.tags.find("spark.partition_columns");
+			auto partitions = SparkMetaList(partition_tag == info.tags.end() ? string() : partition_tag->second);
+			child_list_t<LogicalType> schema;
+			for (auto &column : info.Cast<CreateTableInfo>().columns.Logical()) {
+				bool partition = false;
+				for (auto &name : partitions) {
+					partition = partition || StringUtil::CIEquals(name, column.Name().GetIdentifierName());
+				}
+				if (!partition) {
+					schema.emplace_back(column.Name(), column.Type());
+				}
+			}
+			SparkCheckRecordTypes(format, schema);
+		}
+	}
 	auto location = info.tags.find("spark.location");
 	if (location == info.tags.end()) {
 		return;
@@ -445,14 +465,14 @@ static void CheckLocationCreate(ClientContext &context, LogicalCreateTable &crea
 	if (!create.children.empty()) {
 		ThrowLocationTable("CREATE TABLE ... LOCATION ... AS SELECT (writing files)");
 	}
-	if (!IsParquetTable(info) && LocationHasFiles(context, location->second)) {
+	if (!IsFileTable(info) && LocationHasFiles(context, location->second)) {
 		ThrowLocationTable("CREATE TABLE over the existing files of " + location->second);
 	}
 }
 
 static vector<SparkFilePartition> RegisteredPartitions(ClientContext &context, const CatalogEntry &table);
 
-//! A bound scan of a Parquet table with a LOCATION becomes a scan of its files (the DuckDB table behind it is empty)
+//! A bound scan of a table with a LOCATION becomes a scan of its files (the DuckDB table behind it is empty)
 static void ReplaceLocationScan(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> &plan) {
 	auto &get = plan->Cast<LogicalGet>();
 	auto entry = get.GetTable();
@@ -462,7 +482,7 @@ static void ReplaceLocationScan(Binder &binder, ClientContext &context, unique_p
 	auto &table = entry->Cast<TableCatalogEntry>();
 	auto location = SparkTag(table, "spark.location");
 	auto format = StringUtil::Lower(SparkTag(table, "spark.provider"));
-	if (format != "parquet" || !StringUtil::StartsWith(location, "file:/")) {
+	if (!SparkIsFileFormat(format) || !StringUtil::StartsWith(location, "file:/")) {
 		CheckLocationTable(&table);
 	}
 	child_list_t<LogicalType> schema;
@@ -1141,6 +1161,16 @@ static unique_ptr<TableRef> ShowTblPropertiesBind(ClientContext &context, TableF
 	auto props = PropertiesExpression(context, relation, "spark.tblproperties");
 	if (relation.temporary && relation.is_view) {
 		props = "[]::STRUCT(key VARCHAR, value VARCHAR)[]";
+	} else if (!relation.is_view) {
+		// V1Table.addV2TableProperties: the data source options too
+		vector<string> options;
+		for (auto &option : SparkMetaPairs(SparkTag(*relation.entry, "spark.options"))) {
+			options.push_back("{'key': " + SparkSqlString("option." + option.first) + ", 'value': " +
+			                  SparkSqlString(option.second) + "}");
+		}
+		if (!options.empty()) {
+			props = "system.main.list_concat(" + props + ", [" + StringUtil::Join(options, ", ") + "])";
+		}
 	}
 	string sql;
 	if (input.inputs[1].IsNull()) {

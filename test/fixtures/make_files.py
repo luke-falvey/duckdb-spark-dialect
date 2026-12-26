@@ -116,8 +116,17 @@ def parquet(w):
     (FILES / "notparquet/a.txt").write_text("not a Parquet file\n")
 
 
+def text(w):
+    """CSV, JSON, text and binary files, byte for byte"""
+    from text_files import TEXT_FILES
+    for name, data in TEXT_FILES.items():
+        path = FILES / "text" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
 if __name__ == "__main__":
-    parts = {"parquet": parquet}
+    parts = {"parquet": parquet, "text": text}
     writer = Writer()
     for name in sys.argv[1:] or parts:
         parts[name](writer)

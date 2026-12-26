@@ -4,6 +4,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "spark_csv.hpp"
+#include "spark_json.hpp"
 #include <regex>
 
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -96,6 +98,11 @@ struct DDLParser {
 			}
 			auto word = text.substr(pos + 1, end - pos - 1);
 			pos = end + 1;
+			while (pos < text.size() && text[pos] == '`' && (end = text.find('`', pos + 1)) != string::npos) {
+				// (`` is a backquote of the name)
+				word += text.substr(pos, end - pos);
+				pos = end + 1;
+			}
 			return word;
 		}
 		idx_t start = pos;
@@ -651,18 +658,46 @@ public:
 		if (!executor) {
 			Bind();
 		}
-		vector<string> texts(pending.begin(), pending.end());
+		vector<string> texts, instants;
+		for (auto &text : pending) {
+			(IsInstant(text) ? instants : texts).push_back(text);
+		}
 		pending.clear();
+		if (!instants.empty() && !instant_executor) {
+			instant_bound = Lenient();
+			instant_executor = make_uniq<ExpressionExecutor>(context, *instant_bound);
+		}
+		Evaluate(*executor, texts, 0);
+		if (!instants.empty()) {
+			Evaluate(*instant_executor, instants, 1);
+		}
+		if (normalizer) {
+			// the later documents of the chunk read their plain strings with the tables again
+			normalizer = make_uniq<SparkWallNormalizer>(context, zone_name);
+		}
+	}
+
+	//! the text of an instant (ISO with its zone), read without the format option
+	static string InstantText(const string &iso) {
+		return "\x01" + iso;
+	}
+
+private:
+	static bool IsInstant(const string &text) {
+		return !text.empty() && text[0] == '\x01';
+	}
+
+	void Evaluate(ExpressionExecutor &expression, const vector<string> &texts, idx_t skip) {
 		for (idx_t start = 0; start < texts.size(); start += STANDARD_VECTOR_SIZE) {
 			idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, texts.size() - start);
 			chunk.Reset();
 			auto data = FlatVector::GetDataMutable<string_t>(chunk.data[0]);
 			for (idx_t i = 0; i < count; i++) {
-				data[i] = StringVector::AddString(chunk.data[0], texts[start + i]);
+				data[i] = StringVector::AddString(chunk.data[0], texts[start + i].substr(skip));
 			}
 			chunk.SetCardinality(count);
 			Vector out(LogicalType::TIMESTAMP, count);
-			executor->ExecuteExpression(chunk, out);
+			expression.ExecuteExpression(chunk, out);
 			UnifiedVectorFormat out_data;
 			out.ToUnifiedFormat(count, out_data);
 			auto values = UnifiedVectorFormat::GetData<timestamp_t>(out_data);
@@ -676,13 +711,8 @@ public:
 				results[texts[start + i]] = std::move(result);
 			}
 		}
-		if (normalizer) {
-			// the later documents of the chunk read their plain strings with the tables again
-			normalizer = make_uniq<SparkWallNormalizer>(context, zone_name);
-		}
 	}
 
-private:
 	const string *Lookup(const string &text) {
 		auto found = results.find(text);
 		if (found == results.end()) {
@@ -695,6 +725,9 @@ private:
 
 	//! whether the text is plain and outside a gap: read without the expression (Direct())
 	bool Plain(const string &text) {
+		if (IsInstant(text)) {
+			return false;
+		}
 		int64_t wall;
 		if (format.empty()) {
 			if (!PlainIsoWall(text, wall)) {
@@ -749,14 +782,18 @@ private:
 		return &scratch;
 	}
 
+	ExprP Lenient() {
+		vector<ExprP> args;
+		args.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0));
+		args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::TIMESTAMP)));
+		FunctionBinder binder(context);
+		return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+	}
+
 	void Bind() {
 		auto reference = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0);
 		if (format.empty()) {
-			vector<ExprP> args;
-			args.push_back(std::move(reference));
-			args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::TIMESTAMP)));
-			FunctionBinder binder(context);
-			bound = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+			bound = Lenient();
 		} else {
 			bound = ParseWithFormat(context, std::move(reference), format, LogicalType::TIMESTAMP, false, fallback);
 		}
@@ -777,8 +814,8 @@ private:
 	ClientContext &context;
 	string format;
 	bool fallback;
-	ExprP bound;
-	unique_ptr<ExpressionExecutor> executor;
+	ExprP bound, instant_bound;
+	unique_ptr<ExpressionExecutor> executor, instant_executor;
 	DataChunk chunk;
 	std::unordered_set<string> pending;
 	struct Result {
@@ -801,8 +838,9 @@ struct SparkJsonSanitizer {
 	NestedTimestampReader *nested = nullptr;
 	bool top_struct = false;
 	vector<string> path;
-	bool NestedLeaf() const {
-		return context && path.size() > (top_struct ? 1 : 0);
+	//! a datetime value converted here: below a top-level field, or a top-level field with a format option
+	bool NestedLeaf(const string &format) const {
+		return context && (path.size() > (top_struct ? 1 : 0) || !format.empty());
 	}
 	bool NtzLeaf() const {
 		string text;
@@ -817,6 +855,7 @@ struct SparkJsonSanitizer {
 	}
 	const char *p;
 	const char *end;
+	SparkJsonSyntax syntax;
 	//! a value somewhere in the record did not convert (Spark: a BadRecordException with a partial result)
 	bool failed = false;
 	//! spark.sql.json.enablePartialResults: a struct below the top level keeps the fields that converted; false: a
@@ -870,9 +909,32 @@ struct SparkJsonSanitizer {
 	}
 
 	void SkipSpace() {
-		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
-			p++;
+		while (p < end) {
+			if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+				p++;
+			} else if (*p == '/' && syntax.comments) {
+				SkipComment();
+			} else {
+				return;
+			}
 		}
+	}
+	void SkipComment() {
+		if (StartsWith(p, end, "//")) {
+			while (p < end && *p != '\n' && *p != '\r') {
+				p++;
+			}
+			return;
+		}
+		if (!StartsWith(p, end, "/*")) {
+			throw Malformed();
+		}
+		for (p += 2; !StartsWith(p, end, "*/"); p++) {
+			if (p >= end) {
+				throw Malformed();
+			}
+		}
+		p += 2;
 	}
 	static bool StartsWith(const char *pos, const char *end, const char *word) {
 		auto n = strlen(word);
@@ -930,7 +992,7 @@ struct SparkJsonSanitizer {
 			if (c == (unsigned char)quote) {
 				return out;
 			}
-			if (c < 0x20) {
+			if (c < 0x20 && !syntax.control_characters) {
 				throw Malformed(); // unescaped control character
 			}
 			if (c != '\\') {
@@ -975,13 +1037,38 @@ struct SparkJsonSanitizer {
 						p = save;
 					}
 				}
-				AppendUtf8(out, cp);
+				if (cp >= 0xD800 && cp <= 0xDFFF) {
+					out += '?'; // (half a pair: Java writes it so)
+				} else {
+					AppendUtf8(out, cp);
+				}
 				break;
 			}
 			default:
-				throw Malformed();
+				if (!syntax.any_escape) {
+					throw Malformed();
+				}
+				out += e;
 			}
 		}
+	}
+	//! a field name: quoted, or with allowUnquotedFieldNames a word
+	string ReadName() {
+		SkipSpace();
+		if (p < end && (*p == '"' || (*p == '\'' && syntax.single_quotes))) {
+			return ReadString();
+		}
+		auto start = p;
+		auto name_part = [](unsigned char c) {
+			return c >= 0x80 || isalnum(c) || c == '_' || c == '$' || c == '-' || c == '@' || c == '#' || c == '*' || c == '+';
+		};
+		while (syntax.unquoted_names && p < end && name_part((unsigned char)*p)) {
+			p++;
+		}
+		if (p == start) {
+			throw Malformed();
+		}
+		return string(start, idx_t(p - start));
 	}
 	//! the next token's kind (the position stays at its start)
 	Token Peek() {
@@ -996,7 +1083,7 @@ struct SparkJsonSanitizer {
 		if (c == '[') {
 			return Token::ARRAY;
 		}
-		if (c == '"' || c == '\'') {
+		if (c == '"' || (c == '\'' && syntax.single_quotes)) {
 			return Token::STRING;
 		}
 		if (StartsWith(p, end, "true")) {
@@ -1008,7 +1095,11 @@ struct SparkJsonSanitizer {
 		if (StartsWith(p, end, "null")) {
 			return Token::NULL_;
 		}
-		if (StartsWith(p, end, "NaN") || StartsWith(p, end, "Infinity") || StartsWith(p, end, "-Infinity") ||
+		if (!syntax.non_numeric) {
+			if (c != '-' && !(c >= '0' && c <= '9')) {
+				throw Malformed();
+			}
+		} else if (StartsWith(p, end, "NaN") || StartsWith(p, end, "Infinity") || StartsWith(p, end, "-Infinity") ||
 		    StartsWith(p, end, "+Infinity") || StartsWith(p, end, "-INF") || StartsWith(p, end, "+INF")) {
 			return Token::NON_NUMERIC;
 		}
@@ -1026,7 +1117,7 @@ struct SparkJsonSanitizer {
 		if (q >= end || !isdigit((unsigned char)*q)) {
 			throw Malformed();
 		}
-		if (*q == '0' && q + 1 < end && isdigit((unsigned char)q[1])) {
+		if (*q == '0' && q + 1 < end && isdigit((unsigned char)q[1]) && !syntax.leading_zeros) {
 			throw Malformed();
 		}
 		while (q < end && isdigit((unsigned char)*q)) {
@@ -1067,7 +1158,16 @@ struct SparkJsonSanitizer {
 		                   *p == '-')) {
 			p++;
 		}
-		return string(start, idx_t(p - start));
+		string number(start, idx_t(p - start));
+		if (syntax.leading_zeros) {
+			idx_t sign = number[0] == '-' ? 1 : 0;
+			auto first = sign;
+			while (first + 1 < number.size() && number[first] == '0' && isdigit((unsigned char)number[first + 1])) {
+				first++;
+			}
+			number.erase(sign, first - sign);
+		}
+		return number;
 	}
 	string ReadNonNumeric() {
 		for (auto word : {"NaN", "-Infinity", "+Infinity", "Infinity", "-INF", "+INF"}) {
@@ -1101,11 +1201,7 @@ struct SparkJsonSanitizer {
 			return;
 		}
 		while (true) {
-			SkipSpace();
-			if (p >= end || (*p != '"' && *p != '\'')) {
-				throw Malformed(); // field names are quoted
-			}
-			auto key = ReadString();
+			auto key = ReadName();
 			Expect(':');
 			value(key);
 			SkipSpace();
@@ -1303,6 +1399,38 @@ struct SparkJsonSanitizer {
 			return false;
 		}
 		AppendJsonString(out, date ? Date::ToString(Timestamp::GetDate(parsed)) : Timestamp::ToString(parsed));
+		return true;
+	}
+	//! a number for a TIMESTAMP: seconds since the epoch (getLongValue * 1000000)
+	bool EpochSeconds(string &out) {
+		int64_t seconds;
+		if (!TryCast::Operation(string_t(ReadNumber()), seconds)) {
+			return false;
+		}
+		timestamp_t instant(int64_t(uint64_t(seconds) * uint64_t(1000000)));
+		auto iso = Timestamp::ToString(instant) + "Z";
+		if (!NestedLeaf(ts_format)) {
+			AppendJsonString(out, iso); // (converted with the other texts of the column)
+			return true;
+		}
+		if (nested) {
+			auto json = nested->Read(NestedTimestampReader::InstantText(iso));
+			out += json ? *json : string();
+			return json != nullptr;
+		}
+		// a fixed offset (SanitizeJsonKernel's `direct`): GMT+hh:mm[:ss], or UTC
+		Value zone;
+		string canonical;
+		if (context->TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull() &&
+		    SparkParseZoneOffset(zone.ToString(), canonical) == ZoneOffsetForm::VALID) {
+			auto sign = canonical.find_first_of("+-");
+			auto digits = [&](idx_t at) {
+				return sign != string::npos && canonical.size() > sign + at + 1 ? std::stoi(canonical.substr(sign + at, 2)) : 0;
+			};
+			int64_t offset = digits(1) * 3600 + digits(4) * 60 + digits(7);
+			instant.value += (sign != string::npos && canonical[sign] == '-' ? -offset : offset) * 1000000;
+		}
+		AppendJsonString(out, Timestamp::ToString(instant));
 		return true;
 	}
 	//! read a value for a field of `type`, write what json_transform should convert; false: Spark's value is NULL
@@ -1527,7 +1655,7 @@ struct SparkJsonSanitizer {
 		case LogicalTypeId::DATE:
 		case LogicalTypeId::BLOB:
 			if (token == Token::STRING) {
-				if (type.id() == LogicalTypeId::DATE && NestedLeaf() && !date_format.empty()) {
+				if (type.id() == LogicalTypeId::DATE && NestedLeaf(date_format) && !date_format.empty()) {
 					return NestedDatetime(true, false, out);
 				}
 				Raw(out, depth);
@@ -1536,14 +1664,17 @@ struct SparkJsonSanitizer {
 			break;
 		case LogicalTypeId::TIMESTAMP:
 		case LogicalTypeId::TIMESTAMP_TZ:
-			if (type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf() && NtzLeaf()) {
+			if (type.id() == LogicalTypeId::TIMESTAMP && NtzLeaf() && NestedLeaf(ntz_format)) {
 				if (token == Token::STRING) {
 					return NestedDatetime(false, true, out);
 				}
 				break;
 			}
-			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf()) {
+			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && !NtzLeaf() && NestedLeaf(ts_format)) {
 				return NestedDatetime(false, false, out);
+			}
+			if (token == Token::INT && type.id() == LogicalTypeId::TIMESTAMP) {
+				return EpochSeconds(out);
 			}
 			if (token == Token::STRING || token == Token::INT) {
 				Raw(out, depth);
@@ -1572,6 +1703,7 @@ struct JsonParseMode {
 	//! every TIMESTAMP_NTZ position of the schema, and the format options nested values are read with
 	vector<string> ntz_paths;
 	string ts_format, ntz_format, date_format;
+	SparkJsonSyntax syntax;
 };
 
 //! The input rewritten for json_transform (see SparkJsonSanitizer), NULL for an empty input
@@ -1617,6 +1749,7 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 	std::function<bool(idx_t)> convert = [&](idx_t i) -> bool {
 		auto input = inputs[input_data.sel->get_index(i)];
 		SparkJsonSanitizer reader(input.GetData(), input.GetSize());
+		reader.syntax = mode.syntax;
 		reader.ntz_fields = mode.ntz_fields;
 		reader.legacy_fallback = mode.legacy_fallback;
 		reader.ntz_paths = mode.ntz_paths;
@@ -1885,6 +2018,15 @@ ExprP IntervalFromText(ClientContext &context, ExprP text, const LogicalType &ty
 	return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("calendar_interval_cast"), std::move(args));
 }
 
+//! DateTimeUtils.cleanLegacyTimestampStr: the text without "GMT" (the readers' way of Spark 1 and 2)
+ExprP WithoutGmt(ClientContext &context, ExprP text) {
+	vector<ExprP> args;
+	args.push_back(std::move(text));
+	args.push_back(make_uniq<BoundConstantExpression>(Value("GMT")));
+	args.push_back(make_uniq<BoundConstantExpression>(Value("")));
+	return Call(context, "replace", std::move(args));
+}
+
 //! COALESCE(first, second), the second evaluated only for the rows where the first is NULL
 ExprP CoalesceOf(ExprP first, ExprP second) {
 	auto type = first->GetReturnType();
@@ -1896,6 +2038,7 @@ ExprP CoalesceOf(ExprP first, ExprP second) {
 
 void JsonControlsKernel(DataChunk &args, ExpressionState &, Vector &result);
 ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields);
+vector<pair<string, string>> OptionPairs(const Value &options);
 
 //! spark_strict: a from_json / from_csv schema that is empty after Java's trim (only characters up to U+0020):
 //! DataType.fromDDL's parser finds no type. Spark's ParseException.withCommand gives it the class PARSE_EMPTY_STATEMENT
@@ -1945,35 +2088,6 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	return make_uniq<BoundCaseExpression>(std::move(valid), std::move(row), make_uniq<BoundConstantExpression>(Value(type)));
 }
 
-//! from_json FAILFAST: a DATE / TIMESTAMP field read with a format option whose text does not parse (the pattern does
-//! not match it, or the formatter rejects the pattern) makes the record malformed (Spark expert, live 3.5.10)
-void MalformedIfUnparsedKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	UnifiedVectorFormat parsed, text;
-	args.data[0].ToUnifiedFormat(args.size(), parsed);
-	args.data[1].ToUnifiedFormat(args.size(), text);
-	for (idx_t i = 0; i < args.size(); i++) {
-		if (text.validity.RowIsValid(text.sel->get_index(i)) && !parsed.validity.RowIsValid(parsed.sel->get_index(i))) {
-			throw InvalidInputException(
-			    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: "
-			    "[null].\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option "
-			    "'mode' as 'PERMISSIVE'.");
-		}
-	}
-	result.Reference(args.data[0]);
-}
-
-ExprP MalformedIfUnparsed(ClientContext &context, ExprP parsed, ExprP text) {
-	auto type = parsed->GetReturnType();
-	ScalarFunction function(Identifier("spark_json_malformed_if_unparsed"), {type, LogicalType::VARCHAR}, type,
-	                        MalformedIfUnparsedKernel);
-	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	function.SetFallible();
-	vector<ExprP> args;
-	args.push_back(std::move(parsed));
-	args.push_back(std::move(text));
-	return BindSparkKernel(context, std::move(function), std::move(args));
-}
-
 ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
 		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `from_json` requires [2, 3] parameters but the "
@@ -1994,6 +2108,9 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 	JsonParseMode mode;
 	mode.legacy_fallback = LegacyReadFallback(input, "json");
 	mode.ntz_fields = schema_parser.ntz_fields;
+	if (input.children.size() > 2 && input.children[2]->IsFoldable()) {
+		mode.syntax = SparkJsonSyntax(OptionPairs(ExpressionExecutor::EvaluateScalar(input.context, *input.children[2])));
+	}
 	if (StringUtil::CIEquals(OptionValue(input, 2, "allowUnquotedControlChars"), "true")) {
 		// JSONOptions.allowUnquotedControlChars: a raw control character in a string is read as itself
 		ScalarFunction controls(Identifier("spark_json_controls"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
@@ -2048,40 +2165,20 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 	auto is_ntz = [&](const Identifier &name) {
 		return std::find(mode.ntz_fields.begin(), mode.ntz_fields.end(), name.GetIdentifierName()) != mode.ntz_fields.end();
 	};
-	// the format option of a field: TIMESTAMP_NTZ fields read timestampNTZFormat only, never timestampFormat
-	auto format_of = [&](const Identifier &name, const LogicalType &field_type) {
-		return field_type.id() == LogicalTypeId::DATE ? date_format : is_ntz(name) ? ntz_format : ts_format;
-	};
 	// a DATE / TIMESTAMP field without a format option is read by Spark's DefaultDateFormatter / DefaultTimestampFormatter:
 	// the lenient string conversion, then the strict yyyy-MM-dd / yyyy-MM-dd HH:mm:ss pattern, which raises
-	// PARSE_DATETIME_BY_NEW_PARSER where only the legacy parser reads the text (and rolls 2024-02-30 over under LEGACY)
-	bool default_fields = false;
+	// PARSE_DATETIME_BY_NEW_PARSER where only the legacy parser reads the text (and rolls 2024-02-30 over under LEGACY).
+	// One with a format option is parsed where the document is (a text that does not match makes the record malformed);
+	// here it is ISO text, or the seconds of a number
+	bool datetimes = false;
 	if (type.id() == LogicalTypeId::STRUCT) {
 		for (auto &field : StructType::GetChildTypes(type)) {
-			default_fields = default_fields || ((field.second.id() == LogicalTypeId::TIMESTAMP ||
-			                                     field.second.id() == LogicalTypeId::DATE) &&
-			                                    format_of(field.first, field.second).empty());
+			datetimes = datetimes || field.second.id() == LogicalTypeId::TIMESTAMP || field.second.id() == LogicalTypeId::DATE;
 		}
 	}
-	bool any_format = false;
-	if (type.id() == LogicalTypeId::STRUCT) {
-		for (auto &field : StructType::GetChildTypes(type)) {
-			any_format = any_format || ((field.second.id() == LogicalTypeId::TIMESTAMP ||
-			                             field.second.id() == LogicalTypeId::DATE) &&
-			                            !format_of(field.first, field.second).empty());
-		}
-	}
-	if (type.id() == LogicalTypeId::STRUCT && (any_format || default_fields)) {
-		// parse the formatted fields as strings first
-		child_list_t<LogicalType> raw_fields;
-		for (auto &field : StructType::GetChildTypes(type)) {
-			bool formatted = (field.second.id() == LogicalTypeId::TIMESTAMP || field.second.id() == LogicalTypeId::DATE) &&
-			                 !format_of(field.first, field.second).empty();
-			raw_fields.emplace_back(field.first, formatted ? LogicalType::VARCHAR : field.second);
-		}
-		auto raw_type = LogicalType::STRUCT(raw_fields);
+	if (datetimes) {
 		vector<ExprP> raw_args;
-		auto sanitized = SanitizeJson(input.context, std::move(input.children[0]), raw_type, mode);
+		auto sanitized = SanitizeJson(input.context, std::move(input.children[0]), type, mode);
 		auto json_text = BoundCastExpression::AddCastToType(input.context, std::move(sanitized), LogicalType::JSON());
 		// every DATE / TIMESTAMP field is extracted as text; the default-format ones are converted below like Spark's
 		// string conversions (a number stays its text)
@@ -2104,22 +2201,6 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 			// a constant NULL input folds json_transform (declared ANY) and struct_extract to untyped NULLs: the field
 			// is typed as the text it was extracted as, for the expressions built over it (DuckDB engine expert)
 			field = BoundCastExpression::AddCastToType(input.context, std::move(field), text_fields[i].second);
-			if (raw_fields[i].second != fields[i].second) {
-				// (the copy of the field's text: in a projection DuckDB's common-subexpression pass shares the
-				// json_transform under it; in a WHERE clause it runs once more per formatted field, FAILFAST only.
-				// A volatile input would be read twice, as the other field copies here already are; DuckDB engine
-				// expert)
-				auto text = mode.fail_fast ? field->Copy() : nullptr;
-				field = ParseWithFormat(input.context, std::move(field), format_of(fields[i].first, fields[i].second),
-				                        fields[i].second, is_ntz(fields[i].first), mode.legacy_fallback);
-				if (text) {
-					field = MalformedIfUnparsed(input.context, std::move(field), std::move(text));
-				}
-			}
-			if (raw_fields[i].second != fields[i].second) {
-				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));
-				continue;
-			}
 			if (text_fields[i].second.id() != LogicalTypeId::VARCHAR || fields[i].second.id() == LogicalTypeId::VARCHAR) {
 				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));
 				continue;
@@ -2133,6 +2214,14 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 				cast_args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
 			}
 			auto lenient = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(cast_args));
+			if (!ntz) {
+				vector<ExprP> clean_args;
+				clean_args.push_back(WithoutGmt(input.context, field->Copy()));
+				clean_args.push_back(make_uniq<BoundConstantExpression>(Value(fields[i].second)));
+				lenient = CoalesceOf(std::move(lenient), binder.BindScalarFunction(Identifier(SPARK_SCHEMA),
+				                                                                   Identifier("try_cast_value"),
+				                                                                   std::move(clean_args)));
+			}
 			vector<ExprP> strict_args;
 			strict_args.push_back(std::move(field));
 			strict_args.push_back(make_uniq<BoundConstantExpression>(
@@ -2167,361 +2256,847 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 }
 
 //===----------------------------------------------------------------------===//
-// schema_of_json: a minimal JSON reader + Spark's JsonInferSchema
+// CSV
 //===----------------------------------------------------------------------===//
-struct JsonReader {
-	explicit JsonReader(const string &s) : text(s) {
-	}
-	const string &text;
-	idx_t pos = 0;
-	//! schema inference options (JSONOptions): every primitive a STRING; a fraction a DECIMAL
-	bool primitives_as_string = false;
-	bool prefers_decimal = false;
-	void Skip() {
-		while (pos < text.size() && isspace((unsigned char)text[pos])) {
-			pos++;
+//! UnivocityParser's converters that are Java's parsers; NULL where they fail
+template <class T, class F>
+void CsvValuesOf(DataChunk &args, Vector &result, F parse) {
+	UnaryExecutor::Execute<string_t, T>(args.data[0], result, args.size(), [&](string_t text) -> optional<T> {
+		T value {};
+		if (!parse(text.GetData(), text.GetSize(), value)) {
+			return optional<T>();
 		}
-	}
-	string String() {
-		string out;
-		pos++; // opening quote
-		while (pos < text.size() && text[pos] != '"') {
-			if ((unsigned char)text[pos] < 0x20) {
-				// Jackson's default (JSONOptions): an unescaped control character in a string is malformed
-				throw InvalidInputException("Malformed JSON");
-			}
-			if (text[pos] == '\\') {
-				pos++;
-			}
-			out += text[pos++];
-		}
-		pos++;
-		return out;
-	}
-	//! returns a Spark DDL type name
-	string Infer() {
-		Skip();
-		if (pos >= text.size()) {
-			throw InvalidInputException("Malformed JSON");
-		}
-		char c = text[pos];
-		if (c == '{') {
-			pos++;
-			map<string, string> fields;
-			Skip();
-			if (pos < text.size() && text[pos] == '}') {
-				pos++;
-				return "STRUCT<>";
-			}
-			while (true) {
-				Skip();
-				auto key = String();
-				Skip();
-				pos++; // ':'
-				auto type = Infer();
-				fields[key] = fields.count(key) ? Merge(fields[key], type) : type;
-				Skip();
-				if (pos < text.size() && text[pos] == ',') {
-					pos++;
-					continue;
-				}
-				pos++; // '}'
-				break;
-			}
-			string result = "STRUCT<";
-			bool first = true;
-			for (auto &f : fields) {
-				result += (first ? "" : ", ") + f.first + ": " + f.second;
-				first = false;
-			}
-			return result + ">";
-		}
-		if (c == '[') {
-			pos++;
-			string element;
-			Skip();
-			if (pos < text.size() && text[pos] == ']') {
-				pos++;
-				return "ARRAY<STRING>";
-			}
-			while (true) {
-				auto type = Infer();
-				element = element.empty() ? type : Merge(element, type);
-				Skip();
-				if (pos < text.size() && text[pos] == ',') {
-					pos++;
-					continue;
-				}
-				pos++;
-				break;
-			}
-			return "ARRAY<" + (element == "NULL" ? string("STRING") : element) + ">";
-		}
-		if (c == '"') {
-			String();
-			return "STRING";
-		}
-		if (text.compare(pos, 4, "true") == 0) {
-			pos += 4;
-			return primitives_as_string ? "STRING" : "BOOLEAN";
-		}
-		if (text.compare(pos, 5, "false") == 0) {
-			pos += 5;
-			return primitives_as_string ? "STRING" : "BOOLEAN";
-		}
-		if (text.compare(pos, 4, "null") == 0) {
-			pos += 4;
-			return "NULL";
-		}
-		idx_t start = pos;
-		bool fractional = false, exponent = false;
-		auto digits = [&]() {
-			while (pos < text.size() && isdigit((unsigned char)text[pos])) {
-				pos++;
-			}
-		};
-		// a number: sign, digits, fraction, exponent
-		if (pos < text.size() && (text[pos] == '-' || text[pos] == '+')) {
-			pos++;
-		}
-		digits();
-		if (pos < text.size() && text[pos] == '.') {
-			fractional = true;
-			pos++;
-			digits();
-		}
-		if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
-			fractional = true;
-			exponent = true;
-			pos++;
-			if (pos < text.size() && (text[pos] == '-' || text[pos] == '+')) {
-				pos++;
-			}
-			digits();
-		}
-		if (start == pos) {
-			throw InvalidInputException("Malformed JSON");
-		}
-		if (pos < text.size() && !isspace((unsigned char)text[pos]) && !strchr(",]}", text[pos])) {
-			// Jackson: a number must be followed by a separator ('2024-01-01')
-			throw InvalidInputException("com.fasterxml.jackson.core.JsonParseException: Unexpected character ('%c' "
-			                            "(code %d)): Expected space separating root-level values",
-			                            text[pos], int((unsigned char)text[pos]));
-		}
-		if (primitives_as_string) {
-			return "STRING";
-		}
-		if (fractional && prefers_decimal && !exponent) {
-			// JsonInferSchema: the BigDecimal of the text as DecimalType(max(precision, scale), scale) when it fits
-			auto number = text.substr(start, pos - start);
-			auto point = number.find('.');
-			auto integral = number.substr(0, point);
-			auto fraction = number.substr(point + 1);
-			if (!integral.empty() && (integral[0] == '-' || integral[0] == '+')) {
-				integral = integral.substr(1);
-			}
-			auto unscaled = integral + fraction;
-			auto first = unscaled.find_first_not_of('0');
-			idx_t precision = first == string::npos ? 1 : unscaled.size() - first;
-			idx_t scale = fraction.size();
-			precision = MaxValue(precision, scale);
-			if (precision <= 38) {
-				return "DECIMAL(" + to_string(precision) + "," + to_string(scale) + ")";
-			}
-		}
-		return fractional ? "DOUBLE" : "BIGINT";
-	}
-	static string Merge(const string &a, const string &b) {
-		if (a == b || b == "NULL") {
-			return a;
-		}
-		if (a == "NULL") {
-			return b;
-		}
-		if ((a == "BIGINT" && b == "DOUBLE") || (a == "DOUBLE" && b == "BIGINT")) {
-			return "DOUBLE";
-		}
-		return "STRING";
-	}
-};
-
-//! a Spark data source option (case-insensitive key) of a MAP(VARCHAR, VARCHAR) options value
-string ReadOption(const Value &options, const string &key, const string &otherwise) {
-	if (options.IsNull()) {
-		return otherwise;
-	}
-	for (auto &entry : MapValue::GetChildren(options)) {
-		auto &kv = StructValue::GetChildren(entry);
-		if (!kv[0].IsNull() && StringUtil::CIEquals(kv[0].ToString(), key) && !kv[1].IsNull()) {
-			return kv[1].ToString();
-		}
-	}
-	return otherwise;
-}
-
-void SchemaOfJsonKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	bool primitives_as_string = false, prefers_decimal = false;
-	if (args.ColumnCount() > 1) {
-		auto options = args.data[1].GetValue(0);
-		primitives_as_string = StringUtil::CIEquals(ReadOption(options, "primitivesAsString", "false"), "true");
-		prefers_decimal = StringUtil::CIEquals(ReadOption(options, "prefersDecimal", "false"), "true");
-	}
-	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
-		auto str = s.GetString();
-		if (str.find_first_not_of(" \t\r\n") == string::npos) {
-			// JsonInferSchema: no token at all is a STRING (schema_of_json('') = 'STRING')
-			return StringVector::AddString(result, "STRING");
-		}
-		JsonReader reader(str);
-		reader.primitives_as_string = primitives_as_string;
-		reader.prefers_decimal = prefers_decimal;
-		auto type = reader.Infer();
-		// canonicalizeType: a NullType anywhere (a top-level null, a null field or element) becomes STRING
-		if (type == "NULL") {
-			type = "STRING";
-		}
-		for (auto pattern : {": NULL,", ": NULL>", "<NULL>"}) {
-			string replacement = pattern;
-			replacement.replace(replacement.find("NULL"), 4, "STRING");
-			type = StringUtil::Replace(type, pattern, replacement);
-		}
-		return StringVector::AddString(result, type);
+		return value;
 	});
 }
 
-//===----------------------------------------------------------------------===//
-// CSV
-//===----------------------------------------------------------------------===//
-vector<string> SplitCsvLine(const string &line, char delimiter = ',') {
-	vector<string> fields;
-	string current;
-	bool quoted = false;
-	for (idx_t i = 0; i < line.size(); i++) {
-		char c = line[i];
-		if (quoted) {
-			if (c == '"' && i + 1 < line.size() && line[i + 1] == '"') {
-				current += '"';
-				i++;
-			} else if (c == '"') {
-				quoted = false;
-			} else {
-				current += c;
-			}
-		} else if (c == '"') {
-			quoted = true;
-		} else if (c == delimiter) {
-			fields.push_back(current);
-			current.clear();
-		} else {
-			current += c;
+template <class T>
+void CsvIntegers(DataChunk &args, Vector &result) {
+	CsvValuesOf<T>(args, result, [](const char *data, idx_t size, T &value) {
+		int64_t integer;
+		if (!SparkCsvParseInteger(data, size, NumericLimits<T>::Minimum(), NumericLimits<T>::Maximum(), integer)) {
+			return false;
 		}
-	}
-	fields.push_back(current);
-	return fields;
+		value = static_cast<T>(integer);
+		return true;
+	});
 }
 
-string InferCsvField(const string &field) {
-	string v = field;
-	StringUtil::Trim(v);
-	if (v.empty()) {
-		return "STRING";
-	}
-	char *end;
-	errno = 0;
-	auto l = strtoll(v.c_str(), &end, 10);
-	if (*end == '\0' && errno == 0) {
-		return (l >= NumericLimits<int32_t>::Minimum() && l <= NumericLimits<int32_t>::Maximum()) ? "INT" : "BIGINT";
-	}
-	strtod(v.c_str(), &end);
-	if (*end == '\0') {
-		return "DOUBLE";
-	}
-	// CSVInferSchema.tryParseDate (prefersDate, the default "yyyy-MM-dd" pattern, strict resolution)
-	auto digits = [&](idx_t from, idx_t to) {
-		for (idx_t k = from; k < to; k++) {
-			if (!StringUtil::CharacterIsDigit(v[k])) {
-				return false;
-			}
+template <class T>
+void CsvDecimals(DataChunk &args, Vector &result, const LogicalType &type) {
+	auto width = DecimalType::GetWidth(type), scale = DecimalType::GetScale(type);
+	string plain, digits;
+	CsvValuesOf<T>(args, result, [&](const char *data, idx_t size, T &value) {
+		if (memchr(data, ',', size)) {
+			// ExprUtils.getDecimalParser
+			plain.assign(data, size);
+			plain.erase(std::remove(plain.begin(), plain.end(), ','), plain.end());
+			data = plain.data();
+			size = plain.size();
+		}
+		bool negative;
+		int64_t digits_scale;
+		hugeint_t number;
+		return SparkJavaParseDecimal(data, size, negative, digits, digits_scale) &&
+		       SparkDecimalToScale(negative, digits, digits_scale, width, scale, number) &&
+		       Hugeint::TryCast<T>(number, value);
+	});
+}
+
+void CsvValues(DataChunk &args, Vector &result, const LogicalType &type, const string &nan, const string &positive,
+               const string &negative) {
+	auto special = [&](const char *data, idx_t size, double &value) {
+		string_t text(data, NumericCast<uint32_t>(size));
+		if (text == string_t(nan)) {
+			value = std::numeric_limits<double>::quiet_NaN();
+		} else if (text == string_t(negative)) {
+			value = -std::numeric_limits<double>::infinity();
+		} else if (text == string_t(positive)) {
+			value = std::numeric_limits<double>::infinity();
+		} else {
+			return false;
 		}
 		return true;
 	};
-	if (v.size() >= 10 && v[v.size() - 3] == '-' && v[v.size() - 6] == '-' && digits(0, v.size() - 6) &&
-	    digits(v.size() - 5, v.size() - 3) && digits(v.size() - 2, v.size()) && v.size() - 6 <= 9) {
-		auto year = std::stoi(v.substr(0, v.size() - 6));
-		auto month = std::stoi(v.substr(v.size() - 5, 2));
-		auto day = std::stoi(v.substr(v.size() - 2, 2));
-		if (Date::IsValid(year, month, day)) {
-			return "DATE";
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		return CsvIntegers<int8_t>(args, result);
+	case LogicalTypeId::SMALLINT:
+		return CsvIntegers<int16_t>(args, result);
+	case LogicalTypeId::INTEGER:
+		return CsvIntegers<int32_t>(args, result);
+	case LogicalTypeId::BIGINT:
+		return CsvIntegers<int64_t>(args, result);
+	case LogicalTypeId::BOOLEAN:
+		return CsvValuesOf<bool>(args, result, SparkCsvParseBoolean);
+	case LogicalTypeId::DOUBLE:
+		return CsvValuesOf<double>(args, result, [&](const char *data, idx_t size, double &value) {
+			return special(data, size, value) || SparkJavaParseDouble(data, size, value);
+		});
+	case LogicalTypeId::FLOAT:
+		return CsvValuesOf<float>(args, result, [&](const char *data, idx_t size, float &value) {
+			double other;
+			if (special(data, size, other)) {
+				value = static_cast<float>(other);
+				return true;
+			}
+			return SparkJavaParseFloat(data, size, value);
+		});
+	default:
+		switch (type.InternalType()) {
+		case PhysicalType::INT16:
+			return CsvDecimals<int16_t>(args, result, type);
+		case PhysicalType::INT32:
+			return CsvDecimals<int32_t>(args, result, type);
+		case PhysicalType::INT64:
+			return CsvDecimals<int64_t>(args, result, type);
+		default:
+			return CsvDecimals<hugeint_t>(args, result, type);
 		}
 	}
-	auto lower = StringUtil::Lower(v);
-	if (lower == "true" || lower == "false") {
-		return "BOOLEAN";
-	}
-	return "STRING";
 }
 
-void SchemaOfCsvKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	char delimiter = ',';
-	if (args.ColumnCount() > 1) {
-		// CSVOptions: sep / delimiter (one character)
-		auto options = args.data[1].GetValue(0);
-		auto sep = ReadOption(options, "sep", ReadOption(options, "delimiter", ","));
-		if (sep.size() == 1) {
-			delimiter = sep[0];
-		} else if (sep == "\\t") {
-			delimiter = '\t';
+//! The CSVOptions of an options map (a constant argument), read once
+vector<pair<string, string>> OptionPairs(const Value &options) {
+	vector<pair<string, string>> result;
+	if (options.IsNull() || options.type().id() != LogicalTypeId::MAP) {
+		return result;
+	}
+	for (auto &entry : MapValue::GetChildren(options)) {
+		auto &kv = StructValue::GetChildren(entry);
+		if (!kv[0].IsNull() && !kv[1].IsNull()) {
+			result.emplace_back(kv[0].ToString(), kv[1].ToString());
 		}
 	}
+	return result;
+}
+
+//! A text field (0) converted by an expression, one value at a time; a value whose conversion raises did not convert
+class TextProbe {
+public:
+	TextProbe(ClientContext &context, ExprP expression_p)
+	    : expression(std::move(expression_p)), executor(context, *expression), result(expression->GetReturnType()) {
+		input.Initialize(Allocator::DefaultAllocator(), {LogicalType::VARCHAR}, 1);
+	}
+	bool Converts(const string_t &text) {
+		input.Reset();
+		result.Initialize();
+		FlatVector::GetDataMutable<string_t>(input.data[0])[0] = StringVector::AddString(input.data[0], text);
+		input.SetCardinality(1);
+		try {
+			executor.ExecuteExpression(input, result);
+		} catch (InvalidInputException &) {
+			return false;
+		} catch (ConversionException &) {
+			return false;
+		} catch (OutOfRangeException &) {
+			return false;
+		}
+		return !result.GetValue(0).IsNull();
+	}
+
+private:
+	ExprP expression;
+	ExpressionExecutor executor;
+	DataChunk input;
+	Vector result;
+};
+
+//! TIMESTAMP_NTZ as a type of its own (DuckDB's TIMESTAMP is Spark's TIMESTAMP)
+bool IsNtzType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::TIMESTAMP && type.HasAlias();
+}
+
+} // namespace
+
+LogicalType SparkTimestampNtzType() {
+	return LogicalType(LogicalTypeId::TIMESTAMP,
+	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz"));
+}
+
+//===----------------------------------------------------------------------===//
+// JsonInferSchema
+//===----------------------------------------------------------------------===//
+struct JsonType {
+	//! (a struct can have fields of the same name, sorted; an array's element is its only field)
+	enum class Kind : uint8_t { NONE, STRING, BOOLEAN, LONG, DOUBLE, DECIMAL, TIMESTAMP, NTZ, STRUCT, ARRAY };
+	Kind kind = Kind::NONE;
+	int64_t precision = 0, scale = 0;
+	vector<pair<string, JsonType>> fields;
+
+	JsonType() = default;
+	explicit JsonType(Kind kind) : kind(kind) {
+	}
+	static JsonType Decimal(int64_t precision, int64_t scale) {
+		JsonType result(Kind::DECIMAL);
+		result.precision = precision;
+		result.scale = scale;
+		return result;
+	}
+	static JsonType Array(JsonType element) {
+		JsonType result(Kind::ARRAY);
+		result.fields.emplace_back(string(), std::move(element));
+		return result;
+	}
+	bool operator==(const JsonType &other) const {
+		return kind == other.kind && precision == other.precision && scale == other.scale && fields == other.fields;
+	}
+};
+
+//! The inference options of JSONOptions
+struct JsonInferenceOptions {
+	JsonInferenceOptions(ClientContext &context, const vector<pair<string, string>> &options) : syntax(options) {
+		primitives_as_string = SparkBooleanOption(options, "primitivesasstring", false);
+		prefers_decimal = SparkBooleanOption(options, "prefersdecimal", false);
+		drop_null = SparkBooleanOption(options, "dropfieldifallnull", false);
+		case_sensitive = SparkConfBool(context, "spark.sql.caseSensitive");
+		if (!SparkBooleanOption(options, "infertimestamp", false)) {
+			return;
+		}
+		bool legacy = SparkConfEquals(context, "spark.sql.legacy.timeParserPolicy", "LEGACY");
+		auto text = []() { return make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0); };
+		auto lenient = [&](ExprP value, bool is_ntz) {
+			vector<ExprP> args;
+			args.push_back(std::move(value));
+			args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::TIMESTAMP)));
+			if (is_ntz) {
+				args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+			}
+			FunctionBinder binder(context);
+			return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+		};
+		auto option = [&](const string &key) {
+			auto value = SparkCsvOptions::Find(options, key);
+			return value ? *value : string();
+		};
+		auto format = option("timestampformat"), ntz_format = option("timestampntzformat");
+		if (format.empty() && legacy) {
+			format = "yyyy-MM-dd'T'HH:mm:ss.SSSXXX";
+		}
+		timestamp = make_uniq<TextProbe>(
+		    context, format.empty() ? lenient(text(), false)
+		                            : ParseWithFormat(context, text(), format, LogicalType::TIMESTAMP, false, false));
+		if (StringUtil::CIEquals(SparkConfGet(context, "spark.sql.timestampType"), "TIMESTAMP_NTZ")) {
+			ntz = make_uniq<TextProbe>(
+			    context, ntz_format.empty() ? lenient(WithoutZone(context, text()), true)
+			                                : ParseWithFormat(context, text(), ntz_format, LogicalType::TIMESTAMP, true, false));
+		}
+		if (legacy) {
+			legacy_timestamp = make_uniq<TextProbe>(context, lenient(WithoutZone(context, text()), true));
+		}
+	}
+
+	SparkJsonSyntax syntax;
+	bool primitives_as_string, prefers_decimal, drop_null, case_sensitive;
+	unique_ptr<TextProbe> timestamp, ntz, legacy_timestamp;
+};
+
+struct JsonTypes {
+	using Kind = JsonType::Kind;
+	JsonInferenceOptions &options;
+
+	//! DecimalType(max(precision, scale), scale) of a BigDecimal, or DOUBLE when it is too long
+	static JsonType NumberType(const string &text) {
+		bool negative;
+		string digits;
+		int64_t scale;
+		if (!SparkJavaParseDecimal(text.data(), text.size(), negative, digits, scale)) {
+			throw SparkJsonSanitizer::Malformed();
+		}
+		auto precision = MaxValue<int64_t>(NumericCast<int64_t>(digits.size()), scale);
+		if (precision > 38) {
+			return JsonType(Kind::DOUBLE);
+		}
+		if (scale < 0) {
+			throw BinderException("[INTERNAL_ERROR] Negative scale is not allowed: %lld. Set the config "
+			                            "\"spark.sql.legacy.allowNegativeScaleOfDecimal\" to \"true\" to allow it.",
+			                            (long long)scale);
+		}
+		return JsonType::Decimal(precision, scale);
+	}
+
+	JsonType StringField(const string &text) {
+		if (text.empty()) {
+			return JsonType();
+		}
+		if (options.prefers_decimal) {
+			bool negative;
+			string digits;
+			int64_t scale;
+			auto plain = StringUtil::Replace(text, ",", "");
+			if (SparkJavaParseDecimal(plain.data(), plain.size(), negative, digits, scale) && digits.size() <= 38 &&
+			    scale >= 0 && scale <= int64_t(digits.size())) {
+				return JsonType::Decimal(NumericCast<int64_t>(digits.size()), scale);
+			}
+		}
+		if (options.timestamp) {
+			if (options.ntz && options.ntz->Converts(text)) {
+				return JsonType(Kind::NTZ);
+			}
+			if (options.timestamp->Converts(text) ||
+			    (options.legacy_timestamp && options.legacy_timestamp->Converts(text))) {
+				return JsonType(Kind::TIMESTAMP);
+			}
+		}
+		return JsonType(Kind::STRING);
+	}
+
+	//! inferField
+	JsonType Infer(SparkJsonSanitizer &reader, idx_t depth) {
+		using Token = SparkJsonSanitizer::Token;
+		if (depth > SparkJsonSanitizer::MAX_DEPTH) {
+			throw SparkJsonSanitizer::Malformed();
+		}
+		auto token = reader.Peek();
+		switch (token) {
+		case Token::OBJECT: {
+			JsonType result(Kind::STRUCT);
+			reader.ReadObject([&](const string &key) { result.fields.emplace_back(key, Infer(reader, depth + 1)); });
+			std::stable_sort(result.fields.begin(), result.fields.end(),
+			                 [](const pair<string, JsonType> &a, const pair<string, JsonType> &b) {
+				                 return a.first < b.first;
+			                 });
+			return result;
+		}
+		case Token::ARRAY: {
+			JsonType element;
+			reader.ReadArray([&]() { element = Compatible(element, Infer(reader, depth + 1)); });
+			return JsonType::Array(std::move(element));
+		}
+		case Token::STRING:
+			return StringField(reader.ReadString());
+		case Token::TRUE_:
+		case Token::FALSE_:
+			reader.ReadWord(token == Token::TRUE_ ? "true" : "false");
+			return JsonType(options.primitives_as_string ? Kind::STRING : Kind::BOOLEAN);
+		case Token::NULL_:
+			reader.ReadWord("null");
+			return JsonType();
+		case Token::NON_NUMERIC:
+			reader.ReadNonNumeric();
+			if (options.prefers_decimal && !options.primitives_as_string) {
+				throw SparkJsonSanitizer::Malformed();
+			}
+			return JsonType(options.primitives_as_string ? Kind::STRING : Kind::DOUBLE);
+		default: {
+			auto text = reader.ReadNumber();
+			if (options.primitives_as_string) {
+				return JsonType(Kind::STRING);
+			}
+			int64_t integer;
+			if (token == Token::INT && TryCast::Operation(string_t(text), integer)) {
+				return JsonType(Kind::LONG);
+			}
+			return token == Token::INT || options.prefers_decimal ? NumberType(text) : JsonType(Kind::DOUBLE);
+		}
+		}
+	}
+
+	//! TypeCoercion.findTightestCommonType
+	bool Tightest(const JsonType &a, const JsonType &b, JsonType &result) const {
+		if (a == b || b.kind == Kind::NONE) {
+			result = a;
+			return true;
+		}
+		if (a.kind == Kind::NONE) {
+			result = b;
+			return true;
+		}
+		auto pair_of = [&](Kind x, Kind y) {
+			return (a.kind == x && b.kind == y) || (a.kind == y && b.kind == x);
+		};
+		if (pair_of(Kind::LONG, Kind::DOUBLE)) {
+			result = JsonType(Kind::DOUBLE);
+			return true;
+		}
+		if (pair_of(Kind::TIMESTAMP, Kind::NTZ)) {
+			result = JsonType(Kind::TIMESTAMP);
+			return true;
+		}
+		if (pair_of(Kind::LONG, Kind::DECIMAL)) {
+			auto &decimal = a.kind == Kind::DECIMAL ? a : b;
+			if (decimal.precision - decimal.scale >= 20) {
+				result = decimal;
+				return true;
+			}
+			return false;
+		}
+		if (a.kind != b.kind || a.fields.size() != b.fields.size() ||
+		    (a.kind != Kind::ARRAY && a.kind != Kind::STRUCT)) {
+			return false;
+		}
+		JsonType merged(a.kind);
+		for (idx_t i = 0; i < a.fields.size(); i++) {
+			JsonType field;
+			auto &x = a.fields[i], &y = b.fields[i];
+			if (!(options.case_sensitive ? x.first == y.first : StringUtil::CIEquals(x.first, y.first)) ||
+			    !Tightest(x.second, y.second, field)) {
+				return false;
+			}
+			merged.fields.emplace_back(x.first, std::move(field));
+		}
+		result = std::move(merged);
+		return true;
+	}
+
+	//! compatibleType
+	JsonType Compatible(const JsonType &a, const JsonType &b) const {
+		JsonType result;
+		if (Tightest(a, b, result)) {
+			return result;
+		}
+		if (a.kind == Kind::STRUCT && b.kind == Kind::STRUCT) {
+			result = JsonType(Kind::STRUCT);
+			idx_t i = 0, j = 0;
+			while (i < a.fields.size() || j < b.fields.size()) {
+				auto order = i == a.fields.size()   ? 1
+				             : j == b.fields.size() ? -1
+				                                    : a.fields[i].first.compare(b.fields[j].first);
+				if (order == 0) {
+					result.fields.emplace_back(a.fields[i].first, Compatible(a.fields[i].second, b.fields[j].second));
+					i++;
+					j++;
+				} else {
+					result.fields.push_back(order < 0 ? a.fields[i++] : b.fields[j++]);
+				}
+			}
+			return result;
+		}
+		if (a.kind == Kind::ARRAY && b.kind == Kind::ARRAY) {
+			return JsonType::Array(Compatible(a.fields[0].second, b.fields[0].second));
+		}
+		auto number = [](const JsonType &type) {
+			return type.kind == Kind::LONG || type.kind == Kind::DOUBLE || type.kind == Kind::DECIMAL;
+		};
+		if (number(a) && number(b)) {
+			if (a.kind == Kind::DOUBLE || b.kind == Kind::DOUBLE) {
+				return JsonType(Kind::DOUBLE);
+			}
+			auto x = a.kind == Kind::LONG ? JsonType::Decimal(20, 0) : a;
+			auto y = b.kind == Kind::LONG ? JsonType::Decimal(20, 0) : b;
+			auto scale = MaxValue(x.scale, y.scale);
+			auto range = MaxValue(x.precision - x.scale, y.precision - y.scale);
+			return range + scale > 38 ? JsonType(Kind::DOUBLE) : JsonType::Decimal(range + scale, scale);
+		}
+		return JsonType(Kind::STRING);
+	}
+
+	//! canonicalizeType: false for a type that is left out
+	bool Canonical(const JsonType &type, JsonType &result) const {
+		if (type.kind == Kind::NONE) {
+			result = JsonType(Kind::STRING);
+			return !options.drop_null;
+		}
+		if (type.kind == Kind::ARRAY) {
+			JsonType element;
+			if (!Canonical(type.fields[0].second, element)) {
+				return false;
+			}
+			result = JsonType::Array(std::move(element));
+			return true;
+		}
+		if (type.kind != Kind::STRUCT) {
+			result = type;
+			return true;
+		}
+		result = JsonType(Kind::STRUCT);
+		for (auto &field : type.fields) {
+			JsonType canonical;
+			if (!field.first.empty() && Canonical(field.second, canonical)) {
+				result.fields.emplace_back(field.first, std::move(canonical));
+			}
+		}
+		return !result.fields.empty();
+	}
+
+	//! DataType.sql
+	static string Sql(const JsonType &type) {
+		switch (type.kind) {
+		case Kind::BOOLEAN:
+			return "BOOLEAN";
+		case Kind::LONG:
+			return "BIGINT";
+		case Kind::DOUBLE:
+			return "DOUBLE";
+		case Kind::DECIMAL:
+			return "DECIMAL(" + to_string(type.precision) + "," + to_string(type.scale) + ")";
+		case Kind::TIMESTAMP:
+			return "TIMESTAMP";
+		case Kind::NTZ:
+			return "TIMESTAMP_NTZ";
+		case Kind::ARRAY:
+			return "ARRAY<" + Sql(type.fields[0].second) + ">";
+		case Kind::STRUCT: {
+			string result;
+			for (auto &field : type.fields) {
+				bool plain = field.first.find_first_not_of("0123456789") != string::npos;
+				for (auto c : field.first) {
+					plain = plain && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
+				}
+				result += (result.empty() ? "" : ", ") +
+				          (plain ? field.first : "`" + StringUtil::Replace(field.first, "`", "``") + "`") + ": " +
+				          Sql(field.second);
+			}
+			return "STRUCT<" + result + ">";
+		}
+		default:
+			return "STRING";
+		}
+	}
+};
+
+void SchemaOfJsonKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	JsonInferenceOptions options(state.GetContext(), args.ColumnCount() > 1 ? OptionPairs(args.data[1].GetValue(0))
+	                                                                       : vector<pair<string, string>>());
+	JsonTypes types {options};
+	using Kind = JsonType::Kind;
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
-		auto fields = SplitCsvLine(s.GetString(), delimiter);
+		SparkJsonSanitizer reader(s.GetData(), s.GetSize());
+		reader.syntax = options.syntax;
+		JsonType type;
+		try {
+			reader.SkipSpace();
+			if (reader.p < reader.end) {
+				// (no token at all is a STRING: schema_of_json('') = 'STRING')
+				type = types.Infer(reader, 0);
+			}
+		} catch (SparkJsonSanitizer::Malformed &) {
+			throw InvalidInputException("com.fasterxml.jackson.core.JsonParseException: Malformed JSON");
+		}
+		if (type.kind != Kind::STRUCT && type.kind != Kind::ARRAY && type.kind != Kind::STRING && reader.p < reader.end &&
+		    !strchr(" \t\r\n", *reader.p)) {
+			// Jackson: a number must be followed by a separator ('2024-01-01')
+			throw InvalidInputException("com.fasterxml.jackson.core.JsonParseException: Unexpected character ('%c' "
+			                            "(code %d)): Expected space separating root-level values",
+			                            *reader.p, int((unsigned char)*reader.p));
+		}
+		JsonType canonical;
+		if (!types.Canonical(type, canonical)) {
+			// SchemaOfJson: an empty struct (or array of them) stays, anything else is a STRING
+			canonical = JsonType(type.kind == Kind::STRUCT ? Kind::STRUCT : Kind::STRING);
+			if (type.kind == Kind::ARRAY && type.fields[0].second.kind == Kind::STRUCT) {
+				canonical = JsonType::Array(JsonType(Kind::STRUCT));
+			}
+		}
+		return StringVector::AddString(result, JsonTypes::Sql(canonical));
+	});
+}
+
+//! CSVInferSchema
+struct SparkCsvInference::State {
+	State(ClientContext &context, const SparkCsvOptions &options) : options(options) {
+		bool legacy = SparkConfEquals(context, "spark.sql.legacy.timeParserPolicy", "LEGACY");
+		prefer_date = options.prefer_date && !legacy;
+		default_ntz = StringUtil::CIEquals(SparkConfGet(context, "spark.sql.timestampType"), "TIMESTAMP_NTZ");
+		auto text = []() { return make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0); };
+		auto lenient = [&](ExprP value, bool ntz) {
+			vector<ExprP> args;
+			args.push_back(std::move(value));
+			args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::TIMESTAMP)));
+			if (ntz) {
+				args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+			}
+			FunctionBinder binder(context);
+			return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+		};
+		auto date_format = options.date_format.empty() ? "yyyy-MM-dd" : options.date_format;
+		date = make_uniq<TextProbe>(context,
+		                            ParseWithFormat(context, text(), date_format, LogicalType::DATE, false, false));
+		auto format = options.timestamp_format;
+		if (format.empty() && legacy) {
+			format = DefaultDatetimePattern(context, false);
+		}
+		timestamp = make_uniq<TextProbe>(
+		    context, format.empty() ? lenient(text(), false)
+		                            : ParseWithFormat(context, text(), format, LogicalType::TIMESTAMP, false, false));
+		if (default_ntz) {
+			ntz = make_uniq<TextProbe>(
+			    context, options.ntz_format.empty()
+			                 ? lenient(WithoutZone(context, text()), true)
+			                 : ParseWithFormat(context, text(), options.ntz_format, LogicalType::TIMESTAMP, true, false));
+		}
+		static const unordered_set<string> DATES = {"yyyy-MM-dd", "yyyy-M-d", "yyyy-M-dd", "yyyy-MM-d",
+		                                            "yyyy-MM",    "yyyy-M",   "yyyy"};
+		dates_are_timestamps = format.empty() && DATES.count(date_format);
+		dates_are_ntz = options.ntz_format.empty() && DATES.count(date_format);
+	}
+
+	const SparkCsvOptions options;
+	unique_ptr<TextProbe> date, timestamp, ntz;
+	bool prefer_date, default_ntz, dates_are_timestamps, dates_are_ntz;
+
+	LogicalType Infer(const LogicalType &so_far, const string_t &field) {
+		auto data = field.GetData();
+		auto size = field.GetSize();
+		int64_t integer;
+		switch (so_far.id()) {
+		case LogicalTypeId::SQLNULL:
+		case LogicalTypeId::INTEGER:
+			if (SparkCsvParseInteger(data, size, NumericLimits<int32_t>::Minimum(), NumericLimits<int32_t>::Maximum(),
+			                         integer)) {
+				return LogicalType::INTEGER;
+			}
+			DUCKDB_EXPLICIT_FALLTHROUGH;
+		case LogicalTypeId::BIGINT:
+			if (SparkCsvParseInteger(data, size, NumericLimits<int64_t>::Minimum(), NumericLimits<int64_t>::Maximum(),
+			                         integer)) {
+				return LogicalType::BIGINT;
+			}
+			DUCKDB_EXPLICIT_FALLTHROUGH;
+		case LogicalTypeId::DECIMAL: {
+			bool negative;
+			string digits;
+			int64_t scale;
+			if (SparkJavaParseDecimal(data, size, negative, digits, scale) && scale == 0 && digits.size() <= 38) {
+				return LogicalType::DECIMAL(NumericCast<uint8_t>(digits.size()), 0);
+			}
+			DUCKDB_EXPLICIT_FALLTHROUGH;
+		}
+		case LogicalTypeId::DOUBLE: {
+			double number;
+			if (SparkJavaParseDouble(data, size, number) || field == string_t(options.nan_value) ||
+			    field == string_t(options.negative_inf) || field == string_t(options.positive_inf)) {
+				return LogicalType::DOUBLE;
+			}
+			if (prefer_date && date->Converts(field)) {
+				return LogicalType::DATE;
+			}
+			break;
+		}
+		case LogicalTypeId::DATE:
+			if (date->Converts(field)) {
+				return LogicalType::DATE;
+			}
+			break;
+		default:
+			break;
+		}
+		if (so_far.id() == LogicalTypeId::VARCHAR) {
+			return LogicalType::VARCHAR;
+		}
+		if (so_far.id() != LogicalTypeId::BOOLEAN) {
+			if (default_ntz && !(so_far.id() == LogicalTypeId::TIMESTAMP && !IsNtzType(so_far)) && ntz->Converts(field)) {
+				return SparkTimestampNtzType();
+			}
+			if (timestamp->Converts(field)) {
+				return LogicalType::TIMESTAMP;
+			}
+		}
+		bool boolean;
+		return SparkCsvParseBoolean(data, size, boolean) ? LogicalType::BOOLEAN : LogicalType::VARCHAR;
+	}
+
+	LogicalType Merge(const LogicalType &a, const LogicalType &b) {
+		if (a.id() == LogicalTypeId::SQLNULL || (a == b && IsNtzType(a) == IsNtzType(b))) {
+			return b;
+		}
+		auto rank = [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::INTEGER   ? 1
+			       : type.id() == LogicalTypeId::BIGINT  ? 2
+			       : type.id() == LogicalTypeId::DECIMAL ? 3
+			       : type.id() == LogicalTypeId::DOUBLE  ? 4
+			                                             : 0;
+		};
+		if (rank(a) && rank(b)) {
+			if (rank(a) != 3 && rank(b) != 3) {
+				return rank(a) > rank(b) ? a : b;
+			}
+			auto width = [&](const LogicalType &type) {
+				return rank(type) == 1 ? 10 : rank(type) == 2 ? 20 : DecimalType::GetWidth(type);
+			};
+			return rank(a) == 4 || rank(b) == 4 ? LogicalType(LogicalType::DOUBLE)
+			                                    : LogicalType::DECIMAL(MaxValue<uint8_t>(width(a), width(b)), 0);
+		}
+		if (a.id() == LogicalTypeId::DATE || b.id() == LogicalTypeId::DATE) {
+			auto &other = a.id() == LogicalTypeId::DATE ? b : a;
+			if (other.id() == LogicalTypeId::TIMESTAMP && (IsNtzType(other) ? dates_are_ntz : dates_are_timestamps)) {
+				return other;
+			}
+			return LogicalType::VARCHAR;
+		}
+		if (a.id() == LogicalTypeId::TIMESTAMP && b.id() == LogicalTypeId::TIMESTAMP) {
+			return LogicalType::TIMESTAMP;
+		}
+		return LogicalType::VARCHAR;
+	}
+};
+
+SparkCsvInference::SparkCsvInference(ClientContext &context, const SparkCsvOptions &options)
+    : state(make_uniq<State>(context, options)) {
+}
+SparkCsvInference::~SparkCsvInference() {
+}
+void SparkCsvInference::Add(LogicalType &so_far, const string_t &field) {
+	if (so_far.id() == LogicalTypeId::VARCHAR || field.GetSize() == 0 || field == string_t(state->options.null_value)) {
+		return;
+	}
+	so_far = state->Merge(so_far, state->Infer(so_far, field));
+}
+
+//! The conversion of a CSV field (NULL for the null value) to `type`: NULL where UnivocityParser's converter fails
+unique_ptr<Expression> SparkCsvConvert(ClientContext &context, unique_ptr<Expression> field, const LogicalType &type,
+                                       bool ntz, const SparkCsvOptions &options) {
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		return field;
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::DECIMAL: {
+		if (type.id() == LogicalTypeId::DECIMAL && !options.locale.empty() &&
+		    !StringUtil::CIEquals(options.locale, "en-US")) {
+			throw BinderException("[UNSUPPORTED_FEATURE] The feature is not supported: DECIMAL values of a CSV text in the "
+			                      "locale %s.",
+			                      options.locale);
+		}
+		auto nan = options.nan_value, positive = options.positive_inf, negative = options.negative_inf;
+		ScalarFunction convert(Identifier("spark_csv_value@@" + type.ToString() + "@@" + nan + "@@" + positive + "@@" +
+		                                  negative),
+		                       {LogicalType::VARCHAR}, type,
+		                       [type, nan, positive, negative](DataChunk &args, ExpressionState &, Vector &result) {
+			                       CsvValues(args, result, type, nan, positive, negative);
+		                       });
+		vector<ExprP> args;
+		args.push_back(std::move(field));
+		return BindSparkKernel(context, std::move(convert), std::move(args));
+	}
+	default:
+		break;
+	}
+	if (type.id() != LogicalTypeId::DATE && type.id() != LogicalTypeId::TIMESTAMP) {
+		if (type.id() == LogicalTypeId::INTERVAL) {
+			return IntervalFromText(context, std::move(field), type);
+		}
+		vector<ExprP> args;
+		args.push_back(std::move(field));
+		args.push_back(make_uniq<BoundConstantExpression>(Value(type)));
+		FunctionBinder binder(context);
+		return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+	}
+	bool is_date = type.id() == LogicalTypeId::DATE;
+	if (!is_date && !ntz && !options.time_zone.empty() &&
+	    options.time_zone != SparkConfGet(context, "spark.sql.session.timeZone")) {
+		throw BinderException("[UNSUPPORTED_FEATURE] The feature is not supported: a TIMESTAMP of a CSV text in a "
+		                      "timeZone (%s) other than the session's.",
+		                      options.time_zone);
+	}
+	auto format = is_date ? options.date_format : ntz ? options.ntz_format : options.timestamp_format;
+	// the way of Spark 2 after the format: the option, the setting, else when no format is given
+	auto fallback = options.fallback;
+	if (fallback.empty()) {
+		fallback = SparkConfGet(context, "spark.sql.legacy.csv.enableDateTimeParsingFallback");
+	}
+	bool legacy = SparkConfEquals(context, "spark.sql.legacy.timeParserPolicy", "LEGACY");
+	bool given = StringUtil::CIEquals(fallback, "true") || StringUtil::CIEquals(fallback, "false");
+	bool lenient = given ? StringUtil::CIEquals(fallback, "true") : legacy || format.empty();
+	if (!ntz && SparkLegacyPatternRejected(context, format)) {
+		format.clear(); // read as when the format fails: the default parse
+	}
+	if (!format.empty()) {
+		return ParseWithFormat(context, std::move(field), format, type, ntz, lenient);
+	}
+	if (is_date && !lenient) {
+		return ParseWithFormat(context, std::move(field), "yyyy-MM-dd", type, false, false);
+	}
+	// DefaultDateFormatter / DefaultTimestampFormatter: after the lenient conversion, the strict pattern (see from_json)
+	FunctionBinder binder(context);
+	vector<ExprP> cast_args;
+	cast_args.push_back(ntz ? WithoutZone(context, field->Copy()) : field->Copy());
+	cast_args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType(type.id()))));
+	if (ntz) {
+		cast_args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+	}
+	auto cast = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(cast_args));
+	if (!ntz) {
+		vector<ExprP> clean_args;
+		clean_args.push_back(WithoutGmt(context, field->Copy()));
+		clean_args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType(type.id()))));
+		cast = CoalesceOf(std::move(cast), binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"),
+		                                                             std::move(clean_args)));
+	}
+	vector<ExprP> strict_args;
+	strict_args.push_back(std::move(field));
+	strict_args.push_back(make_uniq<BoundConstantExpression>(
+	    Value(ntz ? string("yyyy-MM-dd HH:mm:ss") : DefaultDatetimePattern(context, is_date))));
+	if (ntz) {
+		strict_args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(6)));
+	}
+	auto strict = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_datetime"), std::move(strict_args));
+	return CoalesceOf(std::move(cast),
+	                  BoundCastExpression::AddCastToType(context, std::move(strict), LogicalType(type.id())));
+}
+
+namespace {
+
+//! schema_of_csv: SchemaOfCsv.eval
+void SchemaOfCsvKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	SparkCsvOptions options(args.ColumnCount() > 1 ? OptionPairs(args.data[1].GetValue(0)) : vector<pair<string, string>>());
+	SparkCsvParser parser(options);
+	SparkCsvInference inference(state.GetContext(), options);
+	SparkCsvRecord record;
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t line) {
+		if (!parser.ParseLine(line.GetData(), line.GetSize(), record)) {
+			throw InvalidInputException("schema_of_csv: the text holds no record (java.lang.NullPointerException in Spark)");
+		}
 		string out = "STRUCT<";
-		for (idx_t i = 0; i < fields.size(); i++) {
-			out += (i > 0 ? ", _c" : "_c") + to_string(i) + ": " + InferCsvField(fields[i]);
+		for (idx_t i = 0; i < record.values.size(); i++) {
+			LogicalType type = LogicalType::SQLNULL;
+			inference.Add(type, record.values[i]);
+			out += (i > 0 ? ", _c" : "_c") + to_string(i) + ": " +
+			       (type.id() == LogicalTypeId::SQLNULL ? string("STRING")
+			        : IsNtzType(type)                   ? string("TIMESTAMP_NTZ")
+			                                            : SparkTypeSQL(type));
 		}
 		return StringVector::AddString(result, out + ">");
 	});
 }
 
-void CsvFieldsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! The values of each line (univocity's parseLine), the null value as NULL; an empty list where there is no record
+void CsvTokens(DataChunk &args, Vector &result, const SparkCsvOptions &options) {
 	auto count = args.size();
+	SparkCsvParser parser(options);
+	SparkCsvRecord record;
+	auto null_value = string_t(options.null_value);
 	UnifiedVectorFormat format;
 	args.data[0].ToUnifiedFormat(format);
+	auto lines = UnifiedVectorFormat::GetData<string_t>(format);
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto entries = FlatVector::GetDataMutable<list_entry_t>(result);
-	vector<vector<string>> rows(count);
-	idx_t total = 0;
-	for (idx_t i = 0; i < count; i++) {
-		auto idx = format.sel->get_index(i);
-		if (!format.validity.RowIsValid(idx)) {
-			continue;
-		}
-		rows[i] = SplitCsvLine(UnifiedVectorFormat::GetData<string_t>(format)[idx].GetString());
-		total += rows[i].size();
-	}
-	ListVector::Reserve(result, total);
-	auto &child = ListVector::GetChildMutable(result);
-	auto data = FlatVector::GetDataMutable<string_t>(child);
 	idx_t offset = 0;
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = format.sel->get_index(i);
+		entries[i] = list_entry_t(offset, 0);
 		if (!format.validity.RowIsValid(idx)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
-			entries[i] = list_entry_t(offset, 0);
 			continue;
 		}
-		entries[i] = list_entry_t(offset, rows[i].size());
-		for (auto &f : rows[i]) {
-			data[offset++] = StringVector::AddString(child, f);
+		if (!parser.ParseLine(lines[idx].GetData(), lines[idx].GetSize(), record)) {
+			continue;
 		}
+		ListVector::Reserve(result, offset + record.values.size());
+		auto &child = ListVector::GetChildMutable(result);
+		auto data = FlatVector::GetDataMutable<string_t>(child);
+		for (auto &value : record.values) {
+			if (value == null_value) {
+				FlatVector::ValidityMutable(child).SetInvalid(offset++);
+			} else {
+				data[offset++] = StringVector::AddString(child, value);
+			}
+		}
+		ListVector::SetListSize(result, offset);
+		entries[i].length = record.values.size();
 	}
-	ListVector::SetListSize(result, total);
+	ListVector::SetListSize(result, offset);
 	if (args.AllConstant()) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 
-//! from_csv(str, schema[, options]) -> struct, fields converted with Spark's casts
+//! from_csv(str, schema[, options]) -> struct, fields converted like UnivocityParser
 ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
 		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `from_csv` requires [2, 3] parameters but the "
@@ -2546,10 +3121,51 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	if (CorruptRecordFieldIsInvalid(type, corrupt)) {
 		return RejectCorruptRecordField(input, "from_csv", type);
 	}
-	FunctionBinder binder(input.context);
-	ScalarFunction fields_fn(Identifier("csv_fields"), {LogicalType::VARCHAR}, LogicalType::LIST(LogicalType::VARCHAR),
-	                         CsvFieldsKernel);
+	vector<pair<string, string>> pairs;
+	if (input.children.size() > 2 && input.children[2]->IsFoldable()) {
+		pairs = OptionPairs(ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]));
+	}
 	auto text = BoundCastExpression::AddCastToType(input.context, std::move(input.children[0]), LogicalType::VARCHAR);
+	// Spark reads the options when the expression is evaluated, not at analysis
+	auto reject = [&](const string &message) {
+		ScalarFunction function(Identifier("spark_from_csv_reject@@" + message), {LogicalType::VARCHAR}, type,
+		                        [message](DataChunk &, ExpressionState &, Vector &) {
+			                        throw InvalidInputException(message);
+		                        });
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		function.SetFallible();
+		vector<ExprP> reject_args;
+		reject_args.push_back(std::move(text));
+		return BindSparkKernel(input.context, std::move(function), std::move(reject_args));
+	};
+	unique_ptr<SparkCsvOptions> parsed_options;
+	try {
+		parsed_options = make_uniq<SparkCsvOptions>(pairs);
+	} catch (InvalidInputException &e) {
+		return reject(ErrorData(e).RawMessage());
+	}
+	auto &options = *parsed_options;
+	if (options.mode == "DROPMALFORMED") {
+		return reject("[_LEGACY_ERROR_TEMP_1099] from_csv() doesn't support the DROPMALFORMED mode. Acceptable modes are "
+		              "PERMISSIVE and FAILFAST.");
+	}
+	bool fail_fast = options.mode == "FAILFAST";
+	for (auto &field : StructType::GetChildTypes(type)) {
+		if (field.second.IsNested() || field.second.id() == LogicalTypeId::BLOB) {
+			return reject("[UNSUPPORTED_DATATYPE] Unsupported data type \"" + StringUtil::Upper(SparkTypeSQL(field.second)) +
+			              "\".");
+		}
+	}
+	// (the options are part of the name: kernels with the same name and arguments are deduplicated)
+	string key = "spark_csv_tokens@@";
+	for (auto &pair : pairs) {
+		key += pair.first + "=" + to_string(pair.second.size()) + ":" + pair.second + ",";
+	}
+	ScalarFunction fields_fn(Identifier(key), {LogicalType::VARCHAR}, LogicalType::LIST(LogicalType::VARCHAR),
+	                         [options = *parsed_options](DataChunk &args, ExpressionState &, Vector &result) {
+		                         CsvTokens(args, result, options);
+	                         });
+	fields_fn.SetFallible();
 	vector<ExprP> fn_args;
 	fn_args.push_back(text->Copy());
 	auto fields = BindSparkKernel(input.context, fields_fn, std::move(fn_args));
@@ -2564,7 +3180,24 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 			corrupt_index = i;
 		}
 	}
-	vector<ExprP> failures;
+	ExprP bad;
+	auto or_bad = [&](ExprP condition) {
+		bad = bad ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(bad),
+		                                                  std::move(condition))
+		          : std::move(condition);
+	};
+	auto is_null = [](ExprP value, bool negate) {
+		auto test = make_uniq<BoundOperatorExpression>(
+		    negate ? ExpressionType::OPERATOR_IS_NOT_NULL : ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+		test->GetChildrenMutable().push_back(std::move(value));
+		return test;
+	};
+	vector<ExprP> len_args;
+	len_args.push_back(fields->Copy());
+	auto length = Call(input.context, "len", std::move(len_args));
+	or_bad(BoundComparisonExpression::Create(
+	    ExpressionType::COMPARE_NOTEQUAL, length->Copy(),
+	    make_uniq<BoundConstantExpression>(Value::BIGINT(int64_t(children.size() - (corrupt_index.IsValid() ? 1 : 0))))));
 	idx_t token = 0;
 	for (idx_t i = 0; i < children.size(); i++) {
 		if (corrupt_index.IsValid() && i == corrupt_index.GetIndex()) {
@@ -2574,99 +3207,47 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		vector<ExprP> extract_args;
 		extract_args.push_back(fields->Copy());
 		extract_args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(int64_t(++token))));
-		auto field = Call(input.context, "list_extract", std::move(extract_args));
-		if (corrupt_index.IsValid()) {
-			// a token that is there and not empty (the null value) but converts to NULL
-			auto present = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
-			present->GetChildrenMutable().push_back(field->Copy());
-			auto non_empty = BoundComparisonExpression::Create(ExpressionType::COMPARE_NOTEQUAL, field->Copy(),
-			                                                   make_uniq<BoundConstantExpression>(Value("")));
-			failures.push_back(make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(present),
-			                                                         std::move(non_empty)));
-		}
+		// (a constant NULL input folds to an untyped NULL)
+		auto field = BoundCastExpression::AddCastToType(
+		    input.context, Call(input.context, "list_extract", std::move(extract_args)), LogicalType::VARCHAR);
 		bool ntz = children[i].second.id() == LogicalTypeId::TIMESTAMP &&
 		           std::find(schema_parser.ntz_fields.begin(), schema_parser.ntz_fields.end(),
 		                     children[i].first.GetIdentifierName()) != schema_parser.ntz_fields.end();
-		auto ts_format = OptionValue(input, 2, children[i].second.id() == LogicalTypeId::DATE ? "dateFormat"
-		                                       : ntz                                          ? "timestampNTZFormat"
-		                                                                                      : "timestampFormat");
-		if (!ntz && SparkLegacyPatternRejected(input.context, ts_format)) {
-			ts_format.clear(); // read as when the format fails: the default parse
+		auto value = SparkCsvConvert(input.context, field->Copy(), children[i].second, ntz, options);
+		if ((corrupt_index.IsValid() || fail_fast) && children[i].second.id() != LogicalTypeId::VARCHAR) {
+			or_bad(make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, is_null(std::move(field), true),
+			                                             is_null(value->Copy(), false)));
 		}
-		if (!ts_format.empty() &&
-		    (children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE)) {
-			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second, ntz,
-			                                 LegacyReadFallback(input, "csv")));
-			continue;
-		}
-		if (children[i].second.id() == LogicalTypeId::INTERVAL) {
-			// UnivocityParser: Cast(text, type); a value that does not convert is a NULL field (PERMISSIVE)
-			values.push_back(IntervalFromText(input.context, std::move(field), children[i].second));
-			continue;
-		}
-		// the Spark cast of the field to its type, through the spark.cast_value dispatcher
-		bool default_datetime = children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE;
-		ExprP text = default_datetime ? field->Copy() : nullptr;
-		vector<ExprP> cast_args;
-		cast_args.push_back(ntz ? WithoutZone(input.context, std::move(field)) : std::move(field));
-		cast_args.push_back(make_uniq<BoundConstantExpression>(Value(children[i].second)));
-		if (ntz) {
-			cast_args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
-		}
-		auto cast = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(cast_args));
-		if (default_datetime) {
-			// DefaultDateFormatter / DefaultTimestampFormatter: after the lenient conversion, the strict pattern (see from_json)
-			vector<ExprP> strict_args;
-			strict_args.push_back(std::move(text));
-			strict_args.push_back(make_uniq<BoundConstantExpression>(
-			    Value(ntz ? string("yyyy-MM-dd HH:mm:ss")
-			              : DefaultDatetimePattern(input.context, children[i].second.id() == LogicalTypeId::DATE))));
-			if (ntz) {
-				strict_args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(6)));
-			}
-			auto strict = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_datetime"),
-			                                        std::move(strict_args));
-			cast = CoalesceOf(std::move(cast),
-			                  BoundCastExpression::AddCastToType(input.context, std::move(strict), children[i].second));
-		}
-		values.push_back(std::move(cast));
+		values.push_back(std::move(value));
 	}
 	if (corrupt_index.IsValid()) {
-		// the conditions of the fields: token present and the converted value NULL
-		ExprP bad;
-		idx_t failure = 0;
-		for (idx_t i = 0; i < children.size(); i++) {
-			if (i == corrupt_index.GetIndex()) {
-				continue;
-			}
-			auto converted_null =
-			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
-			converted_null->GetChildrenMutable().push_back(values[i]->Copy());
-			ExprP failed = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-			                                                     std::move(failures[failure++]), std::move(converted_null));
-			bad = bad ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(bad),
-			                                                  std::move(failed))
-			          : std::move(failed);
-		}
-		vector<ExprP> len_args;
-		len_args.push_back(fields->Copy());
-		ExprP count_mismatch =
-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_NOTEQUAL, Call(input.context, "len", std::move(len_args)),
-		                                      make_uniq<BoundConstantExpression>(Value::BIGINT(int64_t(token))));
-		if (bad) {
-			bad = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(count_mismatch),
-			                                            std::move(bad));
-		} else {
-			bad = std::move(count_mismatch);
-		}
-		values[corrupt_index.GetIndex()] =
-		    make_uniq<BoundCaseExpression>(std::move(bad), std::move(text), make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)));
+		// (an empty text and a comment are malformed records without a text)
+		auto record = make_uniq<BoundConjunctionExpression>(
+		    ExpressionType::CONJUNCTION_AND, bad->Copy(),
+		    BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, std::move(length),
+		                                      make_uniq<BoundConstantExpression>(Value::BIGINT(0))));
+		values[corrupt_index.GetIndex()] = make_uniq<BoundCaseExpression>(
+		    std::move(record), std::move(text), make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)));
 	}
 	auto row = BoundCastExpression::AddCastToType(input.context, Call(input.context, "row", std::move(values)), type);
+	if (fail_fast) {
+		ScalarFunction malformed(Identifier("spark_from_csv_malformed@@"), {LogicalType::BOOLEAN}, type,
+		                         [](DataChunk &args, ExpressionState &, Vector &result) {
+			                         throw InvalidInputException(
+			                             "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in "
+			                             "record parsing: [null].\nParse Mode: FAILFAST. To process malformed records as null "
+			                             "result, try setting the option 'mode' as 'PERMISSIVE'.");
+		                         });
+		malformed.SetFallible();
+		malformed.SetVolatile();
+		vector<ExprP> malformed_args;
+		malformed_args.push_back(bad->Copy());
+		row = make_uniq<BoundCaseExpression>(
+		    std::move(bad), BindSparkKernel(input.context, std::move(malformed), std::move(malformed_args)), std::move(row));
+	}
 	// a NULL input is a NULL struct (not a struct of NULL fields)
-	auto valid = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
-	valid->GetChildrenMutable().push_back(std::move(fields));
-	return make_uniq<BoundCaseExpression>(std::move(valid), std::move(row), make_uniq<BoundConstantExpression>(Value(type)));
+	return make_uniq<BoundCaseExpression>(is_null(std::move(fields), true), std::move(row),
+	                                      make_uniq<BoundConstantExpression>(Value(type)));
 }
 
 //! csv_write_line(fields, sep, quote, escape, nullValue, emptyValue, flags): one record as Spark's UnivocityGenerator
@@ -3296,6 +3877,235 @@ ExprP BindSharing(FunctionBindExpressionInput &input) {
 }
 
 } // namespace
+
+bool SparkBooleanOption(const vector<pair<string, string>> &options, const string &key, bool otherwise) {
+	auto value = SparkCsvOptions::Find(options, key);
+	if (!value) {
+		return otherwise;
+	}
+	if (!StringUtil::CIEquals(*value, "true") && !StringUtil::CIEquals(*value, "false")) {
+		throw InvalidInputException("For input string: \"%s\"", *value);
+	}
+	return StringUtil::CIEquals(*value, "true");
+}
+
+SparkJsonSyntax::SparkJsonSyntax(const vector<pair<string, string>> &options) {
+	comments = SparkBooleanOption(options, "allowcomments", false);
+	unquoted_names = SparkBooleanOption(options, "allowunquotedfieldnames", false);
+	single_quotes = SparkBooleanOption(options, "allowsinglequotes", true);
+	leading_zeros = SparkBooleanOption(options, "allownumericleadingzeros", false);
+	non_numeric = SparkBooleanOption(options, "allownonnumericnumbers", true);
+	any_escape = SparkBooleanOption(options, "allowbackslashescapinganycharacter", false);
+	control_characters = SparkBooleanOption(options, "allowunquotedcontrolchars", false);
+}
+
+bool SparkJsonElements(const char *data, idx_t size, const SparkJsonSyntax &syntax, vector<string_t> &elements) {
+	SparkJsonSanitizer reader(data, size);
+	reader.syntax = syntax;
+	bool objects = true;
+	try {
+		if (reader.Peek() != SparkJsonSanitizer::Token::ARRAY) {
+			return false;
+		}
+		string ignored;
+		reader.ReadArray([&]() {
+			objects = reader.Peek() == SparkJsonSanitizer::Token::OBJECT && objects;
+			auto start = reader.p;
+			ignored.clear();
+			reader.Raw(ignored, 1);
+			elements.emplace_back(start, NumericCast<uint32_t>(reader.p - start));
+		});
+	} catch (SparkJsonSanitizer::Malformed &) {
+		return false;
+	}
+	return objects;
+}
+
+struct SparkJsonInference::State {
+	State(ClientContext &context, const vector<pair<string, string>> &options, const string &mode,
+	      const string &corrupt_name)
+	    : options(context, options), types {this->options}, mode(mode), corrupt_name(corrupt_name) {
+	}
+
+	JsonInferenceOptions options;
+	JsonTypes types;
+	string mode, corrupt_name;
+	bool any = false;
+	JsonType root;
+
+	[[noreturn]] static void Malformed(const string &detail) {
+		throw InvalidInputException("Malformed records are detected in schema inference. Parse "
+		                            "Mode: FAILFAST. %s",
+		                            detail);
+	}
+
+	JsonType WithCorrupt(JsonType type) const {
+		if (mode == "FAILFAST") {
+			Malformed("Reasons: Failed to infer a common schema. Struct types are expected, but another type was found.");
+		}
+		if (mode == "DROPMALFORMED") {
+			return type;
+		}
+		auto position = type.fields.begin();
+		for (; position != type.fields.end() && position->first <= corrupt_name; position++) {
+			if (position->first == corrupt_name) {
+				return type;
+			}
+		}
+		type.fields.insert(position, make_pair(corrupt_name, JsonType(JsonType::Kind::STRING)));
+		return type;
+	}
+
+	//! compatibleRootType
+	JsonType Root(const JsonType &a, const JsonType &b) const {
+		using Kind = JsonType::Kind;
+		if (a.kind == Kind::ARRAY) {
+			return Root(a.fields[0].second, b);
+		}
+		if (b.kind == Kind::ARRAY) {
+			return Root(a, b.fields[0].second);
+		}
+		if (a.kind == Kind::STRUCT && b.kind != Kind::STRUCT) {
+			return b.kind == Kind::NONE ? a : WithCorrupt(a);
+		}
+		if (b.kind == Kind::STRUCT && a.kind != Kind::STRUCT) {
+			return a.kind == Kind::NONE ? b : WithCorrupt(b);
+		}
+		return types.Compatible(a, b);
+	}
+};
+
+SparkJsonInference::SparkJsonInference(ClientContext &context, const vector<pair<string, string>> &options,
+                                       const string &mode, const string &corrupt_name)
+    : state(make_uniq<State>(context, options, mode, corrupt_name)) {
+}
+SparkJsonInference::~SparkJsonInference() {
+}
+
+void SparkJsonInference::Add(const char *data, idx_t size) {
+	JsonType type;
+	SparkJsonSanitizer reader(data, size);
+	reader.syntax = state->options.syntax;
+	try {
+		reader.SkipSpace();
+		if (reader.p < reader.end) {
+			if (Utf8Proc::Analyze(data, size) == UnicodeType::INVALID) {
+				throw SparkJsonSanitizer::Malformed();
+			}
+			type = state->types.Infer(reader, 0);
+		}
+	} catch (SparkJsonSanitizer::Malformed &) {
+		if (state->mode == "FAILFAST") {
+			State::Malformed("com.fasterxml.jackson.core.JsonParseException");
+		}
+		if (state->mode == "DROPMALFORMED") {
+			return;
+		}
+		type = JsonType(JsonType::Kind::STRUCT);
+		type.fields.emplace_back(state->corrupt_name, JsonType(JsonType::Kind::STRING));
+	}
+	if (!state->any) {
+		state->any = true;
+		state->root = std::move(type);
+	} else if (!(type == state->root) || type.kind == JsonType::Kind::ARRAY) {
+		state->root = state->Root(state->root, type);
+	}
+}
+
+static LogicalType JsonLogicalType(const JsonType &type) {
+	switch (type.kind) {
+	case JsonType::Kind::BOOLEAN:
+		return LogicalType::BOOLEAN;
+	case JsonType::Kind::LONG:
+		return LogicalType::BIGINT;
+	case JsonType::Kind::DOUBLE:
+		return LogicalType::DOUBLE;
+	case JsonType::Kind::DECIMAL:
+		return LogicalType::DECIMAL(uint8_t(type.precision), uint8_t(type.scale));
+	case JsonType::Kind::TIMESTAMP:
+		return LogicalType::TIMESTAMP;
+	case JsonType::Kind::NTZ:
+		return SparkTimestampNtzType();
+	case JsonType::Kind::ARRAY:
+		return LogicalType::LIST(JsonLogicalType(type.fields[0].second));
+	case JsonType::Kind::STRUCT: {
+		child_list_t<LogicalType> fields;
+		for (auto &field : type.fields) {
+			fields.emplace_back(Identifier(field.first), JsonLogicalType(field.second));
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	default:
+		return LogicalType::VARCHAR;
+	}
+}
+
+child_list_t<LogicalType> SparkJsonInference::Finish() {
+	JsonType root(JsonType::Kind::STRUCT);
+	if (state->any) {
+		root = state->Root(root, state->root);
+	}
+	JsonType canonical;
+	child_list_t<LogicalType> result;
+	if (state->types.Canonical(root, canonical)) {
+		for (auto &field : canonical.fields) {
+			result.emplace_back(Identifier(field.first), JsonLogicalType(field.second));
+		}
+	}
+	return result;
+}
+
+static string SchemaTypeDDL(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::TIMESTAMP:
+		return IsNtzType(type) ? "TIMESTAMP_NTZ" : "TIMESTAMP_LTZ";
+	case LogicalTypeId::LIST:
+		return "ARRAY<" + SchemaTypeDDL(ListType::GetChildType(type)) + ">";
+	case LogicalTypeId::MAP:
+		return "MAP<" + SchemaTypeDDL(MapType::KeyType(type)) + ", " + SchemaTypeDDL(MapType::ValueType(type)) + ">";
+	case LogicalTypeId::STRUCT:
+		return "STRUCT<" + SparkSchemaDDL(StructType::GetChildTypes(type)) + ">";
+	case LogicalTypeId::VARCHAR:
+		return "STRING";
+	default:
+		return SparkTypeSQL(type);
+	}
+}
+
+string SparkSchemaDDL(const child_list_t<LogicalType> &columns) {
+	string result;
+	for (auto &column : columns) {
+		result += (result.empty() ? "`" : ", `") +
+		          StringUtil::Replace(column.first.GetIdentifierName(), "`", "``") + "`: " + SchemaTypeDDL(column.second);
+	}
+	return result;
+}
+
+void SparkCheckColumnNames(ClientContext &context, const child_list_t<LogicalType> &columns) {
+	bool case_sensitive = SparkConfBool(context, "spark.sql.caseSensitive");
+	std::function<void(const LogicalType &)> check_type;
+	auto check = [&](const child_list_t<LogicalType> &fields) {
+		unordered_set<string> seen;
+		for (auto &field : fields) {
+			auto name = field.first.GetIdentifierName();
+			name = case_sensitive ? name : StringUtil::Lower(name);
+			if (!seen.insert(name).second) {
+				throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
+				                      "name or rename the existing column.",
+				                      name);
+			}
+			check_type(field.second);
+		}
+	};
+	check_type = [&](const LogicalType &type) {
+		if (type.id() == LogicalTypeId::STRUCT) {
+			check(StructType::GetChildTypes(type));
+		} else if (type.id() == LogicalTypeId::LIST) {
+			check_type(ListType::GetChildType(type));
+		}
+	};
+	check(columns);
+}
 
 void RegisterSparkFormats(ExtensionLoader &loader) {
 	RegisterFallible(loader, Dispatch("from_json", BindSharing<BindFromJson>));
