@@ -2390,6 +2390,14 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				continue;
 			}
 		}
+		// FROM `range`(...), and IDENTIFIER('range')(...) (RewriteGrammarForms): a quoted name of a table-valued function
+		if (i + 2 < ts.size() && ts[i + 1].type == TokenType::IDENTIFIER && !IsWord(ts[i + 1]) && OpAt(ts, i + 2, "(") &&
+		    (WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN") || WordAt(ts, i, "LATERAL"))) {
+			auto name = LiteralText(ts[i + 1]);
+			if (StringUtil::CIEquals(name, "range") || IsGenerator(name)) {
+				ts[i + 1].text = name;
+			}
+		}
 		// FROM range(...) / JOIN range(...) / a FROM-list `, range(...)` / LATERAL range(...): Spark's range has a
 		// column named id
 		// (the cheap tests first: InFromList walks back through the statement)
@@ -5074,6 +5082,12 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				throw BinderException("[IDENTIFIER_TOO_MANY_NAME_PARTS] %s is not a valid identifier as it has more "
 				                      "than 2 name parts.",
 				                      StringUtil::Join(quoted_parts, "."));
+			}
+			if (!after_dot && parts.size() == 3 && StringUtil::CIEquals(parts[0], "spark_catalog")) {
+				parts.erase(parts.begin()); // (as RewriteQualifiers does for a name written out)
+			}
+			if (!after_dot && parts.size() == 2 && StringUtil::CIEquals(parts[0], "default")) {
+				parts[0] = "main";
 			}
 			Tokens name;
 			for (auto &p : parts) {

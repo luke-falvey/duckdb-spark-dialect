@@ -278,7 +278,7 @@ agree, as Spark 3.5 raises many errors without one), and with it the **SQLSTATE*
 (`test/spark35_error_classes.json`, generated from Spark's `error-classes.json` by `scripts/gen_error_classes.py`; a
 class Spark 3.5 does not define never agrees). The **generated column names** of unaliased expressions are compared in
 both dialects like the names the user chose. Differences of either kind that remain are expected failures with the
-ids `names-open` / `error-class-open` (group G of the scoreboard). Files marked `-- @exact` compare numbers exactly (no tolerance, `-0.0`
+ids `names-*` / `error-class-open` (group G of the scoreboard). Files marked `-- @exact` compare numbers exactly (no tolerance, `-0.0`
 and `NaN` apart). Settings apply per file (`-- @config k=v`), per case (`-- @set`), as a product (`-- @matrix`) or
 for a whole run (`--config k=v`); every setting is set in Spark and, with the same `SET`, in the dialect. A case that
 fails in a known way is an expected failure (`XFAIL`, an entry of `test/xfail.toml`); a case that starts to pass is an
@@ -468,7 +468,6 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - Duplicate output names of a derived table are kept (`x`, `x`) except in one shape: a `LATERAL` join of subqueries
   that repeat a name through `*` (`join-lateral.sql` 40; upstream U12). A struct field with the empty name keeps a
   placeholder name in the result type (`struct(1 AS ``)`; upstream U4).
-- One `IDENTIFIER()` form (`names-open`, planned).
 
 **Name resolution and error classes.**
 
@@ -485,9 +484,10 @@ join's `ON` clause, which the dialect runs with standard semantics.
   Those found have a Spark-checked example in [known_differences.toml](test/fuzz/known_differences.toml) or are listed
   under "Residuals" in [signoff.md](docs/plans/spark-parity/signoff.md).
 
-**Wrong results that are known.** One rare shape is left: under ANSI or in `try_cast`, a `UNION ALL` whose branches are
-widened to a `DECIMAL` of more than 18 digits, cast to `INT` or less. Spark truncates a value read from a table and
-rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dialect rounds both.
+**Wrong results that are known.** One rare shape is left: under ANSI or in `try_cast`, a value that a CTE, a side of a join
+or an `array(...)` widens from at most 18 digits to a `DECIMAL` of more than 18, cast to `INT` or less by the query around it.
+Spark truncates it, the dialect rounds it through a double (9.99999999999999999 is 9 or 10). In a `UNION ALL` branch with
+`ORDER BY ... LIMIT` below a `WHERE` it is the reverse.
 
 **Syntax and settings.**
 

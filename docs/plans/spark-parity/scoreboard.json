@@ -73,19 +73,18 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 2,
-      "ids": 2,
-      "cases": 2,
+      "entries": 1,
+      "ids": 1,
+      "cases": 1,
       "by_id": {
-        "error-class-spark-internal-error": 1,
-        "names-open": 1
+        "error-class-spark-internal-error": 1
       }
     }
   },
   "xfail": {
-    "entries": 59,
-    "ids": 26,
-    "cases": 196
+    "entries": 58,
+    "ids": 25,
+    "cases": 195
   },
   "run": {
     "spark": {

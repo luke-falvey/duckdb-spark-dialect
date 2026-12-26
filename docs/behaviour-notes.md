@@ -99,8 +99,7 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   than UTC (its instant shown in the session zone, out of a DST gap). The Python relation API (`con.sql(...).columns`)
   binds without that step and reports the names as parsed (U7); `CREATE TABLE / VIEW ... AS` keeps them too. Names that
   still differ are expected failures under `names-*` ids: engine limits (an empty name, duplicate names of a derived
-  table), names Spark derives from resolution (bare outer references, `outer(...)`, implicit casts of columns), and
-  the remaining forms of `names-open`. A
+  table), and names Spark derives from resolution (bare outer references, `outer(...)`, implicit casts of columns). A
   generated name that is a plain identifier is an alias like any other: as in DuckDB, a `WHERE` clause can refer to
   it, where Spark raises `UNRESOLVED_COLUMN` (only for a name no column of the `FROM` clause has). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
