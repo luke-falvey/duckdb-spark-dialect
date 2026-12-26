@@ -31,6 +31,7 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `kernel:spark_void_item` | CUSTOM | GetArrayItem over CreateArray of NULLs (computeNullabilityFromArray, ANSI) | GetArrayItem complexTypeExtractors.scala:236; CreateArray complexTypeCreator.scala:62 |
 | `kernel:spark_nullable_value` | ALWAYS | ElementAt (SplitPart's replacement: nullable, its default '' aside) | ElementAt collectionOperations.scala:2302; SplitPart stringExpressions.scala:3147 |
 | `kernel:spark_null_test_operand` | CHILDREN | the user's null-test operand marker (an identity) | — |
+| `kernel:spark_reread` | FIRST | an argument the dialect reads again (an identity) | — |
 | `kernel:spark_null_map_key_lookup` | CHILDREN | a lookup in a constant map with a NULL key (an identity; NullMapKeyLookupPlan) | — |
 | `kernel:spark_size` | NEVER | Size, legacySizeOfNull (ANSI off, spark.sql.legacy.sizeOfNull=true) | Size collectionOperations.scala:110 |
 | `kernel:spark_size_ansi` | CHILDREN | Size (ANSI on, or spark.sql.legacy.sizeOfNull=false) | Size collectionOperations.scala:110 |

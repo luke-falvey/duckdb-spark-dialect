@@ -24598,6 +24598,29 @@ static bool GuardableOperand(const Expression &expr, bool conditional, ClientCon
 	return !FoldScalar(*context, expr, value);
 }
 
+//! Whether evaluating `expr` twice gives the same value: nothing volatile in it but error(...) and spark_eval_discard, the
+//! dialect's own calls that DuckDB only must not fold or drop (slice, array_repeat). array_repeat(1, n) = slice(a, i, 1)
+//! computes no slice for a NULL n, live 3.5.10
+static bool RepeatableOperand(const Expression &expr) {
+	if (!expr.IsVolatile()) {
+		return true;
+	}
+	bool repeatable = true;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &function = expr.Cast<BoundFunctionExpression>().Function();
+		auto &name = function.GetName().GetIdentifierName();
+		repeatable = function.GetStability() != FunctionStability::VOLATILE || name == "error" ||
+		             name == "spark_eval_discard";
+	}
+	idx_t volatile_children = 0;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		volatile_children += child.IsVolatile() ? 1 : 0;
+		repeatable = repeatable && RepeatableOperand(child);
+	});
+	// (volatile by itself, no function: not known to repeat)
+	return repeatable && (volatile_children > 0 || expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION);
+}
+
 static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<const Expression *> &eager,
                              bool conditional = false, ClientContext *context = nullptr) {
 	// (a foldable operand's verdict evaluates it: once per operand)
@@ -24687,7 +24710,7 @@ static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<c
 		}
 		bool repeatable = true;
 		for (idx_t j = 0; j < i; j++) {
-			repeatable = repeatable && !operands[j]->IsVolatile() && !ContainsSubquery(*operands[j]);
+			repeatable = repeatable && RepeatableOperand(*operands[j]) && !ContainsSubquery(*operands[j]);
 		}
 		if (!repeatable) {
 			break;
@@ -24780,7 +24803,7 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		// the guard repeats the children before it: each must give the same value again
 		bool repeatable = true;
 		for (idx_t j = 0; j < i; j++) {
-			repeatable = repeatable && !(*children)[j]->IsVolatile();
+			repeatable = repeatable && RepeatableOperand(*(*children)[j]);
 		}
 		if (!repeatable) {
 			break;
@@ -25020,6 +25043,11 @@ static void CseCount(const Expression &expr, CseCounts &counts) {
 		// subexpression, evaluated for every row: si * transform(ai, x -> 0)[20] is NULL for a NULL si; live 3.5.10)
 		if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index(") && !func.GetChildren().empty()) {
 			CseCount(*func.GetChildren()[0], counts);
+			return;
+		}
+		// (and what a call's form in the dialect reads again, BindReread: ns || overlay(split_part(s, ',', z) PLACING 'x'
+		// FROM 1) computes no split_part for a NULL ns; live 3.5.10)
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_reread(")) {
 			return;
 		}
 		// (and months_between outside UTC, months_between_impl(a, b, round, shift(a), shift(b)), reads both timestamps
@@ -26349,7 +26377,7 @@ static void LazyCoalescePlan(Builder &b, LogicalOperator &op, int64_t &serial) {
 }
 
 
-//! spark_null_test_operand(x) -> x, everywhere in the plan
+//! spark_null_test_operand(x) -> x and spark_reread(x) -> x, everywhere in the plan
 static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 	ExpressionIterator::EnumerateChildren(*expr,
 	                                      [&](unique_ptr<Expression> &child) { StripNullTestOperandMarker(child); });
@@ -26358,7 +26386,10 @@ static void StripNullTestOperandMarker(unique_ptr<Expression> &expr) {
 	}
 	auto &func = expr->Cast<BoundFunctionExpression>();
 	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
-	if (kernel && StringUtil::StartsWith(kernel->key, "spark_null_test_operand(") && func.GetChildren().size() == 1) {
+	if (kernel &&
+	    (StringUtil::StartsWith(kernel->key, "spark_null_test_operand(") ||
+	     StringUtil::StartsWith(kernel->key, "spark_reread(")) &&
+	    func.GetChildren().size() == 1) {
 		auto alias = expr->GetAlias();
 		expr = std::move(func.GetChildrenMutable()[0]);
 		if (!alias.empty()) {
@@ -36822,13 +36853,35 @@ ExprP BindSize(FunctionBindExpressionInput &input) {
 	return size;
 }
 
+unique_ptr<BaseStatistics> PassThroughStatistics(ClientContext &, FunctionStatisticsInput &input);
+
+//! x, an argument the dialect's form of one Spark call reads again (overlay's string, reverse's array, for its length):
+//! marked spark_reread, so that CseCount takes it for no repeated subexpression; the marker is stripped at the end of
+//! SparkPreOptimize. One that cannot raise needs no marker: only what can is hoisted
+ExprP Reread(Builder &b, ExprP value) {
+	if (!value->CanThrow() || value->IsFoldable()) {
+		return value;
+	}
+	auto type = value->GetReturnType();
+	ScalarFunction marker(Identifier("spark_reread"), {type}, type, NullItemKernel);
+	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	marker.SetStatisticsCallback(PassThroughStatistics);
+	return b.Kernel(marker, std::move(value));
+}
+
+ExprP BindReread(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "reread", 1, 1);
+	Builder b(input.context);
+	return Reread(b, Arg(input, 0));
+}
+
 ExprP BindReverse(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "reverse", 1, 1);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
 	if (type.id() == LogicalTypeId::LIST) {
-		auto length = b.Call("len", e->Copy());
+		auto length = b.Call("len", Reread(b, e->Copy()));
 		vector<ExprP> slice_args;
 		slice_args.push_back(std::move(e));
 		slice_args.push_back(std::move(length));
@@ -41289,6 +41342,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"check_arg", BindCheckArg},
 	    {"elem_interval_check", BindElemIntervalCheck},
 	    {"null_type_check", BindNullTypeCheck},
+	    {"reread", BindReread},
 	    {"spark_call_mark",
 	     [](FunctionBindExpressionInput &input) {
 		     // spark_call_mark(<the CASE of a call that is no conditional in Spark>): marked, SparkCallCase
