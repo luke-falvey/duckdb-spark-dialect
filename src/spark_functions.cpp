@@ -8642,7 +8642,7 @@ static const SparkKernelData *KernelOf(const Expression &expr) {
 //! COLUMN: that of a column or a lambda's variable, known once the plan is (DecimalFormPlan). An expression without a rule here is
 //! read as a LONG, which is the exact conversion
 bool IsSparkConstructor(const Expression &expr);
-static DecimalForm SparkDecimalForm(const Expression &expr);
+static DecimalForm SparkDecimalForm(const Expression &expr, bool wide_columns = false);
 
 //! AS_BIG_DECIMAL where every value of the constructor array(...) / map(...) `list` is one
 static DecimalForm DecimalFormOfElements(const Expression &list) {
@@ -8735,7 +8735,8 @@ static DecimalForm DecimalFormOfItem(const Expression &expr, const vector<const 
 	return IsSparkConstructor(*lists[1]) ? DecimalFormOfElements(*lists[1]) : DecimalForm::AS_LONG;
 }
 
-static DecimalForm SparkDecimalForm(const Expression &expr) {
+//! `wide_columns`: a column of more than 18 digits is a COLUMN too (a projection below can hold LONGs in it)
+static DecimalForm SparkDecimalForm(const Expression &expr, bool wide_columns) {
 	auto &type = expr.GetReturnType();
 	// more digits than a LONG holds
 	bool big = IsDecimal(type) && DecimalType::GetWidth(type) > 18;
@@ -8746,12 +8747,13 @@ static DecimalForm SparkDecimalForm(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF ||
 	    expr.GetExpressionClass() == ExpressionClass::BOUND_REF ||
 	    expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA_REF) {
-		return big ? DecimalForm::AS_BIG_DECIMAL : DecimalForm::COLUMN;
+		bool wide = wide_columns && expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+		return big && !wide ? DecimalForm::AS_BIG_DECIMAL : DecimalForm::COLUMN;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
 	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
 		// (the two parses of a string's cast, see SparkCast; a user's coalesce is taken apart by FractionDropped)
-		return SparkDecimalForm(*expr.Cast<BoundOperatorExpression>().GetChildren()[0]);
+		return SparkDecimalForm(*expr.Cast<BoundOperatorExpression>().GetChildren()[0], wide_columns);
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !IsDecimal(type)) {
 		return unknown;
@@ -8770,7 +8772,7 @@ static DecimalForm SparkDecimalForm(const Expression &expr) {
 	if (BoundCastExpression::IsCast(expr)) {
 		if (IsDecimal(child_type)) {
 			// (Decimal.changePrecision: a LONG stays one while its digits allow it)
-			return SparkDecimalForm(*children[0]);
+			return SparkDecimalForm(*children[0], wide_columns);
 		}
 		if (children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 			auto &parsed = children[0]->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
@@ -8788,7 +8790,7 @@ static DecimalForm SparkDecimalForm(const Expression &expr) {
 		int scale = -1;
 		for (auto &child : children) {
 			auto &operand = child->GetReturnType();
-			auto form = SparkDecimalForm(*child);
+			auto form = SparkDecimalForm(*child, wide_columns);
 			int s = IsDecimal(operand) ? DecimalType::GetScale(operand) : 0;
 			as_long = as_long && form != DecimalForm::AS_BIG_DECIMAL && (scale < 0 || s == scale);
 			column = column || form == DecimalForm::COLUMN;
@@ -8804,11 +8806,11 @@ static DecimalForm SparkDecimalForm(const Expression &expr) {
 	if (IsDecimal(child_type) && (SAME.count(name) || starts("spark_cast_error@@") || starts("spark_decimal_result") ||
 	                              starts("spark_nullable_value(") || starts("spark_ansi_null_check(") ||
 	                              starts("spark_not_nullable(") || starts("spark_typed_literal"))) {
-		return SparkDecimalForm(*children[0]);
+		return SparkDecimalForm(*children[0], wide_columns);
 	}
 	if (name == "greatest" || name == "least") {
 		for (auto &child : children) {
-			if (SparkDecimalForm(*child) != DecimalForm::AS_BIG_DECIMAL) {
+			if (SparkDecimalForm(*child, wide_columns) != DecimalForm::AS_BIG_DECIMAL) {
 				return unknown;
 			}
 		}
@@ -8848,7 +8850,7 @@ static DecimalForm SparkDecimalForm(const Expression &expr) {
 			auto field = children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
 			for (idx_t i = 0; i < pack.GetChildren().size(); i++) {
 				if (StringUtil::CIEquals(StructType::GetChildName(pack.GetReturnType(), i).GetIdentifierName(), field)) {
-					return SparkDecimalForm(*pack.GetChildren()[i]);
+					return SparkDecimalForm(*pack.GetChildren()[i], wide_columns);
 				}
 			}
 		}
@@ -8939,15 +8941,32 @@ static ExprP FractionDropped(Builder &b, ExprP e, const LogicalType &source, con
 		return b.Call("trunc", std::move(e));
 	}
 	if (width > 18 && SparkDecimalForm(*e) == DecimalForm::AS_BIG_DECIMAL) {
+		if (SparkDecimalForm(*e, true) == DecimalForm::COLUMN && !e->IsVolatile()) {
+			// (DecimalFormPlan finds where the column's values are LONGs)
+			b.context.registered_state->GetOrCreate<SparkDecimalColumnState>("spark_decimal_column");
+			ScalarFunction mark(Identifier("spark_wide_decimal_column"), {source}, source, DecimalMarkKernel);
+			mark.SetStatisticsCallback([](ClientContext &, FunctionStatisticsInput &input) {
+				return input.child_stats[0].ToUnique();
+			});
+			e = b.Kernel(mark, std::move(e));
+		}
 		return b.Call("trunc", InternalDoubleCast(b.context, std::move(e), false));
 	}
 	return CompactFractionDropped(b, std::move(e), LogicalType::DECIMAL(width > 18 ? 38 : 18, 0));
 }
 
-static void CollectColumnRefs(const Expression &expr, vector<ColumnBinding> &out);
+//! The columns `expr` reads, and whether each has more than 18 digits
+static void DecimalColumnRefs(const Expression &expr, vector<pair<ColumnBinding, bool>> &out) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &type = expr.GetReturnType();
+		out.emplace_back(expr.Cast<BoundColumnRefExpression>().Binding(), IsDecimal(type) && DecimalType::GetWidth(type) > 18);
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { DecimalColumnRefs(child, out); });
+}
 
-//! Whether column `column` of `op` holds BigDecimals (false where one of its values is a LONG)
-static bool ColumnIsBigDecimal(LogicalOperator &op, idx_t column, idx_t depth = 0);
+//! Whether column `column` of `op` holds BigDecimals (false where one of its values is a LONG). `wide`: it has more than
+//! 18 digits, and a LONG only where a projection or a UNION ALL's input widens one
+static bool ColumnIsBigDecimal(LogicalOperator &op, idx_t column, bool wide, idx_t depth = 0);
 
 //! What DecimalFormPlan builds with: a UNION ALL's input may need a projection of its own
 struct DecimalFormBuilder : public Builder {
@@ -8957,12 +8976,12 @@ struct DecimalFormBuilder : public Builder {
 };
 
 //! Whether column `column` of `op` comes from a UNION ALL of rows that hold a LONG and rows that hold a BigDecimal
-static bool IsMixedUnionColumn(LogicalOperator &op, idx_t column, idx_t depth = 0) {
+static bool IsMixedUnionColumn(LogicalOperator &op, idx_t column, bool wide, idx_t depth = 0) {
 	if (depth > 64) {
 		return false;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
-		return op.Cast<LogicalFilter>().projection_map.empty() && IsMixedUnionColumn(*op.children[0], column, depth + 1);
+		return op.Cast<LogicalFilter>().projection_map.empty() && IsMixedUnionColumn(*op.children[0], column, wide, depth + 1);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		auto &projection = op.Cast<LogicalProjection>();
@@ -8974,7 +8993,7 @@ static bool IsMixedUnionColumn(LogicalOperator &op, idx_t column, idx_t depth = 
 		auto bindings = projection.children[0]->GetColumnBindings();
 		for (idx_t i = 0; i < bindings.size(); i++) {
 			if (bindings[i] == binding) {
-				return IsMixedUnionColumn(*projection.children[0], i, depth + 1);
+				return IsMixedUnionColumn(*projection.children[0], i, wide, depth + 1);
 			}
 		}
 		return false;
@@ -8984,7 +9003,7 @@ static bool IsMixedUnionColumn(LogicalOperator &op, idx_t column, idx_t depth = 
 	}
 	bool any = false;
 	for (auto &child : op.children) {
-		any = any || ColumnIsBigDecimal(*child, column, depth + 1) || IsMixedUnionColumn(*child, column, depth + 1);
+		any = any || ColumnIsBigDecimal(*child, column, wide, depth + 1) || IsMixedUnionColumn(*child, column, wide, depth + 1);
 	}
 	return any;
 }
@@ -9016,7 +9035,9 @@ static ColumnBinding AddDecimalFormColumn(Binder &binder, LogicalOperator &op, i
 		return ColumnBinding(setop.table_index, ProjectionIndex(setop.column_count - 1));
 	}
 	auto &projection = op.Cast<LogicalProjection>();
-	if (IsMixedUnionColumn(op, column)) {
+	auto &type = projection.expressions[column]->GetReturnType();
+	bool wide = IsDecimal(type) && DecimalType::GetWidth(type) > 18;
+	if (IsMixedUnionColumn(op, column, wide)) {
 		auto &binding = projection.expressions[column]->Cast<BoundColumnRefExpression>().Binding();
 		auto bindings = projection.children[0]->GetColumnBindings();
 		idx_t below = 0;
@@ -9027,7 +9048,7 @@ static ColumnBinding AddDecimalFormColumn(Binder &binder, LogicalOperator &op, i
 		    LogicalType::BOOLEAN, AddDecimalFormColumn(binder, *projection.children[0], below)));
 	} else {
 		projection.expressions.push_back(
-		    make_uniq<BoundConstantExpression>(Value::BOOLEAN(ColumnIsBigDecimal(op, column))));
+		    make_uniq<BoundConstantExpression>(Value::BOOLEAN(ColumnIsBigDecimal(op, column, wide))));
 	}
 	return ColumnBinding(projection.table_index, ProjectionIndex(projection.expressions.size() - 1));
 }
@@ -9035,14 +9056,14 @@ static ColumnBinding AddDecimalFormColumn(Binder &binder, LogicalOperator &op, i
 //! For `value`, which reads one column, of a UNION ALL that mixes the forms: the BOOLEAN that tells a row's form, or
 //! nullptr
 static ExprP MixedUnionForm(Binder &binder, LogicalOperator &op, const Expression &value) {
-	vector<ColumnBinding> refs;
-	CollectColumnRefs(value, refs);
-	if (refs.size() != 1 || op.children.size() != 1 || SparkDecimalForm(value) != DecimalForm::COLUMN) {
+	vector<pair<ColumnBinding, bool>> refs;
+	DecimalColumnRefs(value, refs);
+	if (refs.size() != 1 || op.children.size() != 1 || SparkDecimalForm(value, true) != DecimalForm::COLUMN) {
 		return nullptr;
 	}
 	auto bindings = op.children[0]->GetColumnBindings();
 	for (idx_t i = 0; i < bindings.size(); i++) {
-		if (bindings[i] == refs[0] && IsMixedUnionColumn(*op.children[0], i)) {
+		if (bindings[i] == refs[0].first && IsMixedUnionColumn(*op.children[0], i, refs[0].second)) {
 			return make_uniq<BoundColumnRefExpression>(LogicalType::BOOLEAN, AddDecimalFormColumn(binder, *op.children[0], i));
 		}
 	}
@@ -9052,21 +9073,32 @@ static ExprP MixedUnionForm(Binder &binder, LogicalOperator &op, const Expressio
 //! `variables`: the enclosing lambda's variables that hold BigDecimals, by their index in its body
 static bool IsBigDecimal(LogicalOperator &op, const Expression &expr, idx_t depth,
                          const vector<bool> *variables = nullptr) {
-	auto form = SparkDecimalForm(expr);
+	auto form = SparkDecimalForm(expr, true);
 	if (form != DecimalForm::COLUMN) {
 		return form == DecimalForm::AS_BIG_DECIMAL;
 	}
 	// a BigDecimal operand makes the sum one; every other operation read as COLUMN has the one operand
-	vector<ColumnBinding> refs;
-	CollectColumnRefs(expr, refs);
+	vector<pair<ColumnBinding, bool>> refs;
+	DecimalColumnRefs(expr, refs);
 	for (auto &ref : refs) {
 		bool found = false;
+		if (ref.second && op.type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		    op.type != LogicalOperatorType::LOGICAL_FILTER && op.children.size() == 1) {
+			// (only a projection and a filter go below a UNION ALL: an aggregate reads its rows)
+			auto below = op.children[0].get();
+			while (below->type == LogicalOperatorType::LOGICAL_FILTER) {
+				below = below->children[0].get();
+			}
+			if (below->type == LogicalOperatorType::LOGICAL_UNION) {
+				return true;
+			}
+		}
 		for (auto &child : op.children) {
 			auto bindings = child->GetColumnBindings();
 			for (idx_t i = 0; i < bindings.size() && !found; i++) {
-				if (bindings[i] == ref) {
+				if (bindings[i] == ref.first) {
 					found = true;
-					if (ColumnIsBigDecimal(*child, i, depth + 1)) {
+					if (ColumnIsBigDecimal(*child, i, ref.second, depth + 1)) {
 						return true;
 					}
 				}
@@ -9085,9 +9117,9 @@ static bool IsBigDecimal(LogicalOperator &op, const Expression &expr, idx_t dept
 	return big_variable;
 }
 
-static bool ColumnIsBigDecimal(LogicalOperator &op, idx_t column, idx_t depth) {
+static bool ColumnIsBigDecimal(LogicalOperator &op, idx_t column, bool wide, idx_t depth) {
 	if (depth > 64) {
-		return false;
+		return wide;
 	}
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_PROJECTION: {
@@ -9098,14 +9130,17 @@ static bool ColumnIsBigDecimal(LogicalOperator &op, idx_t column, idx_t depth) {
 		auto &filter = op.Cast<LogicalFilter>();
 		if (!filter.projection_map.empty()) {
 			if (column >= filter.projection_map.size()) {
-				return false;
+				return wide;
 			}
 			column = filter.projection_map[column].GetIndex();
 		}
-		return ColumnIsBigDecimal(*op.children[0], column, depth + 1);
+		return ColumnIsBigDecimal(*op.children[0], column, wide, depth + 1);
 	}
 	case LogicalOperatorType::LOGICAL_EXPRESSION_GET: {
 		// VALUES: every row's literal (a value read as a LONG leaves the column one)
+		if (wide) {
+			return true;
+		}
 		auto &get = op.Cast<LogicalExpressionGet>();
 		for (auto &row : get.expressions) {
 			if (column >= row.size() || SparkDecimalForm(*row[column]) != DecimalForm::AS_BIG_DECIMAL) {
@@ -9116,16 +9151,16 @@ static bool ColumnIsBigDecimal(LogicalOperator &op, idx_t column, idx_t depth) {
 	}
 	case LogicalOperatorType::LOGICAL_UNION:
 		if (!op.Cast<LogicalSetOperation>().setop_all) {
-			return false; // (the rows of a UNION go through an aggregate)
+			return wide; // (the rows of a UNION go through an aggregate)
 		}
 		for (auto &child : op.children) {
-			if (!ColumnIsBigDecimal(*child, column, depth + 1)) {
+			if (!ColumnIsBigDecimal(*child, column, wide, depth + 1)) {
 				return false;
 			}
 		}
 		return !op.children.empty();
 	default:
-		return false; // a table's, an aggregate's, a join's or a sort's row holds the LONG
+		return wide; // a table's, an aggregate's, a join's or a sort's row holds the LONG where the digits fit one
 	}
 }
 
@@ -9201,6 +9236,24 @@ static void DecimalFormExpression(DecimalFormBuilder &b, LogicalOperator &op, Ex
 	auto &children = expr->Cast<BoundFunctionExpression>().GetChildrenMutable();
 	for (auto &child : children) {
 		auto kernel = KernelOf(*child);
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_wide_decimal_column(")) {
+			auto value = std::move(child->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
+			if (variables || IsBigDecimal(op, *value, 0)) {
+				child = std::move(value);
+				continue;
+			}
+			// (a LONG while it has at most 18 digits: its fraction is dropped before the DOUBLE)
+			auto type = value->GetReturnType();
+			auto bound = Value::DECIMAL(Hugeint::POWERS_OF_TEN[18] - hugeint_t(1), 38, DecimalType::GetScale(type));
+			auto exact = b.Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, b.Call("abs", b.Cast(value->Copy(), bound.type())),
+			                       b.Constant(bound));
+			auto whole = b.Case(std::move(exact), b.Cast(b.Call("trunc", value->Copy()), type), value->Copy());
+			if (auto form = MixedUnionForm(b.binder, op, *value)) {
+				whole = b.Case(std::move(form), std::move(value), std::move(whole));
+			}
+			child = std::move(whole);
+			continue;
+		}
 		if (!kernel || !StringUtil::StartsWith(kernel->key, "spark_decimal_column(")) {
 			continue;
 		}

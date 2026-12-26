@@ -343,13 +343,6 @@ config = ""
 cases = [40]
 
 [[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [25]
-
-[[xfail]]
 id = "duckdb-zero-column-result"
 reason = "a quoted regex column name that matches no column (spark.sql.parser.quotedRegexColumnNames=true, `(e|f)`): Spark selects zero columns (an empty schema, one empty row per input row; Spark expert, live 3.5.10), DuckDB has no result without columns (src/planner/binder/expression/bind_star_expression.cpp, Binder::ExpandStarExpression: a star or COLUMNS that expands to no column raises \"resulted in an empty set of columns\", and a SELECT list cannot be empty): upstream U16 (docs/plans/spark-parity/upstream_drafts.md)"
 file = "spark_corpus__query_regex_column.sql"
