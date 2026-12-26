@@ -148,6 +148,8 @@ class FileFixtures:
 
 
 class SparkOracle:
+    files = FileFixtures()  # (one Spark session in a process)
+
     def __init__(self, warehouse=None):
         use_utc()
         # The oracle is the pip-installed PySpark on the local file system: a SPARK_HOME would launch another Spark
@@ -170,7 +172,6 @@ class SparkOracle:
         if not hasattr(self, "replay"):
             self.replay = []
             self.restarts = 0
-            self.files = FileFixtures()
             # settings applied with set_conf, applied again to the new session of a restart (a JVM killed by one
             # statement must not leave the rest of a file recorded under the default settings)
             self.conf = {}
