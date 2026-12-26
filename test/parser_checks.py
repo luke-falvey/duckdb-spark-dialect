@@ -94,11 +94,11 @@ _ONE = _FIXTURES / "one"
 _NEW = "create table t (id int) using parquet location '/nonexistent/spark_dialect_location'"
 _LOCATION_ERROR = ("error", "[UNSUPPORTED_FEATURE] The feature is not supported: ")
 LOCATION = [
-    ("existing_files", [], f"create table t (id int) using csv location '{_FILES}'", _LOCATION_ERROR),
-    ("existing_file_uri", [], f"create table t (id int) using csv location 'file://{_FILES}/arrays.sql'"
-     if (_FILES / "arrays.sql").exists() else f"create table t (id int) using csv location 'file://{_FILES}'",
+    ("existing_files", [], f"create table t (id int) using orc location '{_FILES}'", _LOCATION_ERROR),
+    ("existing_file_uri", [], f"create table t (id int) using orc location 'file://{_FILES}/arrays.sql'"
+     if (_FILES / "arrays.sql").exists() else f"create table t (id int) using orc location 'file://{_FILES}'",
      _LOCATION_ERROR),
-    ("existing_path_option", [], f"create table t (id int) using csv options (header 'true', path '{_FILES}')",
+    ("existing_path_option", [], f"create table t (id int) using orc options (path '{_FILES}')",
      _LOCATION_ERROR),
     ("as_select", [], "create table t using parquet location '/nonexistent/x' as select 1 as id", _LOCATION_ERROR),
     ("no_columns", [], "create table t using parquet location '/nonexistent/x'", ("error", "[UNABLE_TO_INFER_SCHEMA]")),
@@ -107,16 +107,21 @@ LOCATION = [
     ("definition", [_NEW], "show columns in t", [["id"]]),
     ("select", [_NEW], "select * from t", []),
     ("subquery", [_NEW], "select 1 where exists (select * from t)", []),
-    ("select_csv", [_NEW.replace("parquet", "csv")], "select * from t", _LOCATION_ERROR),
+    ("select_orc", [_NEW.replace("parquet", "orc")], "select * from t", _LOCATION_ERROR),
     ("rowid", [_NEW], "select rowid from t", _LOCATION_ERROR, ["spark"]),
     ("insert", [_NEW], "insert into t values (1)", _LOCATION_ERROR),
     ("insert_overwrite", [_NEW], "insert overwrite t values (1)", _LOCATION_ERROR),
     ("view", [_NEW, "create temporary view v as select * from t"], "select * from v", []),
-    ("view_csv", [_NEW.replace("parquet", "csv"), "create temporary view v as select * from t"], "select * from v",
+    ("view_orc", [_NEW.replace("parquet", "orc"), "create temporary view v as select * from t"], "select * from v",
      _LOCATION_ERROR),
+    ("select_csv", [_NEW.replace("parquet", "csv")], "select * from t", []),
+    ("insert_csv", [_NEW.replace("parquet", "csv")], "insert into t values (1)", _LOCATION_ERROR),
+    ("direct_csv_empty", [], f"select * from csv.`{_FIXTURES}/text/basic/empty.csv`", _LOCATION_ERROR),
+    ("csv_zone", [f"create temporary view v (a timestamp) using csv options (path '{_FIXTURES}/text/basic/a.csv', "
+                  "timeZone 'Asia/Tokyo')"], "select * from v", _LOCATION_ERROR),
     # files whose reading is not emulated: an error, never other rows than Spark's
     ("direct_remote", [], "select * from parquet.`s3://bucket/x`", _LOCATION_ERROR),
-    ("direct_csv", [], f"select * from csv.`{_FILES}`", _LOCATION_ERROR),
+    ("direct_orc", [], f"select * from orc.`{_FILES}`", _LOCATION_ERROR),
     ("file_name_join", [], f"select input_file_name() from parquet.`{_ONE}` a join parquet.`{_ONE}` b using (id)",
      _LOCATION_ERROR),
     ("file_block", [], f"select input_file_block_start() from parquet.`{_ONE}`", _LOCATION_ERROR),
