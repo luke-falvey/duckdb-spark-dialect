@@ -298,6 +298,403 @@ bool FromColumnTypes(ClientContext &context, TableRef &ref, case_insensitive_map
 	return false;
 }
 
+//! What a query's text and the catalog say about its output without binding it, for the pre-bind probes that only ask
+//! whether every name resolves in the query itself, or whether an output column can hold a struct. It knows tables,
+//! views, CTEs, FROM subqueries and the usual expressions; Query() is false for anything else, and the caller probes.
+class QueryShapes {
+public:
+	struct Column {
+		string name;
+		//! the type may be or contain a struct
+		bool nested;
+	};
+
+	QueryShapes(ClientContext &context, const vector<reference<CommonTableExpressionMap>> &scopes)
+	    : context(context), ctes(scopes) {
+	}
+
+	//! The output columns of a query whose names all resolve in it
+	bool Query(QueryNode &node, vector<Column> &output) {
+		return Query(node, nullptr, output);
+	}
+
+private:
+	struct Relation {
+		string name;
+		vector<Column> columns;
+	};
+	struct Names {
+		vector<Relation> relations;
+		//! the select list's aliases, where a clause can read them (GROUP BY, HAVING, ORDER BY)
+		case_insensitive_set_t aliases;
+		const Names *parent = nullptr;
+	};
+
+	ClientContext &context;
+	vector<reference<CommonTableExpressionMap>> ctes;
+	//! the CTEs being read (a definition that reads its own name reads another relation)
+	unordered_set<const QueryNode *> open;
+	unordered_map<string, bool> builtin;
+	idx_t depth = 0;
+
+	bool Query(QueryNode &node, const Names *parent, vector<Column> &output) {
+		if (depth > 32) {
+			return false;
+		}
+		depth++;
+		ctes.push_back(node.cte_map);
+		bool known = QueryBody(node, parent, output);
+		ctes.pop_back();
+		depth--;
+		return known;
+	}
+
+	bool QueryBody(QueryNode &node, const Names *parent, vector<Column> &output) {
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			auto &children = node.Cast<SetOperationNode>().children;
+			for (idx_t i = 0; i < children.size(); i++) {
+				vector<Column> columns;
+				if (!children[i] || !Query(*children[i], parent, columns)) {
+					return false;
+				}
+				if (i == 0) {
+					output = std::move(columns);
+					continue;
+				}
+				bool nested = false;
+				for (auto &column : columns) {
+					nested = nested || column.nested;
+				}
+				for (auto &column : output) {
+					column.nested = column.nested || nested;
+				}
+			}
+			Names names;
+			Relation result;
+			result.columns = output;
+			names.relations.push_back(std::move(result));
+			return !children.empty() && Modifiers(node, names);
+		}
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &select = node.Cast<SelectNode>();
+		Names names;
+		names.parent = parent;
+		if (select.sample || (select.from_table && !From(*select.from_table, names))) {
+			return false;
+		}
+		bool nested;
+		for (auto &item : select.select_list) {
+			if (item->GetExpressionClass() == ExpressionClass::STAR) {
+				if (!PlainStar(item->Cast<StarExpression>())) {
+					return false;
+				}
+				for (auto &relation : names.relations) {
+					output.insert(output.end(), relation.columns.begin(), relation.columns.end());
+				}
+				continue;
+			}
+			if (!Resolve(*item, names, nested)) {
+				return false;
+			}
+			auto name = item->GetAlias().GetIdentifierName();
+			if (!name.empty()) {
+				names.aliases.insert(name);
+			} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				name = item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+			}
+			output.push_back({name, nested});
+		}
+		auto aliases = std::move(names.aliases);
+		names.aliases.clear();
+		if (select.where_clause && !Resolve(*select.where_clause, names, nested)) {
+			return false;
+		}
+		names.aliases = std::move(aliases);
+		for (auto &group : select.groups.group_expressions) {
+			if (!Resolve(*group, names, nested)) {
+				return false;
+			}
+		}
+		if ((select.having && !Resolve(*select.having, names, nested)) ||
+		    (select.qualify && !Resolve(*select.qualify, names, nested))) {
+			return false;
+		}
+		return Modifiers(node, names);
+	}
+
+	bool Modifiers(QueryNode &node, const Names &names) {
+		bool nested;
+		for (auto &modifier : node.modifiers) {
+			switch (modifier->type) {
+			case ResultModifierType::ORDER_MODIFIER:
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					if (!Resolve(*order.expression, names, nested)) {
+						return false;
+					}
+				}
+				break;
+			case ResultModifierType::LIMIT_MODIFIER: {
+				auto &limit = modifier->Cast<LimitModifier>();
+				if ((limit.limit && limit.limit->GetExpressionClass() != ExpressionClass::CONSTANT) ||
+				    (limit.offset && limit.offset->GetExpressionClass() != ExpressionClass::CONSTANT)) {
+					return false;
+				}
+				break;
+			}
+			case ResultModifierType::DISTINCT_MODIFIER:
+				if (!modifier->Cast<DistinctModifier>().distinct_on_targets.empty()) {
+					return false;
+				}
+				break;
+			default:
+				return false;
+			}
+		}
+		return true;
+	}
+
+	static bool PlainStar(const StarExpression &star) {
+		return star.Equals(StarExpression());
+	}
+
+	bool From(TableRef &ref, Names &names) {
+		switch (ref.type) {
+		case TableReferenceType::EMPTY_FROM:
+			return true;
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			if (!join.left || !join.right || join.type == JoinType::SEMI || join.type == JoinType::ANTI ||
+			    (join.ref_type != JoinRefType::REGULAR && join.ref_type != JoinRefType::CROSS &&
+			     join.ref_type != JoinRefType::NATURAL) ||
+			    join.ranking_expression || !join.duplicate_eliminated_columns.empty() || !From(*join.left, names) ||
+			    !From(*join.right, names)) {
+				return false;
+			}
+			bool nested;
+			return !join.condition || Resolve(*join.condition, names, nested);
+		}
+		case TableReferenceType::SUBQUERY: {
+			auto &subquery = ref.Cast<SubqueryRef>();
+			Relation relation;
+			relation.name = ref.alias.GetIdentifierName();
+			if (!subquery.subquery || !subquery.subquery->node ||
+			    !Query(*subquery.subquery->node, nullptr, relation.columns) ||
+			    !Rename(ref, subquery.subquery->node.get(), relation.columns)) {
+				return false;
+			}
+			names.relations.push_back(std::move(relation));
+			return true;
+		}
+		case TableReferenceType::BASE_TABLE:
+			return Table(ref.Cast<BaseTableRef>(), names);
+		default:
+			return false;
+		}
+	}
+
+	//! t(a, b): the aliases name the first columns; not known below a star, whose columns are not in order here
+	static bool Rename(TableRef &ref, QueryNode *node, vector<Column> &columns) {
+		return Rename(ref.column_name_alias, node, columns);
+	}
+	static bool Rename(const vector<Identifier> &aliases, QueryNode *node, vector<Column> &columns) {
+		if (aliases.empty()) {
+			return true;
+		}
+		while (node && node->type == QueryNodeType::SET_OPERATION_NODE) {
+			node = node->Cast<SetOperationNode>().children[0].get();
+		}
+		if (!node || node->type != QueryNodeType::SELECT_NODE || aliases.size() > columns.size()) {
+			return false;
+		}
+		for (auto &item : node->Cast<SelectNode>().select_list) {
+			if (item->GetExpressionClass() == ExpressionClass::STAR) {
+				return false;
+			}
+		}
+		for (idx_t i = 0; i < aliases.size(); i++) {
+			columns[i].name = aliases[i].GetIdentifierName();
+		}
+		return true;
+	}
+
+	bool Table(BaseTableRef &table, Names &names) {
+		if (table.at_clause || !table.column_name_alias.empty()) {
+			return false;
+		}
+		Relation relation;
+		auto name = table.Table().GetIdentifierName();
+		relation.name = table.alias.GetIdentifierName().empty() ? name : table.alias.GetIdentifierName();
+		auto &qualified = table.GetQualifiedName();
+		if (qualified.Catalog().empty() && qualified.Schema().empty()) {
+			for (idx_t s = ctes.size(); s-- > 0;) {
+				for (auto &entry : ctes[s].get().map) {
+					if (!StringUtil::CIEquals(entry.first.GetIdentifierName(), name)) {
+						continue;
+					}
+					auto node = entry.second ? entry.second->query_node.get() : nullptr;
+					if (!node || !entry.second->key_targets.empty() || !open.insert(node).second) {
+						return false;
+					}
+					// (its definition does not see the WITH clauses further in)
+					vector<reference<CommonTableExpressionMap>> visible(ctes.begin(), ctes.begin() + int64_t(s) + 1);
+					std::swap(ctes, visible);
+					bool known = Query(*node, nullptr, relation.columns) &&
+					             Rename(entry.second->aliases, node, relation.columns);
+					std::swap(ctes, visible);
+					open.erase(node);
+					if (known) {
+						names.relations.push_back(std::move(relation));
+					}
+					return known;
+				}
+			}
+		}
+		case_insensitive_map_t<LogicalType> columns;
+		if (!FromColumnTypes(context, table, columns)) {
+			return false;
+		}
+		for (auto &column : columns) {
+			relation.columns.push_back({column.first, TypeVisitor::Contains(column.second, LogicalTypeId::STRUCT)});
+		}
+		names.relations.push_back(std::move(relation));
+		return true;
+	}
+
+	static bool Find(const ColumnRefExpression &ref, const Names &names, bool &nested) {
+		auto &parts = ref.ColumnNames();
+		if (parts.empty() || parts.size() > 2) {
+			return false;
+		}
+		auto &column_name = parts.back().GetIdentifierName();
+		for (auto level = &names; level; level = level->parent) {
+			bool found = false;
+			nested = false;
+			for (auto &relation : level->relations) {
+				if (parts.size() == 2 && !StringUtil::CIEquals(relation.name, parts[0].GetIdentifierName())) {
+					continue;
+				}
+				for (auto &column : relation.columns) {
+					if (!column.name.empty() && StringUtil::CIEquals(column.name, column_name)) {
+						found = true;
+						nested = nested || column.nested;
+					}
+				}
+			}
+			if (found) {
+				return true;
+			}
+			if (parts.size() == 1 && level->aliases.count(column_name)) {
+				nested = true;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! A function of DuckDB's or the extension's own that makes no struct of arguments without one
+	bool PlainFunction(const QualifiedName &function) {
+		//! the calls the grammar writes for the operators, casts and conditionals
+		static const unordered_set<string> OWN = {
+		    "cmp_eq",      "cmp_ne",    "cmp_lt",     "cmp_gt",         "cmp_le",        "cmp_ge",
+		    "add",         "subtract",  "multiply",   "divide",         "case_when",     "cast_value",
+		    "check_arg",   "spark_sum", "spark_avg",  "coalesce_value", "in_list_value", "join_condition",
+		    "null_test_operand"};
+		static const unordered_set<string> PLAIN = {
+		    "+",     "-",         "*",       "/",      "%",        "||",      "sum",  "count",    "count_star",
+		    "avg",   "min",       "max",     "abs",    "round",    "substr",  "substring", "upper", "lower",
+		    "concat", "coalesce", "stddev_samp", "stddev", "variance", "rank", "dense_rank", "row_number", "lag",
+		    "lead",  "grouping",  "trim",    "length", "year",     "month",   "floor", "ceil",     "nullif"};
+		auto name = StringUtil::Lower(function.Name().GetIdentifierName());
+		if (function.Schema() == SPARK_SCHEMA && function.Catalog() == SYSTEM_CATALOG && OWN.count(name)) {
+			return true;
+		}
+		if (!PLAIN.count(name)) {
+			return false;
+		}
+		auto cached = builtin.find(function.ToString());
+		if (cached != builtin.end()) {
+			return cached->second;
+		}
+		bool internal = false;
+		try {
+			// (a user's macro of the name can return anything)
+			auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, function),
+			                               OnEntryNotFound::RETURN_NULL);
+			internal = entry && entry->internal;
+		} catch (std::exception &) {
+		}
+		builtin[function.ToString()] = internal;
+		return internal;
+	}
+
+	//! Whether every name of an expression resolves; `nested`: its type may hold a struct
+	bool Resolve(const ParsedExpression &expr, const Names &names, bool &nested) {
+		nested = true;
+		bool plain = false; // its type has no struct whatever its children are
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::CONSTANT:
+			nested = false;
+			return true;
+		case ExpressionClass::COLUMN_REF:
+			return Find(expr.Cast<ColumnRefExpression>(), names, nested);
+		case ExpressionClass::SUBQUERY: {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			vector<Column> columns;
+			bool child_nested;
+			if (!subquery.Subquery() || !subquery.Subquery()->node ||
+			    !Query(*subquery.Subquery()->node, &names, columns) ||
+			    (subquery.GetChild() && !Resolve(*subquery.GetChild(), names, child_nested))) {
+				return false;
+			}
+			nested = columns.size() != 1 || columns[0].nested;
+			return true;
+		}
+		case ExpressionClass::STAR:
+			// count(*)
+			return PlainStar(expr.Cast<StarExpression>());
+		case ExpressionClass::COMPARISON:
+		case ExpressionClass::CONJUNCTION:
+		case ExpressionClass::BETWEEN:
+			plain = true;
+			break;
+		case ExpressionClass::FUNCTION:
+			nested = !PlainFunction(expr.Cast<FunctionExpression>().GetQualifiedName());
+			break;
+		case ExpressionClass::WINDOW:
+			nested = !PlainFunction(expr.Cast<WindowExpression>().GetQualifiedName());
+			break;
+		case ExpressionClass::CAST:
+			// (to a type without fields or parameters that are types: not named here, so as nested as its child)
+			nested = !PlainType(expr.Cast<CastExpression>().TargetType());
+			plain = !nested;
+			break;
+		case ExpressionClass::CASE:
+		case ExpressionClass::OPERATOR:
+			nested = false;
+			break;
+		default:
+			return false;
+		}
+		bool known = true, any_nested = false;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			bool child_nested = true;
+			known = known && Resolve(child, names, child_nested);
+			any_nested = any_nested || (child_nested && child.GetExpressionClass() != ExpressionClass::STAR);
+		});
+		nested = !plain && (nested || any_nested);
+		return known;
+	}
+
+	static bool PlainType(const TypeExpression &type) {
+		static const unordered_set<string> PLAIN = {"tinyint", "smallint", "int",    "integer", "bigint",
+		                                            "float",   "double",   "decimal", "varchar", "date",
+		                                            "timestamp", "boolean", "string", "blob"};
+		return PLAIN.count(StringUtil::Lower(type.GetTypeName().GetIdentifierName())) > 0;
+	}
+};
+
 //! The settings wrappers of a stored query are marked stored ('S'): a stored plan is resolved, so it is no level of
 //! spark.sql.view.maxNestedViewDepth and reads no current settings
 void MarkStoredViewSettings(QueryNode &node, idx_t depth = 0) {
@@ -1865,6 +2262,10 @@ private:
 			return;
 		}
 		// bound on its own: a column it cannot find there is one of the relations before it
+		vector<QueryShapes::Column> columns;
+		if (QueryShapes(context, cte_scopes).Query(*subquery.subquery->node, columns)) {
+			return;
+		}
 		ThrowUnresolvedInProbe(subquery.Copy(), &subquery);
 	}
 
@@ -5799,7 +6200,13 @@ private:
 		auto cached = probed.find(leaf);
 		if (cached == probed.end()) {
 			vector<LogicalType> leaf_types;
-			if (!NodeTypes(*leaf, leaf_types)) {
+			vector<QueryShapes::Column> columns;
+			bool plain = QueryShapes(context, cte_scopes).Query(*leaf, columns);
+			for (auto &column : columns) {
+				plain = plain && !column.nested;
+			}
+			// (without a struct column there is nothing to do: no types, as where the probe fails)
+			if (!plain && !NodeTypes(*leaf, leaf_types)) {
 				leaf_types.clear();
 			}
 			cached = probed.emplace(leaf, std::move(leaf_types)).first;
@@ -7431,11 +7838,15 @@ void LateralOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &stat
 		if (join.right->type == TableReferenceType::SUBQUERY) {
 			auto &node = join.right->Cast<SubqueryRef>().subquery->node;
 			if (node && node->type == QueryNodeType::SELECT_NODE) {
+				bool named = false;
 				for (auto &item : node->Cast<SelectNode>().select_list) {
-					if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF && !item->GetAlias().empty()) {
-						candidate = true;
-					}
+					named = named ||
+					        (item->GetExpressionClass() != ExpressionClass::COLUMN_REF && !item->GetAlias().empty());
 				}
+				// (a subquery whose names all resolve in it has no outer reference)
+				vector<QueryShapes::Column> columns;
+				vector<reference<CommonTableExpressionMap>> ctes {select.cte_map};
+				candidate = candidate || (named && !QueryShapes(input.context, ctes).Query(*node, columns));
 			}
 		}
 		find(*join.right);

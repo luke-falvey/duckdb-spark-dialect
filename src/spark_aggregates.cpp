@@ -517,6 +517,18 @@ __attribute__((noinline)) inline void SaturateSum(STATE &state) {
 	state.value = NumericLimits<hugeint_t>::Maximum();
 }
 
+//! Hugeint::TryAddInPlace, inline (every row of a 128-bit input calls it): false, with `sum` unchanged, past 128 bits
+inline bool AddInt128(hugeint_t &sum, const hugeint_t &addend) {
+	auto wide = [](const hugeint_t &v) { return __int128((unsigned __int128)(uint64_t(v.upper)) << 64 | v.lower); };
+	__int128 next;
+	if (DUCKDB_UNLIKELY(__builtin_add_overflow(wide(sum), wide(addend), &next))) {
+		return false;
+	}
+	sum.lower = uint64_t(next);
+	sum.upper = int64_t(next >> 64);
+	return true;
+}
+
 template <int SUMW, class STATE>
 inline void AddToWideState(STATE &state, const hugeint_t &input, idx_t count) {
 	hugeint_t addend = input;
@@ -524,7 +536,7 @@ inline void AddToWideState(STATE &state, const hugeint_t &input, idx_t count) {
 		SaturateSum(state);
 		return;
 	}
-	if (DUCKDB_UNLIKELY(!Hugeint::TryAddInPlace(state.value, addend))) {
+	if (DUCKDB_UNLIKELY(!AddInt128(state.value, addend))) {
 		SaturateSum(state);
 		return;
 	}
