@@ -3489,7 +3489,7 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 			    return finish(q);
 		    }
 		    auto q = ua / ub;
-		    auto r = ua % ub;
+		    auto r = ua - q * ub;
 		    // the next decimal digit of r / ub, without overflowing: 10 * r = digit * ub + rest
 		    auto next_digit = [&]() {
 			    U128 acc(0);
@@ -3505,8 +3505,26 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 			    return digit;
 		    };
 		    if (shift >= 0) {
+			    // long division, as many digits a step as r * 10^step < ub * 10^step fits (19 for a 64-bit divisor)
+			    idx_t step = 19;
+			    while (step > 0 && ub > ~U128(0) / PowerOfTen(step)) {
+				    step--;
+			    }
+			    auto left = idx_t(shift);
+			    while (step > 0 && left > 0) {
+				    auto digits = MinValue<idx_t>(step, left);
+				    auto power = PowerOfTen(digits);
+				    if (q > (limit - U128(1)) / power) {
+					    return overflow();
+				    }
+				    auto n = r * power;
+				    auto next = n / ub;
+				    r = n - next * ub;
+				    q = q * power + next;
+				    left -= digits;
+			    }
 			    // another digit is past `precision` digits once q has precision - 1 of them
-			    for (int64_t i = 0; i < shift; i++) {
+			    for (idx_t i = 0; i < left; i++) {
 				    if (q >= digit_limit) {
 					    return overflow();
 				    }
@@ -3527,6 +3545,46 @@ void DecimalDivideKernel(DataChunk &args, ExpressionState &, Vector &result, idx
 		    }
 		    return finish(q);
 	    });
+}
+
+//! DecimalDivideKernel where the scaled dividend has at most 18 digits: all of it in 64 bits
+void DecimalDivideNarrowKernel(DataChunk &args, ExpressionState &, Vector &result, idx_t precision,
+                               const string &overflow_message) {
+	auto s1 = DecimalType::GetScale(args.data[0].GetType());
+	auto s2 = DecimalType::GetScale(args.data[1].GetType());
+	auto factor = uint64_t(NumericHelper::POWERS_OF_TEN[s2 + DecimalType::GetScale(result.GetType()) - s1]);
+	auto limit = uint64_t(NumericHelper::POWERS_OF_TEN[MinValue<idx_t>(precision, 18)]);
+	BinaryExecutor::Execute<int64_t, int64_t, int64_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](int64_t a, int64_t b) -> optional<int64_t> {
+		    if (b == 0) {
+			    return optional<int64_t>();
+		    }
+		    auto n = uint64_t(a < 0 ? -a : a) * factor;
+		    auto divisor = uint64_t(b < 0 ? -b : b);
+		    auto q = n / divisor;
+		    auto r = n - q * divisor;
+		    q += r >= divisor - r;
+		    if (q >= limit) {
+			    return DecimalOverflow<int64_t>(overflow_message);
+		    }
+		    return (a < 0) != (b < 0) ? -int64_t(q) : int64_t(q);
+	    });
+}
+
+//! round(d, digits) of a DECIMAL(38, s), 0 <= digits < s, HALF_UP: DuckDB's divides its portable 128-bit integers
+void DecimalRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto power = PowerOfTen(idx_t(DecimalType::GetScale(args.data[0].GetType()) - DecimalType::GetScale(result.GetType())));
+	UnaryExecutor::Execute<hugeint_t, hugeint_t>(args.data[0], result, args.size(), [&](hugeint_t v) {
+		bool negative = v < hugeint_t(0);
+		auto n = ToU128(negative ? -v : v);
+		auto q = n / power;
+		auto r = n - q * power;
+		if (r >= power - r) {
+			q += U128(1);
+		}
+		auto rounded = FromU128(q);
+		return negative ? -rounded : rounded;
+	});
 }
 
 void DoubleDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -8856,7 +8914,7 @@ static DecimalForm SparkDecimalForm(const Expression &expr, bool wide_columns) {
 		return DecimalForm::AS_BIG_DECIMAL;
 	}
 	static const unordered_set<string> SAME = {"-", "abs", "round", "round_even"};
-	if (IsDecimal(child_type) && (SAME.count(name) || starts("spark_cast_error@@") || starts("spark_decimal_result") ||
+	if (IsDecimal(child_type) && (SAME.count(name) || starts("spark_decimal_round") || starts("spark_cast_error@@") || starts("spark_decimal_result") ||
 	                              starts("spark_nullable_value(") || starts("spark_ansi_null_check(") ||
 	                              starts("spark_not_nullable(") || starts("spark_typed_literal"))) {
 		return SparkDecimalForm(*children[0], wide_columns);
@@ -28981,11 +29039,26 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 			    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
 			    DecimalType::GetWidth(result_type), DecimalType::GetScale(result_type));
 		}
+		auto wide_result = LogicalType::DECIMAL(38, DecimalType::GetScale(result_type));
+		// 64-bit operands whose scaled dividend stays below 10^18 (so does the quotient)
+		int shift = DecimalType::GetScale(right_type) + DecimalType::GetScale(result_type) - DecimalType::GetScale(left_type);
+		bool narrow = DecimalType::GetWidth(left_type) <= 18 && DecimalType::GetWidth(right_type) <= 18 &&
+		              DecimalType::GetScale(result_type) <= 18 && shift >= 0 &&
+		              DecimalType::GetWidth(left_type) + shift <= 18;
+		if (narrow) {
+			wide_left = LogicalType::DECIMAL(18, DecimalType::GetScale(left_type));
+			wide_right = LogicalType::DECIMAL(18, DecimalType::GetScale(right_type));
+			wide_result = LogicalType::DECIMAL(18, DecimalType::GetScale(result_type));
+		}
 		ScalarFunction divide(Identifier("spark_decimal_divide@@" + to_string(precision) +
 		                                 (overflow_message.empty() ? "" : "@@ansi")),
-		                      {wide_left, wide_right}, LogicalType::DECIMAL(38, DecimalType::GetScale(result_type)),
-		                      [precision, overflow_message](DataChunk &args, ExpressionState &state, Vector &out) {
-			                      DecimalDivideKernel(args, state, out, precision, overflow_message);
+		                      {wide_left, wide_right}, wide_result,
+		                      [precision, overflow_message, narrow](DataChunk &args, ExpressionState &state, Vector &out) {
+			                      if (narrow) {
+				                      DecimalDivideNarrowKernel(args, state, out, precision, overflow_message);
+			                      } else {
+				                      DecimalDivideKernel(args, state, out, precision, overflow_message);
+			                      }
 		                      });
 		if (!overflow_message.empty()) {
 			divide.SetFallible();
@@ -35415,6 +35488,11 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 		if (IsDecimal(type) && ConstantScale(input.context, *scale, digits)) {
 			// Spark's result type: one more integral digit, the scale cut to the rounding scale
 			auto target = SparkRoundDecimalType(type, digits);
+			if (!HALF_EVEN && digits >= 0 && digits < DecimalType::GetScale(type) &&
+			    type.InternalType() == PhysicalType::INT128 && target.InternalType() == PhysicalType::INT128) {
+				return b.Kernel(ScalarFunction(Identifier("spark_decimal_round"), {type}, target, DecimalRoundKernel),
+				                std::move(value));
+			}
 			auto rounded = b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
 			return SparkDecimalResult(b, std::move(rounded), target);
 		}
