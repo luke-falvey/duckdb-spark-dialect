@@ -865,6 +865,16 @@ void IntervalColumns(vector<FileColumn> &columns, const string &schema) {
 	}
 }
 
+//! A scan leaves empty files out (PartitioningAwareFileIndex.listFiles)
+void RemoveEmptyFiles(ClientContext &context, vector<string> &files) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	files.erase(std::remove_if(files.begin(), files.end(),
+	                           [&](const string &file) {
+		                           return fs.OpenFile(file, FileFlags::FILE_FLAGS_READ)->GetFileSize() == 0;
+	                           }),
+	            files.end());
+}
+
 ParquetMetadata ReadParquetMetadata(ClientContext &context, const vector<string> &files, const FileOptions &options) {
 	auto &db = DatabaseInstance::GetDatabase(context);
 	if (!db.ExtensionIsLoaded("parquet")) {
@@ -1596,6 +1606,10 @@ string SparkFileTableSql(ClientContext &context, const string &format, const str
 			return RecordQuery(format, listing.files, option_list, DataColumns(schema, listing.partitions),
 			                   listing.partitions, nullptr, schema);
 		}
+		RemoveEmptyFiles(context, listing.files);
+		if (listing.files.empty()) {
+			return EmptyScan(schema);
+		}
 		auto metadata = ReadParquetMetadata(context, listing.files, options);
 		ScanQueries(metadata, listing.files, listing.partitions, nullptr, schema, queries);
 		return StringUtil::Join(queries, " UNION ALL ");
@@ -1657,6 +1671,14 @@ string SparkFileTableSql(ClientContext &context, const string &format, const str
 			                              &group.values, schema));
 		}
 		return StringUtil::Join(queries, " UNION ALL ");
+	}
+	all.clear();
+	for (auto &group : groups) {
+		RemoveEmptyFiles(context, group.files);
+		all.insert(all.end(), group.files.begin(), group.files.end());
+	}
+	if (all.empty()) {
+		return EmptyScan(schema);
 	}
 	auto metadata = ReadParquetMetadata(context, all, options);
 	for (auto &group : groups) {

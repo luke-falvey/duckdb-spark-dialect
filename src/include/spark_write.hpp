@@ -26,6 +26,8 @@ string SparkBeginOverwriteSql(const string &table_id, const string &spec, bool d
 //! (spark.sql.sources.partitionOverwriteMode)
 bool SparkDynamicOverwrite(ClientContext &context, const CatalogEntry &table, const string &spec);
 //! Raises UNSUPPORTED_OVERWRITE where the plan reads files below `path`. `table`: its name, empty for a directory
+//! INSERT ... PARTITION (k = v): the static partition columns with their values as text (spark_catalog.cpp)
+vector<pair<string, string>> SparkStaticPartitionValues(const LogicalOperator &plan);
 void SparkCheckOverwrite(LogicalOperator &plan, const string &path, const string &table);
 //! Raises for a column type that the data source cannot write
 void SparkCheckWriteTypes(const string &format, const child_list_t<LogicalType> &schema);

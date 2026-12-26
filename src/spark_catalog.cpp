@@ -2217,6 +2217,8 @@ struct StaticPartitionData : public TableFunctionData {
 	//! per output column: the input column, or invalid for a static value
 	vector<optional_idx> input_column;
 	vector<Value> constants;
+	//! the static columns with their values as text
+	vector<pair<string, string>> values;
 };
 
 static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, TableFunctionBindInput &input,
@@ -2285,6 +2287,7 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 				}
 			}
 			result->constants.push_back(*cast_value);
+			result->values.emplace_back(name, cast_value->IsNull() ? string("\x01null", 5) : cast_value->ToString());
 			return_types.push_back(column.Type());
 		} else {
 			result->input_column.emplace_back(next_input);
@@ -2294,6 +2297,18 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 		}
 	}
 	return std::move(result);
+}
+
+vector<pair<string, string>> SparkStaticPartitionValues(const LogicalOperator &plan) {
+	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = plan.Cast<LogicalGet>();
+		if (get.function.GetName() == Identifier("spark_static_partition") && get.bind_data) {
+			return get.bind_data->Cast<StaticPartitionData>().values;
+		}
+	}
+	return plan.children.size() == 1 && plan.type != LogicalOperatorType::LOGICAL_INSERT
+	           ? SparkStaticPartitionValues(*plan.children[0])
+	           : vector<pair<string, string>>();
 }
 
 static OperatorResultType StaticPartitionFunction(ExecutionContext &, TableFunctionInput &data_p, DataChunk &input,

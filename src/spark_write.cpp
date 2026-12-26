@@ -129,6 +129,8 @@ struct WriteJob {
 
 	//! INSERT: the table, whose partitions are registered
 	optional_ptr<TableCatalogEntry> table;
+	//! INSERT ... PARTITION (k = v): the static values
+	vector<pair<string, string>> static_values;
 	//! the data columns that take no NULL, with their names
 	vector<pair<idx_t, string>> not_null;
 	//! CREATE TABLE ... AS SELECT: the table, created when the files are written
@@ -471,6 +473,9 @@ public:
 			if (found != overwrite->scopes.end()) {
 				replaces = true;
 				scope = found->second;
+				if (!job.static_values.empty()) {
+					scope.spec = SparkMetaPairsJson(job.static_values); // (as the columns' types: k = 01 is k=1)
+				}
 				overwrite->scopes.erase(found);
 			}
 			if (!job.partition_columns.empty()) {
@@ -538,6 +543,15 @@ public:
 				}
 			}
 			fs.MoveFile(file.temporary, target->second + "/" + file.name);
+		}
+		if (files.empty() && !job.static_values.empty() && job.static_values.size() == job.partition_columns.size()) {
+			// (a static partition is registered, or stays so, also without rows)
+			PartitionValues values;
+			values.values = Ordered(job, job.static_values);
+			targets.emplace(values.Key(), string());
+			if (!known.count(values.Key())) {
+				changes.emplace_back(values.Key(), Value("1"));
+			}
 		}
 		Cleanup();
 		fs.OpenFile(job.path + "/_SUCCESS", FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW)->Close();
@@ -1141,6 +1155,7 @@ unique_ptr<LogicalOperator> PlanInsert(Binder &binder, ClientContext &context, L
 	job->options = SparkMetaPairs(SparkTag(table, "spark.options"));
 	job->partition_columns = SparkMetaList(SparkTag(table, "spark.partition_columns"));
 	job->table = table;
+	job->static_values = SparkStaticPartitionValues(*insert.children[0]);
 	auto input = ChildColumns(*insert.children[0]);
 	vector<unique_ptr<Expression>> values;
 	vector<Identifier> names;

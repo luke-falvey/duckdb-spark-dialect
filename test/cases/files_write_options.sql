@@ -88,7 +88,7 @@ INSERT OVERWRITE DIRECTORY '@FILES@/w/o8' USING csv  SELECT date'2024-02-01' a, 
 
 SELECT regexp_replace(regexp_replace(path, '^.*/w/', ''), '-[0-9a-f]{8}-[0-9a-f-]{27}', '') f, CAST(content AS STRING) c FROM binaryFile.`@FILES@/w/o8`;
 
-INSERT OVERWRITE DIRECTORY '@FILES@/w/o9' USING csv OPTIONS (lineSep ';') SELECT /*+ COALESCE(1) */ * FROM (SELECT 1 a UNION ALL SELECT 2);
+INSERT OVERWRITE DIRECTORY '@FILES@/w/o9' USING csv OPTIONS (lineSep ';') SELECT /*+ COALESCE(1) */ * FROM VALUES (1), (2) t(a);
 
 SELECT regexp_replace(regexp_replace(path, '^.*/w/', ''), '-[0-9a-f]{8}-[0-9a-f-]{27}', '') f, CAST(content AS STRING) c FROM binaryFile.`@FILES@/w/o9`;
 
@@ -116,7 +116,7 @@ INSERT OVERWRITE DIRECTORY '@FILES@/w/o15' USING json OPTIONS (dateFormat 'dd/MM
 
 SELECT regexp_replace(regexp_replace(path, '^.*/w/', ''), '-[0-9a-f]{8}-[0-9a-f-]{27}', '') f, CAST(content AS STRING) c FROM binaryFile.`@FILES@/w/o15`;
 
-INSERT OVERWRITE DIRECTORY '@FILES@/w/o16' USING json OPTIONS (lineSep ';') SELECT /*+ COALESCE(1) */ * FROM (SELECT 1 a UNION ALL SELECT 2);
+INSERT OVERWRITE DIRECTORY '@FILES@/w/o16' USING json OPTIONS (lineSep ';') SELECT /*+ COALESCE(1) */ * FROM VALUES (1), (2) t(a);
 
 SELECT regexp_replace(regexp_replace(path, '^.*/w/', ''), '-[0-9a-f]{8}-[0-9a-f-]{27}', '') f, CAST(content AS STRING) c FROM binaryFile.`@FILES@/w/o16`;
 

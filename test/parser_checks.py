@@ -9,10 +9,14 @@ so the limit is set before the dialect is selected), selects the dialect and run
 either rows or an error whose text contains a substring. Exit status 1 when a check fails.
 """
 import argparse
+import atexit
 from datetime import datetime, timedelta
+import itertools
 import multiprocessing as mp
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -91,7 +95,21 @@ def tuple_label_checks():
 _FILES = Path(__file__).resolve().parent / "cases"  # a directory with files
 _FIXTURES = Path(__file__).resolve().parent / "fixtures" / "files"
 _ONE = _FIXTURES / "one"
-_NEW = "create table t (id int) using parquet location '/nonexistent/spark_dialect_location'"
+_SCRATCH = Path(tempfile.mkdtemp(prefix="spark_dialect_checks_"))  # the locations the checks write to
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
+_PLACES = itertools.count()
+
+
+def _place():
+    """a location that does not exist yet, below a new directory of its own"""
+    return f"{_SCRATCH}/{next(_PLACES)}/x"
+
+
+def _new(format="parquet"):
+    return f"create table t (id int) using {format} location '{_place()}'"
+
+
+_SELF = _place()
 _LOCATION_ERROR = ("error", "[UNSUPPORTED_FEATURE] The feature is not supported: ")
 LOCATION = [
     ("existing_files", [], f"create table t (id int) using orc location '{_FILES}'", _LOCATION_ERROR),
@@ -100,22 +118,40 @@ LOCATION = [
      _LOCATION_ERROR),
     ("existing_path_option", [], f"create table t (id int) using orc options (path '{_FILES}')",
      _LOCATION_ERROR),
-    ("as_select", [], "create table t using parquet location '/nonexistent/x' as select 1 as id", _LOCATION_ERROR),
-    ("no_columns", [], "create table t using parquet location '/nonexistent/x'", ("error", "[UNABLE_TO_INFER_SCHEMA]")),
-    ("no_columns_path", [], "create table t using parquet options (path '/nonexistent/x')",
+    ("as_select", [], f"create table t using orc location '{_place()}' as select 1 as id", _LOCATION_ERROR),
+    ("no_columns", [], f"create table t using parquet location '{_place()}'", ("error", "[UNABLE_TO_INFER_SCHEMA]")),
+    ("no_columns_path", [], f"create table t using parquet options (path '{_place()}')",
      ("error", "[UNABLE_TO_INFER_SCHEMA]")),
-    ("definition", [_NEW], "show columns in t", [["id"]]),
-    ("select", [_NEW], "select * from t", []),
-    ("subquery", [_NEW], "select 1 where exists (select * from t)", []),
-    ("select_orc", [_NEW.replace("parquet", "orc")], "select * from t", _LOCATION_ERROR),
-    ("rowid", [_NEW], "select rowid from t", _LOCATION_ERROR, ["spark"]),
-    ("insert", [_NEW], "insert into t values (1)", _LOCATION_ERROR),
-    ("insert_overwrite", [_NEW], "insert overwrite t values (1)", _LOCATION_ERROR),
-    ("view", [_NEW, "create temporary view v as select * from t"], "select * from v", []),
-    ("view_orc", [_NEW.replace("parquet", "orc"), "create temporary view v as select * from t"], "select * from v",
+    ("definition", [_new()], "show columns in t", [["id"]]),
+    ("select", [_new()], "select * from t", []),
+    ("subquery", [_new()], "select 1 where exists (select * from t)", []),
+    ("select_orc", [_new("orc")], "select * from t", _LOCATION_ERROR),
+    ("rowid", [_new()], "select rowid from t", _LOCATION_ERROR, ["spark"]),
+    ("insert", [_new()], "insert into t values (1)", [[1]]),
+    ("insert_overwrite", [_new()], "insert overwrite t values (1)", [[1]]),
+    ("view", [_new(), "create temporary view v as select * from t"], "select * from v", []),
+    ("view_orc", [_new("orc"), "create temporary view v as select * from t"], "select * from v",
      _LOCATION_ERROR),
-    ("select_csv", [_NEW.replace("parquet", "csv")], "select * from t", []),
-    ("insert_csv", [_NEW.replace("parquet", "csv")], "insert into t values (1)", _LOCATION_ERROR),
+    ("select_csv", [_new("csv")], "select * from t", []),
+    ("insert_csv", [_new("csv")], "insert into t values (1)", [[1]]),
+    ("insert_select", [_new("json"), "insert into t values (1)", "insert into t select id + 1 from t"],
+     "select * from t order by id", [[1], [2]]),
+    ("insert_orc", [_new("orc")], "insert into t values (1)", _LOCATION_ERROR),
+    ("insert_returning", [_new()], "insert into t values (1) returning id", _LOCATION_ERROR, ["spark"]),
+    ("update", [_new(), "insert into t values (1)"], "update t set id = 2", _LOCATION_ERROR, ["spark"]),
+    ("delete", [_new(), "insert into t values (1)"], "delete from t where id = 1", _LOCATION_ERROR, ["spark"]),
+    ("overwrite_self", [_new(), "insert into t values (1)"], "insert overwrite t select * from t",
+     ("error", "[UNSUPPORTED_OVERWRITE.TABLE]")),
+    ("overwrite_error_keeps", [_new(), "insert into t values (1)"], "insert overwrite t select 'x' from range(1)",
+     ("error", "")),
+    # files are written by the Spark dialects only, with the optimizer's passes
+    ("insert_other_dialect", [_new(), "reset current_dialect"], "insert into t values (1)", _LOCATION_ERROR),
+    ("insert_no_optimizer", [_new(), "PRAGMA disable_optimizer"], "insert into t values (1)", _LOCATION_ERROR, ["spark"]),
+    ("directory", [f"insert overwrite directory '{_SELF}' using json select 1 a"], f"select * from json.`{_SELF}`", [[1]]),
+    ("directory_orc", [], f"insert overwrite directory '{_place()}' using orc select 1 a", _LOCATION_ERROR),
+    ("directory_hive", [], f"insert overwrite directory '{_place()}' select 1 a", ("error", "")),
+    ("set_location_managed", ["create table t (id int) using parquet", "insert into t values (1)"],
+     f"alter table t set location '{_place()}'", _LOCATION_ERROR),
     ("direct_csv_empty", [], f"select * from csv.`{_FIXTURES}/text/basic/empty.csv`", _LOCATION_ERROR),
     ("csv_zone", [f"create temporary view v (a timestamp) using csv options (path '{_FIXTURES}/text/basic/a.csv', "
                   "timeZone 'Asia/Tokyo')"], "select * from v", _LOCATION_ERROR),
@@ -137,7 +173,7 @@ LOCATION = [
     ("add_partition_uri", ["create table t (id int, p int) using parquet partitioned by (p)"],
      f"alter table t add if not exists partition (p = 2) location 'file://{_FILES}'", _LOCATION_ERROR),
     ("add_partition_new", ["create table t (id int, p int) using parquet partitioned by (p)",
-                           "alter table t add partition (p = 1) location '/nonexistent/x' partition (p = 2)"],
+                           f"alter table t add partition (p = 1) location '{_place()}' partition (p = 2)"],
      "show partitions t", [["p=1"], ["p=2"]]),
     ("none", ["create table t (id int) using parquet", "insert into t values (1)"], "select * from t", [[1]]),
 ]

@@ -240,7 +240,7 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   (`DESC ... PARTITION`, `ADD` / `DROP` / `RENAME PARTITION`) read the table through a connection of their own (a bind
   cannot query its own context): inside an open explicit transaction they do not see its uncommitted rows. Out of
   scope (plan section 2) and rejected with `[UNSUPPORTED_FEATURE]` in both dialects: `CREATE FUNCTION`, `ADD` /
-  `LIST JAR | FILE | ARCHIVE`, `ALTER ... SET LOCATION / SERDE`, `INSERT OVERWRITE DIRECTORY`, `LOAD DATA`,
+  `LIST JAR | FILE | ARCHIVE`, `ALTER ... SET SERDE`, `LOAD DATA`,
   script `TRANSFORM`.
 - Parquet files (`src/spark_files.cpp`, README "Files"): a query over files is rewritten to `read_parquet` with one
   `SELECT` for each schema and calendar of the files, below a projection that gives Spark's types. The files' metadata
@@ -253,6 +253,17 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   always reads every record (`samplingRatio` only decides in Spark which records are looked at); an option given twice
   takes the last value (Spark: `DUPLICATE_KEY`); a file without any column (an empty CSV file) raises
   `UNSUPPORTED_FEATURE`, since DuckDB has no relation without columns.
+- Writing files (`src/spark_write.cpp`): the pre-optimizer pass replaces the `INSERT` / `CREATE TABLE AS` of a table
+  with a `LOCATION`, and the `COPY` that `INSERT OVERWRITE DIRECTORY` is rewritten to, by an operator of the extension.
+  Each thread writes a file of its own below `<path>/_temporary/<uuid>` (Parquet with DuckDB's writer, text lines from
+  `to_csv` / `to_json`); the last step moves them to `<path>[/k=v]` and registers the partitions. `INSERT OVERWRITE` is
+  a `DELETE` and an `INSERT` in the dialect: the `DELETE` of a table over files deletes nothing, it leaves its scope
+  (static partition values, dynamic or not) for the `INSERT`, whose operator deletes the replaced files. Known
+  differences: the number of files; a file is not written for a task without rows except the first; the error of a
+  failing row is that row's, not wrapped in Spark's `TASK_WRITE_FAILED`; an `INSERT` that leaves out a `VARCHAR(n)`
+  column of a Parquet table works (Spark 3.5.10: `IllegalStateException: Unsupported data type VarcharType`).
+- `CREATE TABLE ... USING` drops `NOT NULL` from all but the partition columns (`CreateDataSourceTableCommand` stores the
+  schema `asNullable`), so `SHOW CREATE TABLE` does not print it and a `NULL` is accepted.
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
   names and aliases; for `session_window` over `JOIN ... USING`, a query cannot both qualify a column with a joined
   table, `b.s`, and refer to the `USING` column unqualified, `k`: that `k` is then ambiguous).

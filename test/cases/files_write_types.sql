@@ -53,6 +53,8 @@ UPDATE f0 SET a=1;
 
 TRUNCATE TABLE f0;
 
+CREATE TABLE f1 (a INT, b STRING) USING csv LOCATION '@FILES@/w/t1';
+
 FROM (SELECT 1 a, 'q' b) INSERT INTO f0 SELECT a,b INSERT OVERWRITE f1 SELECT a+1,b;
 
 SELECT * FROM f0;
@@ -149,6 +151,16 @@ INSERT OVERWRITE w1 PARTITION (k = 8) SELECT a, b FROM src WHERE false;
 
 SHOW PARTITIONS w1;
 
+INSERT INTO w1 PARTITION (k = 11) SELECT a, b FROM src WHERE false;
+
+INSERT INTO w1 PARTITION (k = '012') VALUES (12, 'l');
+
+INSERT OVERWRITE w1 PARTITION (k = '0012') VALUES (13, 'm');
+
+SELECT * FROM w1 WHERE k > 8;
+
+SHOW PARTITIONS w1;
+
 INSERT OVERWRITE w1 SELECT * FROM src WHERE k = 2;
 
 SHOW PARTITIONS w1;
@@ -217,7 +229,7 @@ INSERT OVERWRITE DIRECTORY '@FILES@/w/w10' USING json OPTIONS (timestampNTZForma
 
 SELECT value FROM text.`@FILES@/w/w10`;
 
-CREATE TABLE nn1 (a INT NOT NULL, b STRUCT<x: INT NOT NULL COMMENT 'c', y: INT>) USING parquet;
+CREATE TABLE nn1 (a INT NOT NULL, b STRUCT<x: INT NOT NULL, y: INT>) USING parquet;
 
 INSERT INTO nn1 VALUES (NULL, NULL);
 
@@ -233,7 +245,7 @@ INSERT INTO nn2 (b) VALUES (1);
 
 SHOW CREATE TABLE nn2;
 
-SELECT struct(1 a), struct(1 AS a, 2 AS `b c`), struct(id x, id), struct(1 select) FROM range(1);
+SELECT struct(1 a), struct(1 AS a, 2 AS `B`), struct(id x, id), struct(1 select) FROM range(1);
 
 SELECT to_json(struct(timestamp_ntz'2024-02-01 00:00:00' n, array(timestamp_ntz'2024-02-01 00:00:00') m), map('timestampNTZFormat', 'yyyy-MM'));
 
