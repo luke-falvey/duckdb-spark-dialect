@@ -426,9 +426,9 @@ static void CheckLocationTable(optional_ptr<const CatalogEntry> table) {
 	}
 }
 
-static bool IsParquetTable(const CreateInfo &info) {
+static bool IsFileTable(const CreateInfo &info) {
 	auto provider = info.tags.find("spark.provider");
-	return provider != info.tags.end() && StringUtil::CIEquals(provider->second, "parquet");
+	return provider != info.tags.end() && SparkIsFileFormat(StringUtil::Lower(provider->second));
 }
 
 static void CheckLocationCreate(ClientContext &context, LogicalCreateTable &create) {
@@ -445,14 +445,14 @@ static void CheckLocationCreate(ClientContext &context, LogicalCreateTable &crea
 	if (!create.children.empty()) {
 		ThrowLocationTable("CREATE TABLE ... LOCATION ... AS SELECT (writing files)");
 	}
-	if (!IsParquetTable(info) && LocationHasFiles(context, location->second)) {
+	if (!IsFileTable(info) && LocationHasFiles(context, location->second)) {
 		ThrowLocationTable("CREATE TABLE over the existing files of " + location->second);
 	}
 }
 
 static vector<SparkFilePartition> RegisteredPartitions(ClientContext &context, const CatalogEntry &table);
 
-//! A bound scan of a Parquet table with a LOCATION becomes a scan of its files (the DuckDB table behind it is empty)
+//! A bound scan of a table with a LOCATION becomes a scan of its files (the DuckDB table behind it is empty)
 static void ReplaceLocationScan(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> &plan) {
 	auto &get = plan->Cast<LogicalGet>();
 	auto entry = get.GetTable();
@@ -462,7 +462,7 @@ static void ReplaceLocationScan(Binder &binder, ClientContext &context, unique_p
 	auto &table = entry->Cast<TableCatalogEntry>();
 	auto location = SparkTag(table, "spark.location");
 	auto format = StringUtil::Lower(SparkTag(table, "spark.provider"));
-	if (format != "parquet" || !StringUtil::StartsWith(location, "file:/")) {
+	if (!SparkIsFileFormat(format) || !StringUtil::StartsWith(location, "file:/")) {
 		CheckLocationTable(&table);
 	}
 	child_list_t<LogicalType> schema;

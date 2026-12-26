@@ -12,6 +12,8 @@ class ExtensionLoader;
 class Expression;
 class LogicalOperator;
 
+//! Whether the files of the data source `format` (lower case) can be read
+bool SparkIsFileFormat(const string &format);
 //! The query (DuckDB SQL) that reads the files of `path` as Spark's data source `format` (lower case) does. `schema`:
 //! the declared columns (a view or table), else the schema is inferred. Throws Spark's errors (PATH_NOT_FOUND, ...)
 string SparkFileScanSql(ClientContext &context, const string &format, const string &path,
