@@ -78,8 +78,8 @@ suspected; those were the biggest.
 | `date IN ('2000-06-30', ...)` compared the text of every row's date with the strings (as Spark defines it) and could not be pushed into the scan (TPC-DS Q83) | 2.3x | 1.2x - 1.4x | strings that are the text of a date or an integer are compared as values |
 | DECIMAL `+` / `-` with a 64-bit result used 128-bit arithmetic, `sum` called a checked 128-bit add per row (TPC-H Q01) | 1.5x | 1.23x | arithmetic modulo 2^64 (the result is known to fit); the add is inline |
 | Decimal division, `round()` of wide decimals and the end of `avg()` divided digit by digit or with portable 128-bit integers | - | 23 ns per row for a wide `a / b` | 64-bit path for up to 18 digits, 19 digits a step beyond; the compiler's 128-bit integers |
-| `to_date(string)` copied each text | 1.96x | 0.8x | `yyyy-mm-dd` is read in place |
-| `explode()` and `slice()` copied the elements | 1.7x / 1.8x | 1.2x / 1.5x | entries into the array's own elements |
+| `to_date(string)` copied each text | 1.96x | 0.6x | `yyyy-mm-dd` is read in place |
+| `explode()` and `slice()` copied the elements | 1.7x / 1.8x | 1.4x / 1.2x | entries into the array's own elements |
 | `LIKE` with a constant pattern used the generic matcher: DuckDB prepares a pattern only when no operand has a collation, not even the binary one (TPC-H Q13) | 1.3x | 1.15x | the prepared matcher is attached after binding |
 | `column = (SELECT ...)` was wrapped in `invoke()`, so DuckDB planned a nested loop (TPC-DS Q06) | 1.9x | 1.05x | operands used once are substituted, a hash join follows |
 | Planning: FROM subqueries bound twice, and DuckDB's list comprehension rule looked up every dialect function in the system catalog | 1.64x | 1.4x | names resolved from the query text and the catalog; the rule is dropped for statements without a list lambda |
