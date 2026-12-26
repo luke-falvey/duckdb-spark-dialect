@@ -4031,8 +4031,42 @@ void StringToBooleanKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! 'yyyy-mm-dd' of an existing day; false for every other text (ParseSparkDate reads or rejects it)
+inline bool ParseIsoDate(const string_t &input, date_t &result) {
+	if (input.GetSize() != 10) {
+		return false;
+	}
+	auto data = const_data_ptr_cast(input.GetData());
+	bool valid = data[4] == '-' && data[7] == '-';
+	auto digit = [&](idx_t i) {
+		uint32_t value = uint32_t(data[i]) - '0';
+		valid = valid && value <= 9;
+		return value;
+	};
+	uint32_t year = digit(0) * 1000 + digit(1) * 100 + digit(2) * 10 + digit(3);
+	uint32_t month = digit(5) * 10 + digit(6);
+	uint32_t day = digit(8) * 10 + digit(9);
+	if (!valid || month < 1 || month > 12 || day < 1) {
+		return false;
+	}
+	static const uint8_t DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+	if (day > uint32_t(DAYS[month - 1]) + (month == 2 && leap)) {
+		return false;
+	}
+	// days of the years that start in March, from 0000-03-01 (year 0's January and February: one era earlier)
+	uint32_t shifted = year + 400 - (month <= 2);
+	uint32_t day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+	uint32_t days = shifted * 365 + shifted / 4 - shifted / 100 + shifted / 400 + day_of_year;
+	result = date_t(int32_t(days) - 146097 - 719468);
+	return true;
+}
+
 //! Spark's DateTimeUtils.stringToDate: yyyy, yyyy-[m]m, yyyy-[m]m-[d]d, followed by ' ' or 'T' and anything
 bool ParseSparkDate(string_t input, date_t &result) {
+	if (ParseIsoDate(input, result)) {
+		return true;
+	}
 	auto s = TrimView(input);
 	auto str = s.GetString();
 	int32_t segments[3] = {1, 1, 1};
@@ -34797,13 +34831,27 @@ void ExplodeRowsKernel(DataChunk &args, ExpressionState &state, Vector &result) 
 	auto input_child_size = ListVector::GetListSize(input);
 
 	idx_t total = 0;
+	bool any_empty = false;
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = format.sel->get_index(i);
 		bool valid = format.validity.RowIsValid(idx);
 		idx_t length = valid ? entries[idx].length : 0;
+		any_empty = any_empty || length == 0;
 		total += (length == 0 && info.outer) ? 1 : length;
 	}
 	result.SetVectorType(VectorType::FLAT_VECTOR);
+	if (!is_map && !info.pos && !(info.outer && any_empty) && total > 0) {
+		// explode(array): the array's own elements as the one field, not copied
+		auto flat_entries = FlatVector::GetDataMutable<list_entry_t>(result);
+		for (idx_t i = 0; i < count; i++) {
+			auto idx = format.sel->get_index(i);
+			flat_entries[i] = format.validity.RowIsValid(idx) ? entries[idx] : list_entry_t(0, 0);
+		}
+		ListVector::Reserve(result, input_child_size);
+		StructVector::GetEntries(ListVector::GetChildMutable(result))[0].Reference(input_child);
+		ListVector::SetListSize(result, input_child_size);
+		return;
+	}
 	ListVector::Reserve(result, total);
 	auto &result_child = ListVector::GetChildMutable(result);
 	auto &fields = StructVector::GetEntries(result_child);
