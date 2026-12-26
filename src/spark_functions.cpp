@@ -124,6 +124,15 @@
 
 namespace duckdb {
 
+//! ExpressionExecutor::TryEvaluateScalar, without an executor for a constant (the planning passes fold every operand)
+static bool FoldScalar(ClientContext &context, const Expression &expr, Value &result) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		result = expr.Cast<BoundConstantExpression>().GetValue();
+		return true;
+	}
+	return ExpressionExecutor::TryEvaluateScalar(context, expr, result);
+}
+
 bool SparkIsAggregateName(const string &name);
 
 bool SparkCharWriteCast(const LogicalType &target, const string &prefix, BoundCastInfo &out);
@@ -990,7 +999,7 @@ bool NullPropagation(FunctionBindExpressionInput &input) {
 		if ((has_subquery || can_throw) && constant->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
 		    constant->IsFoldable() && !ContainsSubquery(*constant) && !ContainsHigherOrderFunction(*constant) &&
 		    !ContainsEltIndexError(*constant) &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *constant, value) && value.IsNull()) {
+		    FoldScalar(input.context, *constant, value) && value.IsNull()) {
 			has_null = true;
 			break;
 		}
@@ -6183,7 +6192,7 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall, bool session_value =
 	bool has_constant_zone = false;
 	if (zone->IsFoldable() && !zone->HasSubquery()) {
 		Value value;
-		if (ExpressionExecutor::TryEvaluateScalar(b.context, *zone, value) && !value.IsNull()) {
+		if (FoldScalar(b.context, *zone, value) && !value.IsNull()) {
 			constant_zone = value.ToString();
 			has_constant_zone = !constant_zone.empty();
 		}
@@ -7219,7 +7228,7 @@ ExprP BindLimitValue(FunctionBindExpressionInput &input) {
 		return e;
 	}
 	Value value;
-	if (ExpressionExecutor::TryEvaluateScalar(input.context, *e, value) &&
+	if (FoldScalar(input.context, *e, value) &&
 	    value.TryCastAs(input.context, LogicalType::BIGINT)) {
 		return e;
 	}
@@ -8082,7 +8091,7 @@ ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, i
 		Value value;
 		if (type.id() == LogicalTypeId::LIST && StringUtil::Contains(row.spec, "array!") &&
 		    !SpecAccepts(spec->type, type) && input.children[0]->IsFoldable() &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[0], value) && !value.IsNull()) {
+		    FoldScalar(input.context, *input.children[0], value) && !value.IsNull()) {
 			no_null_elements = true;
 			for (auto &element : ListValue::GetChildren(value)) {
 				no_null_elements = no_null_elements && !element.IsNull();
@@ -8144,7 +8153,7 @@ ExprP FoldConstantArgument(ClientContext &context, ExprP result) {
 		// a constant argument is converted now, so the function's bind sees a constant (Spark's analyzer folds
 		// foldable arguments it needs: a format, a scale, an accuracy); a conversion that fails runs with the query
 		Value value;
-		if (ExpressionExecutor::TryEvaluateScalar(context, *result, value)) {
+		if (FoldScalar(context, *result, value)) {
 			return make_uniq<BoundConstantExpression>(value);
 		}
 	}
@@ -8193,7 +8202,7 @@ void CheckConstantArgumentValue(ClientContext &context, const string &function, 
 	if (auto range = FindArgValueRange(function, position)) {
 		int64_t number;
 		if (!InStrictDialect(context) || !(arg.GetReturnType().IsIntegral() || IsNull(arg.GetReturnType())) ||
-		    !ExpressionExecutor::TryEvaluateScalar(context, arg, value)) {
+		    !FoldScalar(context, arg, value)) {
 			return;
 		}
 		if (value.IsNull()) {
@@ -8212,7 +8221,7 @@ void CheckConstantArgumentValue(ClientContext &context, const string &function, 
 		}
 		return;
 	}
-	if (!IsString(arg.GetReturnType()) || !ExpressionExecutor::TryEvaluateScalar(context, arg, value) || value.IsNull()) {
+	if (!IsString(arg.GetReturnType()) || !FoldScalar(context, arg, value) || value.IsNull()) {
 		return;
 	}
 	auto format = StringUtil::Lower(value.ToString());
@@ -9486,7 +9495,7 @@ ExprP BindCastValue(FunctionBindExpressionInput &input) {
 				Builder b(input.context);
 				auto parse = SparkCast(b, input.children[0]->Copy(), LogicalType::TIMESTAMP, true);
 				Value value;
-				if (!ExpressionExecutor::TryEvaluateScalar(input.context, *parse, value) || value.IsNull()) {
+				if (!FoldScalar(input.context, *parse, value) || value.IsNull()) {
 					throw ParserException("[INVALID_TYPED_LITERAL] The value of the typed literal \"TIMESTAMP_NTZ\" is "
 					                      "invalid: '%s'.",
 					                      text.ToString());
@@ -10716,7 +10725,7 @@ static bool FoldProbe(ProbeState &state, const Expression &expr, LogicalOperator
 			return false;
 		}
 	}
-	return ExpressionExecutor::TryEvaluateScalar(state.context, copy ? *copy : expr, out);
+	return FoldScalar(state.context, copy ? *copy : expr, out);
 }
 
 static bool FoldProbeColumnUncached(ProbeState &state, LogicalOperator &op, const ColumnBinding &binding, Value &out) {
@@ -10885,7 +10894,7 @@ void CollectInSubqueryMarks(ProbeState &state, LogicalOperator &op, vector<InSub
 		equalities++;
 		auto &left = condition.GetLHS();
 		Value literal;
-		if ((left.IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, left, literal) && literal.IsNull()) ||
+		if ((left.IsFoldable() && FoldScalar(context, left, literal) && literal.IsNull()) ||
 		    (!join.children.empty() && ProbeFoldsToNull(state, left, *join.children[0]))) {
 			null_value = true;
 		}
@@ -11497,7 +11506,7 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 	if (expr.IsFoldable()) {
 		Value folded;
 		// a failing constant (1 DAY / 0) falls through to the structural rules
-		if (ExpressionExecutor::TryEvaluateScalar(b.context, expr, folded)) {
+		if (FoldScalar(b.context, expr, folded)) {
 			return IntervalValueKind(folded);
 		}
 	}
@@ -12299,7 +12308,7 @@ static bool CharLiteralPadding(ClientContext &context, vector<ExprP *> &operands
 		auto &operand = **operands[i];
 		Value value;
 		if (!operand.IsFoldable() || operand.IsVolatile() || operand.GetReturnType().id() != LogicalTypeId::VARCHAR ||
-		    !ExpressionExecutor::TryEvaluateScalar(context, operand, value)) {
+		    !FoldScalar(context, operand, value)) {
 			return false;
 		}
 		if (value.IsNull()) {
@@ -16817,7 +16826,7 @@ string FieldAccessNames(ClientContext &context, const Expression &expr, string n
 				if (operand.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 				    (type == LogicalTypeId::MAP || type == LogicalTypeId::STRUCT)) {
 					Value key;
-					if (ExpressionExecutor::TryEvaluateScalar(context, *args[1], key) && !key.IsNull() &&
+					if (FoldScalar(context, *args[1], key) && !key.IsNull() &&
 					    key.type().id() == LogicalTypeId::VARCHAR) {
 						auto column = operand.GetAlias().empty() ? operand.GetName() : operand.GetAlias();
 						auto text = key.ToString();
@@ -17742,7 +17751,7 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		bool filter_removed = false; // EliminateAggregateFilter: a literal true or false, not a NULL
 		if (filter->IsFoldable()) {
 			Value filter_value;
-			filter_removed = !ExpressionExecutor::TryEvaluateScalar(context, *filter, filter_value) ||
+			filter_removed = !FoldScalar(context, *filter, filter_value) ||
 			                 !filter_value.IsNull();
 		}
 		if (aggregate.IsDistinct() && !filter_removed && !SparkDuplicateAgnostic(aggregate_name)) {
@@ -17842,7 +17851,7 @@ void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 				continue;
 			}
 			Value offset;
-			if (ExpressionExecutor::TryEvaluateScalar(context, *window.GetChildren()[1], offset) && offset.IsNull()) {
+			if (FoldScalar(context, *window.GetChildren()[1], offset) && offset.IsNull()) {
 				// raised when the window processes a row (no rows: no error), as Spark's window frame factory does
 				Builder b(context);
 				auto type = window.GetChildren()[1]->GetReturnType();
@@ -18303,7 +18312,7 @@ bool NullOutOfRangeBranchItems(ClientContext *context, unique_ptr<Expression> &e
 		}
 		if (position->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 			value = position->Cast<BoundConstantExpression>().GetValue();
-		} else if (!context || !ExpressionExecutor::TryEvaluateScalar(*context, *position, value)) {
+		} else if (!context || !FoldScalar(*context, *position, value)) {
 			return false;
 		}
 		if (value.IsNull()) {
@@ -20089,7 +20098,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		std::function<bool(const Expression &)> never_true = [&](const Expression &cond) -> bool {
 			Value value;
 			if (cond.IsFoldable() && !cond.IsVolatile() && !ContainsSubquery(cond) &&
-			    !ContainsHigherOrderFunction(cond) && ExpressionExecutor::TryEvaluateScalar(context, cond, value)) {
+			    !ContainsHigherOrderFunction(cond) && FoldScalar(context, cond, value)) {
 				return value.IsNull() || !BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 			}
 			if (cond.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
@@ -20108,7 +20117,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 					if (index++ > 0 && child.IsFoldable() && !child.IsVolatile()) {
 						Value bound;
 						null_bound = null_bound ||
-						             (ExpressionExecutor::TryEvaluateScalar(context, child, bound) && bound.IsNull());
+						             (FoldScalar(context, child, bound) && bound.IsNull());
 					}
 				});
 				return null_bound;
@@ -20119,7 +20128,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		std::function<bool(const Expression &)> always_true = [&](const Expression &cond) -> bool {
 			Value value;
 			if (cond.IsFoldable() && !cond.IsVolatile() && !ContainsSubquery(cond) &&
-			    !ContainsHigherOrderFunction(cond) && ExpressionExecutor::TryEvaluateScalar(context, cond, value)) {
+			    !ContainsHigherOrderFunction(cond) && FoldScalar(context, cond, value)) {
 				return !value.IsNull() && BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 			}
 			if (cond.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
@@ -20159,7 +20168,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 				break;
 			}
 			if (when.IsFoldable() && !when.IsVolatile() && !ContainsSubquery(when) &&
-			    !ContainsHigherOrderFunction(when) && ExpressionExecutor::TryEvaluateScalar(context, when, value)) {
+			    !ContainsHigherOrderFunction(when) && FoldScalar(context, when, value)) {
 				case_expr.ElseMutable() = std::move(check.then_expr);
 				break;
 			}
@@ -20184,7 +20193,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 				bool folds = child->IsFoldable() && !child->IsVolatile() && !SparkIsNondeterministic(*child) &&
 				             !ContainsSubquery(*child) &&
 				             !ContainsHigherOrderFunction(*child) && !ContainsEltIndexError(*child) &&
-				             ExpressionExecutor::TryEvaluateScalar(context, *child, literal) && !literal.IsNull();
+				             FoldScalar(context, *child, literal) && !literal.IsNull();
 				if (folds) {
 					bool truth = BooleanValue::Get(literal.DefaultCastAs(LogicalType::BOOLEAN));
 					if (truth != is_and) {
@@ -20265,7 +20274,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			// and the CASE stays; live 3.5.10)
 			return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
 			       !ContainsHigherOrderFunction(value) &&
-			       ExpressionExecutor::TryEvaluateScalar(context, value, result) && result.IsNull();
+			       FoldScalar(context, value, result) && result.IsNull();
 		};
 		bool else_null = else_expr && folds_to_null(*else_expr);
 		// two values ConstantFolding makes the same literal are the same value too (if(c, isnull(CAST(X'' AS
@@ -20274,7 +20283,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		auto fold = [&](const Expression &value, Value &result) {
 			return value.IsFoldable() && !value.IsVolatile() && !SparkIsNondeterministic(value) &&
 			       !ContainsSubquery(value) && !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
-			       ExpressionExecutor::TryEvaluateScalar(context, value, result);
+			       FoldScalar(context, value, result);
 		};
 		Value else_value;
 		bool else_folds = else_expr && !else_null && fold(*else_expr, else_value) && !else_value.IsNull();
@@ -20362,7 +20371,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			all_null = SparkNullLiteral(item) ||
 			           (item.IsFoldable() && !item.IsVolatile() && !SparkIsNondeterministic(item) &&
 			            !ContainsSubquery(item) && !ContainsHigherOrderFunction(item) &&
-			            ExpressionExecutor::TryEvaluateScalar(context, item, constant) && constant.IsNull());
+			            FoldScalar(context, item, constant) && constant.IsNull());
 		}
 		if (all_null) {
 			auto alias = expr->GetAlias();
@@ -20385,7 +20394,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			}
 			Value constant;
 			bool stop = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
-			            ExpressionExecutor::TryEvaluateScalar(context, *child, constant) && !constant.IsNull();
+			            FoldScalar(context, *child, constant) && !constant.IsNull();
 			// any argument Spark declares not nullable ends it too: coalesce(map(ch, 100), m) is map(ch, 100)
 			stop = stop || NonNullableExpression(*child);
 			kept.push_back(std::move(child));
@@ -20483,7 +20492,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		Value value;
 		if (child.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT && !child.IsVolatile() &&
 		    !ContainsSubquery(child) && !ContainsHigherOrderFunction(child) &&
-		    ExpressionExecutor::TryEvaluateScalar(context, child, value) && value.IsNull()) {
+		    FoldScalar(context, child, value) && value.IsNull()) {
 			has_null = true;
 		}
 	});
@@ -20565,9 +20574,9 @@ static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expr
 			Value list, position;
 			if (kernel && StringUtil::StartsWith(kernel->key, "spark_ansi_index(") && !index.GetChildren().empty() &&
 			    index.GetChildren()[0]->IsFoldable() &&
-			    ExpressionExecutor::TryEvaluateScalar(context, CoalescedConstructor(*func.GetChildren()[0]), list) &&
+			    FoldScalar(context, CoalescedConstructor(*func.GetChildren()[0]), list) &&
 			    !list.IsNull() &&
-			    ExpressionExecutor::TryEvaluateScalar(context, *index.GetChildren()[0], position) &&
+			    FoldScalar(context, *index.GetChildren()[0], position) &&
 			    !position.IsNull()) {
 				auto size = static_cast<int64_t>(ListValue::GetChildren(list).size());
 				auto i = position.GetValue<int64_t>();
@@ -20774,11 +20783,8 @@ static bool UnwrapsIntegralCast(const LogicalType &source, const LogicalType &ta
 //! AND / OR NULL), or FalseLiteral (<=>)
 enum class UnwrapFold : uint8_t { NONE, FALSE_IF_NOT_NULL, TRUE_IF_NOT_NULL, FALSE_CONSTANT };
 
-//! UnwrapCastFold for the cast side `other` of CAST(e) <op> value. A literal inside e's range moves to e's type and the
-//! rule applies again (Spark runs it to a fixed point: CAST(CAST(b AS TINYINT) AS BIGINT) <=> 3L is CAST(b AS TINYINT)
-//! <=> 3Y, then FalseLiteral)
-static UnwrapFold UnwrapCastSide(ClientContext &context, const Expression &other, ExpressionType op, const Value &value,
-                                 const Expression **from, idx_t depth = 0) {
+//! The cast of a column or call that UnwrapCastInBinaryComparison looks through; nullptr for any other operand
+static const BoundFunctionExpression *UnwrappableCast(const Expression &other) {
 	// a cast, or an ANSI cast: RaiseCastError's / AnsiNullCheck's kernel over the TRY_CAST it checks
 	const Expression *cast_expr = &other;
 	if (cast_expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
@@ -20789,19 +20795,32 @@ static UnwrapFold UnwrapCastSide(ClientContext &context, const Expression &other
 		    !func.GetChildren().empty() && BoundCastExpression::IsCast(*func.GetChildren()[0])) {
 			cast_expr = func.GetChildren()[0].get();
 		} else if (BoundCastExpression::IsCast(*cast_expr) && BoundCastExpression::IsTryCast(func)) {
-			return UnwrapFold::NONE;
+			return nullptr;
 		}
 	}
-	if (depth > 4 || !BoundCastExpression::IsCast(*cast_expr)) {
-		return UnwrapFold::NONE;
+	if (!BoundCastExpression::IsCast(*cast_expr)) {
+		return nullptr;
 	}
 	auto &cast = cast_expr->Cast<BoundFunctionExpression>();
-	auto source = BoundCastExpression::SourceType(cast);
-	auto target = BoundCastExpression::TargetType(cast);
-	if (!UnwrapsIntegralCast(source, target) || BoundCastExpression::Child(cast).IsFoldable() ||
-	    value.type() != target) {
+	if (!UnwrapsIntegralCast(BoundCastExpression::SourceType(cast), BoundCastExpression::TargetType(cast)) ||
+	    BoundCastExpression::Child(cast).IsFoldable()) {
+		return nullptr;
+	}
+	return &cast;
+}
+
+//! UnwrapCastFold for the cast side `other` of CAST(e) <op> value. A literal inside e's range moves to e's type and the
+//! rule applies again (Spark runs it to a fixed point: CAST(CAST(b AS TINYINT) AS BIGINT) <=> 3L is CAST(b AS TINYINT)
+//! <=> 3Y, then FalseLiteral)
+static UnwrapFold UnwrapCastSide(ClientContext &context, const Expression &other, ExpressionType op, const Value &value,
+                                 const Expression **from, idx_t depth = 0) {
+	auto unwrapped = depth > 4 ? nullptr : UnwrappableCast(other);
+	if (!unwrapped || value.type() != BoundCastExpression::TargetType(*unwrapped)) {
 		return UnwrapFold::NONE;
 	}
+	auto &cast = *unwrapped;
+	auto source = BoundCastExpression::SourceType(cast);
+	auto target = BoundCastExpression::TargetType(cast);
 	hugeint_t low, high;
 	switch (source.id()) {
 	case LogicalTypeId::BOOLEAN:
@@ -20947,8 +20966,8 @@ static UnwrapFold UnwrapCastFold(ClientContext &context, const Expression &expr,
 	for (auto side : {&right, &left}) {
 		auto &other = side == &left ? right : left;
 		Value value;
-		if (!side->IsFoldable() || side->IsVolatile() || side->GetReturnType() != other.GetReturnType() ||
-		    !ExpressionExecutor::TryEvaluateScalar(context, *side, value) || value.IsNull()) {
+		if (!UnwrappableCast(other) || !side->IsFoldable() || side->IsVolatile() ||
+		    side->GetReturnType() != other.GetReturnType() || !FoldScalar(context, *side, value) || value.IsNull()) {
 			continue;
 		}
 		// the comparison as CAST(e) <op> literal
@@ -20980,7 +20999,7 @@ static bool InOfNullsOnly(ClientContext &context, const Expression &expr) {
 	for (idx_t i = 1; i < children.size(); i++) {
 		Value value;
 		if (!children[i]->IsFoldable() || children[i]->IsVolatile() ||
-		    !ExpressionExecutor::TryEvaluateScalar(context, *children[i], value)) {
+		    !FoldScalar(context, *children[i], value)) {
 			return false;
 		}
 		if (value.IsNull()) {
@@ -22519,7 +22538,7 @@ static bool LazyRejectsNull(ClientContext &context, const Expression &conjunct) 
 	Value value;
 	try {
 		// (TryEvaluateScalar rethrows an InternalException)
-		if (!copy->IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(context, *copy, value)) {
+		if (!copy->IsFoldable() || !FoldScalar(context, *copy, value)) {
 			return false;
 		}
 	} catch (...) {
@@ -23260,7 +23279,7 @@ static bool UnderConditional(ClientContext &context, const Expression &root, con
 static bool ContainsFailingFold(ClientContext &context, const Expression &expr) {
 	if (expr.IsFoldable() && !expr.IsVolatile() && !ContainsSubquery(expr) && !ContainsHigherOrderFunction(expr)) {
 		Value value;
-		return expr.CanThrow() && !ExpressionExecutor::TryEvaluateScalar(context, expr, value);
+		return expr.CanThrow() && !FoldScalar(context, expr, value);
 	}
 	bool found = false;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
@@ -23577,7 +23596,7 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 				break;
 			}
 			Value condition;
-			if (!ExpressionExecutor::TryEvaluateScalar(context, when, condition)) {
+			if (!FoldScalar(context, when, condition)) {
 				break;
 			}
 			if (!condition.IsNull() && condition.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>()) {
@@ -23634,7 +23653,7 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 				then_value = &BoundCastExpression::Child(then_value->Cast<BoundFunctionExpression>());
 			}
 			if (IsNullConstant(*then_value) && spark_foldable(*check.when_expr) &&
-			    ExpressionExecutor::TryEvaluateScalar(context, *check.when_expr, condition) &&
+			    FoldScalar(context, *check.when_expr, condition) &&
 			    (condition.IsNull() || !condition.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>())) {
 				continue;
 			}
@@ -24163,7 +24182,7 @@ static bool GuardableOperand(const Expression &expr, bool conditional, ClientCon
 		return false;
 	}
 	Value value;
-	return !ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+	return !FoldScalar(*context, expr, value);
 }
 
 static void GuardConjunction(unique_ptr<Expression> &expr, const unordered_set<const Expression *> &eager,
@@ -24519,7 +24538,7 @@ public:
 		    expr.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA &&
 		    expr.GetReturnType().id() != LogicalTypeId::LAMBDA && expr.IsFoldable() && expr.CanThrow()) {
 			Value value;
-			folded = ExpressionExecutor::TryEvaluateScalar(*context, expr, value);
+			folded = FoldScalar(*context, expr, value);
 		}
 		folds[&expr] = folded;
 		return folded;
@@ -24805,7 +24824,7 @@ static void FoldSucceedingConstants(ClientContext &context, unique_ptr<Expressio
 	if (expr->IsFoldable() && !expr->IsVolatile() && !expr->HasParameter() && !expr->HasSubquery() &&
 	    !expr->GetReturnType().HasAlias() && SubtreeCanThrow(*expr)) {
 		Value value;
-		if (ExpressionExecutor::TryEvaluateScalar(context, *expr, value) && value.type() == expr->GetReturnType()) {
+		if (FoldScalar(context, *expr, value) && value.type() == expr->GetReturnType()) {
 			auto alias = expr->GetAlias();
 			expr = make_uniq<BoundConstantExpression>(std::move(value));
 			expr->SetAlias(alias);
@@ -26683,7 +26702,7 @@ static LogicalOperator *FilteredJoinSide(ClientContext &context, LogicalOperator
 			};
 			replace(over_nulls);
 			Value value;
-			return over_nulls->IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, *over_nulls, value) &&
+			return over_nulls->IsFoldable() && FoldScalar(context, *over_nulls, value) &&
 			       (value.IsNull() || (value.type().id() == LogicalTypeId::BOOLEAN && !BooleanValue::Get(value)));
 		};
 		LogicalOperator *side = nullptr;
@@ -27556,7 +27575,7 @@ unique_ptr<FunctionData> BindSubtractDateText(BindScalarFunctionInput &input) {
 		return nullptr;
 	}
 	Value value;
-	if (!ExpressionExecutor::TryEvaluateScalar(context, *args[1], value) || value.IsNull()) {
+	if (!FoldScalar(context, *args[1], value) || value.IsNull()) {
 		return nullptr;
 	}
 	auto text = value.ToString();
@@ -29996,7 +30015,7 @@ int DecidedRandComparison(ClientContext &context, const Expression &expr) {
 		return -1;
 	}
 	Value constant;
-	if (!ExpressionExecutor::TryEvaluateScalar(context, other, constant) || constant.IsNull()) {
+	if (!FoldScalar(context, other, constant) || constant.IsNull()) {
 		return -1;
 	}
 	auto as_double = constant.DefaultTryCastAs(LogicalType::DOUBLE);
@@ -30646,7 +30665,7 @@ ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 		               (IsString(type) || type.id() == LogicalTypeId::INTEGER || type.id() == LogicalTypeId::BIGINT);
 		if (literal) {
 			Value constant;
-			literal = ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && !constant.IsNull();
+			literal = FoldScalar(input.context, *value, constant) && !constant.IsNull();
 		}
 		if (!literal) {
 			throw BinderException("[_LEGACY_ERROR_TEMP_1207] The duration and time inputs to window must be an integer, "
@@ -30656,7 +30675,7 @@ ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 	auto id = Normalize(value->GetReturnType()).id();
 	Value text;
 	if (IsString(Normalize(value->GetReturnType())) && value->IsFoldable() && !value->HasSubquery() &&
-	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, text) && !text.IsNull()) {
+	    FoldScalar(input.context, *value, text) && !text.IsNull()) {
 		// TimeWindow.getIntervalInMicroSeconds parses the string with IntervalUtils.stringToInterval when the query is
 		// analyzed: one it cannot parse is CANNOT_PARSE_INTERVAL then (spark_strict; the lenient dialect raises it where
 		// DuckDB's cast fails too, and keeps DuckDB's reading otherwise)
@@ -30693,7 +30712,7 @@ ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 	Value constant;
 	// (under ANSI the string is cast when the row is evaluated: CAST_INVALID_INPUT, or NULL for a NULL date)
 	if (IsString(type) && !AnsiEnabled(input.context) && value->IsFoldable() && !value->HasParameter() &&
-	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant)) {
+	    FoldScalar(input.context, *value, constant)) {
 		if (constant.IsNull()) {
 			// StringLiteralCoercion: the cast's NULL unboxed to an Int is 0 days
 			return b.Constant(Value::INTEGER(0));
@@ -30703,7 +30722,7 @@ ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 		int32_t days;
 		if (!SparkIntStringValue(constant.ToString(), days)) {
 			Value name;
-			ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[1], name);
+			FoldScalar(input.context, *input.children[1], name);
 			throw BinderException("[SECOND_FUNCTION_ARGUMENT_NOT_INTEGER] The second argument of `%s` function needs "
 			                      "to be an integer.",
 			                      name.IsNull() ? string("date_add") : name.ToString());
@@ -30714,7 +30733,7 @@ ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 		// DateAdd / DateSub are ImplicitCastInputTypes over (INT | SMALLINT | TINYINT): only a literal string is cast
 		// (StringLiteralCoercion above), a string column is a type mismatch without ANSI
 		Value name;
-		ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[1], name);
+		FoldScalar(input.context, *input.children[1], name);
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
 		                      "mismatch: Parameter 2 requires the (\"INT\" or \"SMALLINT\" or \"TINYINT\") type, "
 		                      "however \"%s\" has the type \"STRING\".",
@@ -31633,7 +31652,7 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	auto is_null_argument = [&](const Expression &arg) {
 		Value folded;
 		return IsNullConstant(arg) || (arg.IsFoldable() && !arg.IsVolatile() && !ContainsSubquery(arg) &&
-		                               ExpressionExecutor::TryEvaluateScalar(input.context, arg, folded) &&
+		                               FoldScalar(input.context, arg, folded) &&
 		                               folded.IsNull());
 	};
 	// (Spark-foldable: no column, no higher-order function; a Concat that is not foldable has each foldable child
@@ -31914,7 +31933,7 @@ static const Expression *SparkStaticBranch(ClientContext &context, const Express
 		for (auto &child : children) {
 			Value value;
 			bool literal = child->IsFoldable() && !child->IsVolatile() &&
-			               ExpressionExecutor::TryEvaluateScalar(context, *child, value);
+			               FoldScalar(context, *child, value);
 			if (literal && value.IsNull()) {
 				continue;
 			}
@@ -31942,7 +31961,7 @@ static const Expression *SparkStaticBranch(ClientContext &context, const Express
 			break;
 		}
 		Value value;
-		if (!ExpressionExecutor::TryEvaluateScalar(context, *check.when_expr, value)) {
+		if (!FoldScalar(context, *check.when_expr, value)) {
 			return nullptr;
 		}
 		if (!value.IsNull() && value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>()) {
@@ -32721,7 +32740,7 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 			    base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 			    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
 			    idx->IsFoldable() && !idx->IsVolatile() &&
-			    ExpressionExecutor::TryEvaluateScalar(context, *idx, constant_index) && !constant_index.IsNull() &&
+			    FoldScalar(context, *idx, constant_index) && !constant_index.IsNull() &&
 			    (constant_index.GetValue<int64_t>() < 0 ||
 			     constant_index.GetValue<int64_t>() >=
 			         int64_t(base->Cast<BoundFunctionExpression>().GetChildren().size()));
@@ -32731,7 +32750,7 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 			                         !base->Cast<BoundConstantExpression>().GetValue().IsNull() &&
 			                         ListValue::GetChildren(base->Cast<BoundConstantExpression>().GetValue()).empty();
 			not_nullable = not_nullable || (empty_constructor && idx->IsFoldable() && !idx->IsVolatile() &&
-			                                ExpressionExecutor::TryEvaluateScalar(context, *idx, constant_index) &&
+			                                FoldScalar(context, *idx, constant_index) &&
 			                                !constant_index.IsNull());
 			// any other index (a column too) with elements that are not nullable (arrayContainsNull is false)
 			not_nullable = not_nullable || IsListValueOfNonNullable(*base);
@@ -32761,7 +32780,7 @@ ExprP SubscriptItem(ClientContext &context, ExprP base, ExprP index, bool checke
 		}
 		Value constant_index;
 		if (ContainsHigherOrderFunction(*base) && idx->IsFoldable() && !idx->IsVolatile() &&
-		    ExpressionExecutor::TryEvaluateScalar(context, *idx, constant_index) && !constant_index.IsNull() &&
+		    FoldScalar(context, *idx, constant_index) && !constant_index.IsNull() &&
 		    (constant_index.GetValue<int64_t>() < 0 ||
 		     constant_index.GetValue<int64_t>() == NumericLimits<int64_t>::Maximum())) {
 			// a constant index out of range (spark_index is NULL): DuckDB's binder would fold list_extract to NULL and
@@ -32989,7 +33008,7 @@ ExprP BindSchemaOfInput(FunctionBindExpressionInput &input) {
 		Value value;
 		auto &child = *input.children[0];
 		if (child.IsFoldable() && !child.HasParameter() && !child.HasSubquery() &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, child, value) && value.IsNull()) {
+		    FoldScalar(input.context, child, value) && value.IsNull()) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"schema_of_%s\" due to data "
 			                      "type mismatch: The %s must not be null.",
 			                      kind, kind);
@@ -33275,7 +33294,7 @@ ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in, ClientContext &context) 
 		}
 		Value folded;
 		can_throw = can_throw || !children[i]->IsFoldable() || children[0]->IsFoldable() ||
-		            !ExpressionExecutor::TryEvaluateScalar(context, *children[i], folded);
+		            !FoldScalar(context, *children[i], folded);
 	}
 	if (!can_throw) {
 		return std::move(in);
@@ -33721,7 +33740,7 @@ ExprP BindRightValue(FunctionBindExpressionInput &input) {
 	bool small = size(*str) <= 64;
 	Value length;
 	bool constant = len->IsFoldable() && !len->IsVolatile() && !SparkIsNondeterministic(*len) &&
-	                ExpressionExecutor::TryEvaluateScalar(input.context, *len, length);
+	                FoldScalar(input.context, *len, length);
 	if (constant && !length.IsNull() && length.GetValue<int32_t>() <= 0 && small) {
 		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 		is_null->GetChildrenMutable().push_back(str->Copy());
@@ -34506,7 +34525,7 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 	auto values = Arg(input, 1);
 	Value constant_keys;
 	if (keys->GetReturnType().id() == LogicalTypeId::LIST && keys->IsFoldable() &&
-	    ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_keys) && constant_keys.IsNull()) {
+	    FoldScalar(input.context, *keys, constant_keys) && constant_keys.IsNull()) {
 		auto key_type = ListType::GetChildType(keys->GetReturnType());
 		if (key_type.id() != LogicalTypeId::SQLNULL && values->GetReturnType().id() == LogicalTypeId::LIST) {
 			// a typed NULL array (CAST(NULL AS ARRAY<INT>)): a NULL map of its key type (the values are not evaluated)
@@ -34528,7 +34547,7 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		empty = BoundCastExpression::AddCastToType(input.context, std::move(empty), map_type);
 		Value constant_key_list;
 		bool keys_empty = keys->IsFoldable() && !keys->HasParameter() &&
-		                  ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_key_list) &&
+		                  FoldScalar(input.context, *keys, constant_key_list) &&
 		                  !constant_key_list.IsNull() && ListValue::GetChildren(constant_key_list).empty();
 		if (keys_empty) {
 			// MAP() / map_from_arrays(array(), v): the empty map as before (a constant map_contains_key can see),
@@ -34545,7 +34564,7 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		// child it is raised for a row only
 		Value constant_values;
 		if (keys->IsFoldable() && values->IsFoldable() && !keys->HasParameter() && !values->HasParameter() &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *values, constant_values)) {
+		    FoldScalar(input.context, *values, constant_values)) {
 			// the whole map is constant: a NULL values array makes a NULL map (MapFromArrays is null-safe); otherwise
 			// the map's form (map(<keys>, values), not nullable as CreateMap is: IsNull of it is folded first, live)
 			// over the raising keys, which ConstantFolding raises while optimizing
@@ -34556,7 +34575,7 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 			Value constant_keys_list;
 			bool length_error = false;
 			if (check_lengths && values->GetReturnType().id() == LogicalTypeId::LIST &&
-			    ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_keys_list) &&
+			    FoldScalar(input.context, *keys, constant_keys_list) &&
 			    !constant_keys_list.IsNull()) {
 				length_error = ListValue::GetChildren(constant_keys_list).size() !=
 				               ListValue::GetChildren(constant_values).size();
@@ -35305,7 +35324,7 @@ scalar_function_t IntegralRoundFor(bool ansi) {
 //! The constant scale argument of round / bround / floor / ceil, if it is one
 bool ConstantScale(ClientContext &context, Expression &scale, int32_t &out) {
 	Value value;
-	if (!scale.IsFoldable() || scale.HasParameter() || !ExpressionExecutor::TryEvaluateScalar(context, scale, value) ||
+	if (!scale.IsFoldable() || scale.HasParameter() || !FoldScalar(context, scale, value) ||
 	    value.IsNull()) {
 		return false;
 	}
@@ -35389,7 +35408,7 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 		int32_t digits;
 		Value scale_value;
 		if (IsDecimal(type) && scale->IsFoldable() &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *scale, scale_value) && scale_value.IsNull()) {
+		    FoldScalar(input.context, *scale, scale_value) && scale_value.IsNull()) {
 			// a NULL scale: NULL, of the type RoundBase gives a scale of 0 (null.asInstanceOf[Int])
 			return b.NullOf(SparkRoundDecimalType(type, 0));
 		}
@@ -35875,7 +35894,7 @@ ExprP BindTimestampLiteral(FunctionBindExpressionInput &input) {
 	}
 	auto parse = SparkCast(b, std::move(e), LogicalType::TIMESTAMP);
 	Value value;
-	if (!ExpressionExecutor::TryEvaluateScalar(input.context, *parse, value) || value.IsNull()) {
+	if (!FoldScalar(input.context, *parse, value) || value.IsNull()) {
 		throw ParserException("[INVALID_TYPED_LITERAL] The value of the typed literal \"TIMESTAMP\" is invalid: '%s'.",
 		                      text.ToString());
 	}
@@ -36524,9 +36543,9 @@ ExprP BindElementAtImpl(FunctionBindExpressionInput &input) {
 		bool strict = InStrictDialect(input.context);
 		Value constant_index, constant_array;
 		if (strict && index->IsFoldable() && base->IsFoldable() &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *index, constant_index) && !constant_index.IsNull() &&
+		    FoldScalar(input.context, *index, constant_index) && !constant_index.IsNull() &&
 		    constant_index.GetValue<int64_t>() == NumericLimits<int32_t>::Minimum() &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *base, constant_array) && !constant_array.IsNull()) {
+		    FoldScalar(input.context, *base, constant_array) && !constant_array.IsNull()) {
 			// (D7, see ElementAtIndexKernel) a literal array: ElementAt.nullable reads the CreateArray children when
 			// the query is analyzed; the length is their ArrayBuffer's capacity (16, doubled as needed)
 			int64_t n = int64_t(ListValue::GetChildren(constant_array).size());
@@ -36565,7 +36584,7 @@ ExprP BindElementAtImpl(FunctionBindExpressionInput &input) {
 		      base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value" &&
 		      !base->Cast<BoundFunctionExpression>().GetChildren().empty())) &&
 		    idx->IsFoldable() && !idx->IsVolatile() &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *idx, constant_ordinal) && !constant_ordinal.IsNull()) {
+		    FoldScalar(input.context, *idx, constant_ordinal) && !constant_ordinal.IsNull()) {
 			auto n = constant_ordinal.GetValue<int64_t>();
 			auto length = empty_literal ? int64_t(0) : int64_t(base->Cast<BoundFunctionExpression>().GetChildren().size());
 			not_nullable = n == 0 || (ansi && (n > length || n < -length));
@@ -37286,7 +37305,7 @@ bool SparkEqualFoldedValues(ClientContext &context, const Expression &left, cons
 		// (never a Nondeterministic value: spark_partition_id(), input_file_name(), reflect)
 		return value.IsFoldable() && !value.IsVolatile() && !SparkIsNondeterministic(value) &&
 		       !ContainsSubquery(value) && !ContainsHigherOrderFunction(value) && !ContainsEltIndexError(value) &&
-		       ExpressionExecutor::TryEvaluateScalar(context, value, result);
+		       FoldScalar(context, value, result);
 	};
 	Value a, b;
 	return fold(left, a) && fold(right, b) && !a.IsNull() && !b.IsNull() && a.type() == b.type() && a == b;
@@ -37715,7 +37734,7 @@ ExprP BindFloorCeilScale(FunctionBindExpressionInput &input) {
 	auto scale_expr = Arg(input, 1);
 	Value scale_value;
 	if (scale_expr->GetReturnType().id() != LogicalTypeId::INTEGER || !scale_expr->IsFoldable() ||
-	    !ExpressionExecutor::TryEvaluateScalar(input.context, *scale_expr, scale_value) || scale_value.IsNull()) {
+	    !FoldScalar(input.context, *scale_expr, scale_value) || scale_value.IsNull()) {
 		throw BinderException("[_LEGACY_ERROR_TEMP_1100] The 'scale' parameter of function '%s' needs to be a int "
 		                      "literal.",
 		                      name);
@@ -37800,7 +37819,7 @@ ExprP BindToNumber(FunctionBindExpressionInput &input) {
 	auto text = Arg(input, 0);
 	auto format = Arg(input, 1);
 	Value format_value;
-	if (!format->IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(input.context, *format, format_value)) {
+	if (!format->IsFoldable() || !FoldScalar(input.context, *format, format_value)) {
 		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"%s(%s, %s)\" due to data type "
 		                      "mismatch: the input `format` should be a foldable \"STRING\" expression; however, got "
 		                      "\"%s\".",
@@ -38392,7 +38411,7 @@ ExprP BindMapContainsKeyImpl(FunctionBindExpressionInput &input) {
 		};
 		Value constant;
 		if (key->IsFoldable() && !ContainsSubquery(*key) &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *key, constant) && constant.IsNull()) {
+		    FoldScalar(input.context, *key, constant) && constant.IsNull()) {
 			// NullPropagation: a NULL lookup folds the call to NULL (the map's cast never runs)
 			return b.NullOf(LogicalType::BOOLEAN);
 		}
@@ -38789,7 +38808,7 @@ ExprP BindRegexPatternArg(FunctionBindExpressionInput &input) {
 		return pattern;
 	}
 	Value value;
-	if (!ExpressionExecutor::TryEvaluateScalar(input.context, *pattern, value) || value.IsNull()) {
+	if (!FoldScalar(input.context, *pattern, value) || value.IsNull()) {
 		return pattern;
 	}
 	auto text = StringValue::Get(value);
@@ -38831,7 +38850,7 @@ ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
 		// against the pattern when the query runs (REGEX_GROUP_INDEX): the row kernel does
 		// a constant index whose cast fails (ANSI 'a', 4294967297L) fails when the query runs, as in Spark
 		// (RegExpExtract does not evaluate its index during analysis): the row kernel casts it there
-		bool constant = index->IsFoldable() && ExpressionExecutor::TryEvaluateScalar(input.context, *index, folded);
+		bool constant = index->IsFoldable() && FoldScalar(input.context, *index, folded);
 		bool group_0_9 =
 		    constant && (folded.IsNull() || (folded.GetValue<int32_t>() >= 0 && folded.GetValue<int32_t>() <= 9));
 		if (!index->IsFoldable() || group_0_9) {
@@ -38856,8 +38875,8 @@ ExprP BindPercentileAccuracy(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "percentile_accuracy", 2, 2);
 	Value percentages, accuracy;
 	if (!input.children[0]->IsFoldable() || !input.children[1]->IsFoldable() ||
-	    !ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[0], percentages) ||
-	    !ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[1], accuracy) || percentages.IsNull() ||
+	    !FoldScalar(input.context, *input.children[0], percentages) ||
+	    !FoldScalar(input.context, *input.children[1], accuracy) || percentages.IsNull() ||
 	    accuracy.IsNull()) {
 		return Arg(input, 0);
 	}
@@ -38963,7 +38982,7 @@ ExprP BindRangeBound(FunctionBindExpressionInput &input) {
 		Builder cast_builder(input.context);
 		Value value;
 		auto cast = SparkImplicitCast(cast_builder, input.children[0]->Copy(), LogicalType::BIGINT);
-		if (ExpressionExecutor::TryEvaluateScalar(input.context, *cast, value) && value.IsNull()) {
+		if (FoldScalar(input.context, *cast, value) && value.IsNull()) {
 			reject();
 		}
 	}
@@ -38979,7 +38998,7 @@ ExprP BindRangeBound(FunctionBindExpressionInput &input) {
 		Builder cast_builder(input.context);
 		Value step;
 		auto cast = SparkImplicitCast(cast_builder, input.children[0]->Copy(), LogicalType::BIGINT);
-		if (ExpressionExecutor::TryEvaluateScalar(input.context, *cast, step) && !step.IsNull() &&
+		if (FoldScalar(input.context, *cast, step) && !step.IsNull() &&
 		    step.GetValue<int64_t>() == 0) {
 			throw BinderException("[FAILED_FUNCTION_CALL] Failed preparing of the function `range` for call. Please, "
 			                      "double check function's arguments.");
