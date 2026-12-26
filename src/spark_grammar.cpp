@@ -14784,6 +14784,10 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 			return;
 		}
 		if (tokens.size() != 1 || !IsSparkTypeName(StringUtil::Lower(tokens[0]))) {
+			// (a type's parameters are integers in Spark's grammar, which SpUnsupportedParamType takes)
+			if (HasOptional(AsList(pr).GetChild(1))) {
+				throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '('");
+			}
 			throw ParserException("[UNSUPPORTED_DATATYPE] Spark SQL does not support the data type `%s`",
 			                      tokens.empty() ? string() : tokens.back());
 		}

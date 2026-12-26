@@ -842,7 +842,7 @@ CHECKS += [
       "SELECT a FROM fp10"), [[1]], ["spark_strict"]),
     # a parse error leaves no state behind for the next statement
     ("strict_parse_error_then_create", None,
-     ("script", ["CREATE TABLE fp12(a INT) USING parquet", "SELECT FROM FROM"], "SELECT 1"),
+     ("script", ["CREATE TABLE fp12(a INT) USING parquet", "SELECT (("], "SELECT 1"),
      ("error", "Parser Error"), ["spark_strict"]),
     ("strict_explain_create_no_using", None, "EXPLAIN CREATE TABLE fp13(a INT)",
      ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
