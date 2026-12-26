@@ -30,6 +30,10 @@
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/common/types/uhugeint.hpp"
 #include <array>
+#ifdef SPARK_VERIFY_SKIPS
+#include <fstream>
+#include "duckdb/common/enum_util.hpp"
+#endif
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
@@ -21647,6 +21651,251 @@ static bool SparkExceptAsFilter(const LogicalOperator &left_op, const LogicalOpe
 	return true;
 }
 
+//===----------------------------------------------------------------------===//
+// Skipping the plan passes that have nothing to do
+//
+// The passes below each walk the whole plan; a short query spends more on them than on its data. Each skip tests what
+// the pass needs to change anything. Built with -DSPARK_VERIFY_SKIPS the skipped pass runs all the same, and a line is
+// written to the file $SPARK_SKIP_LOG names where it changed the plan or raised: run the test cases with such a build
+// after changing a pass or its test.
+//===----------------------------------------------------------------------===//
+#ifdef SPARK_VERIFY_SKIPS
+static void PlanFingerprint(LogicalOperator &op, string &out) {
+	out += "(" + EnumUtil::ToString(op.type);
+	std::function<void(const Expression &)> add = [&](const Expression &expr) {
+		out += "[" + EnumUtil::ToString(expr.GetExpressionType()) + expr.GetAlias().GetIdentifierName() + ":" +
+		       expr.GetReturnType().ToString();
+		ExpressionIterator::EnumerateChildren(expr, add);
+		out += "]";
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		out += "{" + (*expr)->ToString() + "}";
+		add(**expr);
+	});
+	for (auto &child : op.children) {
+		PlanFingerprint(*child, out);
+	}
+	out += ")";
+}
+
+template <class PASS>
+static void SkippedPass(const char *name, LogicalOperator &op, PASS &&pass) {
+	string before, after, error;
+	PlanFingerprint(op, before);
+	std::exception_ptr raised;
+	try {
+		pass();
+	} catch (std::exception &ex) {
+		error = ex.what();
+		raised = std::current_exception();
+	}
+	PlanFingerprint(op, after);
+	auto path = std::getenv("SPARK_SKIP_LOG");
+	if (path && (before != after || raised)) {
+		std::ofstream(path, std::ios::app) << name << " " << error << "\n  " << before << "\n  " << after << "\n";
+	}
+	if (raised) {
+		std::rethrow_exception(raised);
+	}
+}
+#else
+template <class PASS>
+static void SkippedPass(const char *, LogicalOperator &, PASS &&) {
+}
+#endif
+
+//! Whether every expression is one that NullPropagationPlan's rewrites leave as it is: columns, literals that are
+//! neither NULL nor BOOLEAN, and calls, casts, comparisons, AND / OR, BETWEEN, IN and aggregates over them. No CASE,
+//! COALESCE, null test, NOT, lambda or window, and no call of literals only
+static bool PlainForNullPropagation(const Expression &expr) {
+	auto literal = [](const Expression &e) { return e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT; };
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+		return true;
+	case ExpressionClass::BOUND_CONSTANT: {
+		auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+		return !value.IsNull() && value.type().id() != LogicalTypeId::BOOLEAN;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		auto &children = func.GetChildren();
+		if (children.empty() || SparkIsConditionalMark(expr)) {
+			return false;
+		}
+		if (BoundComparisonExpression::IsComparison(expr)) {
+			auto type = expr.GetExpressionType();
+			if (children.size() != 2 || type == ExpressionType::COMPARE_DISTINCT_FROM ||
+			    type == ExpressionType::COMPARE_NOT_DISTINCT_FROM || children[0]->Equals(*children[1]) ||
+			    (literal(*children[0]) && BoundCastExpression::IsCast(*children[1])) ||
+			    (literal(*children[1]) && BoundCastExpression::IsCast(*children[0]))) {
+				return false;
+			}
+		} else {
+			auto &name = func.Function().GetName().GetIdentifierName();
+			if (name == "list_extract" || name == "right" || name == "spark_right" || name == "one_row_value" ||
+			    (func.BindInfo() && dynamic_cast<const ListLambdaBindData *>(func.BindInfo().get()))) {
+				return false;
+			}
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_CONJUNCTION:
+	case ExpressionClass::BOUND_AGGREGATE:
+		break;
+	case ExpressionClass::BOUND_OPERATOR:
+		if (expr.GetExpressionType() != ExpressionType::COMPARE_IN) {
+			return false;
+		}
+		break;
+	default:
+		if (expr.GetExpressionType() != ExpressionType::COMPARE_BETWEEN) {
+			return false;
+		}
+		break;
+	}
+	bool plain = true;
+	bool literals_only = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		literals_only = literals_only && literal(child);
+		plain = plain && PlainForNullPropagation(child);
+	});
+	return plain && (!literals_only || expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE);
+}
+
+static bool PlainForNullPropagation(LogicalOperator &op) {
+	bool plain = true;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		plain = plain && PlainForNullPropagation(**expr);
+	});
+	return plain;
+}
+
+//! NullColumnsPlan starts at a projection's column that is NULL, or that NullPropagation makes NULL
+static bool HasNullProjection(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		for (auto &expr : op.expressions) {
+			if (!PlainForNullPropagation(*expr)) {
+				return true;
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		if (HasNullProjection(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! LazyColumnsPlan defers a projection's column that can raise, other than one of the statement's result, and rebuilds
+//! an item of an array column
+static bool HasLazyColumn(LogicalOperator &op, const set<pair<idx_t, idx_t>> &result) {
+	bool found = false;
+	std::function<void(const Expression &)> item = [&](const Expression &expr) {
+		found = found || (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		                  expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_extract");
+		if (!found) {
+			ExpressionIterator::EnumerateChildren(expr, item);
+		}
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto table = op.Cast<LogicalProjection>().table_index.index;
+		for (idx_t i = 0; i < op.expressions.size() && !found; i++) {
+			auto &expr = *op.expressions[i];
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF ||
+			    expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+				continue;
+			}
+			found = !result.count(make_pair(idx_t(table), i)) && SubtreeCanThrow(expr);
+			item(expr);
+		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		for (auto &expr : op.expressions) {
+			item(*expr);
+		}
+	}
+	for (auto &child : op.children) {
+		found = found || HasLazyColumn(*child, result);
+	}
+	return found;
+}
+
+static bool HasLazyColumn(LogicalOperator &plan) {
+	set<pair<idx_t, idx_t>> result;
+	for (auto &binding : plan.GetColumnBindings()) {
+		result.emplace(binding.table_index.index, binding.column_index.GetIndex());
+	}
+	return HasLazyColumn(plan, result);
+}
+
+//! FoldErrorsPlan evaluates calls of literals that can raise; the calls with a kernel of the map builder's checks and
+//! the higher-order functions are folded by rules of their own
+static bool HasFoldError(const Expression &expr, bool &reads_input) {
+	bool found = false;
+	bool input = false;
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONSTANT:
+		return false;
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_REF:
+		reads_input = true;
+		return false;
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info) {
+			if (dynamic_cast<const ListLambdaBindData *>(info.get())) {
+				return true;
+			}
+			auto kernel = dynamic_cast<const SparkKernelData *>(info.get());
+			if (kernel && (StringUtil::StartsWith(kernel->key, "spark_null_map_key_lookup(") ||
+			               StringUtil::StartsWith(kernel->key, "map_null_key_raise"))) {
+				return true;
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || HasFoldError(child, input);
+	});
+	reads_input = reads_input || input;
+	return found || (!input && expr.CanThrow());
+}
+
+static bool HasFoldError(LogicalOperator &op) {
+	bool found = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		bool reads_input = false;
+		found = found || HasFoldError(**expr, reads_input);
+	});
+	for (auto &child : op.children) {
+		found = found || HasFoldError(*child);
+	}
+	return found;
+}
+
+static bool AnyCanThrow(LogicalOperator &op) {
+	bool found = false;
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](unique_ptr<Expression> *expr) { found = found || SubtreeCanThrow(**expr); });
+	return found;
+}
+
+//! Whether a filter's condition can raise (what NullGuardPlan reads the plan's not-null constraints for)
+static bool FilterCanThrow(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER && AnyCanThrow(op)) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (FilterCanThrow(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void NullColumnsPlan(ClientContext &context, LogicalOperator &op, set<pair<idx_t, idx_t>> &nulls,
                             unordered_map<idx_t, vector<idx_t>> &cte_nulls, EarlyNullColumns &early) {
 	for (auto &child : op.children) {
@@ -23995,23 +24244,7 @@ static unordered_set<idx_t> LocalOnceCtes(LogicalOperator &plan) {
 	return local;
 }
 
-//! Whether every expression of the operator is a column of its input as it is
-static bool OnlyPassesColumns(LogicalOperator &op) {
-	bool only = true;
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		only = only && (*expr)->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
-	});
-	return only;
-}
-
-static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
-	if (OnlyPassesColumns(op)) {
-		// none of the rewrites below changes a column
-		for (auto &child : op.children) {
-			NullPropagationPlan(context, *child);
-		}
-		return;
-	}
+static void NullPropagationOperator(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
 			FalseForNullInPredicate(context, expr);
@@ -24083,6 +24316,14 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			NullPropagationExpression(context, *expr, in_values, local);
 		});
+	}
+}
+
+static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
+	if (PlainForNullPropagation(op)) {
+		SkippedPass("NullPropagation", op, [&] { NullPropagationOperator(context, op); });
+	} else {
+		NullPropagationOperator(context, op);
 	}
 	for (auto &child : op.children) {
 		NullPropagationPlan(context, *child);
@@ -25662,8 +25903,8 @@ static bool SparkSourceFilter(const Expression &expr) {
 	return false;
 }
 
-static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups,
-                               const InferSources &sources) {
+static void NullGuardOperator(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups,
+                              const InferSources &sources) {
 	static const unordered_set<idx_t> NONE;
 	bool restricted = op.type == LogicalOperatorType::LOGICAL_FILTER ||
 	                  op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
@@ -25914,6 +26155,16 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 			                                                 std::move(conjunct));
 		}
 	}
+}
+
+static void NullGuardOperators(ClientContext &context, LogicalOperator &op, const unordered_set<idx_t> &groups,
+                               const InferSources &sources) {
+	// (a filter's conjuncts are split and its Ors factored whether they can raise or not)
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER || AnyCanThrow(op)) {
+		NullGuardOperator(context, op, groups, sources);
+	} else {
+		SkippedPass("NullGuard", op, [&] { NullGuardOperator(context, op, groups, sources); });
+	}
 	for (auto &child : op.children) {
 		NullGuardOperators(context, *child, groups, sources);
 	}
@@ -25922,7 +26173,10 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 static void NullGuardPlan(ClientContext &context, LogicalOperator &op) {
 	unordered_set<idx_t> groups;
 	CollectAggregateGroups(op, groups);
-	auto sources = CollectInferSources(op);
+	InferSources sources;
+	if (FilterCanThrow(op)) {
+		sources = CollectInferSources(op);
+	}
 	NullGuardOperators(context, op, groups, sources);
 }
 
@@ -27238,10 +27492,19 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		auto local_ctes = LocalOnceCtes(*plan);
 		auto saved = push_local_ctes;
 		push_local_ctes = &local_ctes;
-		NullColumnsPlan(input.context, *plan, nulls, cte_nulls, early);
+		auto null_columns = [&] { NullColumnsPlan(input.context, *plan, nulls, cte_nulls, early); };
+		if (HasNullProjection(*plan)) {
+			null_columns();
+		} else {
+			SkippedPass("NullColumns", *plan, null_columns);
+		}
 		push_local_ctes = saved;
 	}
-	LazyColumnsPlan(input.context, *plan);
+	if (HasLazyColumn(*plan)) {
+		LazyColumnsPlan(input.context, *plan);
+	} else {
+		SkippedPass("LazyColumns", *plan, [&] { LazyColumnsPlan(input.context, *plan); });
+	}
 	// (failed_branch_folds: from NullPropagationPlan to FoldErrorsPlan, cleared also where FoldErrorsPlan raises)
 	FailedBranchFoldsScope failed_branch_folds_scope;
 	{
@@ -27270,9 +27533,16 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	CombineConcats(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
-		NeededColumns needed;
-		AddAllColumns(*plan, needed);
-		FoldErrorsPlan(input.context, *plan, needed);
+		auto fold_errors = [&] {
+			NeededColumns needed;
+			AddAllColumns(*plan, needed);
+			FoldErrorsPlan(input.context, *plan, needed);
+		};
+		if (HasFoldError(*plan)) {
+			fold_errors();
+		} else {
+			SkippedPass("FoldErrors", *plan, fold_errors);
+		}
 	} else if (!plan->children.empty()) {
 		// a PREPARE keeps its errors for EXECUTE, which may rebind under other settings; one whose fold would fail
 		// is not kept as a plan, so every EXECUTE binds and optimizes it again (and raises there)

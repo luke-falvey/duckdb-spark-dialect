@@ -8731,12 +8731,27 @@ struct ArrayFieldScope {
 	//! relation that does not bind alone (a correlated or LATERAL subquery) is bound beside the FROM clauses in scope; one
 	//! that does not bind there either leaves the whole scope unresolved
 	bool LoadDerived();
-	//! Whether every relation of the scope is known (known: ArrayFieldFromScope), so a name it lacks is an outer one
+	//! Whether every relation of the scope is known (known: ArrayFieldFromScope), so a name it lacks is an outer one.
+	//! Looked up at the first qualified reference: a query without one reads no catalog here
+	bool Complete() const;
+	std::function<bool(ArrayFieldScope &)> load;
+	bool loaded = false;
 	bool complete = false;
+	//! the relations to the left of a LATERAL one, not a query's whole FROM clause
+	bool lateral_left = false;
 	bool Has(const string &name) const {
 		return relations.count(name) || columns.count(name) || ambiguous.count(name);
 	}
 };
+
+bool ArrayFieldScope::Complete() const {
+	if (!loaded) {
+		auto &self = const_cast<ArrayFieldScope &>(*this);
+		self.loaded = true;
+		self.complete = load(self);
+	}
+	return complete;
+}
 
 bool ArrayFieldScope::LoadDerived() {
 	if (derived_loaded) {
@@ -8780,7 +8795,8 @@ bool ArrayFieldScope::LoadDerived() {
 				for (idx_t i = derived_left[d].size(); i-- > 0;) {
 					add_before(*derived_left[d][i]);
 				}
-				for (auto scope = parent; scope; scope = scope->parent) {
+				// (up to an enclosing query whose relations are not all known)
+				for (auto scope = parent; scope && (scope->lateral_left || scope->Complete()); scope = scope->parent) {
 					if (scope->from && scope->from->type != TableReferenceType::EMPTY_FROM) {
 						add_before(*scope->from);
 					}
@@ -8942,7 +8958,7 @@ void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpr
 			return;
 		}
 		unique_ptr<ParsedExpression> rewritten;
-		for (auto level = scope; level && level->complete; level = level->parent) {
+		for (auto level = scope; level && level->Complete(); level = level->parent) {
 			rewritten = ArrayFieldReference(ref, *level);
 			// (a name this query lacks is the enclosing one's: a correlated subquery, a LATERAL one)
 			auto &names = ref.ColumnNames();
@@ -9065,7 +9081,10 @@ void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const ArrayFi
 				left.cte_maps = ctes.maps;
 				left.parent = parent;
 				left.from = join.left.get();
-				left.complete = ArrayFieldFromScope(context, *join.left, ctes, left);
+				left.lateral_left = true;
+				left.load = [&context, &join, &ctes](ArrayFieldScope &self) {
+					return ArrayFieldFromScope(context, *join.left, ctes, self);
+				};
 				parent = &left;
 			}
 			ArrayStructFieldsInRef(context, *join.right, ctes, depth + 1, parent);
@@ -9110,8 +9129,10 @@ void ArrayStructFields(ClientContext &context, QueryNode &node, ArrayFieldCtes c
 	scope.parent = parent;
 	scope.from = select.from_table.get();
 	// (a SELECT without FROM reads the enclosing query only)
-	scope.complete = !select.from_table || ArrayFieldFromScope(context, *select.from_table, ctes, scope);
-	auto *active = scope.complete ? &scope : nullptr;
+	scope.load = [&](ArrayFieldScope &self) {
+		return !select.from_table || ArrayFieldFromScope(context, *select.from_table, ctes, self);
+	};
+	auto *active = &scope;
 	for (auto &item : select.select_list) {
 		ArrayStructFieldsInExpression(context, item, active, ctes, depth, true);
 	}
