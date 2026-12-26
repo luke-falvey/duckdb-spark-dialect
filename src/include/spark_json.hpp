@@ -43,6 +43,8 @@ string SparkSchemaDDL(const child_list_t<LogicalType> &columns);
 
 //! Text in a Java charset; malformed input becomes U+FFFD
 string SparkDecodeText(const string &bytes, const string &charset);
+//! Text as bytes of a Java charset; `start`: at the start of a file (UTF-16 writes its byte order mark there only)
+string SparkEncodeText(const string &text, const string &charset, bool start);
 
 //! [COLUMN_ALREADY_EXISTS] for a name that repeats, at any depth
 void SparkCheckColumnNames(ClientContext &context, const child_list_t<LogicalType> &columns);

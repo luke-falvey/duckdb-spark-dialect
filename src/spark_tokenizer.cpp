@@ -3611,6 +3611,77 @@ Tokens SparkCommand(const vector<string> &arguments, idx_t offset, const Tokens 
 	return result;
 }
 
+//! INSERT OVERWRITE [LOCAL] DIRECTORY ['path'] USING format [OPTIONS (...)] query as DuckDB's COPY (query) TO 'path' with
+//! the format spark_files (spark_write.cpp)
+bool OverwriteDirectory(Tokens &ts, idx_t offset) {
+	idx_t i = WordAt(ts, 2, "LOCAL") ? 4 : 3;
+	string path;
+	bool has_path = i < ts.size() && ts[i].type == TokenType::STRING_LITERAL;
+	if (has_path) {
+		path = LiteralText(ts[i++]);
+	}
+	if (!WordAt(ts, i, "USING")) {
+		throw BinderException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] INSERT OVERWRITE DIRECTORY with the Hive "
+		                      "format is not supported, if you want to enable it, please set "
+		                      "\"spark.sql.catalogImplementation\" to \"hive\".");
+	}
+	i++;
+	string format;
+	while (i < ts.size() && IsWord(ts[i])) {
+		format += LiteralText(ts[i++]);
+		if (!OpAt(ts, i, ".")) {
+			break;
+		}
+		format += ".";
+		i++;
+	}
+	vector<pair<string, string>> options;
+	if (WordAt(ts, i, "OPTIONS") && OpAt(ts, i + 1, "(")) {
+		for (auto &option : PropertyPairs(PropertyList(ts, i + 1))) {
+			if (!StringUtil::CIEquals(option.first, "path")) {
+				options.push_back(option);
+				continue;
+			}
+			if (has_path) {
+				has_path = false;
+				break;
+			}
+			has_path = true;
+			path = option.second;
+		}
+		i = SkipParens(ts, i + 1);
+	}
+	if (!has_path) {
+		throw ParserException("[_LEGACY_ERROR_TEMP_0049] Directory path and 'path' in OPTIONS should be specified one, but "
+		                      "not both.");
+	}
+	auto end = i;
+	while (end < ts.size() && !IsEnd(ts[end])) {
+		end++;
+	}
+	if (end == i) {
+		return false;
+	}
+	Tokens result;
+	result.emplace_back("~~SPARK_WRITE_DIRECTORY~~", offset, TokenType::OPERATOR);
+	result.back().length = 0;
+	Append(result, Lex("COPY (", offset));
+	result.insert(result.end(), ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(end));
+	Append(result, Lex(") TO", offset));
+	auto literal = [&](const string &text) {
+		result.emplace_back(DuckStringLiteral(text), offset, TokenType::STRING_LITERAL);
+	};
+	literal(path);
+	Append(result, Lex("( FORMAT spark_files , SPARK_FORMAT", offset));
+	literal(format);
+	Append(result, Lex(", SPARK_OPTIONS", offset));
+	literal(JsonPairs(options));
+	result.emplace_back(")", offset, TokenType::OPERATOR);
+	result.insert(result.end(), ts.begin() + NumericCast<int64_t>(end), ts.end());
+	ts = std::move(result);
+	return true;
+}
+
 //! ALTER TABLE / VIEW / DATABASE and COMMENT ON commands that change Spark metadata; false: not one of them
 //! `spark_catalog`.`db`.`t` of a relation name of RelationName (for Spark's error messages)
 string SparkTableText(const string &name) {
@@ -3718,6 +3789,18 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 		    OpAt(ts, from_end + 3, "(") && SkipParens(ts, from_end + 3) == ts.size()) {
 			ts = SparkCommand({"rename_partition", name, PartitionSpecJson(ts, i + 1), PartitionSpecJson(ts, from_end + 3)},
 			                  offset, &ts);
+			return true;
+		}
+	}
+	if (WordAt(ts, 1, "TABLE")) {
+		// ALTER TABLE t [PARTITION (spec)] SET LOCATION 'path'
+		bool partition = WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(");
+		auto set = partition ? SkipParens(ts, i + 1) : i;
+		if (WordAt(ts, set, "SET") && WordAt(ts, set + 1, "LOCATION") && set + 3 == ts.size() &&
+		    ts[set + 2].type == TokenType::STRING_LITERAL) {
+			auto location = LiteralText(ts[set + 2]);
+			ts = partition ? SparkCommand({"set_partition_location", name, PartitionSpecJson(ts, i + 1), location}, offset, &ts)
+			               : SparkCommand({"set_location", name, location}, offset);
 			return true;
 		}
 	}
@@ -6160,7 +6243,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			feature = "ADD JAR / FILE / ARCHIVE (JVM resources)";
 		} else if (WordAt(ts, 0, "ALTER") && ts.size() >= 4) {
 			for (idx_t k = 2; k + 1 < ts.size(); k++) {
-				if (WordAt(ts, k, "SET") && (WordAt(ts, k + 1, "LOCATION") || WordAt(ts, k + 1, "SERDE") ||
+				if (WordAt(ts, k, "SET") && ((WordAt(ts, k + 1, "LOCATION") && !WordAt(ts, 1, "TABLE")) || WordAt(ts, k + 1, "SERDE") ||
 				                             WordAt(ts, k + 1, "SERDEPROPERTIES") || WordAt(ts, k + 1, "FILEFORMAT"))) {
 					feature = "ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables)";
 					break;
@@ -6168,7 +6251,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 		} else if (WordAt(ts, 0, "INSERT") && WordAt(ts, 1, "OVERWRITE") &&
 		           (WordAt(ts, 2, "DIRECTORY") || (WordAt(ts, 2, "LOCAL") && WordAt(ts, 3, "DIRECTORY")))) {
-			feature = "INSERT OVERWRITE DIRECTORY (writing files)";
+			if (OverwriteDirectory(ts, offset)) {
+				return false;
+			}
 		} else if (WordAt(ts, 0, "LOAD") && WordAt(ts, 1, "DATA")) {
 			feature = "LOAD DATA (reading files into a table)";
 		}
@@ -6799,12 +6884,14 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			Erase(ts, name_end, name_end + 3);
 		}
 		string static_condition;
+		vector<pair<string, string>> static_values;
 		if (static_partition) {
 			vector<pair<string, string>> spec;
 			vector<string> conditions;
 			for (auto &property : partition_spec) {
 				spec.emplace_back(property.key, property.has_value ? property.value : string("\x01dynamic", 8));
 				if (property.has_value) {
+					static_values.emplace_back(property.key, property.value);
 					bool null_value = property.value == string("\x01null", 5);
 					conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
 					                     (null_value ? string("NULL") : DuckStringLiteral(property.value)));
@@ -6888,7 +6975,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			Tokens prefix;
 			bool has_query = query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
 			                                             WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
-			                                             OpAt(ts, query_start, "("));
+			                                             WordAt(ts, query_start, "TABLE") || OpAt(ts, query_start, "("));
 			if (has_query) {
 				// the INSERT is bound (and inserts nothing) before the DELETE: a statement Spark rejects when it is
 				// analyzed leaves the table as it was
@@ -6897,8 +6984,11 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				prefix.insert(prefix.end(), open.begin(), open.end());
 				prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
 				              ts.begin() + NumericCast<int64_t>(query_end));
-				auto close = Lex(") WHERE false", offset);
-				prefix.insert(prefix.end(), close.begin(), close.end());
+				// (false: nothing is inserted; spark_write.cpp finds the mark)
+				Append(prefix, Lex(") WHERE system . spark . spark_overwrite_probe (", offset));
+				prefix.emplace_back(DuckStringLiteral(if_not_exists ? string("exists") : JsonPairs(static_values)), offset,
+				                    TokenType::STRING_LITERAL);
+				prefix.emplace_back(")", offset, TokenType::OPERATOR);
 				prefix.push_back(InjectedTerminator(offset));
 			}
 			if (!if_not_exists) {
@@ -6918,7 +7008,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					Append(prefix, Lex("system . spark . overwrite_scope ( EXISTS (", offset));
 					prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
 					              ts.begin() + NumericCast<int64_t>(query_end));
-					Append(prefix, Lex(name_end == query_start ? ") , false )" : ") , true )", offset));
+					Append(prefix, Lex(name_end == query_start ? ") , false ," : ") , true ,", offset));
+					prefix.emplace_back(DuckStringLiteral(JsonPairs(static_values)), offset, TokenType::STRING_LITERAL);
+					prefix.emplace_back(")", offset, TokenType::OPERATOR);
 				}
 				prefix.push_back(InjectedTerminator(offset));
 			}
@@ -7214,6 +7306,15 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					Replace(ts, k, k + 4, Lex("system . spark . spark_char ( " + ts[k + 2].text + " )", ts[k].offset));
 				} else if (IsWord(ts[k], "VARCHAR")) {
 					Replace(ts, k, k + 4, Lex("system . spark . spark_varchar ( " + ts[k + 2].text + " )", ts[k].offset));
+				}
+			}
+		}
+		if (WordAt(ts, name_end, "ADD") && (WordAt(ts, name_end + 1, "COLUMNS") || WordAt(ts, name_end + 1, "COLUMN"))) {
+			int64_t nested = 0;
+			for (idx_t k = name_end + 2; k + 1 < ts.size(); k++) {
+				nested += IsOp(ts[k], "<") ? 1 : IsOp(ts[k], ">") ? -1 : IsOp(ts[k], ">>") ? -2 : 0;
+				if (nested <= 0 && WordAt(ts, k, "NOT") && WordAt(ts, k + 1, "NULL") && !WordAt(ts, k - 1, "IS")) {
+					throw BinderException("[_LEGACY_ERROR_TEMP_1052] ADD COLUMN with v1 tables cannot specify NOT NULL.");
 				}
 			}
 		}

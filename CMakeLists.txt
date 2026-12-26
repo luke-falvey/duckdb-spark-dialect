@@ -26,7 +26,8 @@ set(EXTENSION_SOURCES
     src/spark_catalog.cpp
     src/spark_files.cpp
     src/spark_csv.cpp
-    src/spark_text_files.cpp)
+    src/spark_text_files.cpp
+    src/spark_write.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

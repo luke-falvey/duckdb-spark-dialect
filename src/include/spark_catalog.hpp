@@ -44,4 +44,12 @@ void SparkCheckLocationPlan(Binder &binder, ClientContext &context, unique_ptr<L
 //! CREATE TABLE ... USING p LOCATION '...' without columns: the columns and partition columns the files give
 void SparkCreateFromFiles(ClientContext &context, CreateTableInfo &table);
 
+struct SparkFilePartition;
+//! The partitions registered for a table over files, as this transaction sees them (spark_files.hpp)
+vector<SparkFilePartition> SparkRegisteredPartitions(ClientContext &context, const CatalogEntry &table);
+//! Registers partitions ("1", or their own directory) or removes them (NULL), by their key in the side table, in this
+//! transaction
+void SparkRegisterPartitions(ClientContext &context, const CatalogEntry &table,
+                             const vector<pair<string, Value>> &changes);
+
 } // namespace duckdb

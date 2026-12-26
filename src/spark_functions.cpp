@@ -11,6 +11,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 #include "spark_files.hpp"
+#include "spark_write.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "spark_jdk17_fold.hpp"
@@ -27059,6 +27060,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		}
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan, true);
+	SparkWriteFilesPlan(input.optimizer.binder, input.context, plan);
 	PropagateInstants(b, *plan);
 	NullSetOperandPlan(plan);
 	NullGuardPlan(input.context, *plan);
@@ -35753,10 +35755,30 @@ ExprP BindIgnoreArgs(FunctionBindExpressionInput &input) {
 //! session zone (timestampFormat, its XXX the zone's offset at that time, -07:00 in America/Los_Angeles in summer);
 //! to_json_impl formats the remaining TIMESTAMP leaves without a zone (UTC). Unchanged in a UTC session.
 ExprP BindJsonZoned(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "json_zoned", 2, 2);
+	CheckArgs(input, "json_zoned", 2, 3);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto format = Arg(input, 1);
+	if (input.children.size() > 2 && input.children[2]->IsFoldable()) {
+		// the option timestampNTZFormat: the TIMESTAMP_NTZ leaves as text
+		auto ntz_format = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]);
+		auto map_key = TypeVisitor::Contains(e->GetReturnType(), [&](const LogicalType &t) {
+			return t.id() == LogicalTypeId::MAP && TypeVisitor::Contains(MapType::KeyType(t), IsNtzType);
+		});
+		if (!ntz_format.IsNull() && !map_key && TypeVisitor::Contains(e->GetReturnType(), IsNtzType)) {
+			auto ntz_target = TypeVisitor::VisitReplace(e->GetReturnType(), [&](const LogicalType &t) {
+				return IsNtzType(t) ? LogicalType::VARCHAR : t;
+			});
+			e = ConvertNested(b, std::move(e), ntz_target,
+			                  [ntz_format](Builder &b, ExprP leaf, const LogicalType &leaf_target, const string &) -> ExprP {
+				                  if (!IsNtzType(leaf->GetReturnType())) {
+					                  return b.Cast(std::move(leaf), leaf_target);
+				                  }
+				                  return b.Spark("format_datetime", b.Cast(std::move(leaf), LogicalType::TIMESTAMP),
+				                                 b.Constant(ntz_format));
+			                  });
+		}
+	}
 	if (NonUtcSessionZone(input.context).empty()) {
 		return e;
 	}

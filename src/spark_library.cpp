@@ -5270,4 +5270,12 @@ string SparkDecodeText(const string &bytes, const string &charset) {
 	return DecodeCharset(bytes, ParseCharset(charset, "encoding"));
 }
 
+string SparkEncodeText(const string &text, const string &charset, bool start) {
+	auto encoded = EncodeCharset(text, ParseCharset(charset, "encoding"));
+	if (!start && ParseCharset(charset, "encoding") == Charset::UTF16) {
+		encoded = encoded.substr(2);
+	}
+	return encoded;
+}
+
 } // namespace duckdb

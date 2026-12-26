@@ -3250,25 +3250,124 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	                                      make_uniq<BoundConstantExpression>(Value(type)));
 }
 
-//! csv_write_line(fields, sep, quote, escape, nullValue, emptyValue, flags): one record as Spark's UnivocityGenerator
-//! writes it (CSVOptions.asWriterSettings): a NULL field is nullValue; a value is trimmed (ignoreLeading /
-//! TrailingWhiteSpace, on by default when writing) and an empty one is emptyValue (default ""); a value is quoted when
-//! quoteAll is set or it holds the separator, the quote or a line break, or starts with univocity's comment character
-//! '#', a quote inside escaped with the escape character. An empty line is NULL (writeRowToString). flags: quoteAll,
-//! ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace as '1' / '0'.
+//! The settings of a CSV record's writer (CSVOptions.asWriterSettings)
+struct CsvWriterSettings {
+	string separator, null_value, empty_value, line_separator;
+	char quote, escape, escape_escape, comment;
+	bool quote_all, trim_leading, trim_trailing, escape_quotes;
+
+	//! univocity's CsvWriter: the characters that quote a value they are in, besides the separator
+	bool Triggers(char c) const {
+		return c == '\n' || c == '\r' || (escape_quotes && c == quote) || (!line_separator.empty() && c == line_separator[0]) ||
+		       (line_separator.size() > 1 && c == line_separator[1]);
+	}
+	bool SeparatorAt(const string &text, idx_t i) const {
+		return !separator.empty() && text.compare(i, separator.size(), separator) == 0;
+	}
+
+	//! appendQuoted: the rest of a value inside quotes
+	void Quoted(const string &text, idx_t start, string &out) const {
+		for (idx_t i = start; i < text.size(); i++) {
+			auto c = text[i];
+			if (c == quote) {
+				out += escape;
+			} else if (c == escape && escape_escape != '\0') {
+				out += escape_escape;
+			}
+			if (c == '\n') {
+				out += line_separator; // (a line break in a value is written as the file's)
+			} else {
+				out += c;
+			}
+		}
+	}
+
+	//! CsvWriter.append and processRow for one value; `special`: it stands for a NULL or empty one
+	void Write(const string &text, bool special, idx_t column, string &line) const {
+		bool quoted = quote_all;
+		idx_t start = 0;
+		while (trim_leading && start < text.size() && static_cast<unsigned char>(text[start]) <= ' ') {
+			start++;
+		}
+		if (start < text.size() && (text[start] == quote || (column == 0 && text[0] == comment))) {
+			quoted = true;
+		}
+		string out;
+		bool trim = trim_trailing;
+		if (quoted) {
+			if (special && text.size() >= 2 && text[0] == quote && text.back() == quote) {
+				out = text;
+				quoted = false;
+				trim = false;
+			} else {
+				Quoted(text, start, out);
+			}
+		} else {
+			auto i = start;
+			for (; i < text.size(); i++) {
+				auto c = text[i];
+				if (c == quote || c == escape) {
+					// quoted when a later character asks for it, else the rest is written as it is
+					bool needed = false;
+					for (auto k = i; k < text.size() && !needed; k++) {
+						needed = SeparatorAt(text, k) || Triggers(text[k]);
+					}
+					if (needed) {
+						Quoted(text, i, out);
+						quoted = true;
+					} else {
+						out.append(text, i, string::npos);
+					}
+					break;
+				}
+				if (SeparatorAt(text, i) || Triggers(c)) {
+					Quoted(text, i, out);
+					quoted = true;
+					break;
+				}
+				out += c;
+			}
+		}
+		while (trim && !out.empty() && static_cast<unsigned char>(out.back()) <= ' ') {
+			out.pop_back();
+		}
+		if (quoted) {
+			line += quote;
+		}
+		line += out;
+		if (quoted) {
+			line += quote;
+		}
+	}
+};
+
+//! csv_write_line(fields, sep, quote, escape, nullValue, emptyValue, flags, charToEscapeQuoteEscaping, comment, lineSep):
+//! one record as univocity's CsvWriter writes it for Spark. An empty line is NULL (writeRowToString; a file has no line
+//! for it: skipEmptyLines). flags: quoteAll, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, escapeQuotes as '1' / '0'.
 void CsvWriteLineKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	auto setting = [&](idx_t i) {
 		auto v = args.data[i].GetValue(0);
 		return v.IsNull() ? string() : v.ToString();
 	};
-	auto sep = setting(1), quote_text = setting(2), escape_text = setting(3), null_value = setting(4),
-	     empty_value = setting(5), flags = setting(6);
-	char quote = quote_text.empty() ? '\0' : quote_text[0];
-	char escape = escape_text.empty() ? '\0' : escape_text[0];
-	bool quote_all = flags.size() > 0 && flags[0] == '1';
-	bool trim_leading = flags.size() > 1 && flags[1] == '1';
-	bool trim_trailing = flags.size() > 2 && flags[2] == '1';
+	auto character = [&](idx_t i) {
+		auto text = setting(i);
+		return text.empty() ? '\0' : text[0];
+	};
+	CsvWriterSettings writer;
+	writer.separator = setting(1);
+	writer.quote = character(2);
+	writer.escape = character(3);
+	writer.null_value = setting(4);
+	writer.empty_value = setting(5);
+	auto flags = setting(6);
+	writer.quote_all = flags[0] == '1';
+	writer.trim_leading = flags[1] == '1';
+	writer.trim_trailing = flags[2] == '1';
+	writer.escape_quotes = flags[3] == '1';
+	writer.escape_escape = character(7);
+	writer.comment = character(8);
+	writer.line_separator = setting(9);
 	UnifiedVectorFormat lists;
 	args.data[0].ToUnifiedFormat(count, lists);
 	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(lists);
@@ -3278,51 +3377,33 @@ void CsvWriteLineKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto texts = UnifiedVectorFormat::GetData<string_t>(values);
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<string_t>(result);
+	string line;
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = lists.sel->get_index(i);
 		if (!lists.validity.RowIsValid(idx)) {
 			FlatVector::SetNull(result, i, true);
 			continue;
 		}
-		string line;
+		line.clear();
 		auto &entry = entries[idx];
 		for (idx_t k = 0; k < entry.length; k++) {
 			if (k) {
-				line += sep;
+				line += writer.separator;
 			}
 			auto vidx = values.sel->get_index(entry.offset + k);
 			if (!values.validity.RowIsValid(vidx)) {
-				line += null_value;
+				writer.Write(writer.null_value, true, k, line);
 				continue;
 			}
 			auto value = texts[vidx].GetString();
-			idx_t begin = 0, end = value.size();
-			while (trim_leading && begin < end && (unsigned char)value[begin] <= ' ') {
-				begin++;
-			}
-			while (trim_trailing && end > begin && (unsigned char)value[end - 1] <= ' ') {
-				end--;
-			}
-			value = value.substr(begin, end - begin);
-			if (value.empty()) {
-				line += empty_value;
-				continue;
-			}
-			bool quoted = quote_all || (!sep.empty() && value.find(sep) != string::npos) ||
-			              value.find(quote) != string::npos || value.find('\n') != string::npos ||
-			              value.find('\r') != string::npos || value[0] == '#';
-			if (!quoted) {
-				line += value;
-				continue;
-			}
-			line += quote;
-			for (char c : value) {
-				if (c == quote) {
-					line += escape;
+			bool empty = value.empty();
+			if (!empty && writer.trim_leading) {
+				empty = true;
+				for (auto c : value) {
+					empty = empty && static_cast<unsigned char>(c) <= ' ';
 				}
-				line += c;
 			}
-			line += quote;
+			writer.Write(empty ? writer.empty_value : value, empty, k, line);
 		}
 		if (line.empty()) {
 			FlatVector::SetNull(result, i, true);
@@ -3330,6 +3411,93 @@ void CsvWriteLineKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		}
 		out[i] = StringVector::AddString(result, line);
 	}
+}
+
+//! json_pretty(text, option): compact JSON as Jackson's DefaultPrettyPrinter lays it out (the option pretty)
+void JsonPrettyKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		auto text = input.GetString();
+		string out;
+		vector<char> open;
+		auto line_break = [&]() {
+			idx_t depth = 0;
+			for (auto c : open) {
+				depth += c == '{';
+			}
+			out += "\n" + string(depth * 2, ' ');
+		};
+		for (idx_t i = 0; i < text.size(); i++) {
+			auto c = text[i];
+			switch (c) {
+			case '"': {
+				auto start = i++;
+				while (i < text.size() && text[i] != '"') {
+					i += text[i] == '\\' ? 2 : 1;
+				}
+				out.append(text, start, i + 1 - start);
+				break;
+			}
+			case '{':
+			case '[':
+				out += c;
+				if (i + 1 < text.size() && (text[i + 1] == '}' || text[i + 1] == ']')) {
+					out += ' ';
+					out += text[++i];
+					break;
+				}
+				open.push_back(c);
+				if (c == '{') {
+					line_break();
+				} else {
+					out += ' ';
+				}
+				break;
+			case '}':
+			case ']':
+				if (!open.empty()) {
+					open.pop_back();
+				}
+				if (c == '}') {
+					line_break();
+				} else {
+					out += ' ';
+				}
+				out += c;
+				break;
+			case ',':
+				out += c;
+				if (!open.empty() && open.back() == '{') {
+					line_break();
+				} else {
+					out += ' ';
+				}
+				break;
+			case ':':
+				out += " : ";
+				break;
+			default:
+				out += c;
+			}
+		}
+		return StringVector::AddString(result, out);
+	});
+}
+
+//! json_pretty(text, option): the text itself unless the option is true
+ExprP BindJsonPretty(FunctionBindExpressionInput &input) {
+	auto &option = input.children[1];
+	if (option->IsFoldable()) {
+		auto value = ExpressionExecutor::EvaluateScalar(input.context, *option);
+		if (value.IsNull() || !StringUtil::CIEquals(value.ToString(), "true")) {
+			return std::move(input.children[0]);
+		}
+	} else {
+		throw BinderException("to_json expects constant options");
+	}
+	ScalarFunction pretty(Identifier("json_pretty_text"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JsonPrettyKernel);
+	vector<ExprP> args;
+	args.push_back(std::move(input.children[0]));
+	return BindSparkKernel(input.context, pretty, std::move(args));
 }
 
 //! to_csv(struct[, options]): the fields written as one CSV record (csv_write_line)
@@ -3413,15 +3581,28 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 	flags += flag("quoteAll", false) ? '1' : '0';
 	flags += flag("ignoreLeadingWhiteSpace", true) ? '1' : '0';
 	flags += flag("ignoreTrailingWhiteSpace", true) ? '1' : '0';
+	flags += flag("escapeQuotes", true) ? '1' : '0';
+	// CsvFormat.getCharToEscapeQuoteEscaping: the escape character itself, unless it is the quote
+	string escape_escape = escape == quote ? string() : escape, comment = "#", line_separator = "\n";
+	if (OptionGiven(input, 1, "charToEscapeQuoteEscaping", text)) {
+		escape_escape = text;
+	}
+	if (OptionGiven(input, 1, "comment", text) && !text.empty()) {
+		comment = text;
+	}
+	if (OptionGiven(input, 1, "lineSep", text)) {
+		line_separator = text;
+	}
 	auto list = parts.empty() ? make_uniq<BoundConstantExpression>(Value::LIST(LogicalType::VARCHAR, {}))
 	                          : Call(input.context, "list_value", std::move(parts));
 	ScalarFunction write_fn(Identifier("csv_write_line"),
 	                        {LogicalType::LIST(LogicalType::VARCHAR), LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                        LogicalType::VARCHAR, CsvWriteLineKernel);
 	vector<ExprP> args;
 	args.push_back(std::move(list));
-	for (auto &setting : {sep, quote, escape, null_value, empty_value, flags}) {
+	for (auto &setting : {sep, quote, escape, null_value, empty_value, flags, escape_escape, comment, line_separator}) {
 		args.push_back(make_uniq<BoundConstantExpression>(Value(setting)));
 	}
 	ExprP line = BindSparkKernel(input.context, write_fn, std::move(args));
@@ -3868,6 +4049,19 @@ ExprP BindOptionsMap(FunctionBindExpressionInput &input) {
 		                      "`map()` must be string, but got \"%s\".",
 		                      StringUtil::Upper(type.ToString()));
 	}
+	if (type.id() == LogicalTypeId::MAP && options->IsFoldable()) {
+		// (Spark's options are a CaseInsensitiveMap: the macros look the names up in lower case)
+		auto value = ExpressionExecutor::EvaluateScalar(input.context, *options);
+		if (!value.IsNull()) {
+			vector<Value> keys, values;
+			for (auto &item : MapValue::GetChildren(value)) {
+				auto &pair = StructValue::GetChildren(item);
+				keys.emplace_back(StringUtil::Lower(pair[0].ToString()));
+				values.push_back(pair[1]);
+			}
+			return make_uniq<BoundConstantExpression>(Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, keys, values));
+		}
+	}
 	return std::move(options);
 }
 
@@ -4112,6 +4306,7 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	RegisterFallible(loader, Dispatch("from_csv", BindSharing<BindFromCsv>));
 	RegisterFallible(loader, Dispatch("to_csv", BindSharing<BindToCsv>));
 	RegisterFallible(loader, Dispatch("options_map", BindOptionsMap));
+	RegisterFallible(loader, Dispatch("json_pretty", BindJsonPretty));
 	{
 		ScalarFunction schema_of_json(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 		                              SchemaOfJsonKernel);
