@@ -7,6 +7,7 @@
 // and core keys), and is read by the functions that a setting changes through SparkConfGet() at bind time.
 // A setting whose effect the dialect does not reproduce is rejected, never ignored (test/settings/inventory.toml).
 //===----------------------------------------------------------------------===//
+#include "spark_hive.hpp"
 #include "spark_dialect.hpp"
 
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -632,6 +633,9 @@ void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t key_p) {
 		auto key = SparkSubstitutedConfKey(context, key_p.GetString(), false);
 		auto &conf = State(context);
+		if (key == "spark.sql.catalogImplementation" && SparkHiveSupport(&state.GetContext())) {
+			return StringVector::AddString(result, "hive");
+		}
 		{
 			std::lock_guard<std::mutex> guard(conf.lock);
 			auto it = conf.values.find(key);
@@ -911,6 +915,9 @@ bool ReadAtRunTime(const string &key) {
 } // namespace
 
 string SparkConfGet(ClientContext &context, const string &key) {
+	if (key == "spark.sql.catalogImplementation" && SparkHiveSupport(&context)) {
+		return "hive";
+	}
 	auto &conf = State(context);
 	{
 		std::lock_guard<std::mutex> guard(conf.lock);

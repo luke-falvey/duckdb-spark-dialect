@@ -6,6 +6,7 @@
 #include "spark_catalog.hpp"
 #include "spark_csv.hpp"
 #include "spark_dialect.hpp"
+#include "spark_hive.hpp"
 #include "spark_json.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
@@ -45,6 +46,9 @@ struct RecordOptions {
 	RecordOptions(ClientContext &context, const string &format, const OptionList &options) {
 		csv = format == "csv";
 		json = format == "json";
+		if (SparkIsHiveText(format)) {
+			return; // (SerDe properties)
+		}
 		auto separator = SparkCsvOptions::Find(options, "linesep");
 		if (separator && separator->empty()) {
 			throw InvalidInputException("requirement failed: 'lineSep' cannot be an empty string.");
@@ -928,6 +932,47 @@ private:
 	bool finished = true;
 };
 
+//! The lines of a Hive text table through its SerDe (spark_hive.cpp)
+class HiveReader : public RecordReader {
+public:
+	HiveReader(ClientContext &context, const RecordScanData &data, const RecordScanGlobal &scan)
+	    : RecordReader(context, data, scan), reader(data.format, data.option_list, data.types, scan.required) {
+		vector<LogicalType> types;
+		for (auto column : scan.required) {
+			types.push_back(data.types[column]);
+		}
+		if (!types.empty()) {
+			values.Initialize(Allocator::Get(context), types);
+		}
+	}
+
+	void Open(const string &file) override {
+		source = make_uniq<RecordFile>(context, file, *data.options);
+	}
+
+	bool Read(idx_t &count) override {
+		count = 0;
+		if (!scan.required.empty()) {
+			values.Reset();
+		}
+		string_t line;
+		while (count < STANDARD_VECTOR_SIZE) {
+			if (!source->Next(line)) {
+				return false;
+			}
+			if (!scan.required.empty()) {
+				reader.Read(line.GetData(), line.GetSize(), values, count);
+			}
+			count++;
+		}
+		return true;
+	}
+
+private:
+	SparkHiveRowReader reader;
+	unique_ptr<RecordFile> source;
+};
+
 class BinaryReader : public RecordReader {
 public:
 	BinaryReader(ClientContext &context, const RecordScanData &data, const RecordScanGlobal &scan)
@@ -1001,6 +1046,8 @@ unique_ptr<LocalTableFunctionState> RecordScanLocalInit(ExecutionContext &contex
 		result->reader = make_uniq<CsvReader>(context.client, data, scan);
 	} else if (data.options->json) {
 		result->reader = make_uniq<JsonRecordReader>(context.client, data, scan);
+	} else if (SparkIsHiveText(data.format)) {
+		result->reader = make_uniq<HiveReader>(context.client, data, scan);
 	} else if (data.format == "binaryfile") {
 		result->reader = make_uniq<BinaryReader>(context.client, data, scan);
 	} else {
@@ -1210,7 +1257,7 @@ child_list_t<LogicalType> JsonSchema(ClientContext &context, const vector<string
 } // namespace
 
 bool SparkIsRecordFormat(const string &format) {
-	return format == "csv" || format == "json" || format == "text" || format == "binaryfile";
+	return format == "csv" || format == "json" || format == "text" || format == "binaryfile" || SparkIsHiveText(format);
 }
 
 child_list_t<LogicalType> SparkRecordSchema(ClientContext &context, const string &format, const vector<string> &files,

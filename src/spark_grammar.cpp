@@ -17,6 +17,7 @@
 
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
+#include "spark_hive.hpp"
 #include "duckdb/parser/peg/compiled_grammar.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "spark_function_names.hpp"
@@ -12167,7 +12168,7 @@ bool FindMetaClause(ParseResult &create, vector<pair<string, string>> &items) {
 }
 
 //! CREATE TABLE / VIEW / SCHEMA in a Spark dialect: the Spark metadata into the entry's tags and comments (spark_catalog.cpp)
-void ApplyCreateMeta(PEGTransformer &t, ParseResult &pr, SQLStatement &statement) {
+void ApplyCreateMeta(PEGTransformer &t, ParseResult &pr, SQLStatement &statement, bool strict) {
 	if (statement.type != StatementType::CREATE_STATEMENT) {
 		return;
 	}
@@ -12189,6 +12190,7 @@ void ApplyCreateMeta(PEGTransformer &t, ParseResult &pr, SQLStatement &statement
 		}
 	}
 	SparkApplyCreateMeta(info, items);
+	SparkCreateHiveTable(t.options.context.get(), info, strict);
 }
 
 //! CREATE GLOBAL TEMPORARY VIEW v: a temporary view named `__spark_global_temp.v` (DuckDB has no temporary schemas); the
@@ -12210,8 +12212,9 @@ unique_ptr<SQLStatement> GlobalTempView(unique_ptr<SQLStatement> statement) {
 //! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
 //! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
 //! knows are compared (not SELECT *).
-unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
-	ApplyCreateMeta(t, pr, *statement);
+unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
+                                        idx_t strict) {
+	ApplyCreateMeta(t, pr, *statement, strict != 0);
 	if (statement->type != StatementType::CREATE_STATEMENT || !t.options.context) {
 		return statement;
 	}
@@ -12231,20 +12234,14 @@ unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, uniq
 
 void CreateDuplicateNames(SelectStatement &query, bool case_sensitive);
 
-//! The data source of CREATE TABLE ... USING. A Hive table is rejected in both dialects, like STORED AS (CREATE OR
-//! REPLACE raises Spark's error for that first)
+//! The data source of CREATE TABLE ... USING
 void CheckProvider(const CreateInfo &info, bool strict) {
 	auto entry = info.tags.find("spark.provider");
 	if (info.type != CatalogType::TABLE_ENTRY || entry == info.tags.end()) {
 		return;
 	}
 	if (StringUtil::CIEquals(entry->second, "hive")) {
-		if (strict && info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
-			return;
-		}
-		throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not "
-		                      "supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to "
-		                      "\"hive\".");
+		return; // (SparkCreateHiveTable)
 	}
 	if (strict) {
 		SparkCheckDataSource(entry->second);
@@ -12252,8 +12249,8 @@ void CheckProvider(const CreateInfo &info, bool strict) {
 }
 
 unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
-                                           idx_t state) {
-	statement = CreateViewPost(t, pr, std::move(statement), state);
+                                           idx_t) {
+	statement = CreateViewPost(t, pr, std::move(statement), 0);
 	if (statement->type == StatementType::CREATE_STATEMENT) {
 		auto &info = *statement->Cast<CreateStatement>().info;
 		CheckProvider(info, false);
@@ -12343,7 +12340,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 	if (statement->type != StatementType::CREATE_STATEMENT) {
 		return GlobalTempView(std::move(statement));
 	}
-	statement = CreateViewPost(t, pr, std::move(statement), 0);
+	statement = CreateViewPost(t, pr, std::move(statement), 1);
 	auto &info = *statement->Cast<CreateStatement>().info;
 	CheckProvider(info, true);
 	SelectStatement *query = nullptr;
@@ -12361,7 +12358,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 			                                   (table.query ? "`|REPLACE TABLE AS SELECT" : "`|REPLACE TABLE");
 		} else {
 			string provider;
-			if (!HasUsingClause(pr, &provider)) {
+			if (!HasUsingClause(pr, &provider) && info.tags.find("spark.hive_serde") == info.tags.end()) {
 				info.tags["spark_hive_table"] = "1";
 			} else if (!table.query) {
 				CheckDataSourceColumnTypes(table, provider);

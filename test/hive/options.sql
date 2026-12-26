@@ -1,0 +1,276 @@
+-- Maps, options, time zones, TBLPROPERTIES, errors
+
+CREATE EXTERNAL TABLE m (m MAP<STRING,INT>) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' COLLECTION ITEMS TERMINATED BY '|' MAP KEYS TERMINATED BY ':' LOCATION '$W/files/m';
+
+SELECT map_keys(m), map_values(m) FROM m;
+
+CREATE EXTERNAL TABLE m2 (m MAP<INT,STRING>) ROW FORMAT DELIMITED COLLECTION ITEMS TERMINATED BY '|' MAP KEYS TERMINATED BY ':' LOCATION '$W/files/m';
+
+SELECT map_keys(m), map_values(m) FROM m2;
+
+CREATE EXTERNAL TABLE t_tinyint (v TINYINT) LOCATION '$W/files/num';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM t_tinyint);
+
+CREATE EXTERNAL TABLE t_int (v INT) LOCATION '$W/files/num';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM t_int);
+
+CREATE EXTERNAL TABLE t_bigint (v BIGINT) LOCATION '$W/files/num';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM t_bigint);
+
+CREATE EXTERNAL TABLE t_float (v FLOAT) LOCATION '$W/files/num';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM t_float);
+
+CREATE EXTERNAL TABLE t_double (v DOUBLE) LOCATION '$W/files/num';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM t_double);
+
+CREATE EXTERNAL TABLE t_boolean (v BOOLEAN) LOCATION '$W/files/num';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM t_boolean);
+
+CREATE EXTERNAL TABLE t_decimal72 (v DECIMAL(7,2)) LOCATION '$W/files/num';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM t_decimal72);
+
+CREATE EXTERNAL TABLE t_decimal382 (v DECIMAL(38,2)) LOCATION '$W/files/num';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM t_decimal382);
+
+CREATE EXTERNAL TABLE u_DATE (v DATE) LOCATION '$W/files/ts';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM u_DATE);
+
+CREATE EXTERNAL TABLE u_TIMESTAMP (v TIMESTAMP) LOCATION '$W/files/ts';
+
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM u_TIMESTAMP);
+
+SET spark.sql.session.timeZone=America/New_York;
+
+-- differs: the text is in the session time zone, not the JVM's and then the session's
+SELECT collect_list(CAST(v AS STRING)) FROM (SELECT coalesce(CAST(v AS STRING),'~') v FROM u_TIMESTAMP);
+
+SET spark.sql.session.timeZone=UTC;
+
+CREATE EXTERNAL TABLE b1 (v BINARY) LOCATION '$W/files/bin';
+
+SELECT collect_list(hex(v)) FROM b1;
+
+CREATE EXTERNAL TABLE cs (a STRING, b STRING, c STRING) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde' LOCATION '$W/files/csv2';
+
+SELECT * FROM cs;
+
+CREATE EXTERNAL TABLE cs2 (a STRING, b STRING, c STRING) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde' WITH SERDEPROPERTIES ('separatorChar'=' ', 'quoteChar'='"', 'escapeChar'='"') LOCATION '$W/files/csv2';
+
+SELECT * FROM cs2;
+
+DESCRIBE EXTENDED cs2;
+
+SHOW CREATE TABLE cs2;
+
+SHOW CREATE TABLE cs2 AS SERDE;
+
+CREATE TABLE cp (a INT, b STRING) PARTITIONED BY (k INT) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde';
+
+DESCRIBE cp;
+
+CREATE EXTERNAL TABLE es (a STRING, b STRING, c STRING) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' ESCAPED BY '\\' LOCATION '$W/files/esc';
+
+SELECT * FROM es;
+
+CREATE EXTERNAL TABLE dl (a STRING, b STRING) ROW FORMAT DELIMITED FIELDS TERMINATED BY '44' LOCATION '$W/files/esc';
+
+SELECT * FROM dl;
+
+CREATE EXTERNAL TABLE dl2 (a STRING, b STRING) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe' WITH SERDEPROPERTIES ('serialization.format'='44', 'serialization.null.format'='', 'serialization.last.column.takes.rest'='true') LOCATION '$W/files/esc';
+
+SELECT * FROM dl2;
+
+SHOW CREATE TABLE dl2 AS SERDE;
+
+CREATE EXTERNAL TABLE dl3 (a STRING, b STRING) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe' LOCATION '$W/files/esc' TBLPROPERTIES ('field.delim'=',', 'serialization.null.format'='zz');
+
+SELECT * FROM dl3;
+
+CREATE TABLE e1 (a INT) STORED AS NOPE;
+
+CREATE TABLE e2 (a INT) USING parquet STORED AS TEXTFILE;
+
+CREATE TABLE e2 (a INT) USING parquet ROW FORMAT DELIMITED;
+
+CREATE TABLE e3 (a INT) ROW FORMAT DELIMITED STORED AS PARQUET;
+
+CREATE TABLE e10 (a INT, b STRING) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde' STORED AS PARQUET;
+
+CREATE TABLE e5 (a INT) ROW FORMAT DELIMITED LINES TERMINATED BY '|';
+
+CREATE TABLE ct3 (k INT) PARTITIONED BY (b STRING) AS SELECT 1 k, 'x' b;
+
+CREATE TABLE ct3 PARTITIONED BY (b STRING) AS SELECT 1 k, 'x' b;
+
+CREATE EXTERNAL TABLE e7 (a INT);
+
+CREATE EXTERNAL TABLE e9 (a INT) USING parquet;
+
+CREATE TABLE x1 (a INT) USING parquet;
+
+CREATE TABLE x2 LIKE x1 ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde';
+
+CREATE TABLE x3 LIKE x1 USING parquet STORED AS PARQUET;
+
+CREATE TABLE x4 LIKE x1 STORED AS TEXTFILE;
+
+SHOW CREATE TABLE x4 AS SERDE;
+
+SHOW CREATE TABLE x1 AS SERDE;
+
+CREATE TABLE d1 (a INT) PARTITIONED BY (k INT, j STRING) LOCATION '$W/d1';
+
+INSERT INTO d1 VALUES (1,2,'x');
+
+INSERT OVERWRITE d1 VALUES (1,2,'x');
+
+INSERT INTO d1 PARTITION (k, j='x') SELECT 1, 2;
+
+INSERT INTO d1 PARTITION (k=1, j='x') SELECT 1;
+
+INSERT INTO d1 PARTITION (k=1, j='x') IF NOT EXISTS SELECT 1;
+
+INSERT OVERWRITE d1 PARTITION (k=1, j='x') IF NOT EXISTS SELECT 2;
+
+SELECT * FROM d1;
+
+INSERT INTO d1 PARTITION (k=1, j) IF NOT EXISTS SELECT 1, 'x';
+
+LS $W/d1;
+
+CREATE TABLE bk (a INT) CLUSTERED BY (a) INTO 2 BUCKETS;
+
+INSERT INTO bk VALUES (1);
+
+SHOW CREATE TABLE bk;
+
+CREATE TABLE bk2 (a INT) USING hive CLUSTERED BY (a) INTO 2 BUCKETS;
+
+CREATE TABLE h2 (a INT) USING hive OPTIONS (fileFormat 'nope');
+
+CREATE TABLE h3 (a INT, b STRING) USING hive OPTIONS (fileFormat 'textfile', fieldDelim ',', foo 'bar');
+
+SHOW CREATE TABLE h3 AS SERDE;
+
+SHOW CREATE TABLE h3;
+
+DESCRIBE EXTENDED h3;
+
+SHOW TBLPROPERTIES h3;
+
+CREATE TABLE h4 (a INT) USING hive OPTIONS (serde 'org.apache.hadoop.hive.serde2.OpenCSVSerde');
+
+CREATE TABLE h4 (a INT) USING hive OPTIONS (fileFormat 'parquet', serde 'org.apache.hadoop.hive.serde2.OpenCSVSerde');
+
+CREATE TABLE h5 (a INT) USING hive OPTIONS (fileFormat 'parquet', fieldDelim ',');
+
+ALTER TABLE x1 SET SERDE 'a';
+
+ALTER TABLE x1 SET SERDEPROPERTIES ('a'='b');
+
+SHOW CREATE TABLE x1;
+
+LOAD DATA LOCAL INPATH '$W/nope' INTO TABLE x1;
+
+INSERT OVERWRITE LOCAL DIRECTORY '' SELECT 1;
+
+INSERT OVERWRITE LOCAL DIRECTORY '$W/od1' SELECT 1, 'a', NULL;
+
+INSERT OVERWRITE LOCAL DIRECTORY '$W/od2' STORED AS PARQUET SELECT 1, 'a' b;
+
+-- differs: the message names the column
+INSERT OVERWRITE LOCAL DIRECTORY '$W/od3' ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde' SELECT 1, 'a';
+
+INSERT OVERWRITE LOCAL DIRECTORY '$W/od4' STORED AS NOPE SELECT 1, 'a';
+
+INSERT OVERWRITE LOCAL DIRECTORY '$W/od5' SELECT 1, 'a' WHERE false;
+
+LS $W/od1;
+
+LS $W/od2;
+
+LS $W/od3;
+
+LS $W/od5;
+
+CREATE TABLE em (a INT) LOCATION '$W/em';
+
+INSERT INTO em SELECT 1 WHERE false;
+
+LS $W/em;
+
+INSERT INTO em VALUES (1);
+
+INSERT OVERWRITE em SELECT 1 WHERE false;
+
+LS $W/em;
+
+SELECT * FROM em;
+
+CREATE TABLE void1 (a VOID, b INT) LOCATION '$W/void1';
+
+INSERT INTO void1 VALUES (NULL, 1);
+
+LS $W/void1;
+
+CREATE TABLE sq (a INT) STORED AS SEQUENCEFILE;
+
+SHOW CREATE TABLE sq;
+
+CREATE TABLE deep (a ARRAY<ARRAY<ARRAY<ARRAY<ARRAY<ARRAY<ARRAY<ARRAY<INT>>>>>>>>) LOCATION '$W/deep';
+
+INSERT INTO deep SELECT array(array(array(array(array(array(array(array(1,2))))))));
+
+LS $W/deep;
+
+SELECT * FROM deep;
+
+CREATE TABLE hdef (a INT) USING hive;
+
+SHOW CREATE TABLE hdef AS SERDE;
+
+SET hive.default.fileformat=parquet;
+
+CREATE TABLE hd2 (a INT);
+
+SHOW CREATE TABLE hd2;
+
+CREATE TABLE pq (a INT) STORED AS PARQUET LOCATION '$W/pq' TBLPROPERTIES ('parquet.compression'='GZIP');
+
+INSERT INTO pq VALUES (1);
+
+LS $W/pq;
+
+ALTER TABLE pq SET SERDEPROPERTIES ('x'='y');
+
+-- differs: the token of the syntax error
+ALTER TABLE pq UNSET SERDEPROPERTIES ('x');
+
+SHOW TABLE EXTENDED LIKE 'pq';
+
+CREATE TABLE zz_ctas STORED AS NOPE AS SELECT 1 a;
+
+CREATE TABLE IF NOT EXISTS pq (a INT) STORED AS TEXTFILE;
+
+-- differs: the wording of the error
+CREATE TABLE pq (a INT) STORED AS TEXTFILE;
+
+CREATE TABLE cty (a INT, b STRING) STORED AS TEXTFILE AS SELECT 1, 'x';
+
+CREATE TEMPORARY TABLE tq (a INT) STORED AS TEXTFILE;
+
+CREATE TABLE dup (a INT) STORED AS TEXTFILE STORED AS PARQUET;
+
+CREATE TABLE dup (a INT) ROW FORMAT DELIMITED ROW FORMAT DELIMITED;
+
+-- differs: the database in the message
+CREATE OR REPLACE TABLE pq (a INT) STORED AS TEXTFILE;

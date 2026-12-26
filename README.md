@@ -88,7 +88,8 @@ dialect's grammar once.
 - **Types** other than Spark's: `HUGEINT`, `UBIGINT`, `UUID`, `JSON`, `BLOB`, `TIME`, `TIMESTAMPTZ`, `UNION`,
   `ENUM`, `T[]`, DuckDB's `STRUCT(...)` / `MAP(...)`.
 - **Spark restrictions** that the lenient dialect relaxes: `CREATE TABLE` (also `... AS SELECT`) needs a
-  `USING` clause, like Spark without Hive support (`[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]`), and
+  `USING` clause, like Spark without Hive support (`[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]`; with
+  `SET spark_hive_support = true` it makes a Hive table, see "Files"), and
   `SET key=value` only stores the pair like Spark and never changes a DuckDB setting; a `CHAR` / `VARCHAR(n)` type
   in a `from_json` / `from_csv` schema string (`[UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING]`); an `INTERVAL` (calendar
   interval) or `VOID` column of a `parquet` / `orc` / `csv` table (`json`: `INTERVAL` only,
@@ -211,8 +212,35 @@ the local one, CSV and JSON files in a `timeZone` other than the session's, comp
 files without any column, `input_file_name()` above a join or an aggregate, `input_file_block_start()`, timestamps before 1900 that
 Spark 2 wrote in a time zone other than UTC, partition directories whose names differ in case, a table without
 `PARTITIONED BY` over partition directories whose last columns are not the partition columns, and a declared type where
-Spark's reader fails too (`INT` as `BIGINT`), writing Parquet files with `lz4` or `lzo` and text files with a codec other than `gzip`,
+Spark's reader fails too (`INT` as `BIGINT`), `INSERT OVERWRITE` of some partitions of a managed table by a query that
+reads that table, writing Parquet files with `lz4` or `lzo` and text files with a codec other than `gzip`,
 `SET LOCATION` of a table whose rows DuckDB stores, and writing outside the Spark dialects or with the optimizer disabled.
+
+### Hive tables
+
+`SET spark_hive_support = true` (a DuckDB setting, off by default) gives the dialects what `enableHiveSupport()` gives Spark
+(`spark.sql.catalogImplementation` is then `hive`):
+
+```sql
+SET spark_hive_support = true;
+CREATE EXTERNAL TABLE logs (id INT, tags ARRAY<STRING>) PARTITIONED BY (day DATE)
+  ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' COLLECTION ITEMS TERMINATED BY '|' LOCATION '/data/logs';
+CREATE TABLE q (a STRING, b STRING) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde' LOCATION '/data/q';
+CREATE TABLE p STORED AS PARQUET AS SELECT * FROM logs;
+LOAD DATA LOCAL INPATH '/data/in' INTO TABLE logs PARTITION (day = '2024-01-01');
+INSERT OVERWRITE LOCAL DIRECTORY '/data/out' ROW FORMAT DELIMITED FIELDS TERMINATED BY '\t' SELECT * FROM p;
+```
+
+- Text files are read and written by the rules of Hive's `LazySimpleSerDe` (delimiters, `ESCAPED BY`, `NULL DEFINED AS`,
+  nested types) and `OpenCSVSerde`; `STORED AS PARQUET` uses the Parquet reader and writer. Partitions, the strict mode
+  of dynamic partitions, `SHOW CREATE TABLE [AS SERDE]`, `ALTER TABLE ... SET SERDE / SERDEPROPERTIES` and `CREATE TABLE LIKE`
+  follow Spark.
+- A Hive table without a `LOCATION` is a DuckDB table: it keeps the values themselves, not their text, it has no files, and
+  `LOAD DATA` reads the files into it (`LOAD DATA INPATH` leaves them in place).
+- There is no Hive metastore: tables of an existing one are not visible.
+- `UNSUPPORTED_FEATURE`: reading and writing other SerDes and formats (ORC, Avro, SequenceFile, RCFile, `RegexSerDe`,
+  `JsonSerDe`), `SET SERDE` / `SERDEPROPERTIES` of a table with partitions or of a managed table with rows, and `INSERT
+  OVERWRITE` of a managed text table by a query that reads it.
 
 ## Testing: differential against Apache Spark 3.5
 
@@ -479,8 +507,8 @@ rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dia
 
 **Out of scope** (plan section 2; owner: D1). These raise `UNSUPPORTED_FEATURE` in both dialects:
 
-- files of other formats than Parquet, CSV, JSON, text and binary files, and `LOAD DATA` (see "Files");
-- Hive tables (`STORED AS`, `USING hive`) and SerDes;
+- files of other formats than Parquet, CSV, JSON, text and binary files (see "Files");
+- Hive's metastore, and SerDes other than those of text, CSV and Parquet (see "Hive tables");
 - JVM UDFs (`CREATE FUNCTION ... USING JAR`, `ADD JAR`);
 - script `TRANSFORM`.
 
@@ -512,7 +540,8 @@ Some other rejections apply in both dialects too:
 
 - the store-assignment checks of `INSERT`;
 - the commands a datasource table does not support;
-- the `NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT` rule, which applies in `spark_strict` only.
+- the `NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT` rule (without `spark_hive_support`), for a `CREATE TABLE` without any
+  clause of Hive in `spark_strict` only.
 
 **Client APIs.**
 

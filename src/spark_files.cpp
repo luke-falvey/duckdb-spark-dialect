@@ -11,6 +11,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 #include "spark_files.hpp"
+#include "spark_hive.hpp"
 #include "spark_text_files.hpp"
 
 #include "duckdb/common/file_system.hpp"
@@ -1308,11 +1309,12 @@ void CheckReadable(const string &format) {
 
 //! The value of a partition column: a registered partition's (`constants`), or `value`, the text of the directory's name
 string PartitionSql(const string &name, const LogicalType &type, optional_ptr<const PartitionValues> constants,
-                    string value) {
+                    string value, bool hive = false) {
 	if (constants) {
 		for (auto &item : *constants) {
 			if (StringUtil::CIEquals(item.first, name)) {
-				value = item.second == DEFAULT_PARTITION ? "CAST(NULL AS VARCHAR)" : SparkSqlString(item.second);
+				value = item.second == DEFAULT_PARTITION && !(hive && type.id() == LogicalTypeId::VARCHAR)
+				            ? "CAST(NULL AS VARCHAR)" : SparkSqlString(item.second);
 			}
 		}
 	}
@@ -1352,12 +1354,18 @@ string RecordQuery(const string &format, const vector<string> &files, const vect
 		string value;
 		for (idx_t i = 0; i < partitions.size(); i++) {
 			if (StringUtil::CIEquals(partitions[i].name, name)) {
-				value = PartitionSql(name, wanted.second, constants, "__spark_files.p" + to_string(i));
+				value = PartitionSql(name, wanted.second, constants, "__spark_files.p" + to_string(i),
+				                     SparkIsHiveText(format));
 			}
 		}
 		for (idx_t i = 0; value.empty() && i < data.size(); i++) {
 			if (names[i] == name) {
 				value = "__spark_files.c" + to_string(i);
+				auto length = MaxValue(SparkCharLength(data[i].second), SparkVarcharLength(data[i].second));
+				if (SparkIsHiveText(format) && length > 0) {
+					// (Hive cuts the text at the declared length)
+					value = "\"system\".main.substring(" + value + ", 1, " + to_string(length) + ")";
+				}
 				if (data[i].second.id() == LogicalTypeId::VARCHAR) {
 					value = PaddedSql(value, data[i].second);
 				} else if (data[i].second.id() == LogicalTypeId::TIMESTAMP_TZ) {
@@ -1578,6 +1586,25 @@ void SparkFileSchema(ClientContext &context, const string &format, const string 
 		partition_columns.push_back(partition.name);
 	}
 	columns = WithPartitions(std::move(columns), listing.partitions);
+}
+
+string SparkFilesSql(ClientContext &context, const string &format, vector<string> files,
+                     const vector<pair<string, string>> &option_list, const child_list_t<LogicalType> &schema) {
+	CheckReadable(format);
+	if (files.empty()) {
+		return EmptyScan(schema);
+	}
+	if (SparkIsRecordFormat(format)) {
+		return RecordQuery(format, files, option_list, schema, {}, nullptr, schema);
+	}
+	FileOptions options(context, option_list);
+	RemoveEmptyFiles(context, files);
+	if (files.empty()) {
+		return EmptyScan(schema);
+	}
+	vector<string> queries;
+	ScanQueries(ReadParquetMetadata(context, files, options), files, {}, nullptr, schema, queries);
+	return StringUtil::Join(queries, " UNION ALL ");
 }
 
 string SparkFileTableSql(ClientContext &context, const string &format, const string &path,
@@ -1995,6 +2022,10 @@ void FileUri(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+void NoInputFile(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
 //! spark_file_text(value): the VARCHAR value as the CHAR / VARCHAR type of its column, without the length check of a write
 void FileText(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reinterpret(args.data[0]);
@@ -2023,7 +2054,15 @@ void SparkResolveInputFileName(ClientContext &context, LogicalOperator &op) {
 			reads = reads || ReadsFiles(*child);
 		}
 		if (!reads) {
-			return; // no file: the empty string, -1
+			// no file: the empty string, -1 (now foldable)
+			auto &call = expr->Cast<BoundFunctionExpression>();
+			auto type = call.GetReturnType();
+			ScalarFunction function(Identifier("spark_nondeterministic_value"), {type}, type, NoInputFile);
+			auto value = make_uniq<BoundFunctionExpression>(BoundScalarFunction(std::move(function)),
+			                                                std::move(call.GetChildrenMutable()), nullptr);
+			value->SetAlias(expr->GetAlias());
+			expr = std::move(value);
+			return;
 		}
 		if (!name) {
 			ThrowUnsupported("input_file_block_start() and input_file_block_length() of files");
