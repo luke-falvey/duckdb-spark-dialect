@@ -35751,6 +35751,22 @@ ExprP BindIgnoreArgs(FunctionBindExpressionInput &input) {
 	return Arg(input, 0);
 }
 
+//! A TIMESTAMP (the wall clock of its instant in the session zone) by a datetime pattern, with the zone's offset
+ExprP FormatZonedWall(Builder &b, ExprP value, ExprP pattern) {
+	auto wall = NormalizeWall(b, b.Cast(std::move(value), LogicalType::TIMESTAMP));
+	auto instant = b.Spark("session_wall_instant", wall->Copy());
+	auto offset = b.Cast(b.Op("-", b.Call("epoch", b.Call("timezone", b.Constant(Value("UTC")), wall->Copy())),
+	                          b.Call("epoch", instant->Copy())),
+	                     LogicalType::INTEGER);
+	vector<ExprP> args;
+	args.push_back(std::move(wall));
+	args.push_back(std::move(pattern));
+	args.push_back(b.Spark("spark_session_timezone", vector<ExprP>()));
+	args.push_back(std::move(offset));
+	args.push_back(b.Call("strftime", std::move(instant), b.Constant(Value("%Z"))));
+	return b.Spark("format_datetime_zone", std::move(args));
+}
+
 //! json_zoned(x, format): the value of to_json with every TIMESTAMP (not TIMESTAMP_NTZ) leaf written as its text in the
 //! session zone (timestampFormat, its XXX the zone's offset at that time, -07:00 in America/Los_Angeles in summer);
 //! to_json_impl formats the remaining TIMESTAMP leaves without a zone (UTC). Unchanged in a UTC session.
@@ -35801,18 +35817,7 @@ ExprP BindJsonZoned(FunctionBindExpressionInput &input) {
 		if (!plain_timestamp(leaf->GetReturnType())) {
 			return b.Cast(std::move(leaf), leaf_target);
 		}
-		auto wall = NormalizeWall(b, b.Cast(std::move(leaf), LogicalType::TIMESTAMP));
-		auto instant = b.Spark("session_wall_instant", wall->Copy());
-		auto offset = b.Cast(b.Op("-", b.Call("epoch", b.Call("timezone", b.Constant(Value("UTC")), wall->Copy())),
-		                          b.Call("epoch", instant->Copy())),
-		                     LogicalType::INTEGER);
-		vector<ExprP> args;
-		args.push_back(std::move(wall));
-		args.push_back(pattern->Copy());
-		args.push_back(b.Spark("spark_session_timezone", vector<ExprP>()));
-		args.push_back(std::move(offset));
-		args.push_back(b.Call("strftime", std::move(instant), b.Constant(Value("%Z"))));
-		return b.Spark("format_datetime_zone", std::move(args));
+		return FormatZonedWall(b, std::move(leaf), pattern->Copy());
 	});
 }
 
@@ -35830,6 +35835,22 @@ ExprP BindFormatArg(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::TIMESTAMP || type.id() == LogicalTypeId::TIMESTAMP_TZ) {
 		auto wall = type.id() == LogicalTypeId::TIMESTAMP ? std::move(e) : b.Cast(std::move(e), LogicalType::TIMESTAMP);
 		return b.Call("epoch_us", b.Spark("session_wall_instant", std::move(wall)));
+	}
+	auto instant = [](const LogicalType &t) {
+		return (t.id() == LogicalTypeId::TIMESTAMP && !IsNtzType(t)) || t.id() == LogicalTypeId::TIMESTAMP_TZ;
+	};
+	if (type.IsNested() && TypeVisitor::Contains(type, instant) && !NonUtcSessionZone(input.context).empty()) {
+		// (the instants inside an array, a map or a struct too)
+		auto target = TypeVisitor::VisitReplace(
+		    type, [&](const LogicalType &t) { return instant(t) ? LogicalType(LogicalType::BIGINT) : t; });
+		return ConvertNested(b, std::move(e), target,
+		                     [instant](Builder &b, ExprP leaf, const LogicalType &leaf_target, const string &) -> ExprP {
+			                     if (!instant(leaf->GetReturnType())) {
+				                     return b.Cast(std::move(leaf), leaf_target);
+			                     }
+			                     auto wall = b.Cast(std::move(leaf), LogicalType::TIMESTAMP);
+			                     return b.Call("epoch_us", b.Spark("session_wall_instant", std::move(wall)));
+		                     });
 	}
 	return e;
 }
@@ -41120,6 +41141,14 @@ ExprP BindTestBoundKey(FunctionBindExpressionInput &input) {
 }
 
 } // namespace
+
+unique_ptr<Expression> SparkFormatSessionTimestamp(ClientContext &context, unique_ptr<Expression> value,
+                                                   const string &pattern) {
+	Builder b(context);
+	auto format = b.Constant(Value(pattern));
+	return NonUtcSessionZone(context).empty() ? b.Spark("format_datetime", std::move(value), std::move(format))
+	                                          : FormatZonedWall(b, std::move(value), std::move(format));
+}
 
 void RegisterSparkTestHooks(ExtensionLoader &loader) {
 	if (!getenv("SPARK_DIALECT_TEST_HOOKS")) {

@@ -202,7 +202,7 @@ INSERT OVERWRITE DIRECTORY '/data/report' USING csv OPTIONS (header 'true') SELE
   dropped (their files stay) and moved (`ALTER TABLE t [PARTITION (...)] SET LOCATION`) as in Spark.
 - CSV, JSON and text lines are Spark's byte for byte, with the options of its writers (`compression`: none or `gzip`).
   Parquet files hold Spark's types and its schema (`org.apache.spark.sql.parquet.row.metadata`), so Spark reads back
-  `CHAR(n)` and interval columns. How many files a query writes is DuckDB's choice, not Spark's: one for each thread.
+  `CHAR(n)` and interval columns. A file of fewer than 249 rows is not compressed. How many files a query writes is DuckDB's choice, not Spark's: one for each thread.
 - Files are outside DuckDB's transactions: `ROLLBACK`, or a later `INSERT` of the same `FROM ... INSERT ... INSERT ...`
   that fails, does not remove files already written.
 

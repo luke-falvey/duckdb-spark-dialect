@@ -262,6 +262,11 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   differences: the number of files; a file is not written for a task without rows except the first; the error of a
   failing row is that row's, not wrapped in Spark's `TASK_WRITE_FAILED`; an `INSERT` that leaves out a `VARCHAR(n)`
   column of a Parquet table works (Spark 3.5.10: `IllegalStateException: Unsupported data type VarcharType`).
+- Spark 3.5.10's vectorized reader refuses a Parquet page whose last bit-packed run is padded by more than seven values;
+  DuckDB's writer pads it to 256. So the extension cuts the row groups itself (a remainder of fewer than 249 rows joins
+  the row group before it), and a file of fewer than 249 rows, or of very large values, is written uncompressed whatever
+  the codec, with the run lengths corrected in place (`ParquetPages`). `test/files_spark_check.py` has Spark read files
+  of many sizes. Files of DuckDB's own `COPY` are not touched.
 - `CREATE TABLE ... USING` drops `NOT NULL` from all but the partition columns (`CreateDataSourceTableCommand` stores the
   schema `asNullable`), so `SHOW CREATE TABLE` does not print it and a `NULL` is accepted.
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their

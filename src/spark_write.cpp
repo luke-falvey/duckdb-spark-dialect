@@ -31,7 +31,9 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -119,6 +121,8 @@ struct WriteJob {
 	// Parquet
 	optional_ptr<const CopyFunction> copy;
 	unique_ptr<FunctionData> copy_data;
+	//! the same without compression (ParquetOutputFile)
+	unique_ptr<FunctionData> plain_copy_data;
 	vector<LogicalType> file_types;
 
 	// text
@@ -324,32 +328,327 @@ public:
 	virtual void Close(ExecutionContext &context) = 0;
 };
 
-class ParquetOutputFile : public OutputFile {
+//! Spark 3.5.10 refuses a page whose bit-packed run holds more than seven values beyond the page's
+//! (VectorizedRleValuesReader.readNextGroup). DuckDB's writer pads the last run of the definition and repetition levels
+//! and of the dictionary's indexes to 256 values, so its pages of fewer than 249 values may be refused. ParquetPages
+//! gives such runs of an uncompressed file their true number of groups, in place: one byte each, the padding stays as
+//! unread bytes at the end of the levels
+class ParquetPages {
 public:
-	ParquetOutputFile(ClientContext &context, const WriteJob &job, const string &path) : job(job) {
-		global = job.copy->copy_to_initialize_global(context, *job.copy_data, path);
+	explicit ParquetPages(string &file) : bytes(file) {
 	}
-	void Write(ExecutionContext &context, DataChunk &rows) override {
-		if (!local) {
-			local = job.copy->copy_to_initialize_local(context, *job.copy_data);
+
+	void Repair() {
+		if (bytes.size() < 12 || bytes.compare(bytes.size() - 4, 4, "PAR1") != 0) {
+			throw InternalException("ParquetPages: no Parquet file");
 		}
-		job.copy->copy_to_sink(context, *job.copy_data, *global, *local, rows);
-	}
-	void Close(ExecutionContext &context) override {
-		if (local) {
-			job.copy->copy_to_combine(context, *job.copy_data, *global, *local);
+		position = bytes.size() - 8;
+		limit = bytes.size();
+		auto footer = Length();
+		position = bytes.size() - 8 - footer;
+		limit = bytes.size() - 8;
+		auto metadata = ReadStruct();
+		// FileMetaData: 2 schema, 4 row_groups; the levels of the leaves, in their order
+		vector<pair<idx_t, idx_t>> leaves;
+		idx_t element = 1;
+		auto &schema = metadata.Field(2).items;
+		auto root_children = schema[0].Field(5).number;
+		for (int64_t k = 0; k < root_children; k++) {
+			Leaves(schema, element, 0, 0, leaves);
 		}
-		job.copy->copy_to_finalize(context.client, *job.copy_data, *global);
-	}
-	//! a file without rows
-	void CloseEmpty(ClientContext &context) {
-		job.copy->copy_to_finalize(context, *job.copy_data, *global);
+		for (auto &group : metadata.Field(4).items) {
+			auto &columns = group.Field(1).items;
+			for (idx_t c = 0; c < columns.size(); c++) {
+				// ColumnMetaData: 4 codec, 7 total_compressed_size, 9 data_page_offset, 11 dictionary_page_offset
+				auto &column = columns[c].Field(3);
+				if (column.Field(4).number != 0) {
+					throw InternalException("ParquetPages: compressed pages");
+				}
+				auto start = column.Field(9).number;
+				if (column.Has(11) && column.Field(11).number > 0) {
+					start = MinValue(start, column.Field(11).number);
+				}
+				Column(NumericCast<idx_t>(start), NumericCast<idx_t>(column.Field(7).number), leaves[c].first,
+				       leaves[c].second);
+			}
+		}
 	}
 
 private:
+	//! a value of Thrift's compact protocol: a number, or the fields of a struct / the items of a list
+	struct Node {
+		int64_t number = 0;
+		vector<Node> items;
+		vector<int64_t> ids;
+
+		bool Has(int64_t id) const {
+			return std::find(ids.begin(), ids.end(), id) != ids.end();
+		}
+		const Node &Field(int64_t id) const {
+			static const Node MISSING;
+			for (idx_t i = 0; i < ids.size(); i++) {
+				if (ids[i] == id) {
+					return items[i];
+				}
+			}
+			return MISSING;
+		}
+	};
+
+	uint8_t Byte() {
+		if (position >= limit) {
+			throw InternalException("ParquetPages: unexpected end");
+		}
+		return static_cast<uint8_t>(bytes[position++]);
+	}
+	uint64_t Varint() {
+		uint64_t result = 0;
+		for (idx_t shift = 0; shift < 64; shift += 7) {
+			auto byte = Byte();
+			result |= uint64_t(byte & 0x7F) << shift;
+			if (!(byte & 0x80)) {
+				break;
+			}
+		}
+		return result;
+	}
+	int64_t ZigZag() {
+		auto value = Varint();
+		return static_cast<int64_t>(value >> 1) ^ -static_cast<int64_t>(value & 1);
+	}
+	idx_t Length() {
+		idx_t result = 0;
+		for (idx_t i = 0; i < 4; i++) {
+			result |= idx_t(Byte()) << (8 * i);
+		}
+		return result;
+	}
+
+	Node ReadValue(uint8_t type) {
+		Node result;
+		switch (type) {
+		case 1: // true, false: the field's type is the value
+		case 2:
+			result.number = type == 1;
+			return result;
+		case 3:
+			result.number = Byte();
+			return result;
+		case 4:
+		case 5:
+		case 6:
+			result.number = ZigZag();
+			return result;
+		case 7:
+			position += 8;
+			return result;
+		case 8: {
+			position += Varint();
+			return result;
+		}
+		case 9:
+		case 10: {
+			auto header = Byte();
+			idx_t size = header >> 4;
+			if (size == 15) {
+				size = Varint();
+			}
+			for (idx_t i = 0; i < size; i++) {
+				if ((header & 15) <= 2) {
+					Byte(); // (a boolean in a list is a byte)
+				} else {
+					result.items.push_back(ReadValue(header & 15));
+				}
+			}
+			return result;
+		}
+		case 12:
+			return ReadStruct();
+		default:
+			throw InternalException("ParquetPages: unknown type %d", int(type));
+		}
+	}
+
+	Node ReadStruct() {
+		Node result;
+		int64_t id = 0;
+		while (true) {
+			auto header = Byte();
+			if (header == 0) {
+				return result;
+			}
+			id = header >> 4 ? id + (header >> 4) : ZigZag();
+			result.ids.push_back(id);
+			result.items.push_back(ReadValue(header & 15));
+		}
+	}
+
+	//! SchemaElement: 3 repetition_type (0 required, 1 optional, 2 repeated), 5 num_children
+	static void Leaves(const vector<Node> &schema, idx_t &element, idx_t definition, idx_t repetition,
+	                   vector<pair<idx_t, idx_t>> &leaves) {
+		auto &node = schema[element++];
+		auto kind = node.Field(3).number;
+		definition += kind != 0;
+		repetition += kind == 2;
+		auto children = node.Field(5).number;
+		if (children == 0) {
+			leaves.emplace_back(definition, repetition);
+		}
+		for (int64_t k = 0; k < children; k++) {
+			Leaves(schema, element, definition, repetition, leaves);
+		}
+	}
+
+	static idx_t BitWidth(idx_t max_level) {
+		idx_t result = 0;
+		for (; max_level; max_level >>= 1) {
+			result++;
+		}
+		return result;
+	}
+
+	//! The runs of `count` values up to `end`
+	void Runs(idx_t end, idx_t bit_width, idx_t count) {
+		idx_t seen = 0;
+		while (seen < count && position < end) {
+			auto start = position;
+			auto header = Varint();
+			if (!(header & 1)) {
+				seen += header >> 1;
+				position += (bit_width + 7) / 8;
+				continue;
+			}
+			auto groups = header >> 1;
+			if (seen + groups * 8 > count + 7) {
+				auto needed = (count - seen + 7) / 8;
+				if (position != start + 1 || needed >= 64) {
+					return; // (a page of more values: the run is within what Spark accepts)
+				}
+				bytes[start] = static_cast<char>(needed << 1 | 1);
+				return;
+			}
+			seen += groups * 8;
+			position += groups * bit_width;
+		}
+	}
+
+	void Column(idx_t start, idx_t size, idx_t definition, idx_t repetition) {
+		auto end = start + size;
+		position = start;
+		while (position < end) {
+			// PageHeader: 1 type (0 data page), 3 compressed_page_size, 5 data_page_header (1 num_values, 2 encoding)
+			auto header = ReadStruct();
+			auto next = position + NumericCast<idx_t>(header.Field(3).number);
+			if (header.Field(1).number == 0) {
+				auto count = NumericCast<idx_t>(header.Field(5).Field(1).number);
+				auto encoding = header.Field(5).Field(2).number;
+				for (auto level : {repetition, definition}) {
+					if (level) {
+						auto levels_end = Length();
+						levels_end += position;
+						Runs(levels_end, BitWidth(level), count);
+						position = levels_end;
+					}
+				}
+				if (encoding == 2 || encoding == 8) { // PLAIN_DICTIONARY, RLE_DICTIONARY
+					auto width = Byte();
+					Runs(next, width, count);
+				}
+			}
+			position = next;
+		}
+	}
+
+	string &bytes;
+	idx_t position = 0;
+	idx_t limit = 0;
+};
+
+//! One Parquet file. Its row groups are cut here, so that only a file of fewer rows than a page needs (ParquetPages) or
+//! with very large values has short pages: such a file is written uncompressed, with its runs repaired
+class ParquetOutputFile : public OutputFile {
+	static constexpr idx_t ROW_GROUP_ROWS = 122880;
+	static constexpr idx_t ROW_GROUP_BYTES = idx_t(128) << 20;
+	static constexpr idx_t PAGE_ROWS = 249;
+	static constexpr idx_t LARGE_VALUE = idx_t(200) << 10;
+
+public:
+	ParquetOutputFile(ClientContext &context, const WriteJob &job, const string &path) : job(job), path(path) {
+	}
+	void Write(ExecutionContext &context, DataChunk &rows) override {
+		if (!tail) {
+			tail = NewRows(context.client);
+		}
+		tail->Append(rows);
+		if (full && tail->Count() >= PAGE_ROWS) {
+			Flush(context.client, std::move(full));
+		}
+		if (!full && (tail->Count() >= ROW_GROUP_ROWS ||
+		              (tail->Count() >= PAGE_ROWS && tail->SizeInBytes() >= ROW_GROUP_BYTES))) {
+			full = std::move(tail);
+		}
+	}
+	void Close(ExecutionContext &context) override {
+		if (full && tail) {
+			full->Combine(*tail); // (fewer rows than a page needs)
+			tail.reset();
+		}
+		auto rest = full ? std::move(full) : std::move(tail);
+		if (rest && rest->Count() > 0) {
+			Flush(context.client, std::move(rest));
+		}
+		CloseEmpty(context.client);
+	}
+	//! a file without rows
+	void CloseEmpty(ClientContext &context) {
+		Open(context, false);
+		job.copy->copy_to_finalize(context, *Data(), *global);
+		global.reset();
+		if (!repair) {
+			return;
+		}
+		auto &fs = FileSystem::GetFileSystem(context);
+		string bytes;
+		{
+			auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+			bytes.resize(NumericCast<idx_t>(handle->GetFileSize()));
+			handle->Read(&bytes[0], bytes.size(), 0);
+		}
+		auto repaired = bytes;
+		ParquetPages(repaired).Repair();
+		if (repaired != bytes) {
+			auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+			handle->Write(QueryContext(context), &repaired[0], repaired.size(), 0);
+			handle->Close();
+		}
+	}
+
+private:
+	unique_ptr<ColumnDataCollection> NewRows(ClientContext &context) const {
+		return make_uniq<ColumnDataCollection>(BufferAllocator::Get(context), job.file_types);
+	}
+	optional_ptr<FunctionData> Data() const {
+		return repair ? job.plain_copy_data.get() : job.copy_data.get();
+	}
+	void Open(ClientContext &context, bool short_pages) {
+		if (!global) {
+			repair = short_pages;
+			global = job.copy->copy_to_initialize_global(context, *Data(), path);
+		}
+	}
+	void Flush(ClientContext &context, unique_ptr<ColumnDataCollection> rows) {
+		Open(context, rows->Count() < PAGE_ROWS || rows->SizeInBytes() / rows->Count() > LARGE_VALUE);
+		auto batch = job.copy->prepare_batch(context, *Data(), *global, std::move(rows));
+		job.copy->flush_batch(context, *Data(), *global, *batch);
+	}
+
 	const WriteJob &job;
+	string path;
 	unique_ptr<GlobalFunctionData> global;
-	unique_ptr<LocalFunctionData> local;
+	//! rows of a row group that waits until the rows after it fill a page, and the rows after it
+	unique_ptr<ColumnDataCollection> full;
+	unique_ptr<ColumnDataCollection> tail;
+	bool repair = false;
 };
 
 class TextOutputFile : public OutputFile {
@@ -964,6 +1263,10 @@ void PrepareParquet(ClientContext &context, WriteJob &job, const vector<Identifi
 	CopyFunctionBindInput input(info, job.copy->function_info);
 	input.file_extension = "parquet";
 	job.copy_data = job.copy->copy_to_bind(context, input, names, job.file_types);
+	info.options[Identifier("codec")] = {Value("uncompressed")};
+	CopyFunctionBindInput plain(info, job.copy->function_info);
+	plain.file_extension = "parquet";
+	job.plain_copy_data = job.copy->copy_to_bind(context, plain, names, job.file_types);
 }
 
 string SqlOptions(const OptionList &options) {

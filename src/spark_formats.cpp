@@ -3539,7 +3539,10 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 			                          : BoundCastExpression::AddCastToType(input.context, std::move(field),
 			                                                               LogicalType::TIMESTAMP));
 			format_args.push_back(make_uniq<BoundConstantExpression>(Value(format)));
-			field = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_datetime"), std::move(format_args));
+			field = field_type.id() == LogicalTypeId::TIMESTAMP && !ntz
+			            ? SparkFormatSessionTimestamp(input.context, std::move(format_args[0]), format)
+			            : binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_datetime"),
+			                                        std::move(format_args));
 		}
 		ExprP str;
 		if (field_type.IsNested()) {
@@ -3547,8 +3550,11 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 			// (GenericArrayData [1,2], ArrayBasedMapData keys: [a], values: [1], an InternalRow [1]), which %s prints,
 			// then quotes it like any field
 			vector<ExprP> format_args;
+			vector<ExprP> internal_args;
+			internal_args.push_back(std::move(field));
 			format_args.push_back(make_uniq<BoundConstantExpression>(Value("%s")));
-			format_args.push_back(std::move(field));
+			format_args.push_back(
+			    binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_arg"), std::move(internal_args)));
 			// (quoted by csv_write_line like any field)
 			str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_string_impl"),
 			                                std::move(format_args));
