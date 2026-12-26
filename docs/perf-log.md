@@ -446,3 +446,17 @@ alias; `timestampType=TIMESTAMP_NTZ` stays rejected; one entry in `test/fuzz/kno
   engine (RE2 has no lookaround; the std::regex fallback for lookahead has no lookbehind); an empty `named_struct`
   field name (DuckDB's STRUCT treats empty names as an unnamed ROW). Both are xfails with their own ids.
 - Backlog 10 (findings of phase B) is closed: its findings became items 11 - 14 and the correctness items of 12.
+
+## 2026-12-26: Q01, Q83, strict parsing
+
+Sampling profiles (SIGPROF, 1 ms) of the parser, TPC-H Q01 and TPC-DS Q83 / Q02.
+
+- **Parsing**: flat. About two thirds is DuckDB's own matcher and transformer; the empty levels of the expression ladder are already
+  collapsed by the matcher. Largest items of the extension: token rewrites (about 10% together), generated column names (7%).
+  Nothing changed.
+- **Q01**: 14% in `1 - l_discount` / `1 + l_tax` (128-bit arithmetic for a 64-bit result), 12% in `Hugeint::TryAddInPlace`
+  (not inline). Both fixed: 1 thread about 113 -> 98 ms (native 77 ms); `bench/ab.py` with 4 threads B/A 0.855
+  [0.776, 0.936]. No other TPC-H query is slower.
+- **Q83**: `d_date IN (<strings>)` cast the column to text. Canonical strings are now compared as dates (integers too):
+  23.1 -> 14.7 ms (native 10-12 ms).
+- **Q02**: the rest (about 1.6x) has no single cause: the same plan, slightly more in every operator.

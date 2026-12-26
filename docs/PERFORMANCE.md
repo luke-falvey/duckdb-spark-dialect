@@ -10,19 +10,19 @@ end to end on TPC-H. The current numbers are in [PERFORMANCE_RESULTS.md](PERFORM
 Measured on the commit that last touched `src/` (see the JSON files in `bench/out/` and
 [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md)); every ratio is Spark dialect / native DuckDB on the same data.
 [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md) is the source for every ratio quoted in this repository. It was
-measured on 24 December 2026 with `duckdb==2.0.1`.
+measured on 26 December 2026 with `duckdb==2.0.1`.
 
 | measure | result | target |
 |---|---|---|
-| TPC-H SF1, geometric mean of the 22 queries (4 threads) | **1.10x** (`spark_strict` 1.10x) | ≤ 1.05x (not met) |
-| TPC-H SF1, worst queries | Q01 1.52x (`spark_strict` 1.55x), all others ≤ 1.31x | Q01 ≤ 1.5x (just missed) |
-| TPC-DS SF1, geometric mean of the 99 queries (4 threads) | **1.10x** (`spark_strict` 1.11x); all 99 run in both dialects | - |
-| TPC-DS SF1, worst queries | Q83 1.84x, Q02 1.79x; all others ≤ 1.43x (`spark_strict` 1.54x) | - |
-| Spark-shaped workloads (10, 2M rows) | geometric mean **1.01x** (`spark_strict` 1.01x); worst JSON extract 1.58x | - |
-| Parsing, case-file statements | **1.9x** DuckDB's parser (103 µs vs 54 µs per statement; `spark_strict` 2.04x) | ≤ 2x (met; `spark_strict` just missed) |
+| TPC-H SF1, geometric mean of the 22 queries (4 threads) | **1.07x** (`spark_strict` 1.07x) | ≤ 1.05x (not met) |
+| TPC-H SF1, worst queries | Q13 1.27x, Q01 1.23x (`spark_strict` 1.29x), all others ≤ 1.22x | ≤ 1.5x (met) |
+| TPC-DS SF1, geometric mean of the 99 queries (4 threads) | **1.11x** (`spark_strict` 1.11x); all 99 run in both dialects | - |
+| TPC-DS SF1, worst queries | Q02 1.59x (`spark_strict` 1.74x); all others ≤ 1.45x | - |
+| Spark-shaped workloads (10, 2M rows) | geometric mean **1.03x** (`spark_strict` 1.02x); worst JSON extract 1.58x | - |
+| Parsing, case-file statements | **1.84x** DuckDB's parser (78 µs vs 43 µs per statement; `spark_strict` 1.94x) | ≤ 2x (met; the parser is unchanged since the last measurement, 1.92x and 2.04x on a smaller corpus) |
 | Parse time vs statement size | linear for every shape up to 10,000 items | linear |
 | Functions / operators (125 pairs) | geometric mean **0.89x**; 26 pairs above 1.5x (see "Remaining work") | - |
-| Tiny statements (`bench/latency_bench.py`) | 1.88x geometric mean; +0.1 to +0.6 ms per statement; `LOAD` 10 ms | ≤ 1.3x (not met) |
+| Tiny statements (`bench/latency_bench.py`) | 1.94x geometric mean; +0.1 to +0.6 ms per statement; `LOAD` 10 ms | ≤ 1.3x (not met) |
 
 What remains of the end-to-end difference is mostly time before execution: over the 99 TPC-DS queries, parsing, binding
 and optimizing take about 1.7 ms more per query than native, spread over many small steps.
@@ -69,6 +69,8 @@ suspected; those were the biggest.
 | `split` copied every part twice | 3.4x | 1.7x | parts written into the list child; `memchr` / `memmem` for literal separators |
 | `substr` scanned the whole string and used 128-bit arithmetic | 1.8x | 1.2x | prefix scan, `int64` arithmetic for positive start and bounded length |
 | `hex` called `upper()` on DuckDB's already upper-case result | 2.3x | 1.0x | removed |
+| `date IN ('2000-06-30', ...)` compared the text of every row's date with the strings (as Spark defines it) and could not be pushed into the scan (TPC-DS Q83) | 2.3x | 1.2x - 1.4x | strings that are the text of a date or an integer are compared as values |
+| DECIMAL `+` / `-` with a 64-bit result used 128-bit arithmetic, `sum` called a checked 128-bit add per row (TPC-H Q01) | 1.5x | 1.23x | arithmetic modulo 2^64 (the result is known to fit); the add is inline |
 | `explode(x) AS name` lost its alias (correctness: outer queries could not reference the column) | error | works | generator rebound with the alias as its column name |
 
 The suspects from the plan:
@@ -106,18 +108,18 @@ The suspects from the plan:
 
 Q1 was 2.1x - 2.3x native. Spark's decimal rules make `l_extendedprice * (1 - l_discount)` a `decimal(32,4)` (128-bit),
 where DuckDB keeps it in 64 bits. The product now reads its operands at their own width and multiplies 64-bit values
-into 128 bits, without a per-row overflow check where 38 digits cannot be exceeded. What is left is the four sums on
+into 128 bits, without a per-row overflow check where 38 digits cannot be exceeded. `1 - l_discount` and `1 + l_tax` compute in 64 bits. What is left is the two sums on
 128-bit values and the three averages, which native derives from the sums it already has.
 
 ## Remaining work
 
 Backlog with status: `docs/perf-backlog.md`; measurements and dead ends: `docs/perf-log.md`.
 
-- **Parsing (1.9x).** About 50 µs more per statement, spread over the matcher, the transforms and the token rewrites.
+- **Parsing (1.84x).** About 35 µs more per statement, spread over the matcher, the transforms and the token rewrites.
 - **Pairs above 1.5x** (in-memory tables, 1 thread): `histogram_numeric_int` 4.0x (compared with DuckDB's unrelated
   exact `histogram`), `collect_set_struct` 2.4x, `aggregate_sum` 2.2x (a lambda against native `list_sum`),
   `window_range_sum` 2.1x; all others are below 2x, many of them operations of a few milliseconds per million rows.
-- **Tiny statements (1.88x).** Spread over parsing, binding and the optimizer passes; no single item stands out.
+- **Tiny statements (1.94x).** Spread over parsing, binding and the optimizer passes; no single item stands out.
 - **`array_sort` with a comparator** (O(n²) for comparators that are not the common `CASE WHEN` shape).
 - **Known differences:** see backlog 12 in `docs/perf-backlog.md` (`regexp_like(NULL, <invalid>)`, lookbehind in `split`,
   empty `named_struct` field names, `CAST(4.9E-324D AS STRING)`).
