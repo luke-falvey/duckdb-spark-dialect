@@ -14,6 +14,7 @@
 
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
+#include "spark_files.hpp"
 #include <regex>
 #include <cmath>
 #include <cstdlib>
@@ -4080,26 +4081,40 @@ bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset, bool global_vie
 	if (strict) {
 		SparkCheckDataSource(provider);
 	}
+	string path, options_json = "[]";
+	bool has_path = false;
 	if (WordAt(ts, i, "OPTIONS") && OpAt(ts, i + 1, "(")) {
+		vector<pair<string, string>> options;
 		for (auto &option : PropertyList(ts, i + 1)) {
-			if (StringUtil::CIEquals(option.key, "path") || StringUtil::CIEquals(option.key, "paths")) {
-				throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: a temporary view over files "
-				                      "(CREATE TEMPORARY VIEW ... USING with a path): file-based data sources are not "
-				                      "emulated by the Spark dialects.");
+			if (StringUtil::CIEquals(option.key, "path")) {
+				path = option.value;
+				has_path = true;
 			}
+			options.emplace_back(option.key, option.value);
 		}
+		options_json = JsonPairs(options);
 		i = SkipParens(ts, i + 1);
 	}
 	if (i != ts.size()) {
 		return false;
 	}
-	if (columns_open == DConstants::INVALID_INDEX) {
+	if (columns_open == DConstants::INVALID_INDEX && !has_path) {
 		throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: a data source view without a schema "
 		                      "or a path: file-based data sources are not emulated by the Spark dialects.");
 	}
-	// the column list `c TYPE [COMMENT 'x'], ...` as SELECT CAST(NULL AS TYPE) AS c, ... WHERE false
-	Tokens query = Lex("AS SELECT", offset);
-	auto close = SkipParens(ts, columns_open);
+	// the column list `c TYPE [COMMENT 'x'], ...` as SELECT CAST(NULL AS TYPE) AS c, ... WHERE false; over files as the
+	// schema CAST(NULL AS STRUCT<c: TYPE, ...>) of spark_file_scan (without columns: a direct query, format.`path`)
+	auto format = StringUtil::Lower(provider);
+	if (format == "org.apache.spark.sql.parquet") {
+		format = "parquet";
+	}
+	auto scan = "AS SELECT * FROM system . spark . spark_file_scan ( " + DuckStringLiteral(format) + " , " +
+	            DuckStringLiteral(path) + " , CAST ( NULL AS ";
+	Tokens query = Lex(has_path ? scan : "AS SELECT", offset);
+	auto close = columns_open == DConstants::INVALID_INDEX ? 0 : SkipParens(ts, columns_open);
+	if (has_path) {
+		Append(query, Lex(close == 0 ? "INT" : "STRUCT <", offset));
+	}
 	idx_t item = columns_open + 1;
 	int64_t depth = 0;
 	bool first = true;
@@ -4118,6 +4133,13 @@ bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset, bool global_vie
 			query.emplace_back(",", offset, TokenType::OPERATOR);
 		}
 		first = false;
+		if (has_path) {
+			query.push_back(ts[item]);
+			query.emplace_back(":", offset, TokenType::OPERATOR);
+			query.insert(query.end(), ts.begin() + NumericCast<int64_t>(item + 1),
+			             ts.begin() + NumericCast<int64_t>(type_end));
+			return;
+		}
 		Append(query, Lex("CAST ( NULL AS", offset));
 		query.insert(query.end(), ts.begin() + NumericCast<int64_t>(item + 1), ts.begin() + NumericCast<int64_t>(type_end));
 		Append(query, Lex(") AS", offset));
@@ -4133,8 +4155,11 @@ bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset, bool global_vie
 			item = k + 1;
 		}
 	}
-	emit(close - 1);
-	Append(query, Lex("WHERE false", offset));
+	if (close > 0) {
+		emit(close - 1);
+	}
+	string tail = close == 0 ? ") , " : "> ) , ";
+	Append(query, Lex(has_path ? tail + DuckStringLiteral(options_json) + " )" : string("WHERE false"), offset));
 	// marked for the CREATE branch: a data source view has no view text (SPARK_META datasource_view)
 	for (auto &token : query) {
 		if (token.offset == offset) {
@@ -6340,24 +6365,21 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			meta.items = injected_meta;
 			auto as_position = StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"), &meta);
 			if (WordAt(ts, i, "TABLE")) {
-				// CREATE TABLE t USING parquet LOCATION '...' without columns: Spark reads the schema from the files
+				// CREATE TABLE t USING parquet [LOCATION '...'] without columns: Spark reads the schema from the files
 				idx_t k = i + 1;
 				if (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS")) {
 					k += 3;
 				}
 				RelationName(ts, k);
-				for (auto &item : meta.items) {
-					bool location = item.first == "location";
-					if (item.first == "options") {
-						for (auto &option : SparkMetaPairs(item.second)) {
-							location = location || StringUtil::CIEquals(option.first, "path");
-						}
+				if (WordAt(ts, k, "USING") && as_position >= ts.size()) {
+					// (the columns are filled in when the statement is bound: SparkCreateFromFiles)
+					auto placeholder = Lex("( __spark_files INT )", ts[k].offset);
+					for (auto &token : placeholder) {
+						token.length = 0;
 					}
-					if (location && (k == ts.size() || WordAt(ts, k, "USING")) && !OpAt(ts, k, "(") && as_position >= ts.size()) {
-						throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: CREATE TABLE without a column "
-						                      "list over a LOCATION or path (its schema comes from the files); out of scope of the "
-						                      "Spark dialects (docs/plans/full-parity-then-performance.md, section 2).");
-					}
+					ts.insert(ts.begin() + NumericCast<int64_t>(k), placeholder.begin(), placeholder.end());
+					as_position += placeholder.size();
+					meta.Add("infer_schema", "1");
 				}
 			}
 			if (WordAt(ts, i, "TABLE") && as_position < ts.size() && !WordAt(ts, as_position, "AS")) {
@@ -6420,11 +6442,13 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (WordAt(ts, i, "REPAIR") && WordAt(ts, i + 1, "TABLE")) {
 			i += 2;
 			auto name = RelationName(ts, i);
+			string mode = "ADD";
 			if ((WordAt(ts, i, "ADD") || WordAt(ts, i, "DROP") || WordAt(ts, i, "SYNC")) && WordAt(ts, i + 1, "PARTITIONS")) {
+				mode = StringUtil::Upper(ts[i].text);
 				i += 2;
 			}
 			if (!name.empty() && i == ts.size()) {
-				ts = CatalogCall("spark_repair_table", {DuckStringLiteral(name)}, offset);
+				ts = SparkCommand({"repair_partitions", name, mode}, offset);
 				return true;
 			}
 			if (!name.empty() && i < ts.size()) {
@@ -6434,6 +6458,14 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 	}
 	// ---- commands without an effect here (file-based partition discovery, statistics, resources) ----
+	if (WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "TABLE")) {
+		idx_t k = 2;
+		auto name = RelationName(ts, k);
+		if (!name.empty() && k + 2 == ts.size() && WordAt(ts, k, "RECOVER") && WordAt(ts, k + 1, "PARTITIONS")) {
+			ts = SparkCommand({"repair_partitions", name, "ADD"}, offset);
+			return true;
+		}
+	}
 	if ((WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "TABLE") && ts.size() >= 5 && WordAt(ts, ts.size() - 2, "RECOVER") &&
 	     WordAt(ts, ts.size() - 1, "PARTITIONS")) ||
 	    (WordAt(ts, 0, "REPAIR") && WordAt(ts, 1, "TABLE")) ||

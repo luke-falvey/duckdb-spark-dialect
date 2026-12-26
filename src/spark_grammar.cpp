@@ -9625,11 +9625,21 @@ bool DescribeLineage(const QueryNode &node, const CommonTableExpressionMap *oute
 	return false;
 }
 
-unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
+//! `SELECT * FROM parquet.`path``: a query, not the name of a table
+bool ReadsFilesDirectly(const QueryNode &node) {
+	if (node.type != QueryNodeType::SELECT_NODE || !node.Cast<SelectNode>().from_table ||
+	    node.Cast<SelectNode>().from_table->type != TableReferenceType::BASE_TABLE) {
+		return false;
+	}
+	auto &schema = node.Cast<SelectNode>().from_table->Cast<BaseTableRef>().GetQualifiedName().Schema();
+	return StringUtil::CIEquals(schema.GetIdentifierName(), "parquet");
+}
+
+unique_ptr<QueryNode> DescribePost(unique_ptr<QueryNode> node, bool query) {
 	auto &select = node->Cast<SelectNode>();
 	auto &show = select.from_table->Cast<ShowRef>();
 	if (show.show_type == ShowType::DESCRIBE && show.query &&
-	    !(show.query->type == QueryNodeType::SELECT_NODE && show.query->Cast<SelectNode>().from_table &&
+	    !(!(query && ReadsFilesDirectly(*show.query)) && show.query->type == QueryNodeType::SELECT_NODE && show.query->Cast<SelectNode>().from_table &&
 	      show.query->Cast<SelectNode>().from_table->type == TableReferenceType::BASE_TABLE &&
 	      show.query->Cast<SelectNode>().select_list.size() == 1 &&
 	      show.query->Cast<SelectNode>().select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
@@ -9689,6 +9699,14 @@ unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, uniq
 		}
 	}
 	return node;
+}
+
+unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
+	return DescribePost(std::move(node), false);
+}
+
+unique_ptr<QueryNode> DescribeSelectPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
+	return DescribePost(std::move(node), true);
 }
 
 const ColumnRefExpression *DirectCastColumn(const ParsedExpression &item) {
@@ -15213,7 +15231,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
-	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeSelect");
+	HookRule<unique_ptr<QueryNode>, DescribeSelectPost>(g, "DescribeSelect");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
 	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
 	HookRule<unique_ptr<TableRef>, TableSubqueryPost>(g, "TableSubquery");

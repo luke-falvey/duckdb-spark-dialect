@@ -240,8 +240,12 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   (`DESC ... PARTITION`, `ADD` / `DROP` / `RENAME PARTITION`) read the table through a connection of their own (a bind
   cannot query its own context): inside an open explicit transaction they do not see its uncommitted rows. Out of
   scope (plan section 2) and rejected with `[UNSUPPORTED_FEATURE]` in both dialects: `CREATE FUNCTION`, `ADD` /
-  `LIST JAR | FILE | ARCHIVE`, `ALTER ... SET LOCATION / SERDE`, `INSERT OVERWRITE DIRECTORY`, `LOAD DATA`, a
-  temporary view over files, script `TRANSFORM`.
+  `LIST JAR | FILE | ARCHIVE`, `ALTER ... SET LOCATION / SERDE`, `INSERT OVERWRITE DIRECTORY`, `LOAD DATA`,
+  script `TRANSFORM`.
+- Parquet files (`src/spark_files.cpp`, README "Files"): a query over files is rewritten to `read_parquet` with one
+  `SELECT` for each schema and calendar of the files, below a projection that gives Spark's types. The files' metadata
+  is read when the query is bound, through a connection of its own. DuckDB's `hive_partitioning` only supplies the text
+  of the directories; the listing, the hidden files and the partition types are the extension's.
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
   names and aliases; for `session_window` over `JOIN ... USING`, a query cannot both qualify a column with a joined
   table, `b.s`, and refer to the `USING` column unqualified, `k`: that `k` is then ambiguous).

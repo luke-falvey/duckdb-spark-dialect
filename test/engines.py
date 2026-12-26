@@ -107,7 +107,49 @@ def error_class_of(text, exc=None):
 # ----------------------------------------------------------------------------------------------
 # Spark
 
+class FileFixtures:
+    """`@FILES@` in a statement: the path of the engine's own copy of test/fixtures/files, so that a statement can read
+    data files by their absolute path and write next to them. The path is `@FILES@` again in results and errors."""
+    MARK = "@FILES@"
+    SOURCE = Path(__file__).resolve().parent / "fixtures" / "files"
+
+    def __init__(self):
+        self.path = None
+
+    def expand(self, sql):
+        if self.MARK not in sql:
+            return sql
+        if self.path is None:
+            self.path = os.path.join(os.path.realpath(scratch_dir("spark-files-")), "files")
+            self.restore()
+        return sql.replace(self.MARK, self.path)
+
+    def restore(self):
+        """Undo what statements wrote."""
+        if self.path is not None:
+            shutil.rmtree(self.path, ignore_errors=True)
+            shutil.copytree(self.SOURCE, self.path)
+
+    def _mask(self, value):
+        if isinstance(value, str):
+            return value.replace(self.path, self.MARK)
+        if type(value) in (list, tuple):
+            return type(value)(self._mask(v) for v in value)
+        if type(value) is dict:
+            return {self._mask(k): self._mask(v) for k, v in value.items()}
+        return value
+
+    def mask(self, result):
+        if self.path is not None:
+            if isinstance(result.rows, list):
+                result.rows = self._mask(result.rows)
+            result.error = self._mask(result.error)
+        return result
+
+
 class SparkOracle:
+    files = FileFixtures()  # (one Spark session in a process)
+
     def __init__(self, warehouse=None):
         use_utc()
         # The oracle is the pip-installed PySpark on the local file system: a SPARK_HOME would launch another Spark
@@ -193,6 +235,9 @@ class SparkOracle:
             return False
 
     def _run(self, sql):
+        return self.files.mask(self._run_sql(self.files.expand(sql)))
+
+    def _run_sql(self, sql):
         from harness import normalize
         start = time.perf_counter()
         try:
@@ -248,6 +293,7 @@ class SparkOracle:
     def reset(self):
         """Drop every table and view, so the next file / run starts from a clean catalog."""
         self.replay = []
+        self.files.restore()
         for sql in ("USE default", "CLEAR CACHE"):
             try:
                 self.spark.sql(sql)
@@ -779,6 +825,7 @@ class DuckRunner:
         self.workdir = workdir or scratch_dir("duck-work-")
         self.replay = []          # statements re-run after a restart (setup state)
         self.restarts = 0
+        self.files = FileFixtures()
         self._ctx = mp.get_context("spawn")
         self._proc = None
         self._conn = None
@@ -812,6 +859,7 @@ class DuckRunner:
                                "a too small DUCK_WORKER_MEMORY_MB can cause this") from None
         if kind != "ready":
             raise RuntimeError(f"duckdb worker failed to start: {err}")
+        self.files.restore()
         for sql in self.replay:
             self._send(sql, self.timeout, False)
 
@@ -846,6 +894,9 @@ class DuckRunner:
 
     # -- running
     def _send(self, sql, timeout, want_rows):
+        return self.files.mask(self._send_sql(self.files.expand(sql), timeout, want_rows))
+
+    def _send_sql(self, sql, timeout, want_rows):
         self._conn.send((sql, timeout, want_rows))
         # the worker interrupts itself at `timeout`; give it a grace period before killing it
         wait = (timeout or 3600) + 3
@@ -971,6 +1022,7 @@ class ShellRunner:
         self.dialect = dialect
         self.timeout = timeout
         self.workdir = workdir or scratch_dir("duck-shell-")
+        self.files = FileFixtures()
         self.env = dict(os.environ, TZ="UTC",
                         ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1",
                         UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
@@ -1012,7 +1064,7 @@ class ShellRunner:
         if self.dialect:
             lines.append(f"SET current_dialect = '{self.dialect}';")
         for i, sql in enumerate(statements):
-            lines.append(self._terminate(sql))
+            lines.append(self._terminate(self.files.expand(sql)))
             # reset the dialect-independent part of the input state: close any open quote / comment
             lines.append(f"SELECT 'MARK_{i}';")
         return "\n".join(lines) + "\n"

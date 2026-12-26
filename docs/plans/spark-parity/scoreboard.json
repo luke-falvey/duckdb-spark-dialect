@@ -36,10 +36,10 @@
       "name": "Commands and catalog",
       "entries": 18,
       "ids": 3,
-      "cases": 78,
+      "cases": 77,
       "by_id": {
         "grammar-lenient-dml": 4,
-        "grammar-out-of-scope": 71,
+        "grammar-out-of-scope": 70,
         "strict-double-quoted-relation": 3
       }
     },
@@ -85,7 +85,7 @@
   "xfail": {
     "entries": 61,
     "ids": 26,
-    "cases": 201
+    "cases": 200
   },
   "run": {
     "spark": {

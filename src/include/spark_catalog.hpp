@@ -9,6 +9,10 @@
 
 namespace duckdb {
 
+struct CreateTableInfo;
+class Binder;
+class LogicalOperator;
+
 //! Tag keys of a catalog entry created in a Spark dialect
 static constexpr const char *SPARK_TAG_ID = "spark.id";
 static constexpr const char *SPARK_TAG_CREATED = "spark.created";
@@ -22,6 +26,10 @@ vector<pair<string, string>> SparkMetaPairs(const string &json);
 string SparkMetaListJson(const vector<string> &values);
 string SparkMetaPairsJson(const vector<pair<string, string>> &values);
 
+//! A string as a SQL literal / an identifier as a quoted SQL identifier
+string SparkSqlString(const string &value);
+string SparkSqlIdentifier(const string &value);
+
 //! The DuckDB statements of a Spark command the tokenizer hands over as SPARK_COMMAND 'kind' 'arg' ... (one
 //! MultiStatement: one query, one transaction)
 vector<string> SparkCommandStatements(const vector<string> &args);
@@ -30,8 +38,10 @@ vector<string> SparkCommandStatements(const vector<string> &args);
 void SparkApplyCreateMeta(CreateInfo &info, const vector<pair<string, string>> &items);
 //! spark_strict: raises for a data source (USING x) that Spark does not have
 void SparkCheckDataSource(const string &provider);
-//! Tables with a LOCATION or path hold their definition only: raises where a bound statement would read or write one,
-//! or create one over existing files
-void SparkCheckLocationPlan(ClientContext &context, LogicalOperator &plan);
+//! Tables with a LOCATION or path: a bound scan of a Parquet table reads its files; raises for a write, for the other
+//! formats, and for a CREATE over existing files that cannot be read
+void SparkCheckLocationPlan(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> &plan);
+//! CREATE TABLE ... USING p LOCATION '...' without columns: the columns and partition columns the files give
+void SparkCreateFromFiles(ClientContext &context, CreateTableInfo &table);
 
 } // namespace duckdb
