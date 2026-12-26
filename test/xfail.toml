@@ -163,13 +163,6 @@ cases = [53]
 [[xfail]]
 id = "grammar-out-of-scope"
 reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = [34, 44]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
 file = "spark_corpus__transform.sql"
 config = ""
 cases = ["4-21", "23-40", 42, 44, "50-52"]
@@ -251,13 +244,6 @@ reason = "the result type of a struct that repeats a field name (named_struct('a
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [12520]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = [35]
 
 [[xfail]]
 id = "grammar-out-of-scope"

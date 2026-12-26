@@ -34,12 +34,12 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 18,
+      "entries": 16,
       "ids": 3,
-      "cases": 77,
+      "cases": 73,
       "by_id": {
         "grammar-lenient-dml": 4,
-        "grammar-out-of-scope": 70,
+        "grammar-out-of-scope": 66,
         "strict-double-quoted-relation": 3
       }
     },
@@ -83,9 +83,9 @@
     }
   },
   "xfail": {
-    "entries": 61,
+    "entries": 59,
     "ids": 26,
-    "cases": 200
+    "cases": 196
   },
   "run": {
     "spark": {
