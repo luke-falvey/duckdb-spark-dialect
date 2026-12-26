@@ -39,9 +39,9 @@ def main():
         for q in nums:
             sql = (QUERIES / f"q{q:02d}.sql").read_text().strip().rstrip(";")
             common.set_dialect(con, None)
-            native = common.timeit(lambda: con.execute(sql).fetchall(), runs=args.runs)["median"]
+            native = common.timeit(lambda: common.consume(con, sql), runs=args.runs)["median"]
             common.set_dialect(con, "spark")
-            spark = common.timeit(lambda: con.execute(sql).fetchall(), runs=args.runs)["median"]
+            spark = common.timeit(lambda: common.consume(con, sql), runs=args.runs)["median"]
             common.set_dialect(con, None)
             results["threads"].append({"threads": t, "query": q, "native_s": native, "spark_s": spark, "ratio": spark / native})
         con.close()
@@ -57,10 +57,10 @@ def main():
     for q in nums:
         sql = (QUERIES / f"q{q:02d}.sql").read_text().strip().rstrip(";")
         con.execute("SET spark_ansi_enabled = false")
-        off = common.timeit(lambda: con.execute(sql).fetchall(), runs=args.runs)["median"]
+        off = common.timeit(lambda: common.consume(con, sql), runs=args.runs)["median"]
         con.execute("SET spark_ansi_enabled = true")
         try:
-            on = common.timeit(lambda: con.execute(sql).fetchall(), runs=args.runs)["median"]
+            on = common.timeit(lambda: common.consume(con, sql), runs=args.runs)["median"]
         except Exception as e:  # noqa: BLE001
             print(f"Q{q:02d} ansi error: {str(e).splitlines()[0][:100]}")
             on = None

@@ -66,6 +66,7 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/optimizer/rule/list_comprehension_rewrite.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_dependent_join.hpp"
@@ -23977,7 +23978,23 @@ static unordered_set<idx_t> LocalOnceCtes(LogicalOperator &plan) {
 	return local;
 }
 
+//! Whether every expression of the operator is a column of its input as it is
+static bool OnlyPassesColumns(LogicalOperator &op) {
+	bool only = true;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		only = only && (*expr)->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+	});
+	return only;
+}
+
 static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
+	if (OnlyPassesColumns(op)) {
+		// none of the rewrites below changes a column
+		for (auto &child : op.children) {
+			NullPropagationPlan(context, *child);
+		}
+		return;
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
 			FalseForNullInPredicate(context, expr);
@@ -25676,6 +25693,14 @@ static void NullGuardOperators(ClientContext &context, LogicalOperator &op, cons
 			vector<unique_ptr<Expression>> parts;
 			parts.push_back(std::move(expr));
 			LogicalFilter::SplitPredicates(parts);
+			if (std::none_of(parts.begin(), parts.end(),
+			                 [](const unique_ptr<Expression> &part) { return SubtreeCanThrow(*part); })) {
+				// nothing to guard
+				for (auto &part : parts) {
+					conjuncts.push_back(std::move(part));
+				}
+				continue;
+			}
 			vector<unique_ptr<Expression>> before;
 			bool volatile_before = false;
 			for (auto &part : parts) {
@@ -27094,6 +27119,30 @@ static void AlignCharVarcharBranchesPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { AlignCharVarcharBranches(*expr); });
 }
 
+//! Whether a list function with a lambda (list_transform, list_filter, ...) is in the plan
+static bool HasListLambda(LogicalOperator &op) {
+	bool found = false;
+	std::function<void(const Expression &)> look = [&](const Expression &expr) {
+		if (found) {
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+			auto lambda = info ? dynamic_cast<const ListLambdaBindData *>(info.get()) : nullptr;
+			if (lambda) {
+				found = true;
+				return;
+			}
+		}
+		ExpressionIterator::EnumerateChildren(expr, look);
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { look(**expr); });
+	for (auto &child : op.children) {
+		found = found || HasListLambda(*child);
+	}
+	return found;
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -27115,6 +27164,16 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 			push_local_ctes = saved;
 		}
 		return;
+	}
+	if (!HasListLambda(*plan)) {
+		// DuckDB's rewrite of [f(x) FOR x IN l IF p] looks up every function of the plan by its name in the system
+		// catalog, and tries to autoload the ones that are not there: the dialect's own
+		auto &rules = input.optimizer.rewriter.rules;
+		rules.erase(std::remove_if(rules.begin(), rules.end(),
+		                           [](const unique_ptr<Rule> &rule) {
+			                           return dynamic_cast<const ListComprehensionRewriteRule *>(rule.get()) != nullptr;
+		                           }),
+		            rules.end());
 	}
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
 		CartesianProductErrorPlan(input.context, *plan);

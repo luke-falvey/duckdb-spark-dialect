@@ -86,7 +86,7 @@ def main():
             expected = normalized(con.execute(sql).fetchall())
             first = time.perf_counter() - t
             runs = 1 if first > args.slow else args.runs
-            row["native"] = common.timeit(lambda: con.execute(sql).fetchall(), runs=runs)
+            row["native"] = common.timeit(lambda: common.consume(con, sql), runs=runs)
         except Exception as e:  # noqa: BLE001
             row["native_error"] = first_line(e)
             results.append(row)
@@ -98,7 +98,7 @@ def main():
             try:
                 got = normalized(con.execute(dsql).fetchall())
                 row[f"{d}_same_result"] = results_equal(expected, got, ordered=False)
-                row[d] = common.timeit(lambda: con.execute(dsql).fetchall(), runs=runs)
+                row[d] = common.timeit(lambda: common.consume(con, dsql), runs=runs)
                 row[f"{d}_ratio"] = row[d]["median"] / row["native"]["median"]
             except Exception as e:  # noqa: BLE001
                 row[f"{d}_error"] = first_line(e)
