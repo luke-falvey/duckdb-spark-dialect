@@ -31522,7 +31522,22 @@ ExprP BindLikeOperator(FunctionBindExpressionInput &input) {
 	}
 	if (simple) {
 		const char *name = NEGATE ? (CASE_INSENSITIVE ? "!~~*" : "!~~") : (CASE_INSENSITIVE ? "~~*" : "~~");
-		return b.Call(name, std::move(subject), std::move(pattern), true);
+		ExprP like = b.Call(name, std::move(subject), pattern->Copy(), true);
+		if (like->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && !like->Cast<BoundFunctionExpression>().BindInfo()) {
+			// DuckDB prepares a constant pattern only when no argument has a collation, not even the binary one: the
+			// prepared pattern comes from the same operator over plain strings (none under a default_collation)
+			vector<ExprP> plain;
+			plain.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, storage_t(0)));
+			plain.push_back(b.Constant(Value(ExpressionExecutor::EvaluateScalar(input.context, *pattern).ToString())));
+			auto prepared = FunctionBinder(input.context)
+			                    .BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier(name), std::move(plain), true);
+			if (prepared->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    prepared->Cast<BoundFunctionExpression>().BindInfo()) {
+				like->Cast<BoundFunctionExpression>().BindInfoMutable() =
+				    prepared->Cast<BoundFunctionExpression>().BindInfo()->Copy();
+			}
+		}
+		return like;
 	}
 	vector<ExprP> args;
 	args.push_back(std::move(subject));
