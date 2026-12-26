@@ -18,6 +18,8 @@ child_list_t<LogicalType> SparkRecordSchema(ClientContext &context, const string
 void SparkCheckRecordTypes(const string &format, const child_list_t<LogicalType> &schema);
 //! k=v of a file's directories, unescaped (spark_files.cpp)
 bool SparkFilePartitionValue(const string &file, const string &column, string &value);
+//! The files a bound spark_read_records scan reads
+const vector<string> &SparkRecordScanFiles(const FunctionData &data);
 void RegisterSparkTextFiles(ExtensionLoader &loader);
 
 } // namespace duckdb

@@ -949,6 +949,10 @@ public:
 		auto &fs = FileSystem::GetFileSystem(context);
 		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
 		auto size = handle->GetFileSize();
+		if (size == 0) {
+			count = 0; // (PartitioningAwareFileIndex.listFiles leaves empty files out)
+			return false;
+		}
 		if (!scan.required.empty()) {
 			values.Reset();
 		}
@@ -1243,6 +1247,10 @@ void SparkCheckRecordTypes(const string &format, const child_list_t<LogicalType>
 			                      SparkTypeSQL(type));
 		}
 	}
+}
+
+const vector<string> &SparkRecordScanFiles(const FunctionData &data) {
+	return data.Cast<RecordScanData>().files;
 }
 
 void RegisterSparkTextFiles(ExtensionLoader &loader) {

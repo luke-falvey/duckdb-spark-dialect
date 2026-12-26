@@ -573,6 +573,7 @@ enum class Conversion : uint8_t {
 	DATE_VALUE,   // a DATE: old dates are checked
 	INSTANT,      // TIMESTAMP WITH TIME ZONE -> the session's wall clock
 	INSTANT_UTC,  // a TIMESTAMP that holds an instant (INT96, or inferTimestampNTZ = false)
+	INTERVAL,     // the months or microseconds of an ANSI interval
 	NESTED        // from the children
 };
 
@@ -834,6 +835,46 @@ struct ParquetMetadata {
 	unordered_set<string> modern;
 };
 
+//! The ANSI interval columns, which only Spark's own schema in a footer names (the file has INT32 months or INT64
+//! microseconds)
+void IntervalColumns(vector<FileColumn> &columns, const string &schema) {
+	idx_t known = 0, named = 0;
+	for (auto pos = schema.find("\":\"interval "); pos != string::npos; pos = schema.find("\":\"interval ", pos + 1)) {
+		named++;
+	}
+	for (auto &column : columns) {
+		auto prefix = "{\"name\":\"" + column.name + "\",\"type\":\"interval ";
+		auto pos = schema.find(prefix);
+		if (pos == string::npos || (column.type != LogicalType::INTEGER && column.type != LogicalType::BIGINT)) {
+			continue;
+		}
+		pos += prefix.size() - strlen("interval ");
+		auto name = schema.substr(pos, schema.find('"', pos) - pos);
+		for (int start = 0; start <= 5; start++) {
+			for (int end = start; end <= (start <= 1 ? 1 : 5); end++) {
+				if (SparkIntervalTypeName(start, end) == name) {
+					column.type = SparkIntervalType(start, end);
+					column.conversion = Conversion::INTERVAL;
+					known++;
+				}
+			}
+		}
+	}
+	if (known != named || StringUtil::Contains(schema, "\":\"udt\"")) {
+		ThrowUnsupported("Parquet files with nested INTERVAL columns or columns of a user-defined type");
+	}
+}
+
+//! A scan leaves empty files out (PartitioningAwareFileIndex.listFiles)
+void RemoveEmptyFiles(ClientContext &context, vector<string> &files) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	files.erase(std::remove_if(files.begin(), files.end(),
+	                           [&](const string &file) {
+		                           return fs.OpenFile(file, FileFlags::FILE_FLAGS_READ)->GetFileSize() == 0;
+	                           }),
+	            files.end());
+}
+
 ParquetMetadata ReadParquetMetadata(ClientContext &context, const vector<string> &files, const FileOptions &options) {
 	auto &db = DatabaseInstance::GetDatabase(context);
 	if (!db.ExtensionIsLoaded("parquet")) {
@@ -895,8 +936,8 @@ ParquetMetadata ReadParquetMetadata(ClientContext &context, const vector<string>
 	    "count(*) FILTER (key = 'org.apache.spark.legacyDateTime'::BLOB) > 0, "
 	    "count(*) FILTER (key = 'org.apache.spark.legacyINT96'::BLOB) > 0, "
 	    "max(decode(value)) FILTER (key = 'org.apache.spark.timeZone'::BLOB), "
-	    "coalesce(bool_or(contains(decode(value), '\":\"interval ') OR contains(decode(value), '\":\"udt\"')) "
-	    "FILTER (key = 'org.apache.spark.sql.parquet.row.metadata'::BLOB), false) FROM parquet_kv_metadata(" +
+	    "max(decode(value)) FILTER (key = 'org.apache.spark.sql.parquet.row.metadata'::BLOB AND "
+	    "(contains(decode(value), '\":\"interval ') OR contains(decode(value), '\":\"udt\"'))) FROM parquet_kv_metadata(" +
 	        list + ") WHERE starts_with(key::VARCHAR, 'org.apache.spark.') GROUP BY 1");
 	auto session_zone = SparkConfGet(context, "spark.sql.session.timeZone");
 	auto by_setting = [](const string &setting) {
@@ -911,8 +952,13 @@ ParquetMetadata ReadParquetMetadata(ClientContext &context, const vector<string>
 	                                    in_zone(by_setting(options.int96_rebase), session_zone));
 	unordered_map<string, std::pair<Rebase, Rebase>> modes;
 	for (auto &footer : footers) {
-		if (footer[5].GetValue<bool>()) {
-			ThrowUnsupported("Parquet files with columns of an INTERVAL or user-defined type");
+		if (!footer[5].IsNull()) {
+			auto file = footer[0].ToString();
+			for (auto &group : result.groups) {
+				if (std::find(group.files.begin(), group.files.end(), file) != group.files.end()) {
+					IntervalColumns(group.columns, footer[5].ToString());
+				}
+			}
 		}
 		if (footer[1].IsNull()) {
 			continue;
@@ -973,7 +1019,22 @@ string TypeSql(const LogicalType &type) {
 	if (type.id() == LogicalTypeId::TIMESTAMP && type.HasAlias()) {
 		return "\"system\".spark.spark_timestamp_ntz";
 	}
-	return type.ToString();
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return TypeSql(ListType::GetChildType(type)) + "[]";
+	case LogicalTypeId::MAP:
+		return "MAP(" + TypeSql(MapType::KeyType(type)) + ", " + TypeSql(MapType::ValueType(type)) + ")";
+	case LogicalTypeId::STRUCT: {
+		vector<string> fields;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			fields.push_back(SparkSqlIdentifier(field.first.GetIdentifierName()) + " " + TypeSql(field.second));
+		}
+		return "STRUCT(" + StringUtil::Join(fields, ", ") + ")";
+	}
+	default:
+		// (the dialect's alias types: CHAR(n), VARCHAR(n), the interval ranges)
+		return (type.HasAlias() ? "\"system\".spark." : "") + type.ToString();
+	}
 }
 
 //! CharVarcharCodegenUtils.readSidePadding for a CHAR(n) column
@@ -1004,6 +1065,13 @@ struct ConversionSql {
 		return "\"system\".main." + function;
 	}
 
+	//! the months or microseconds of an ANSI interval as its type
+	static string IntervalValue(const string &value, const LogicalType &type) {
+		int start, end;
+		SparkIntervalRange(type, start, end);
+		return "CAST(" + Main(end <= 1 ? "to_months" : "to_microseconds") + "(" + value + ") AS " + TypeSql(type) + ")";
+	}
+
 	[[noreturn]] static void Incompatible(const FileColumn &column, const LogicalType &type) {
 		ThrowUnsupported("reading the Parquet column `" + column.name + "` of the type " + SparkTypeSQL(column.type) +
 		                 " as " + SparkTypeSQL(type));
@@ -1026,6 +1094,8 @@ struct ConversionSql {
 			case Conversion::INSTANT_UTC:
 				return "\"system\".spark.instant_wall(" + Check(Main("timezone") + "('UTC', " + value + ")", group.int96) +
 				       ")";
+			case Conversion::INTERVAL:
+				return IntervalValue(value, type);
 			case Conversion::NESTED:
 				break;
 			}
@@ -1119,6 +1189,18 @@ private:
 		}
 		if (from && type.id() == LogicalTypeId::DATE) {
 			return "(DATE '1970-01-01' + CAST(" + own + " AS INTEGER))";
+		}
+		int start, end;
+		if (type.id() == LogicalTypeId::INTERVAL && SparkIntervalRange(type, start, end)) {
+			// the months (INT32) or microseconds (INT64) of an ANSI interval
+			if (column.type == (end <= 1 ? LogicalType::INTEGER : LogicalType::BIGINT)) {
+				return IntervalValue(own, type);
+			}
+			int own_start, own_end;
+			if (column.conversion == Conversion::INTERVAL && SparkIntervalRange(column.type, own_start, own_end) &&
+			    (own_end <= 1) == (end <= 1)) {
+				return IntervalValue(value, type);
+			}
 		}
 		if (column.type.id() == LogicalTypeId::DECIMAL && type.id() == LogicalTypeId::DECIMAL &&
 		    DecimalType::GetScale(column.type) == DecimalType::GetScale(type) &&
@@ -1524,6 +1606,10 @@ string SparkFileTableSql(ClientContext &context, const string &format, const str
 			return RecordQuery(format, listing.files, option_list, DataColumns(schema, listing.partitions),
 			                   listing.partitions, nullptr, schema);
 		}
+		RemoveEmptyFiles(context, listing.files);
+		if (listing.files.empty()) {
+			return EmptyScan(schema);
+		}
 		auto metadata = ReadParquetMetadata(context, listing.files, options);
 		ScanQueries(metadata, listing.files, listing.partitions, nullptr, schema, queries);
 		return StringUtil::Join(queries, " UNION ALL ");
@@ -1586,6 +1672,14 @@ string SparkFileTableSql(ClientContext &context, const string &format, const str
 		}
 		return StringUtil::Join(queries, " UNION ALL ");
 	}
+	all.clear();
+	for (auto &group : groups) {
+		RemoveEmptyFiles(context, group.files);
+		all.insert(all.end(), group.files.begin(), group.files.end());
+	}
+	if (all.empty()) {
+		return EmptyScan(schema);
+	}
 	auto metadata = ReadParquetMetadata(context, all, options);
 	for (auto &group : groups) {
 		ScanQueries(metadata, group.files, partitions, &group.values, schema, queries);
@@ -1628,6 +1722,28 @@ vector<SparkFilePartition> SparkPartitionDirectories(ClientContext &context, con
 	PartitionValues values;
 	scan(root, values);
 	return result;
+}
+
+//! ExternalCatalogUtils.escapePathName
+string SparkEscapePathName(const string &text) {
+	string result;
+	for (auto c : text) {
+		auto byte = static_cast<unsigned char>(c);
+		if (byte < 0x20 || byte == 0x7F || strchr("\"#%'*/:=?\\{[]^", c)) {
+			result += StringUtil::Format("%%%02X", int(byte));
+		} else {
+			result += c;
+		}
+	}
+	return result;
+}
+
+string SparkUnescapePathName(const string &text) {
+	return UnescapePathName(text);
+}
+
+string SparkLocalPath(const string &text) {
+	return LocalPath(text);
 }
 
 unique_ptr<TableRef> SparkQueryRef(const string &sql) {

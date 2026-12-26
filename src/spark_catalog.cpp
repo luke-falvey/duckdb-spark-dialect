@@ -14,6 +14,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 #include "spark_files.hpp"
+#include "spark_write.hpp"
 #include "spark_text_files.hpp"
 
 #include "duckdb/main/database_manager.hpp"
@@ -31,6 +32,13 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/main/appender.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -336,6 +344,27 @@ void SparkApplyCreateMeta(CreateInfo &info, const vector<pair<string, string>> &
 		if (partitions != info.tags.end()) {
 			MovePartitionColumnsLast(info.Cast<CreateTableInfo>(), SparkMetaList(partitions->second));
 		}
+		if (info.tags.find("spark.provider") != info.tags.end()) {
+			// CREATE TABLE ... USING stores the data columns as nullable (CreateDataSourceTableCommand: the relation's
+			// schema is asNullable); only a partition column keeps its NOT NULL
+			auto &table = info.Cast<CreateTableInfo>();
+			auto partition_names = SparkMetaList(partitions == info.tags.end() ? string() : partitions->second);
+			vector<unique_ptr<Constraint>> kept;
+			for (auto &constraint : table.constraints) {
+				if (constraint->type == ConstraintType::NOT_NULL) {
+					auto &column = table.columns.GetColumn(constraint->Cast<NotNullConstraint>().index);
+					bool partition = false;
+					for (auto &name : partition_names) {
+						partition = partition || StringUtil::CIEquals(name, column.Name().GetIdentifierName());
+					}
+					if (!partition) {
+						continue;
+					}
+				}
+				kept.push_back(std::move(constraint));
+			}
+			table.constraints = std::move(kept);
+		}
 	}
 }
 
@@ -432,7 +461,21 @@ static bool IsFileTable(const CreateInfo &info) {
 	return provider != info.tags.end() && SparkIsFileFormat(StringUtil::Lower(provider->second));
 }
 
-static void CheckLocationCreate(ClientContext &context, LogicalCreateTable &create) {
+//! The statement writes the files of the table: a pass before the optimizers plans it, in the Spark dialects
+static void CheckCanWrite(Binder &binder, ClientContext &context, optional_ptr<const CatalogEntry> table) {
+	auto &config = ClientConfig::GetConfig(context);
+	if (!config.current_dialect.has_value() ||
+	    (*config.current_dialect != "spark" && *config.current_dialect != "spark_strict") || !Settings::Get<EnableOptimizerSetting>(context)) {
+		CheckLocationTable(table);
+		ThrowLocationTable("writing files outside the Spark dialects, or without the optimizer");
+	}
+	// (the files may change between two executions of a prepared statement)
+	binder.SetAlwaysRequireRebind();
+}
+
+string SparkDatabaseName(const string &schema);
+
+static void CheckLocationCreate(Binder &binder, ClientContext &context, LogicalCreateTable &create) {
 	auto &info = create.info->Base();
 	auto provider = info.tags.find("spark.provider");
 	if (provider != info.tags.end()) {
@@ -463,7 +506,20 @@ static void CheckLocationCreate(ClientContext &context, LogicalCreateTable &crea
 		return; // IF NOT EXISTS: nothing is created
 	}
 	if (!create.children.empty()) {
-		ThrowLocationTable("CREATE TABLE ... LOCATION ... AS SELECT (writing files)");
+		CheckCanWrite(binder, context, nullptr);
+		auto path = SparkLocalPath(location->second);
+		auto &fs = FileSystem::GetFileSystem(context);
+		bool empty = true;
+		if (fs.DirectoryExists(path)) {
+			fs.ListFiles(path, [&](const string &, bool) { empty = false; });
+		}
+		if (!empty && !SparkConfBool(context, "spark.sql.legacy.allowNonEmptyLocationInCTAS")) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1241] CREATE-TABLE-AS-SELECT cannot create table with location to a "
+			                      "non-empty directory file:%s. To allow overwriting the existing non-empty directory, set "
+			                      "'spark.sql.legacy.allowNonEmptyLocationInCTAS' to true.",
+			                      path);
+		}
+		return;
 	}
 	if (!IsFileTable(info) && LocationHasFiles(context, location->second)) {
 		ThrowLocationTable("CREATE TABLE over the existing files of " + location->second);
@@ -580,20 +636,58 @@ void SparkCheckLocationPlan(Binder &binder, ClientContext &context, unique_ptr<L
 	case LogicalOperatorType::LOGICAL_GET:
 		ReplaceLocationScan(binder, context, plan);
 		return;
-	case LogicalOperatorType::LOGICAL_INSERT:
-		CheckLocationTable(&plan->Cast<LogicalInsert>().table);
+	case LogicalOperatorType::LOGICAL_INSERT: {
+		auto &table = plan->Cast<LogicalInsert>().table;
+		if (SparkHasTag(table, "spark.location")) {
+			// (the pre-optimizer pass writes the files, SparkWriteFilesPlan)
+			CheckCanWrite(binder, context, &table);
+			string spec;
+			// (IF NOT EXISTS reads the table itself, to look for the partition)
+			if (SparkFindMark(*plan, SPARK_OVERWRITE_PROBE, spec) && spec != "exists" &&
+			    !SparkDynamicOverwrite(context, table, spec)) {
+				for (auto &child : plan->children) {
+					SparkCheckLocationPlan(binder, context, child);
+				}
+				SparkCheckOverwrite(*plan, SparkLocalPath(SparkTag(table, "spark.location")),
+				                    "`spark_catalog`.`" + SparkDatabaseName(table.ParentSchema().name.GetIdentifierName()) +
+				                        "`.`" + StringUtil::Lower(table.name.GetIdentifierName()) + "`");
+				return;
+			}
+		}
 		break;
+	}
 	case LogicalOperatorType::LOGICAL_UPDATE:
+		if (SparkHasTag(plan->Cast<LogicalUpdate>().table, "spark.location") && DropsPartition(*plan)) {
+			return; // RENAME PARTITION
+		}
 		CheckLocationTable(&plan->Cast<LogicalUpdate>().table);
 		break;
 	case LogicalOperatorType::LOGICAL_DELETE:
-		if (SparkHasTag(plan->Cast<LogicalDelete>().table, "spark.location") && DropsPartition(*plan)) {
-			return;
+		if (SparkHasTag(plan->Cast<LogicalDelete>().table, "spark.location")) {
+			auto &table = plan->Cast<LogicalDelete>().table;
+			string spec;
+			if (DropsPartition(*plan)) {
+				return;
+			}
+			if (SparkFindMark(*plan, SPARK_OVERWRITE_MARK, spec)) {
+				CheckCanWrite(binder, context, &table);
+				auto query = Binder::CreateBinder(context, &binder);
+				plan = query->Bind(*SparkQueryRef(SparkBeginOverwriteSql(SparkTag(table, SPARK_TAG_ID), spec,
+				                                                         SparkDynamicOverwrite(context, table, spec))))
+				           .plan;
+				return;
+			}
+			if (plan->children[0]->type == LogicalOperatorType::LOGICAL_GET) {
+				throw BinderException("[_LEGACY_ERROR_TEMP_1266] Operation not allowed: TRUNCATE TABLE on external tables: "
+				                      "`spark_catalog`.`%s`.`%s`.",
+				                      SparkDatabaseName(table.ParentSchema().name.GetIdentifierName()),
+				                      StringUtil::Lower(table.name.GetIdentifierName()));
+			}
 		}
 		CheckLocationTable(&plan->Cast<LogicalDelete>().table);
 		break;
 	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
-		CheckLocationCreate(context, plan->Cast<LogicalCreateTable>());
+		CheckLocationCreate(binder, context, plan->Cast<LogicalCreateTable>());
 		break;
 	default:
 		break;
@@ -1046,7 +1140,7 @@ static vector<pair<string, string>> DetailedTableInfo(ClientContext &context, Sp
 //! The `k=v` values of a partition spec in the table's partition column order (Spark's errors for a spec that is
 //! not the table's, or a partition that does not exist when `must_exist`)
 static vector<string> CheckPartition(ClientContext &context, SparkRelation &relation, const string &spec_json,
-                                     bool must_exist);
+                                     bool must_exist, bool dropped = false);
 
 static unique_ptr<TableRef> DescribeTableBind(ClientContext &context, TableFunctionBindInput &input) {
 	auto relation = ResolveRelation(context, input, input.inputs[0].GetValue<string>());
@@ -1774,7 +1868,7 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 			// without IF [NOT] EXISTS: PARTITIONS_ALREADY_EXIST / PARTITIONS_NOT_FOUND
 			for (idx_t i = 3; i < args.size(); i += step) {
 				checks.push_back("system.spark.spark_check_partition(" + SparkSqlString(name) + ", " +
-				                 SparkSqlString(args[i]) + ", " + (add ? "false" : "true") + ")");
+				                 SparkSqlString(args[i]) + ", " + (add ? "'new'" : "'dropped'") + ")");
 			}
 		}
 		for (idx_t i = 4; add && i < args.size(); i += step) {
@@ -1835,12 +1929,16 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 		auto side = SideTableFor(name);
 		auto id = "system.spark.spark_entry_id(" + SparkSqlString(name) + ", 'relation')";
 		statements.push_back("SET VARIABLE __spark_check = system.spark.spark_check_partition(" + SparkSqlString(name) +
-		                     ", " + SparkSqlString(arg(2)) + ", true) AND system.spark.spark_check_partition(" +
-		                     SparkSqlString(name) + ", " + SparkSqlString(arg(3)) + ", false)");
+		                     ", " + SparkSqlString(arg(2)) + ", 'known') AND system.spark.spark_check_partition(" +
+		                     SparkSqlString(name) + ", " + SparkSqlString(arg(3)) + ", 'new')");
 		statements.push_back("RESET VARIABLE __spark_check");
 		EnsureSideTable(statements, side);
+		// (a table over files: the partition keeps its directory)
+		statements.push_back("INSERT INTO " + side + " SELECT " + id + ", 'partition', " +
+		                     SparkSqlString(PartitionKey(arg(3))) + ", system.spark.spark_partition_place(" +
+		                     SparkSqlString(name) + ", " + SparkSqlString(PartitionKey(arg(2))) +
+		                     "), (SELECT coalesce(max(seq), 0) + 1 FROM " + side + ")");
 		statements.push_back(InsertRows(side, id, "partition", {{PartitionKey(arg(2)), "1"}}, true));
-		statements.push_back(InsertRows(side, id, "partition", {{PartitionKey(arg(3)), "1"}}));
 		// the partition's rows move to the new values
 		vector<string> sets, conditions;
 		auto to = SparkMetaPairs(arg(3));
@@ -1852,8 +1950,32 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 			sets.push_back(SparkSqlIdentifier(column.first) + " = " +
 			               (column.second == string("\x01null", 5) ? string("NULL") : SparkSqlString(column.second)));
 		}
+		conditions.push_back("system.spark.spark_dropped_partition()");
 		statements.push_back("UPDATE " + name + " SET " + StringUtil::Join(sets, ", ") + " WHERE " +
 		                     StringUtil::Join(conditions, " AND "));
+		return statements;
+	}
+	if (kind == "set_location") {
+		// arguments: table, the location
+		auto &name = arg(1);
+		auto side = SideTableFor(name);
+		EnsureSideTable(statements, side);
+		// (the call replaces the table's entry; no row is inserted)
+		statements.push_back("INSERT INTO " + side + " SELECT NULL, NULL, NULL, NULL, NULL WHERE "
+		                     "system.spark.spark_set_location(" + SparkSqlString(name) + ", " + SparkSqlString(arg(2)) + ")");
+		return statements;
+	}
+	if (kind == "set_partition_location") {
+		// arguments: table, the partition's spec, the location
+		auto &name = arg(1);
+		auto side = SideTableFor(name);
+		statements.push_back("SET VARIABLE __spark_check = system.spark.spark_check_partition(" + SparkSqlString(name) +
+		                     ", " + SparkSqlString(arg(2)) + ", 'known') AND system.spark.spark_check_partition_location(" +
+		                     SparkSqlString(name) + ", " + SparkSqlString(arg(3)) + ")");
+		statements.push_back("RESET VARIABLE __spark_check");
+		EnsureSideTable(statements, side);
+		statements.push_back(InsertRows(side, "system.spark.spark_entry_id(" + SparkSqlString(name) + ", 'relation')",
+		                                "partition", {{PartitionKey(arg(2)), arg(3)}}));
 		return statements;
 	}
 	if (kind == "change_column") {
@@ -1990,6 +2112,94 @@ static unique_ptr<Expression> CheckPartitionLocationBind(FunctionBindExpressionI
 	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 }
 
+//! The directory of a registered partition of a table over files ("1": of another table)
+static string PartitionPlace(const CatalogEntry &table, const SparkFilePartition &partition) {
+	if (!SparkHasTag(table, "spark.location")) {
+		return "1";
+	}
+	if (!partition.location.empty()) {
+		return partition.location;
+	}
+	auto location = SparkTag(table, "spark.location");
+	for (auto &column : SparkMetaList(SparkTag(table, "spark.partition_columns"))) {
+		for (auto &item : partition.values) {
+			if (StringUtil::CIEquals(item.first, column)) {
+				location += "/" + SparkEscapePathName(column) + "=" +
+				            (item.second == "__HIVE_DEFAULT_PARTITION__" ? item.second : SparkEscapePathName(item.second));
+			}
+		}
+	}
+	return location;
+}
+
+//! spark_partition_place(table, key): PartitionPlace
+static unique_ptr<Expression> PartitionPlaceBind(FunctionBindExpressionInput &input) {
+	auto entry = CommandEntry(input.context, ConstantArgument(input, 0), "relation");
+	SparkFilePartition partition;
+	partition.values = SparkMetaPairs(ConstantArgument(input, 1));
+	for (auto &item : partition.values) {
+		if (item.second == string("\x01null", 5)) {
+			item.second = "__HIVE_DEFAULT_PARTITION__";
+		}
+	}
+	for (auto &registered : RegisteredPartitions(input.context, *entry)) {
+		if (registered.values == partition.values) {
+			partition.location = registered.location;
+		}
+	}
+	return make_uniq<BoundConstantExpression>(Value(PartitionPlace(*entry, partition)));
+}
+
+//! spark_set_location(table, location): ALTER TABLE ... SET LOCATION. False, when done
+static void SetLocationFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto entry = CommandEntry(context, args.data[0].GetValue(0).ToString(), "relation");
+	auto location = args.data[1].GetValue(0).ToString();
+	if (StringUtil::StartsWith(location, "/")) {
+		location = "file:" + location;
+	}
+	if (entry->type != CatalogType::TABLE_ENTRY) {
+		throw BinderException("[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'ALTER TABLE ... SET LOCATION ...' expects a table but "
+		                      "`spark_catalog`.`%s`.`%s` is a view.",
+		                      SparkDatabaseName(entry->ParentSchema().name.GetIdentifierName()), entry->name);
+	}
+	auto &table = entry->Cast<TableCatalogEntry>();
+	if (!StringUtil::StartsWith(location, "file:/")) {
+		ThrowLocationTable("SET LOCATION with the relative or remote path " + location);
+	}
+	bool files = SparkHasTag(table, "spark.location");
+	if (!SparkIsFileFormat(StringUtil::Lower(SparkTag(table, "spark.provider")))) {
+		ThrowLocationTable("SET LOCATION of a table that has no file format of this extension");
+	}
+	if (!files && (!table.IsDuckTable() || table.Cast<DuckTableEntry>().GetStorage().GetTotalRows() != 0 ||
+	               !SparkMetaList(SparkTag(table, "spark.partition_columns")).empty())) {
+		// (its rows are in DuckDB's storage: a new location would lose them)
+		ThrowLocationTable("SET LOCATION of a managed table with rows or partitions");
+	}
+	// the registered partitions stay where they are
+	vector<pair<string, Value>> places;
+	for (auto &partition : RegisteredPartitions(context, table)) {
+		if (partition.location.empty()) {
+			auto place = PartitionPlace(table, partition);
+			for (auto &item : partition.values) {
+				if (item.second == "__HIVE_DEFAULT_PARTITION__") {
+					item.second = string("\x01null", 5);
+				}
+			}
+			places.emplace_back(SparkMetaPairsJson(partition.values), Value(place));
+		}
+	}
+	if (!places.empty()) {
+		SparkRegisterPartitions(context, table, places);
+	}
+	auto info = unique_ptr_cast<CreateInfo, CreateTableInfo>(table.GetInfo());
+	info->tags["spark.location"] = location;
+	info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+	auto &catalog = Catalog::GetCatalog(context, table.ParentCatalog().GetName());
+	catalog.CreateTable(context, std::move(info));
+	result.Reference(Value::BOOLEAN(false), count_t(args.size()));
+}
+
 //! spark_dropped_partition(): true, in the DELETE of DROP PARTITION (SparkCheckLocationPlan finds it by its alias)
 static unique_ptr<Expression> DroppedPartitionBind(FunctionBindExpressionInput &) {
 	auto result = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
@@ -2007,6 +2217,8 @@ struct StaticPartitionData : public TableFunctionData {
 	//! per output column: the input column, or invalid for a static value
 	vector<optional_idx> input_column;
 	vector<Value> constants;
+	//! the static columns with their values as text
+	vector<pair<string, string>> values;
 };
 
 static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, TableFunctionBindInput &input,
@@ -2075,6 +2287,7 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 				}
 			}
 			result->constants.push_back(*cast_value);
+			result->values.emplace_back(name, cast_value->IsNull() ? string("\x01null", 5) : cast_value->ToString());
 			return_types.push_back(column.Type());
 		} else {
 			result->input_column.emplace_back(next_input);
@@ -2084,6 +2297,18 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 		}
 	}
 	return std::move(result);
+}
+
+vector<pair<string, string>> SparkStaticPartitionValues(const LogicalOperator &plan) {
+	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = plan.Cast<LogicalGet>();
+		if (get.function.GetName() == Identifier("spark_static_partition") && get.bind_data) {
+			return get.bind_data->Cast<StaticPartitionData>().values;
+		}
+	}
+	return plan.children.size() == 1 && plan.type != LogicalOperatorType::LOGICAL_INSERT
+	           ? SparkStaticPartitionValues(*plan.children[0])
+	           : vector<pair<string, string>>();
 }
 
 static OperatorResultType StaticPartitionFunction(ExecutionContext &, TableFunctionInput &data_p, DataChunk &input,
@@ -2140,8 +2365,9 @@ static void PartitionStringFunction(DataChunk &args, ExpressionState &, Vector &
 		for (auto &column : columns) {
 			for (auto &item : spec) {
 				if (StringUtil::CIEquals(item.first, column)) {
-					parts.push_back(column + "=" + (item.second == string("\x01null", 5) ? "__HIVE_DEFAULT_PARTITION__"
-					                                                                      : item.second));
+					parts.push_back(SparkEscapePathName(column) + "=" +
+					                (item.second == string("\x01null", 5) ? "__HIVE_DEFAULT_PARTITION__"
+					                                                       : SparkEscapePathName(item.second)));
 				}
 			}
 		}
@@ -2160,7 +2386,8 @@ static void PartitionMatchesFunction(DataChunk &args, ExpressionState &, Vector 
 			bool found = false;
 			for (auto &part : StringUtil::Split(partition, '/')) {
 				auto eq = part.find('=');
-				found = found || (StringUtil::CIEquals(part.substr(0, eq), item.first) && part.substr(eq + 1) == value);
+				found = found || (StringUtil::CIEquals(SparkUnescapePathName(part.substr(0, eq)), item.first) &&
+				                  SparkUnescapePathName(part.substr(eq + 1)) == value);
 			}
 			matches = matches && found;
 		}
@@ -2178,43 +2405,124 @@ static string RegisteredPartitionRows(ClientContext &context, const string &cata
 	       SparkSqlString(SparkTag(table, SPARK_TAG_ID)) + " AND kind = 'partition' GROUP BY key)";
 }
 
-//! The registered partitions of a table over files, read like PartitionExists (through a connection of its own)
-static vector<SparkFilePartition> RegisteredPartitions(ClientContext &context, const CatalogEntry &table) {
+//! The side table of a table's catalog, if it exists
+static optional_ptr<DuckTableEntry> SideTableEntry(ClientContext &context, const CatalogEntry &table) {
+	auto entry = Catalog::GetEntry<TableCatalogEntry>(
+	    context,
+	    QualifiedName(table.ParentCatalog().GetName(), Identifier(SPARK_META_SCHEMA), Identifier(SPARK_META_TABLE)),
+	    OnEntryNotFound::RETURN_NULL);
+	if (!entry || !entry->IsDuckTable()) {
+		return nullptr;
+	}
+	return entry->Cast<DuckTableEntry>();
+}
+
+//! The registered partitions of a table over files, as this transaction sees them; `last`: the side table's last seq
+static vector<SparkFilePartition> RegisteredPartitions(ClientContext &context, const CatalogEntry &table, int64_t &last) {
 	vector<SparkFilePartition> result;
-	auto rows = RegisteredPartitionRows(context, table.ParentCatalog().GetName().GetIdentifierName(), table);
-	if (rows.empty()) {
+	last = 0;
+	auto side = SideTableEntry(context, table);
+	if (!side || !SparkHasTag(table, SPARK_TAG_ID)) {
 		return result;
 	}
-	Connection connection(DatabaseInstance::GetDatabase(context));
-	auto query = connection.Query("SELECT key, v FROM " + rows + " WHERE v IS NOT NULL ORDER BY key");
-	if (query->HasError()) {
-		return result; // (a table created by this open transaction has no partitions yet)
+	auto id = SparkTag(table, SPARK_TAG_ID);
+	//! key -> (seq, value)
+	map<string, pair<int64_t, Value>> partitions;
+	auto &transaction = DuckTransaction::Get(context, side->catalog);
+	auto &storage = side->GetStorage();
+	vector<StorageIndex> columns;
+	for (idx_t i = 0; i < 5; i++) {
+		columns.emplace_back(i);
 	}
-	while (auto chunk = query->Fetch()) {
-		if (chunk->size() == 0) {
+	TableScanState state;
+	storage.InitializeScan(context, transaction, state, columns);
+	DataChunk chunk;
+	chunk.Initialize(context, side->GetTypes());
+	while (true) {
+		chunk.Reset();
+		storage.Scan(transaction, chunk, state);
+		if (chunk.size() == 0) {
 			break;
 		}
-		for (idx_t row = 0; row < chunk->size(); row++) {
-			SparkFilePartition partition;
-			partition.values = SparkMetaPairs(chunk->GetValue(0, row).ToString());
-			for (auto &item : partition.values) {
-				if (item.second == string("\x01null", 5)) {
-					item.second = "__HIVE_DEFAULT_PARTITION__";
-				}
+		for (idx_t row = 0; row < chunk.size(); row++) {
+			auto seq = chunk.GetValue(4, row).GetValue<int64_t>();
+			last = MaxValue(last, seq);
+			if (chunk.GetValue(0, row).ToString() != id || chunk.GetValue(1, row).ToString() != "partition") {
+				continue;
 			}
-			auto location = chunk->GetValue(1, row).ToString();
-			partition.location = location == "1" ? string() : location;
-			result.push_back(std::move(partition));
+			auto key = chunk.GetValue(2, row).ToString();
+			auto found = partitions.find(key);
+			if (found == partitions.end() || found->second.first <= seq) {
+				partitions[key] = {seq, chunk.GetValue(3, row)};
+			}
 		}
 	}
+	for (auto &item : partitions) {
+		if (item.second.second.IsNull()) {
+			continue; // dropped
+		}
+		SparkFilePartition partition;
+		partition.values = SparkMetaPairs(item.first);
+		for (auto &value : partition.values) {
+			if (value.second == string("\x01null", 5)) {
+				value.second = "__HIVE_DEFAULT_PARTITION__";
+			}
+		}
+		auto location = item.second.second.ToString();
+		partition.location = location == "1" ? string() : location;
+		result.push_back(std::move(partition));
+	}
 	return result;
+}
+
+static vector<SparkFilePartition> RegisteredPartitions(ClientContext &context, const CatalogEntry &table) {
+	int64_t last;
+	return RegisteredPartitions(context, table, last);
+}
+
+vector<SparkFilePartition> SparkRegisteredPartitions(ClientContext &context, const CatalogEntry &table) {
+	return RegisteredPartitions(context, table);
+}
+
+void SparkRegisterPartitions(ClientContext &context, const CatalogEntry &table, const vector<pair<string, Value>> &changes) {
+	auto &catalog = Catalog::GetCatalog(context, table.ParentCatalog().GetName());
+	auto side = SideTableEntry(context, table);
+	if (!side) {
+		// (as EnsureSideTable)
+		CreateSchemaInfo schema;
+		schema.SetQualifiedName(QualifiedName(catalog.GetName(), Identifier(SPARK_META_SCHEMA), Identifier()));
+		schema.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+		catalog.CreateSchema(context, schema);
+		auto info = make_uniq<CreateTableInfo>(
+		    QualifiedName(catalog.GetName(), Identifier(SPARK_META_SCHEMA), Identifier(SPARK_META_TABLE)));
+		info->on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+		for (auto name : {"id", "kind", "key", "value"}) {
+			info->columns.AddColumn(ColumnDefinition(Identifier(name), LogicalType::VARCHAR));
+		}
+		info->columns.AddColumn(ColumnDefinition(Identifier("seq"), LogicalType::BIGINT));
+		catalog.CreateTable(context, std::move(info));
+		side = SideTableEntry(context, table);
+	}
+	int64_t seq;
+	RegisteredPartitions(context, table, seq);
+	InternalAppender appender(context, *side);
+	for (auto &change : changes) {
+		appender.BeginRow();
+		appender.Append(Value(SparkTag(table, SPARK_TAG_ID)));
+		appender.Append(Value("partition"));
+		appender.Append(Value(change.first));
+		appender.Append(change.second);
+		appender.Append(Value::BIGINT(++seq));
+		appender.EndRow();
+	}
+	appender.Close();
 }
 
 static string PartitionsQuery(ClientContext &context, SparkRelation &relation, const vector<string> &columns) {
 	vector<string> parts;
 	for (auto &column : columns) {
-		parts.push_back(SparkSqlString(column + "=") + " || coalesce(CAST(" + SparkSqlIdentifier(column) +
-		                " AS VARCHAR), '__HIVE_DEFAULT_PARTITION__')");
+		parts.push_back(SparkSqlString(SparkEscapePathName(column) + "=") + " || coalesce(system.spark.spark_escape_path(CAST(" +
+		                SparkSqlIdentifier(column) + " AS VARCHAR)), '__HIVE_DEFAULT_PARTITION__')");
 	}
 	string table = SparkSqlIdentifier(relation.catalog) + "." + SparkSqlIdentifier(relation.schema) + "." +
 	               SparkSqlIdentifier(relation.name);
@@ -2246,7 +2554,7 @@ static bool PartitionExists(ClientContext &context, SparkRelation &relation, con
 }
 
 static vector<string> CheckPartition(ClientContext &context, SparkRelation &relation, const string &spec_json,
-                                     bool must_exist) {
+                                     bool must_exist, bool dropped) {
 	auto columns = PartitionColumnsOf(relation, must_exist ? "ALTER TABLE DROP PARTITION" : "ALTER TABLE ADD PARTITION");
 	auto pairs = SparkMetaPairs(spec_json);
 	vector<string> values;
@@ -2264,12 +2572,23 @@ static vector<string> CheckPartition(ClientContext &context, SparkRelation &rela
 			                      item.first, SparkDatabaseName(relation.schema), relation.name);
 		}
 	}
+	if (dropped && pairs.size() < columns.size()) {
+		// SessionCatalog.dropPartitions takes a partial specification, which names no partition of the catalog
+		vector<string> spec;
+		for (auto &item : pairs) {
+			spec.push_back("`" + item.first + "` = " + item.second);
+		}
+		throw BinderException("[PARTITIONS_NOT_FOUND] The partition(s) PARTITION (%s) cannot be found in table "
+		                      "`%s`.`%s`.",
+		                      StringUtil::Join(spec, ", "), SparkDatabaseName(relation.schema), relation.name);
+	}
 	for (auto &column : columns) {
 		bool found = false;
 		for (auto &item : pairs) {
 			if (StringUtil::CIEquals(item.first, column)) {
-				values.push_back(column + "=" + (item.second == string("\x01null", 5) ? "__HIVE_DEFAULT_PARTITION__"
-				                                                                      : item.second));
+				values.push_back(SparkEscapePathName(column) + "=" +
+				                 (item.second == string("\x01null", 5) ? "__HIVE_DEFAULT_PARTITION__"
+				                                                        : SparkEscapePathName(item.second)));
 				found = true;
 			}
 		}
@@ -2821,7 +3140,8 @@ static void SourceCommentFunction(DataChunk &args, ExpressionState &state, Vecto
 static unique_ptr<Expression> CheckPartitionBind(FunctionBindExpressionInput &input) {
 	auto name = ConstantArgument(input, 0);
 	auto spec = ConstantArgument(input, 1);
-	bool must_exist = ConstantArgument(input, 2) == "true";
+	auto mode = ConstantArgument(input, 2);
+	bool must_exist = mode != "new";
 	auto entry = CommandEntry(input.context, name, "relation");
 	SparkRelation relation;
 	relation.entry = entry;
@@ -2829,7 +3149,7 @@ static unique_ptr<Expression> CheckPartitionBind(FunctionBindExpressionInput &in
 	relation.schema = entry->ParentSchema().name.GetIdentifierName();
 	relation.name = StringUtil::Lower(entry->name.GetIdentifierName());
 	relation.is_view = entry->type == CatalogType::VIEW_ENTRY;
-	auto values = CheckPartition(input.context, relation, spec, must_exist);
+	auto values = CheckPartition(input.context, relation, spec, must_exist, mode == "dropped");
 	if (!must_exist) {
 		auto columns = PartitionColumnsOf(relation, "PARTITION");
 		if (PartitionExists(input.context, relation, columns, StringUtil::Join(values, "/"), false)) {
@@ -2897,9 +3217,23 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	constant_helper("spark_entry_tag", {varchar, varchar, varchar}, varchar, EntryTagBind);
 	constant_helper("spark_check_change_column", {varchar, varchar, varchar, varchar, varchar}, LogicalType::BOOLEAN,
 	                CheckChangeColumnBind);
-	constant_helper("spark_check_partition", {varchar, varchar, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
+	constant_helper("spark_check_partition", {varchar, varchar, varchar}, LogicalType::BOOLEAN,
 	                CheckPartitionBind);
 	constant_helper("spark_check_partition_spec", {varchar, varchar}, LogicalType::BOOLEAN, CheckPartitionSpecBind);
+	constant_helper("spark_partition_place", {varchar, varchar}, varchar, PartitionPlaceBind);
+	ScalarFunction set_location(Identifier("spark_set_location"), {varchar, varchar}, LogicalType::BOOLEAN,
+	                            SetLocationFunction);
+	set_location.SetVolatile();
+	set_location.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
+	loader.RegisterFunction(set_location);
+	ScalarFunction escape_path(Identifier("spark_escape_path"), {varchar}, varchar,
+	                           [](DataChunk &args, ExpressionState &, Vector &result) {
+		                           UnaryExecutor::Execute<string_t, string_t>(
+		                               args.data[0], result, args.size(), [&](string_t text) {
+			                               return StringVector::AddString(result, SparkEscapePathName(text.GetString()));
+		                               });
+	                           });
+	loader.RegisterFunction(escape_path);
 	constant_helper("spark_dropped_partition", {}, LogicalType::BOOLEAN, DroppedPartitionBind);
 	constant_helper("spark_check_partition_location", {varchar, varchar}, LogicalType::BOOLEAN, CheckPartitionLocationBind);
 	ScalarFunction check_unset(Identifier("spark_check_unset"), {PropsType(), varchar, varchar}, LogicalType::BOOLEAN,

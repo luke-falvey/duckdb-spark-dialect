@@ -169,7 +169,8 @@ decimals follow Spark's precision rules, and `CAST` has Spark's non-ANSI semanti
 
 ## Files
 
-The Spark dialects read local Parquet, CSV, JSON, text and binary files the way Spark does:
+The Spark dialects read local Parquet, CSV, JSON, text and binary files the way Spark does, and write all but binary
+files:
 
 ```sql
 SELECT * FROM parquet.`/data/events`;                        -- a file, a directory or a glob
@@ -179,6 +180,9 @@ MSCK REPAIR TABLE t;                                         -- registers the pa
 CREATE TABLE u (id INT, v STRING) USING parquet LOCATION '/data/other';
 SELECT * FROM json.`/data/log.json`;                         -- also csv, text and binaryFile
 CREATE TEMPORARY VIEW c USING csv OPTIONS (path '/data/in.csv', header 'true', inferSchema 'true');
+INSERT INTO u VALUES (1, 'x');
+CREATE TABLE w USING json PARTITIONED BY (day) LOCATION '/data/out' AS SELECT * FROM t;
+INSERT OVERWRITE DIRECTORY '/data/report' USING csv OPTIONS (header 'true') SELECT * FROM w;
 ```
 
 - `key=value` directories become columns, with Spark's type inference; a partitioned table reads its registered
@@ -192,13 +196,23 @@ CREATE TEMPORARY VIEW c USING csv OPTIONS (path '/data/in.csv', header 'true', i
   option and settings. Files of other writers that hold dates before 1582-10-15 raise Spark's `READ_ANCIENT_DATETIME`.
 - `input_file_name()` gives the file's name, above filters, projections, sorts and limits of a scan.
 - A table is a definition: DuckDB stores no rows for it, and its files are listed again for every query.
+- `INSERT` writes new files (`part-00000-<uuid>-c000.snappy.parquet`, `_SUCCESS`) below `_temporary` and moves them into
+  place at the end. `INSERT OVERWRITE` deletes what it replaces first, as Spark does; with
+  `spark.sql.sources.partitionOverwriteMode=dynamic` only the partitions it writes. Partitions are registered, renamed,
+  dropped (their files stay) and moved (`ALTER TABLE t [PARTITION (...)] SET LOCATION`) as in Spark.
+- CSV, JSON and text lines are Spark's byte for byte, with the options of its writers (`compression`: none or `gzip`).
+  Parquet files hold Spark's types and its schema (`org.apache.spark.sql.parquet.row.metadata`), so Spark reads back
+  `CHAR(n)` and interval columns. A file of fewer than 249 rows is not compressed. How many files a query writes is DuckDB's choice, not Spark's: one for each thread.
+- Files are outside DuckDB's transactions: `ROLLBACK`, or a later `INSERT` of the same `FROM ... INSERT ... INSERT ...`
+  that fails, does not remove files already written.
 
-These raise `UNSUPPORTED_FEATURE` instead of a result that could differ: writing, other formats, other file systems than
+These raise `UNSUPPORTED_FEATURE` instead of a result that could differ: other formats (ORC, Avro), other file systems than
 the local one, CSV and JSON files in a `timeZone` other than the session's, compression other than gzip, CSV and JSON
 files without any column, `input_file_name()` above a join or an aggregate, `input_file_block_start()`, timestamps before 1900 that
 Spark 2 wrote in a time zone other than UTC, partition directories whose names differ in case, a table without
 `PARTITIONED BY` over partition directories whose last columns are not the partition columns, and a declared type where
-Spark's reader fails too (`INT` as `BIGINT`).
+Spark's reader fails too (`INT` as `BIGINT`), writing Parquet files with `lz4` or `lzo` and text files with a codec other than `gzip`,
+`SET LOCATION` of a table whose rows DuckDB stores, and writing outside the Spark dialects or with the optimizer disabled.
 
 ## Testing: differential against Apache Spark 3.5
 
@@ -456,6 +470,8 @@ rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dia
 - `spark.sql.ansi.doubleQuotedIdentifiers` applies to qualified names too (`"t"."a"`, `t."a"`, `"t".*`).
 - With that setting off, `spark_strict` still accepts a double-quoted name after `FROM` / `JOIN` / `INTO` /
   `TABLE`, because DuckDB's Python client generates such statements (upstream U18, a duckdb-python change).
+- `NOT NULL` of a `USING` table is kept for its partition columns only: Spark stores the other columns as nullable and
+  accepts a `NULL`.
 - Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2. The owner decided
   against a second regex engine (D4), so these are accepted.
 - Every semantic setting the dialect does not emulate is rejected by `SET` with `SPARK_DIALECT_UNSUPPORTED_CONF`
@@ -463,9 +479,7 @@ rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dia
 
 **Out of scope** (plan section 2; owner: D1). These raise `UNSUPPORTED_FEATURE` in both dialects:
 
-- writing files (`INSERT` into a table with a `LOCATION`, `CREATE TABLE ... LOCATION ... AS SELECT`,
-  `INSERT OVERWRITE DIRECTORY`, `LOAD DATA`, `ALTER TABLE ... SET LOCATION`) and reading files of other formats than
-  Parquet (see "Files");
+- files of other formats than Parquet, CSV, JSON, text and binary files, and `LOAD DATA` (see "Files");
 - Hive tables (`STORED AS`, `USING hive`) and SerDes;
 - JVM UDFs (`CREATE FUNCTION ... USING JAR`, `ADD JAR`);
 - script `TRANSFORM`.

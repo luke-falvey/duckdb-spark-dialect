@@ -6801,6 +6801,24 @@ void DefaultColumnChecks(ClientContext &context, SQLStatement &statement) {
 
 ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref, FunctionExpression &func);
 
+//! A table over files: the whole condition is spark_file_overwrite(<static partition values>), the mark of a DELETE
+//! that only announces what the INSERT replaces (spark_write.cpp); NULL for another table
+ExprPtr FileTableOverwrite(ClientContext &context, BaseTableRef &table_ref, FunctionExpression &func) {
+	optional_ptr<CatalogEntry> entry;
+	try {
+		entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, table_ref.GetQualifiedName()),
+		                          OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &) {
+	}
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY || entry->tags.find("spark.location") == entry->tags.end()) {
+		return nullptr;
+	}
+	vector<ExprPtr> args;
+	args.push_back(func.GetArguments()[2].GetExpression().Copy());
+	return make_uniq<FunctionExpression>(
+	    QualifiedName(Identifier("system"), Identifier(SPARK_SCHEMA), Identifier("spark_file_overwrite")), std::move(args));
+}
+
 //! INSERT OVERWRITE t [PARTITION (...)] query: the tokenizer writes the DELETE of the replaced rows with
 //! system.spark.overwrite_scope(EXISTS (query), <column list written>) in its condition. Under
 //! spark.sql.sources.partitionOverwriteMode=DYNAMIC (the table's partitionOverwriteMode option first, Spark's
@@ -6814,20 +6832,25 @@ void OverwriteScope(ClientContext &context, DeleteStatement &statement) {
 		return;
 	}
 	auto &table_ref = node.table->Cast<BaseTableRef>();
+	ExprPtr file_table;
 	std::function<void(ExprPtr &)> visit = [&](ExprPtr &expr) {
 		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 			auto &func = expr->Cast<FunctionExpression>();
 			if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "overwrite_scope") &&
 			    StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) &&
-			    func.GetArguments().size() == 2 &&
+			    func.GetArguments().size() == 3 &&
 			    func.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::SUBQUERY) {
-				expr = OverwriteScopeCondition(context, table_ref, func);
+				file_table = FileTableOverwrite(context, table_ref, func);
+				expr = file_table ? ConstantExpression::Boolean(true) : OverwriteScopeCondition(context, table_ref, func);
 				return;
 			}
 		}
 		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child); });
 	};
 	visit(node.condition);
+	if (file_table) {
+		node.condition = std::move(file_table);
+	}
 }
 
 ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref, FunctionExpression &func) {

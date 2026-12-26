@@ -767,6 +767,15 @@ arena_ptr<TransformProcess> MultiInsertProcess(PEGTransformer &t, ParseResult &p
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeMultiInsert);
 }
 
+//! INSERT OVERWRITE DIRECTORY: the tokenizer's marker, then DuckDB's COPY (query) TO (spark_write.cpp)
+arena_ptr<TransformResultValue> FinalizeWriteDirectory(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeResult<unique_ptr<SQLStatement>>(t.Transform<unique_ptr<SQLStatement>>(AsList(pr).GetChild(1)));
+}
+
+arena_ptr<TransformProcess> WriteDirectoryProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeWriteDirectory);
+}
+
 arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResult &pr) {
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeAlterAddColumns);
 }
@@ -14352,7 +14361,7 @@ ExprPtr TransformMapType(PEGTransformer &t, ParseResult &pr) {
 	return TypeNamed("MAP", std::move(children));
 }
 
-//! SpStructType <- 'STRUCT' '<' List(SpStructTypeField)? '>' ; SpStructTypeField <- ColLabel ':'? NestedType SpComment?
+//! SpStructType <- 'STRUCT' '<' List(SpStructTypeField)? '>' ; SpStructTypeField <- ColLabel ':'? NestedType ('NOT' 'NULL')? SpComment?
 ExprPtr TransformStructType(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	vector<ExprPtr> children;
@@ -15084,7 +15093,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpMapCtor <- 'MAP' '(' List(SpExpression)? ')'", ExprProcess<TransformMapCtor>},
 	    {"SpStructCtor <- 'STRUCT' '(' List(SpStructArg)? ')'", ExprProcess<TransformStructCtor>},
 	    {"SpStructArg <- SpExpression SpAsAlias?", nullptr},
-	    {"SpAsAlias <- 'AS' ColLabel", nullptr},
+	    {"SpAsAlias <- 'AS'? ColLabel", nullptr},
 	    // types
 	    // Spark's interval types: INTERVAL (YEAR | MONTH) (TO MONTH)?, INTERVAL (DAY | ... | SECOND) (TO (HOUR | MINUTE |
 	    // SECOND))?; an end that is not after the start is _LEGACY_ERROR_TEMP_0028 (IntervalRangeTypeExpr)
@@ -15094,7 +15103,8 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpArrayType <- 'ARRAY' '<' NestedType '>'", ExprProcess<TransformArrayType>},
 	    {"SpMapType <- 'MAP' '<' NestedType ',' NestedType '>'", ExprProcess<TransformMapType>},
 	    {"SpStructType <- 'STRUCT' '<' List(SpStructTypeField)? '>'", ExprProcess<TransformStructType>},
-	    {"SpStructTypeField <- ColLabel ':'? NestedType SpTypeComment?", nullptr},
+	    {"SpStructTypeField <- ColLabel ':'? NestedType SpTypeNotNull? SpTypeComment?", nullptr},
+	    {"SpTypeNotNull <- 'NOT' 'NULL'", nullptr},
 	    {"SpTypeComment <- 'COMMENT' StringLiteral", nullptr},
 	    {"SpTypeAlias <- 'STRING' / 'LONG' / 'SHORT' / 'BYTE' / 'BINARY' / 'TIMESTAMP_NTZ' / 'TIMESTAMP_LTZ' / "
 	     "'VOID' / 'INT'",
@@ -15121,6 +15131,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpMetaClause <- 'SPARK_META' '(' List(SpMetaPair) ')'", nullptr},
 	    {"SpMetaPair <- StringLiteral StringLiteral", nullptr},
 	    {"SpCommand <- 'SPARK_COMMAND' StringLiteral+", SparkCommandProcess},
+	    {"SpWriteDirectory <- '~~SPARK_WRITE_DIRECTORY~~' CopyStatement", WriteDirectoryProcess},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -15162,6 +15173,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("Statement", "SpMultiInsert");
 	g.PrependChoice("CreateStatementVariation", "SpMetaCreate");
 	g.PrependChoice("Statement", "SpCommand");
+	g.PrependChoice("Statement", "SpWriteDirectory");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");

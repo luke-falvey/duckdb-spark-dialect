@@ -38,6 +38,11 @@ void SparkFileSchema(ClientContext &context, const string &format, const string 
                      vector<string> &partition_columns);
 //! A query as a FROM subquery
 unique_ptr<TableRef> SparkQueryRef(const string &sql);
+//! A path or file: URI as an absolute local path without empty, `.` and `..` components
+string SparkLocalPath(const string &text);
+//! A partition value in a directory's name (`/` is %2F), and back
+string SparkEscapePathName(const string &text);
+string SparkUnescapePathName(const string &text);
 //! SELECT ... FROM parquet.`/path`: the connection's replacement scan (called for every statement of a Spark dialect)
 void SparkEnableFileQueries(ClientContext &context);
 //! A text column of a file as the CHAR / VARCHAR type a table declares for it (no length check: Spark checks writes only)
