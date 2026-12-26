@@ -3927,6 +3927,24 @@ string_t TrimView(string_t s) {
 
 //! [+-]digits[.digits] -> truncated integer, false on invalid input or overflow
 bool ParseSparkIntegral(string_t input, int64_t &result, bool allow_fraction = true) {
+	if (idx_t size = input.GetSize(); size > 0 && size <= 18) {
+		// [-]digits and nothing else, too short to overflow
+		auto text = input.GetData();
+		idx_t first = text[0] == '-' ? 1 : 0;
+		int64_t value = 0;
+		idx_t i = first;
+		for (; i < size; i++) {
+			auto digit = uint8_t(text[i] - '0');
+			if (digit > 9) {
+				break;
+			}
+			value = value * 10 + digit;
+		}
+		if (i == size && size > first) {
+			result = first ? -value : value;
+			return true;
+		}
+	}
 	// UTF8String.toLong trims ASCII whitespace and ISO controls, including DEL.
 	auto trim = [](char c) { return IsSparkWhitespace(c) || c == '\x7f'; };
 	auto bytes = input.GetData();
@@ -6306,8 +6324,7 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall, bool session_value =
 			    utc = name == "UTC" || name == "Etc/UTC" || name == "GMT";
 		    }
 		    if (utc) {
-			    UnaryExecutor::Execute<timestamp_t, timestamp_t>(args.data[0], out, args.size(),
-			                                                     [](timestamp_t wall) { return wall; });
+			    out.Reinterpret(args.data[0]);
 			    return;
 		    }
 		    {
@@ -28622,46 +28639,66 @@ void WideDecimalAddSubKernel(DataChunk &args, ExpressionState &, Vector &result,
 	int64_t scale_b = narrow ? int64_t(To128(Hugeint::POWERS_OF_TEN[fine - s2])) : 1;
 	int64_t max_a = narrow ? SMALL / scale_a : -1, max_b = narrow ? SMALL / scale_b : -1;
 	int64_t small_unit = narrow ? int64_t(unit) : 1;
-	auto fits = [](__int128 v, int64_t max) { return v <= max && v >= -__int128(max); };
-	BinaryExecutor::Execute<A, B, hugeint_t>(
-	    args.data[0], args.data[1], result, args.size(), [&](A a, B b) -> optional<hugeint_t> {
-		    if (narrow && fits(To128(a), max_a) && fits(To128(b), max_b)) {
-			    auto x = int64_t(To128(a)) * scale_a, y = int64_t(To128(b)) * scale_b;
-			    auto sum = subtract ? x - y : x + y;
-			    auto rounded = sum / small_unit;
-			    auto rest = sum - rounded * small_unit;
-			    if ((rest < 0 ? -rest : rest) * 2 >= small_unit) {
-				    rounded += sum < 0 ? -1 : 1;
-			    }
-			    return hugeint_t(rounded);
-		    }
-		    __int128 qa, ra, qb, rb;
-		    if (!split(To128(a), s1, qa, ra) || !split(To128(b), s2, qb, rb)) {
+	// n / small_unit for n < 2^62 as the high word of a multiplication: with 2^bits >= the unit, the multiplier exceeds
+	// 2^(62 + bits) / unit by less than 1, so the quotient by less than 1 / unit
+	int bits = 2;
+	while ((int64_t(1) << bits) < small_unit) {
+		bits++;
+	}
+	auto multiplier = small_unit < 4 ? uint64_t(1) << 62
+	                                 : uint64_t((((unsigned __int128)(1) << (62 + bits)) + uint64_t(small_unit) - 1) /
+	                                            uint64_t(small_unit));
+	auto half = uint64_t(small_unit) / 2;
+	// (out of line, so that the common path is small enough to be inlined into the loop)
+	auto wide = [&](A a, B b) __attribute__((noinline))->optional<hugeint_t> {
+		__int128 qa, ra, qb, rb;
+		if (!split(To128(a), s1, qa, ra) || !split(To128(b), s2, qb, rb)) {
 			    return DecimalOverflow<hugeint_t>(overflow);
-		    }
-		    if (subtract) {
+		}
+		if (subtract) {
 			    qb = -qb;
 			    rb = -rb;
-		    }
-		    __int128 q, rem = ra + rb;
-		    if (__builtin_add_overflow(qa, qb, &q) || __builtin_add_overflow(q, rem / unit, &q)) {
+		}
+		__int128 q, rem = ra + rb;
+		if (__builtin_add_overflow(qa, qb, &q) || __builtin_add_overflow(q, rem / unit, &q)) {
 			    return DecimalOverflow<hugeint_t>(overflow);
-		    }
-		    rem %= unit;
-		    if (q > 0 && rem < 0) {
+		}
+		rem %= unit;
+		if (q > 0 && rem < 0) {
 			    q -= 1;
 			    rem += unit;
-		    } else if (q < 0 && rem > 0) {
+		} else if (q < 0 && rem > 0) {
 			    q += 1;
 			    rem -= unit;
-		    }
-		    if ((rem < 0 ? -rem : rem) * 2 >= unit) {
+		}
+		if ((rem < 0 ? -rem : rem) * 2 >= unit) {
 			    q += rem < 0 ? -1 : 1;
-		    }
-		    if (q >= limit || q <= -limit) {
+		}
+		if (q >= limit || q <= -limit) {
 			    return DecimalOverflow<hugeint_t>(overflow);
+		}
+		return From128<hugeint_t>(q);
+	};
+	auto small = [](const hugeint_t &v, int64_t max) {
+		return v.upper == int64_t(v.lower) >> 63 && int64_t(v.lower) <= max && int64_t(v.lower) >= -max;
+	};
+	BinaryExecutor::Execute<A, B, hugeint_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](A a, B b) -> optional<hugeint_t> {
+		    hugeint_t left(a), right(b);
+		    if (!narrow || !small(left, max_a) || !small(right, max_b)) {
+			    return wide(a, b);
 		    }
-		    return From128<hugeint_t>(q);
+		    auto x = int64_t(left.lower) * scale_a, y = int64_t(right.lower) * scale_b;
+		    auto sum = subtract ? x - y : x + y;
+		    // (HALF_UP: half a unit is added first; |x| and |y| are at most 2^61)
+		    auto magnitude = uint64_t(sum < 0 ? -sum : sum) + half;
+		    if (magnitude >= uint64_t(1) << 62) {
+			    return wide(a, b);
+		    }
+		    auto rounded = small_unit == 1
+		                       ? int64_t(magnitude)
+		                       : int64_t(uint64_t(((unsigned __int128)(magnitude)*multiplier) >> 64) >> (bits - 2));
+		    return hugeint_t(sum < 0 ? -rounded : rounded);
 	    });
 }
 

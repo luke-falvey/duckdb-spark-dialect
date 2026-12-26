@@ -1,0 +1,19 @@
+-- @config spark.sql.ansi.enabled=true
+-- DECIMAL + / - whose result scale is lowered (HALF_UP at the 64-bit limits and beyond) and text of plain digits as integers
+
+-- @setup
+CREATE TABLE da USING parquet AS SELECT * FROM VALUES (1, 1.25BD, 0.0000000005BD), (2, -1.25BD, -0.0000000005BD), (3, 0.00BD, 0.0000000004BD), (4, 9999999999999999.99BD, 9999999999999999999999999999.9999999995BD), (5, -9999999999999999.99BD, -230584300.9213693951BD), (6, 230584300.92BD, 230584300.9213693952BD), (7, 230584300.93BD, 230584300.9213693953BD), (8, NULL, 1BD), (9, 0.01BD, -0.0100000005BD) t(k, a, b);
+
+SELECT k, a + b, a - b, b - a, typeof(a + b) FROM (SELECT k, CAST(a AS DECIMAL(18, 2)) a, CAST(b AS DECIMAL(38, 10)) b FROM da) ORDER BY k;
+
+SELECT k, a + b, a - b FROM (SELECT k, CAST(b AS DECIMAL(38, 10)) a, CAST(b AS DECIMAL(38, 4)) b FROM da) ORDER BY k;
+
+SELECT k, a + b, a - b FROM (SELECT k, CAST(a AS DECIMAL(38, 18)) a, CAST(b AS DECIMAL(38, 18)) b FROM da WHERE k <> 4) ORDER BY k;
+
+SELECT s, CAST(s AS TINYINT), CAST(s AS SMALLINT), CAST(s AS INT), CAST(s AS BIGINT) FROM VALUES ('0'), ('-0'), ('007'), ('-128'), ('127'), ('-32768'), ('-2147483648'), ('2147483647'), ('999999999999999999'), ('-999999999999999999') t(s) WHERE length(s) < 4 ORDER BY s;
+
+SELECT s, try_cast(s AS TINYINT), try_cast(s AS SMALLINT), try_cast(s AS INT), try_cast(s AS BIGINT) FROM VALUES ('0'), ('-0'), ('-'), ('+5'), ('--5'), (''), (' 7 '), ('7.9'), ('-.5'), ('1e3'), ('007'), ('-129'), ('128'), ('-32769'), ('2147483648'), ('-2147483648'), ('999999999999999999'), ('-999999999999999999'), ('9223372036854775807'), ('-9223372036854775808'), ('9223372036854775808'), ('000000000000000000000000012') t(s) ORDER BY s;
+
+SELECT CAST(s AS INT) FROM VALUES ('2147483648') t(s);
+
+SELECT unix_timestamp(t), to_unix_timestamp(t), unix_timestamp(CAST(t AS DATE)) FROM VALUES (TIMESTAMP'1969-12-31 23:59:58.5'), (TIMESTAMP'2024-02-29 12:00:00.999999'), (NULL) x(t);
