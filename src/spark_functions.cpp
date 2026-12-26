@@ -3749,6 +3749,11 @@ void DoubleToIntegralKernel(DataChunk &args, ExpressionState &, Vector &result) 
 template <bool CEIL>
 void FloorCeilToLongKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, int64_t>(args.data[0], result, args.size(), [](double d) -> int64_t {
+		if (DUCKDB_LIKELY(std::fabs(d) < 9.0e18)) {
+			// the truncated value, one further where that went past d (std::floor is a library call)
+			auto truncated = int64_t(d);
+			return CEIL ? truncated + (double(truncated) < d) : truncated - (double(truncated) > d);
+		}
 		if (std::isnan(d)) {
 			return 0;
 		}
@@ -3758,7 +3763,7 @@ void FloorCeilToLongKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		if (d <= double(NumericLimits<int64_t>::Minimum())) {
 			return NumericLimits<int64_t>::Minimum();
 		}
-		return int64_t(CEIL ? std::ceil(d) : std::floor(d));
+		return int64_t(d); // (a double this large has no fraction)
 	});
 }
 
