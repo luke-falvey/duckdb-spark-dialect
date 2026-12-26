@@ -1587,6 +1587,14 @@ ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 vector<string> LambdaParamsFromExpression(const ParsedExpression &expr) {
 	auto fail = []() -> vector<string> { throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '->'"); };
 	auto name_of = [&](const ParsedExpression &e, string &name) {
+		if (e.GetExpressionClass() == ExpressionClass::CONSTANT && e.GetAlias().empty()) {
+			// null -> ..., true -> ...: a name here, and the literal in the body, as in Spark's grammar
+			auto value = e.Cast<ConstantExpression>().GetLiteral().ToValue();
+			if (value.IsNull() || value.type().id() == LogicalTypeId::BOOLEAN) {
+				name = value.IsNull() ? "null" : BooleanValue::Get(value) ? "true" : "false";
+				return true;
+			}
+		}
 		if (e.GetExpressionClass() != ExpressionClass::COLUMN_REF || !e.GetAlias().empty()) {
 			return false;
 		}
@@ -14999,6 +15007,10 @@ public:
 private:
 	//! How far before the token where the match failed the keyword can be: SELECT * FROM table fails at the end
 	static constexpr idx_t LOOK_BACK = 5;
+	//! How many of a statement's CASE CASE are tried beyond that
+	static constexpr idx_t MAX_CASES = 4;
+	//! The keywords read as names one by one before further uses of one are read so together
+	static constexpr idx_t NAMES_ONE_BY_ONE = 8;
 	//! The most matches of one statement that got no further than the one before, and the tokens all its matches may visit
 	//! together: what a statement with a syntax error costs at most (some tenths of a second)
 	static constexpr idx_t MAX_FAILED_ATTEMPTS = 512;
@@ -15014,6 +15026,8 @@ private:
 		//! The most keywords read as names, and whether the search left one out for it
 		idx_t max_names = 0;
 		bool limited = false;
+		//! The last match failed for an item only (MissingListItem)
+		bool missing = false;
 		MatcherResult result = MatcherResult::Failure();
 		idx_t end = 0;
 	};
@@ -15055,6 +15069,17 @@ private:
 		auto is = [&](idx_t i, const char *word) { return StringUtil::CIEquals(tokens.GetToken(i).text, word); };
 		for (idx_t i = start; i < end; i++) {
 			auto &text = tokens.GetToken(i).text;
+			// f(distinct): the argument, not the quantifier of none; INSERT ... SELECT a returning FROM t: an alias
+			if (i > start && i + 1 < end && tokens.GetToken(i - 1).text == "(" && tokens.GetToken(i + 1).text == ")" &&
+			    (is(i, "DISTINCT") || is(i, "ALL"))) {
+				at = i;
+				return true;
+			}
+			if (i + 1 < end && text.size() == 9 && is(i, "RETURNING") && is(i + 1, "`FROM`") && i > start &&
+			    tokens.GetToken(i - 1).text != "." && !is(i - 1, "AS")) {
+				at = i;
+				return true;
+			}
 			bool select = text.size() == 6 && (text[0] == 's' || text[0] == 'S') && StringUtil::CIEquals(text, "SELECT");
 			bool from = text.size() == 4 && (text[0] == 'f' || text[0] == 'F') && StringUtil::CIEquals(text, "FROM");
 			if (from && i > start + 1) {
@@ -15087,7 +15112,11 @@ private:
 
 	//! Whether Spark reads the word at `index` as no name: as a table alias (strictIdentifier) it takes none of
 	//! strictNonReserved, the words that continue a relation (FROM t left is a syntax error, SELECT a left is not)
-	static bool RefusedAsTableAlias(const TokenIterator &tokens, idx_t start, idx_t index) {
+	static bool RefusedAsName(const TokenIterator &tokens, idx_t start, idx_t index) {
+		// (no name comes before a string: that is a literal of a type Spark has none of)
+		if (index + 1 < tokens.Size() && tokens.GetToken(index + 1).type == TokenType::STRING_LITERAL) {
+			return true;
+		}
 		static const case_insensitive_set_t STRICT_NON_RESERVED = {
 		    "ANTI", "CROSS", "EXCEPT", "FULL",  "INNER", "INTERSECT", "JOIN",  "LATERAL",
 		    "LEFT", "NATURAL", "ON",   "RIGHT", "SEMI",  "MINUS",     "UNION", "USING"};
@@ -15118,7 +15147,8 @@ private:
 					return false;
 				}
 				depth--;
-			} else if (depth == 0 && RELATIONS.count(text)) {
+			} else if (depth == 0 && (RELATIONS.count(text) || (StringUtil::CIEquals(text, "USING") &&
+			                                                    StringUtil::CIEquals(tokens.GetToken(start).text, "MERGE")))) {
 				return true;
 			} else if (depth == 0 && CLAUSES.count(text)) {
 				return false;
@@ -15153,8 +15183,9 @@ private:
 		MatchState match(tokens, match_context);
 		auto result = inner->MatchParseResult(match);
 		search.visited_tokens += max_token_index - search.start + 1;
-		if (result.IsSuccess() &&
-		    !MissingListItem(tokens, search.start, match.token_iterator.Position(), max_token_index)) {
+		search.missing = result.IsSuccess() &&
+		                 MissingListItem(tokens, search.start, match.token_iterator.Position(), max_token_index);
+		if (result.IsSuccess() && !search.missing) {
 			search.result = result;
 			search.end = match.token_iterator.Position();
 			return true;
@@ -15170,8 +15201,10 @@ private:
 		struct Level {
 			idx_t failed_at;
 			idx_t next = 0;
-			idx_t replaced = DConstants::INVALID_INDEX;
-			MatcherToken original = MatcherToken(string(), 0, TokenType::IDENTIFIER);
+			//! CASE case WHEN ...: the second CASE fails only where the statement ends too early
+			vector<idx_t> cases;
+			//! The tokens read as names, with what they were
+			vector<std::pair<idx_t, MatcherToken>> replaced;
 		};
 		auto &tokens = search.state.token_iterator;
 		// (the tokens belong to the parse of this text, whose later steps are to read the same names)
@@ -15182,43 +15215,85 @@ private:
 		auto push = [&](idx_t at) {
 			Level level;
 			level.failed_at = MinValue<idx_t>(at, tokens.Size() - 1);
+			for (idx_t i = level.failed_at; i > search.start && level.cases.size() < MAX_CASES;) {
+				i--;
+				if (level.failed_at - i > LOOK_BACK && i > search.start && StringUtil::CIEquals(tokens.GetToken(i).text, "CASE") &&
+				    StringUtil::CIEquals(tokens.GetToken(i - 1).text, "CASE")) {
+					level.cases.push_back(i);
+				}
+			}
 			levels.push_back(std::move(level));
+		};
+		auto restore = [&](Level &level, idx_t keep) {
+			while (level.replaced.size() > keep) {
+				token_at(level.replaced.back().first) = std::move(level.replaced.back().second);
+				level.replaced.pop_back();
+			}
+		};
+		auto replace = [&](Level &level, idx_t index) {
+			auto &token = token_at(index);
+			MatcherToken name("`" + token.text + "`", token.offset, TokenType::IDENTIFIER);
+			name.length = token.length;
+			name.preceded_by_newline = token.preceded_by_newline;
+			name.preceded_by_block_comment = token.preceded_by_block_comment;
+			level.replaced.emplace_back(index, std::move(token));
+			token = std::move(name);
 		};
 		push(failed_at);
 		while (!levels.empty()) {
 			auto &level = levels.back();
-			if (level.replaced != DConstants::INVALID_INDEX) {
-				token_at(level.replaced) = std::move(level.original);
-				level.replaced = DConstants::INVALID_INDEX;
-			}
-			if (level.next > LOOK_BACK || level.failed_at < search.start + level.next ||
-			    search.failed_attempts >= MAX_FAILED_ATTEMPTS || search.visited_tokens >= MAX_VISITED_TOKENS) {
+			restore(level, 0);
+			if (level.next > LOOK_BACK + level.cases.size() || search.failed_attempts >= MAX_FAILED_ATTEMPTS ||
+			    search.visited_tokens >= MAX_VISITED_TOKENS) {
 				// (a match that got further, but to no end, is one that failed)
 				search.failed_attempts++;
 				levels.pop_back();
 				continue;
 			}
-			auto index = level.failed_at - level.next++;
-			auto &token = token_at(index);
-			if (!IsBareKeyword(token) || RefusedAsTableAlias(tokens, search.start, index)) {
+			auto step = level.next++;
+			if (step <= LOOK_BACK && level.failed_at < search.start + step) {
 				continue;
 			}
-			level.replaced = index;
-			level.original = token;
-			MatcherToken name("`" + token.text + "`", token.offset, TokenType::IDENTIFIER);
-			name.length = token.length;
-			name.preceded_by_newline = token.preceded_by_newline;
-			name.preceded_by_block_comment = token.preceded_by_block_comment;
-			token = std::move(name);
+			auto index = step <= LOOK_BACK ? level.failed_at - step : level.cases[step - LOOK_BACK - 1];
+			if (!IsBareKeyword(tokens.GetToken(index)) || RefusedAsName(tokens, search.start, index)) {
+				continue;
+			}
+			replace(level, index);
 			idx_t next_failure = 0;
 			if (Attempt(search, next_failure)) {
 				return true;
 			}
 			// (one that still fails there can be a step as well: FROM by by needs both)
-			if (next_failure > level.failed_at || (next_failure == level.failed_at && index < level.failed_at)) {
+			// (and one that parses but for a missing item, wherever that is)
+			if (search.missing || next_failure > level.failed_at || (next_failure == level.failed_at && index < level.failed_at)) {
 				if (levels.size() >= search.max_names) {
 					search.limited = true;
 					continue;
+				}
+				if (levels.size() >= NAMES_ONE_BY_ONE && next_failure > level.failed_at && index > search.start) {
+					// a long statement that uses the word again and again (a generated list of columns): every later use
+					// between the same two tokens at once, where that gets further
+					auto word = level.replaced.back().second.text;
+					auto before = tokens.GetToken(index - 1).text;
+					auto after = index + 1 < tokens.Size() ? tokens.GetToken(index + 1).text : string();
+					for (idx_t i = index + 1; i < tokens.Size(); i++) {
+						if (tokens.GetToken(i).text == word && tokens.GetToken(i - 1).text == before &&
+						    (i + 1 < tokens.Size() ? tokens.GetToken(i + 1).text : string()) == after &&
+						    IsBareKeyword(tokens.GetToken(i))) {
+							replace(level, i);
+						}
+					}
+					idx_t failure = 0;
+					if (level.replaced.size() > 1) {
+						if (Attempt(search, failure)) {
+							return true;
+						}
+						if (failure > next_failure) {
+							next_failure = failure;
+						} else {
+							restore(level, 1);
+						}
+					}
 				}
 				push(next_failure);
 			} else {

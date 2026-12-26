@@ -1048,6 +1048,183 @@ string Join(const Tokens &ts, idx_t start, idx_t end, const char *sep = "") {
 	return result;
 }
 
+bool GlobalTempAllowed(const Tokens &ts, idx_t i);
+
+//! ts[k] can end an operand: a name, a literal, a closing bracket; not a word that an operand follows (SELECT, AND, OVER)
+bool EndsOperand(const Tokens &ts, idx_t k) {
+	auto &t = ts[k];
+	if (t.type == TokenType::OPERATOR || t.type == TokenType::TERMINATOR) {
+		return IsOp(t, ")") || IsOp(t, "]");
+	}
+	if (!IsWord(t)) {
+		return !IsEnd(t) && !IsOp(t, ".");
+	}
+	static const case_insensitive_set_t BEFORE_OPERAND = {
+	    "SELECT", "DISTINCT", "ALL",     "DELETE",  "FROM",     "WHERE",  "BY",     "HAVING",    "ON",      "AND",
+	    "OR",     "NOT",      "IN",      "IS",      "LIKE",     "ILIKE",  "RLIKE",  "REGEXP",    "BETWEEN", "DIV",
+	    "WHEN",   "THEN",     "ELSE",    "CASE",    "AS",       "OVER",   "WINDOW", "BOTH",      "LEADING", "TRAILING",
+	    "USING",  "JOIN",     "INTO",    "SET",     "VALUES",   "LIMIT",  "OFFSET", "ESCAPE",    "COLLATE", "TABLE",
+	    "VIEW",   "EXISTS",   "LATERAL", "UNION",   "INTERSECT", "EXCEPT", "ANY",   "SOME",      "TO"};
+	return !BEFORE_OPERAND.count(t.text);
+}
+
+//! ts[i], the word ARRAY, is a column and ts[i + 1] its subscript, Spark's only reading of array[i] (DuckDB's list literal
+//! keeps ARRAY[a, b] and ARRAY[]; after a type it is INT ARRAY[3])
+bool IsArrayElement(const Tokens &ts, idx_t i) {
+	if (!OpAt(ts, i + 1, "[") || OpAt(ts, i + 2, "]") || (i > 0 && (OpAt(ts, i - 1, ".") || EndsOperand(ts, i - 1)))) {
+		return false;
+	}
+	int64_t depth = 0;
+	for (idx_t k = i + 1; k < ts.size(); k++) {
+		depth += OpAt(ts, k, "[") || OpAt(ts, k, "(") ? 1 : OpAt(ts, k, "]") || OpAt(ts, k, ")") ? -1 : 0;
+		if (depth == 0) {
+			return true;
+		}
+		if (depth == 1 && OpAt(ts, k, ",")) {
+			return false;
+		}
+	}
+	return false;
+}
+
+//! The word ts[k] as a quoted name, which no later step reads as a keyword
+void QuoteName(Tokens &ts, idx_t k) {
+	if (!IsWord(ts[k])) {
+		return;
+	}
+	MatcherToken name("`" + ts[k].text + "`", ts[k].offset, TokenType::IDENTIFIER);
+	name.length = ts[k].length;
+	ts[k] = std::move(name);
+}
+
+//! ts[i] after INSERT INTO / OVERWRITE is the keyword TABLE and not a table of that name (INSERT INTO table VALUES (1))
+bool IsInsertTableKeyword(const Tokens &ts, idx_t i) {
+	if (!WordAt(ts, i, "TABLE") || i + 1 >= ts.size()) {
+		return false;
+	}
+	if (OpAt(ts, i + 1, ".") || OpAt(ts, i + 1, "(")) {
+		return false;
+	}
+	auto starts_source = [&](idx_t k) {
+		for (auto word : {"SELECT", "FROM", "WITH", "TABLE", "PARTITION"}) {
+			if (WordAt(ts, k, word)) {
+				return true;
+			}
+		}
+		return WordAt(ts, k, "VALUES") && k + 1 < ts.size() && !OpAt(ts, k + 1, ".") &&
+		       (OpAt(ts, k + 1, "(") || !IsWord(ts[k + 1]));
+	};
+	// (TABLE select SELECT 1 inserts into `select`, TABLE SELECT 1 into `table`)
+	return !starts_source(i + 1) || (!WordAt(ts, i + 1, "WITH") && starts_source(i + 2)) || OpAt(ts, i + 2, ".");
+}
+
+//! Names that the rewrites below would read as the start of a clause or a join: a window (OVER from, WINDOW join AS (...)),
+//! and the relation of LATERAL VIEW, no option in Spark's grammar (explode(a) left AS b)
+void QuoteClauseNames(Tokens &ts) {
+	static const case_insensitive_set_t WORDS = {
+	    "FROM",  "JOIN",  "MINUS",     "LEFT",  "RIGHT", "FULL",   "INNER",  "CROSS",   "NATURAL", "SEMI",  "ANTI",
+	    "ON",    "USING", "UNION",     "WHERE", "GROUP", "ORDER",  "HAVING", "LIMIT",   "WINDOW",  "PIVOT", "UNPIVOT",
+	    "EXCEPT", "SORT", "INTERSECT", "AS",    "CLUSTER", "DISTRIBUTE", "OFFSET", "LATERAL", "QUALIFY",
+	    "OVER"};
+	auto clause_word = [&](idx_t k) { return k < ts.size() && IsWord(ts[k]) && WORDS.count(ts[k].text) > 0; };
+	for (idx_t i = 0; i + 2 < ts.size(); i++) {
+		if (IsWord(ts[i], "OVER") && i > 0 && OpAt(ts, i - 1, ")") && clause_word(i + 1)) {
+			// (count(1) over FROM t: the alias `over`)
+			if (WordAt(ts, i + 2, "FROM") || WordAt(ts, i + 2, "AS") || OpAt(ts, i + 2, ",") || OpAt(ts, i + 2, ")")) {
+				QuoteName(ts, i + 1);
+			}
+		} else if (IsWord(ts[i], "WINDOW") && clause_word(i + 1) && WordAt(ts, i + 2, "AS") && OpAt(ts, i + 3, "(")) {
+			QuoteName(ts, i + 1);
+		} else if (IsWord(ts[i], "LATERAL") && WordAt(ts, i + 1, "VIEW")) {
+			idx_t k = WordAt(ts, i + 2, "OUTER") ? i + 3 : i + 2;
+			while (k < ts.size() && !OpAt(ts, k, "(")) {
+				k++;
+			}
+			if (k >= ts.size()) {
+				return;
+			}
+			k = SkipParens(ts, k);
+			bool last = k + 1 >= ts.size() || OpAt(ts, k + 1, ")");
+			bool join = WordAt(ts, k + 1, "JOIN") || WordAt(ts, k + 1, "OUTER") || WordAt(ts, k + 1, "SEMI") ||
+			            WordAt(ts, k + 1, "ANTI");
+			if (clause_word(k) && !join && (last || clause_word(k + 1))) {
+				QuoteName(ts, k);
+			}
+		}
+	}
+}
+
+//! DEFAULT is a value only where INSERT, UPDATE and MERGE take one for a column; elsewhere in a query it is a name
+//! (SELECT default + 1 FROM t)
+void QuoteDefaultNames(Tokens &ts) {
+	bool any = false;
+	for (idx_t i = 0; !any && i < ts.size(); i++) {
+		any = IsWord(ts[i], "DEFAULT");
+	}
+	if (!any) {
+		return;
+	}
+	idx_t start = 0;
+	if (WordAt(ts, 0, "EXPLAIN")) {
+		for (start = 1; WordAt(ts, start, "EXTENDED") || WordAt(ts, start, "CODEGEN") || WordAt(ts, start, "COST") ||
+		                WordAt(ts, start, "FORMATTED") || WordAt(ts, start, "ANALYZE");
+		     start++) {
+		}
+	}
+	bool writes = false;
+	if (WordAt(ts, start, "CREATE")) {
+		// (a column's DEFAULT comes before the query)
+		while (start < ts.size() && !(WordAt(ts, start, "AS") && (WordAt(ts, start + 1, "SELECT") ||
+		                                                          WordAt(ts, start + 1, "WITH") ||
+		                                                          WordAt(ts, start + 1, "FROM")))) {
+			start++;
+		}
+	} else if (WordAt(ts, start, "INSERT") || WordAt(ts, start, "UPDATE") || WordAt(ts, start, "MERGE")) {
+		writes = true;
+	} else if (!WordAt(ts, start, "SELECT") && !WordAt(ts, start, "WITH") && !WordAt(ts, start, "FROM") &&
+	           !WordAt(ts, start, "VALUES") && !OpAt(ts, start, "(")) {
+		return;
+	} else {
+		for (idx_t k = start; k < ts.size() && !writes; k++) {
+			writes = WordAt(ts, k, "INSERT"); // (WITH ... INSERT INTO, FROM t INSERT INTO)
+		}
+	}
+	vector<idx_t> open;
+	for (idx_t i = start; i < ts.size(); i++) {
+		if (IsOp(ts[i], "(")) {
+			open.push_back(i);
+		} else if (IsOp(ts[i], ")") && !open.empty()) {
+			open.pop_back();
+		}
+		if (!IsWord(ts[i], "DEFAULT") || (i > 0 && OpAt(ts, i - 1, "."))) {
+			continue;
+		}
+		if (OpAt(ts, i + 1, ".")) {
+			// `default.c` of an expression is a column; `default.t`, `default.t.c`, `default.f(...)` have the database
+			// (RewriteQualifiers)
+			if (i > start && i + 2 < ts.size() && !OpAt(ts, i + 3, ".") && !OpAt(ts, i + 3, "(") &&
+			    !GlobalTempAllowed(ts, i) && !EndsOperand(ts, i - 1) && !WordAt(ts, i - 1, "USING") &&
+			    !WordAt(ts, i - 1, "INTO") && !WordAt(ts, i - 1, "TO") && !WordAt(ts, i - 1, "TABLE")) {
+				QuoteName(ts, i);
+			}
+			continue;
+		}
+		if (writes) {
+			bool alone = i + 1 >= ts.size() || ts[i + 1].type != TokenType::OPERATOR || OpAt(ts, i + 1, ",") ||
+			             OpAt(ts, i + 1, ")");
+			bool item = i > 0 && (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ",") || OpAt(ts, i - 1, "=") ||
+			                      WordAt(ts, i - 1, "SELECT"));
+			// the parentheses of a row of VALUES, not of a call or a list of columns
+			bool row = open.empty() || open.back() == 0 || OpAt(ts, open.back() - 1, ",") ||
+			           WordAt(ts, open.back() - 1, "VALUES") || WordAt(ts, open.back() + 1, "SELECT");
+			if (WordAt(ts, i + 1, "VALUES") || (alone && item && row)) {
+				continue;
+			}
+		}
+		QuoteName(ts, i);
+	}
+}
+
 //! End of the clause starting at `i`: the first token at the same nesting depth that starts another clause.
 idx_t ClauseEnd(const Tokens &ts, idx_t i, const vector<const char *> &stop_words) {
 	int64_t depth = 0;
@@ -2516,8 +2693,18 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			Erase(ts, i, i + 1);
 			continue;
 		}
-		// MINUS is EXCEPT
-		if (WordAt(ts, i, "MINUS") && i > 0 &&
+		// MINUS is EXCEPT (x minus FROM t: the alias of x, unless a query FROM t SELECT ... follows)
+		auto from_query = [&](idx_t from) {
+			int64_t depth = 0;
+			for (idx_t k = from; k < ts.size() && depth >= 0; k++) {
+				depth += IsOp(ts[k], "(") ? 1 : IsOp(ts[k], ")") ? -1 : 0;
+				if (depth == 0 && WordAt(ts, k, "SELECT")) {
+					return EndsOperand(ts, from - 2);
+				}
+			}
+			return false;
+		};
+		if (WordAt(ts, i, "MINUS") && i > 0 && (!WordAt(ts, i + 1, "FROM") || from_query(i + 1)) &&
 		    (WordAt(ts, i + 1, "SELECT") || OpAt(ts, i + 1, "(") || WordAt(ts, i + 1, "ALL") ||
 		     WordAt(ts, i + 1, "DISTINCT") || WordAt(ts, i + 1, "FROM") || WordAt(ts, i + 1, "VALUES") ||
 		     WordAt(ts, i + 1, "TABLE") || WordAt(ts, i + 1, "WITH"))) {
@@ -2618,8 +2805,9 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				}
 				return false;
 			};
-			// (a clause word before AS is the relation's name: explode(a) order AS b)
-			if (!is_stop(k) || (k < ts.size() && IsWord(ts[k]) && !WordAt(ts, k, "AS") && WordAt(ts, k + 1, "AS"))) {
+			// (a clause word that is the relation's name is quoted, QuoteClauseNames)
+			if (!is_stop(k)) {
+				QuoteName(ts, k);
 				table_alias.push_back(ts[k]);
 				k++;
 			}
@@ -2633,6 +2821,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					if (!columns.empty()) {
 						columns.emplace_back(",", offset, TokenType::OPERATOR);
 					}
+					QuoteName(ts, k);
 					columns.push_back(ts[k]);
 					k++;
 					if (OpAt(ts, k, ",") && k + 1 < ts.size() &&
@@ -4541,6 +4730,7 @@ thread_local bool explaining = false;
 //! finds the rewritten parentheses (a stack of open groups), a second one writes the result.
 void RewriteRowConstructors(Tokens &ts) {
 	struct Item {
+		//! `as`: the AS, or the name of an item without one
 		idx_t start, end, as;
 	};
 	struct Group {
@@ -4558,11 +4748,32 @@ void RewriteRowConstructors(Tokens &ts) {
 	// the rewritten groups by the index of their opening parenthesis; the VALUES rows by their closing one
 	unordered_map<idx_t, Rewrite> rewrites;
 	unordered_set<idx_t> values_rows;
-	// none without an item `e AS name` before `,` / `)` (most statements): nothing to do
+	// `e name`, an item without AS: its name's index ([start, end) is the item)
+	auto bare_name = [&](idx_t start, idx_t end) {
+		if (end < start + 2 || (!IsWord(ts[end - 1]) && ts[end - 1].type != TokenType::IDENTIFIER) ||
+		    !EndsOperand(ts, end - 2)) {
+			return DConstants::INVALID_INDEX;
+		}
+		static const case_insensitive_set_t UNITS = {
+		    "YEAR",   "YEARS",   "MONTH",  "MONTHS",  "WEEK",        "WEEKS",        "DAY",         "DAYS",        "HOUR",
+		    "HOURS",  "MINUTE",  "MINUTES", "SECOND", "SECONDS",     "MILLISECOND",  "MILLISECONDS", "MICROSECOND", "MICROSECONDS"};
+		int64_t open_cases = 0;
+		bool interval = false;
+		for (idx_t k = start; k + 1 < end; k++) {
+			open_cases += IsWord(ts[k], "CASE") ? 1 : IsWord(ts[k], "END") ? -1 : 0;
+			interval = interval || (IsWord(ts[k], "INTERVAL") && k + 2 < end);
+		}
+		if ((open_cases > 0 && IsWord(ts[end - 1], "END")) || (interval && UNITS.count(ts[end - 1].text))) {
+			return DConstants::INVALID_INDEX;
+		}
+		return end - 1;
+	};
+	// none without an item `e AS name` or `e name` before `,` / `)` (most statements): nothing to do
 	bool alias_item = false;
 	for (idx_t k = 0; !alias_item && k + 2 < ts.size(); k++) {
-		alias_item = ts[k].type == TokenType::KEYWORD && (OpAt(ts, k + 2, ",") || OpAt(ts, k + 2, ")")) &&
-		             IsWord(ts[k], "AS");
+		alias_item = (OpAt(ts, k + 2, ",") || OpAt(ts, k + 2, ")")) &&
+		             (IsWord(ts[k + 1]) || ts[k + 1].type == TokenType::IDENTIFIER) &&
+		             (IsWord(ts[k], "AS") || EndsOperand(ts, k));
 	}
 	if (!alias_item) {
 		return;
@@ -4581,6 +4792,10 @@ void RewriteRowConstructors(Tokens &ts) {
 			     WordAt(ts, i - 1, "THEN") || WordAt(ts, i - 1, "ELSE") || WordAt(ts, i - 1, "AND") ||
 			     WordAt(ts, i - 1, "OR") || WordAt(ts, i - 1, "NOT") || WordAt(ts, i - 1, "WHERE") ||
 			     WordAt(ts, i - 1, "ON") || WordAt(ts, i - 1, "HAVING"));
+			// (CREATE TABLE or (a INT, b INT), INSERT INTO db.on (a, b): the columns of a table of that name)
+			group.eligible = group.eligible && !(i > 1 && (WordAt(ts, i - 2, "TABLE") || WordAt(ts, i - 2, "EXISTS") ||
+			                                               WordAt(ts, i - 2, "INTO") || WordAt(ts, i - 2, "VIEW") ||
+			                                               (IsWord(ts[i - 1]) && OpAt(ts, i - 2, "."))));
 			stack.push_back(std::move(group));
 			continue;
 		}
@@ -4590,6 +4805,11 @@ void RewriteRowConstructors(Tokens &ts) {
 		auto &top = stack.back();
 		if (IsOp(ts[i], ",")) {
 			if (top.eligible) {
+				// (the parameters of a lambda are no items)
+				if (top.item_as == DConstants::INVALID_INDEX && !OpAt(ts, SkipParens(ts, top.open), "->")) {
+					top.item_as = bare_name(top.item_start, i);
+					top.aliased = top.aliased || top.item_as != DConstants::INVALID_INDEX;
+				}
 				top.items.push_back({top.item_start, i, top.item_as});
 			}
 			top.item_start = i + 1;
@@ -4600,10 +4820,19 @@ void RewriteRowConstructors(Tokens &ts) {
 			top.aliased = true;
 		} else if (IsOp(ts[i], ")")) {
 			if (top.eligible) {
+				// (the parameters of a lambda are no items)
+				if (top.item_as == DConstants::INVALID_INDEX && !OpAt(ts, SkipParens(ts, top.open), "->")) {
+					top.item_as = bare_name(top.item_start, i);
+					top.aliased = top.aliased || top.item_as != DConstants::INVALID_INDEX;
+				}
 				top.items.push_back({top.item_start, i, top.item_as});
 			}
 			auto open = top.open;
 			// a row of VALUES: after VALUES, or after `,` following a row of the same VALUES
+			// (as in x IN (row, ...), which compares the rows by position)
+			bool compared = WordAt(ts, i + 1, "IN") || (WordAt(ts, i + 1, "NOT") && WordAt(ts, i + 2, "IN")) ||
+			                (stack.size() >= 2 && stack[stack.size() - 2].open > 0 &&
+			                 WordAt(ts, stack[stack.size() - 2].open - 1, "IN"));
 			bool values_row = WordAt(ts, open - 1, "VALUES") ||
 			                  (open >= 2 && OpAt(ts, open - 1, ",") && OpAt(ts, open - 2, ")") &&
 			                   values_rows.count(open - 2));
@@ -4611,7 +4840,7 @@ void RewriteRowConstructors(Tokens &ts) {
 				values_rows.insert(i);
 			}
 			if (top.eligible && top.aliased && top.items.size() >= 2) {
-				rewrites[open] = Rewrite {values_row, std::move(top.items)};
+				rewrites[open] = Rewrite {values_row || compared, std::move(top.items)};
 			}
 			stack.pop_back();
 		}
@@ -4632,7 +4861,7 @@ void RewriteRowConstructors(Tokens &ts) {
 			idx_t expr_end = item.as == DConstants::INVALID_INDEX ? item.end : item.as;
 			if (item.as != DConstants::INVALID_INDEX) {
 				skip.insert(item.as);
-				skip.insert(item.as + 1);
+				skip.insert(item.end - 1);
 			}
 			if (rewrite.values_row) {
 				continue;
@@ -4644,7 +4873,7 @@ void RewriteRowConstructors(Tokens &ts) {
 				        !WordAt(ts, k, "NULL"));
 			};
 			if (item.as != DConstants::INVALID_INDEX) {
-				name = LiteralText(ts[item.as + 1]);
+				name = LiteralText(ts[item.end - 1]);
 			} else if (expr_end > item.start && named_token(expr_end - 1) &&
 			           (expr_end - 1 == item.start || OpAt(ts, expr_end - 2, "."))) {
 				name = LiteralText(ts[expr_end - 1]);
@@ -4771,9 +5000,16 @@ bool InLambdaParameters(const Tokens &ts, idx_t i) {
 //! ts[i], the word JOIN, is a name (Spark reserves none: SELECT join FROM t): no relation ends before it, or none starts
 //! after it
 bool JoinIsName(const Tokens &ts, idx_t i) {
+	// (FROM by JOIN t: the word before it is the relation)
+	bool after_relation = i >= 2 && (WordAt(ts, i - 2, "FROM") || WordAt(ts, i - 2, "JOIN")) && IsWord(ts[i - 1]) &&
+	                      !(i >= 3 && WordAt(ts, i - 3, "AS"));
+	if (!after_relation && i > 0 &&
+	    (WordAt(ts, i - 1, "OVER") || (WordAt(ts, i - 1, "WINDOW") && WordAt(ts, i + 1, "AS")))) {
+		return true;
+	}
 	for (auto word : {"SELECT", "FROM", "AS", "BY", "WHERE", "AND", "OR", "NOT", "TABLE", "VIEW", "INTO", "UPDATE", "COLUMN",
 	                  "HAVING", "ON", "WHEN", "THEN", "ELSE", "BETWEEN", "DISTINCT", "WITH"}) {
-		if (i > 0 && WordAt(ts, i - 1, word)) {
+		if (i > 0 && !after_relation && WordAt(ts, i - 1, word)) {
 			return true;
 		}
 	}
@@ -4789,6 +5025,9 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	RewriteRowConstructors(ts);
 	RewriteFromGenerators(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
+		if (WordAt(ts, i, "ARRAY") && IsArrayElement(ts, i)) {
+			QuoteName(ts, i);
+		}
 		// IDENTIFIER('name'): the identifier the constant string names
 		// LATERAL (SELECT *) without FROM: a marked star; the grammar drops the item (DropLateralStars)
 		// (only as a later item of a comma list, without an alias: the grammar drops such an item)
@@ -4954,10 +5193,8 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 		// and only where a relation follows: in SELECT a FROM from it is the table
 		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "FROM") && i > 0 && i + 2 < ts.size() && !IsEnd(ts[i + 2]) &&
 		    (IsWord(ts[i + 2]) || ts[i + 2].type == TokenType::IDENTIFIER || IsOp(ts[i + 2], "(")) &&
-		    (OpAt(ts, i - 1, ")") || ts[i - 1].type == TokenType::IDENTIFIER ||
-		     ts[i - 1].type == TokenType::STRING_LITERAL || ts[i - 1].type == TokenType::NUMBER_LITERAL ||
-		     (IsWord(ts[i - 1]) && !WordAt(ts, i - 1, "SELECT") && !WordAt(ts, i - 1, "DISTINCT") &&
-		      !WordAt(ts, i - 1, "ALL") && !WordAt(ts, i - 1, "DELETE") && !WordAt(ts, i - 1, "AS")))) {
+		    (EndsOperand(ts, i - 1) ||
+		     (WordAt(ts, i - 1, "FROM") && i >= 2 && !WordAt(ts, i - 2, "AS") && !EndsOperand(ts, i - 2)))) {
 			Tokens alias = Lex("AS", ts[i].offset);
 			alias.emplace_back("\"" + ts[i].text + "\"", ts[i].offset, TokenType::IDENTIFIER);
 			alias.back().length = ts[i].length;
@@ -6252,7 +6489,8 @@ void StrictSparkSyntax(Tokens &ts) {
 			                      name, name);
 		}
 		// `[`: Spark has no array literal (a subscript follows an operand)
-		if (OpAt(ts, i, "[") && !(i > 0 && (OpAt(ts, i - 1, ")") || OpAt(ts, i - 1, "]") ||
+		if (OpAt(ts, i, "[") && !(i > 0 && WordAt(ts, i - 1, "ARRAY") && IsArrayElement(ts, i - 1)) &&
+		    !(i > 0 && (OpAt(ts, i - 1, ")") || OpAt(ts, i - 1, "]") ||
 		                                    ts[i - 1].type == TokenType::STRING_LITERAL ||
 		                                    (ts[i - 1].type == TokenType::IDENTIFIER && !expression_start(i - 1)) ||
 		                                    (ts[i - 1].type == TokenType::KEYWORD && !expression_start(i - 1))))) {
@@ -6429,7 +6667,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 		}
 		if (WordAt(ts, 0, "INSERT") && (WordAt(ts, 1, "INTO") || WordAt(ts, 1, "OVERWRITE"))) {
-			idx_t k = WordAt(ts, 2, "TABLE") ? 3 : 2;
+			idx_t k = IsInsertTableKeyword(ts, 2) ? 3 : 2;
 			idx_t after = k;
 			bool named = !RelationName(ts, after).empty();
 			if (OpAt(ts, after, "(")) {
@@ -6604,7 +6842,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// INSERT INTO TABLE t of the explained statement (the INSERT rewrite below sees only
 		// statements that start with INSERT)
-		if (WordAt(ts, start, "INSERT") && WordAt(ts, start + 1, "INTO") && WordAt(ts, start + 2, "TABLE")) {
+		if (WordAt(ts, start, "INSERT") && WordAt(ts, start + 1, "INTO") && IsInsertTableKeyword(ts, start + 2)) {
 			Erase(ts, start + 2, start + 3);
 		}
 		auto reject = [&](idx_t i) {
@@ -6803,7 +7041,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				// TIMESTAMP_NTZ columns keep their type (a TIMESTAMP alias) so unix_timestamp reads them as UTC (the
 				// type probe gets the alias from the grammar's TIMESTAMP_NTZ type, TransformTypeAlias, as well)
-				if (!type_probe && depth == 1 && IsWord(ts[k], "TIMESTAMP_NTZ")) {
+				if (!type_probe && depth == 1 && IsWord(ts[k], "TIMESTAMP_NTZ") && !OpAt(ts, k - 1, "(") &&
+				    !OpAt(ts, k - 1, ",")) {
 					Replace(ts, k, k + 1, Lex("system . spark . spark_timestamp_ntz", ts[k].offset));
 				}
 				// VARCHAR(n) columns: values longer than n (after trimming trailing spaces) are EXCEED_LIMIT_LENGTH
@@ -6860,7 +7099,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		return true;
 	}
 	// ---- DROP TABLE ... PURGE (no trash here) ----
-	if (WordAt(ts, 0, "DROP") && WordAt(ts, 1, "TABLE") && WordAt(ts, ts.size() - 1, "PURGE")) {
+	if (WordAt(ts, 0, "DROP") && WordAt(ts, 1, "TABLE") && WordAt(ts, ts.size() - 1, "PURGE") &&
+	    ts.size() > (WordAt(ts, 2, "IF") && WordAt(ts, 3, "EXISTS") ? 5 : 3) && !OpAt(ts, ts.size() - 2, ".")) {
 		ts.pop_back();
 	}
 	// ---- USE DATABASE | NAMESPACE db ----
@@ -7158,8 +7398,11 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			return false;
 		}
 		idx_t i = 2;
-		if (WordAt(ts, i, "TABLE")) {
+		if (IsInsertTableKeyword(ts, i)) {
 			Erase(ts, i, i + 1);
+		}
+		if (WordAt(ts, i, "FROM") || WordAt(ts, i, "TABLE") || WordAt(ts, i, "SELECT") || WordAt(ts, i, "VALUES")) {
+			QuoteName(ts, i);
 		}
 		idx_t name_start = i;
 		while (i + 1 < ts.size() && OpAt(ts, i + 1, ".")) {
@@ -7629,7 +7872,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			// ADD [COLUMN] c TYPE ... FIRST | AFTER x: a v1 table appends the column whatever the position says
 			if (WordAt(ts, ts.size() - 1, "FIRST")) {
 				ts.pop_back();
-			} else if (ts.size() >= 2 && WordAt(ts, ts.size() - 2, "AFTER")) {
+			} else if (ts.size() >= name_end + (WordAt(ts, name_end + 1, "COLUMN") ? 6 : 5) &&
+			           WordAt(ts, ts.size() - 2, "AFTER")) {
 				ts.erase(ts.end() - 2, ts.end());
 			}
 		}
@@ -7671,7 +7915,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					// a position (FIRST / AFTER c): a v1 table appends the column whatever it says
 					if (!column.empty() && WordAt(column, column.size() - 1, "FIRST")) {
 						column.pop_back();
-					} else if (column.size() >= 2 && WordAt(column, column.size() - 2, "AFTER")) {
+					} else if (column.size() >= 4 && WordAt(column, column.size() - 2, "AFTER")) {
 						column.erase(column.end() - 2, column.end());
 					}
 					result.insert(result.end(), column.begin(), column.end());
@@ -8537,6 +8781,8 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 					QuotedNameChains(statement);
 				}
 			}
+			QuoteClauseNames(statement);
+			QuoteDefaultNames(statement);
 			if (strict) {
 				// once per statement, on the tokens as written (before literals and grammar forms are rewritten)
 				StrictSparkSyntax(statement);
