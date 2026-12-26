@@ -324,6 +324,38 @@ void SparkApplyCreateMeta(CreateInfo &info, const vector<pair<string, string>> &
 	}
 }
 
+//! spark_strict: a data source name (DataSource.lookupDataSource, a Spark distribution without extra packages). The
+//! lenient dialect keeps a table of an unknown source, so that `USING delta` runs on DuckDB's storage
+void SparkCheckDataSource(const string &provider) {
+	auto name = StringUtil::Lower(provider);
+	static const unordered_set<string> SOURCES = {"parquet", "orc",  "csv",    "json",   "text",    "binaryfile",
+	                                              "noop",    "rate", "libsvm", "socket", "console", "image",
+	                                              "rate-micro-batch"};
+	if (SOURCES.count(name) || StringUtil::StartsWith(provider, "org.apache.spark.") ||
+	    provider == "com.databricks.spark.csv") {
+		return;
+	}
+	if (name == "jdbc") {
+		throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: a table of another database (USING "
+		                      "jdbc): out of scope of the Spark dialects "
+		                      "(docs/plans/full-parity-then-performance.md, section 2).");
+	}
+	if (name == "avro" || provider == "com.databricks.spark.avro") {
+		throw ParserException("[_LEGACY_ERROR_TEMP_1139] Failed to find data source: %s. Avro is built-in but external "
+		                      "data source module since Spark 2.4. Please deploy the application as per the deployment "
+		                      "section of Apache Avro Data Source Guide.",
+		                      provider);
+	}
+	if (name == "kafka") {
+		throw ParserException("[_LEGACY_ERROR_TEMP_1140] Failed to find data source: %s. Please deploy the application "
+		                      "as per the deployment section of Structured Streaming + Kafka Integration Guide.",
+		                      provider);
+	}
+	throw ParserException("[DATA_SOURCE_NOT_FOUND] Failed to find the data source: %s. Please find packages at "
+	                      "`https://spark.apache.org/third-party-projects.html`.",
+	                      provider);
+}
+
 //===----------------------------------------------------------------------===//
 // Tables with a LOCATION (or OPTIONS (path ...)): Spark reads and writes the files there, which the dialects do not
 // (plan section 2, D1). The definition is kept for SHOW CREATE TABLE, DESCRIBE, ...; the data is never the empty table
@@ -358,6 +390,23 @@ static bool HasDataFiles(FileSystem &fs, const string &path, idx_t depth = 0) {
 	return found;
 }
 
+//! Whether files exist at a LOCATION: a local path (`/x`, `file:/x`, `file:///x`); the files of another file system are
+//! not looked at (nothing reads them)
+static bool LocationHasFiles(ClientContext &context, const string &location) {
+	auto path = StringUtil::StartsWith(location, "file:/") ? location.substr(5) : location;
+	if (!StringUtil::StartsWith(path, "/")) {
+		return false;
+	}
+	while (StringUtil::StartsWith(path, "//")) {
+		path = path.substr(1);
+	}
+	try {
+		return HasDataFiles(FileSystem::GetFileSystem(context), path);
+	} catch (const std::exception &) {
+		return false; // no access (enable_external_access, permissions)
+	}
+}
+
 static void CheckLocationTable(optional_ptr<const CatalogEntry> table) {
 	if (table && table->type == CatalogType::TABLE_ENTRY && table->tags.find("spark.location") != table->tags.end()) {
 		ThrowLocationTable("reading or writing the file-based table `" + table->name.GetIdentifierName() +
@@ -379,22 +428,7 @@ static void CheckLocationCreate(ClientContext &context, LogicalCreateTable &crea
 	if (!create.children.empty()) {
 		ThrowLocationTable("CREATE TABLE ... LOCATION ... AS SELECT (writing files)");
 	}
-	// a local path; the files of another file system are not looked at (the table cannot be read either way)
-	auto path = location->second;
-	if (!StringUtil::StartsWith(path, "file:/")) {
-		return;
-	}
-	path = path.substr(5);
-	while (StringUtil::StartsWith(path, "//")) {
-		path = path.substr(1);
-	}
-	bool data = false;
-	try {
-		data = HasDataFiles(FileSystem::GetFileSystem(context), path);
-	} catch (const std::exception &) {
-		// no access (enable_external_access, permissions)
-	}
-	if (data) {
+	if (LocationHasFiles(context, location->second)) {
 		ThrowLocationTable("CREATE TABLE over the existing files of " + location->second);
 	}
 }
@@ -1571,23 +1605,33 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 		auto &name = arg(1);
 		auto side = SideTableFor(name);
 		auto id = "system.spark.spark_entry_id(" + SparkSqlString(name) + ", 'relation')";
+		bool add = kind == "add_partitions";
+		// arguments: table, IF [NOT] EXISTS, the partitions' specs (ADD: spec, location, spec, location, ...)
+		const idx_t step = add ? 2 : 1;
+		vector<string> checks;
 		if (arg(2) != "1") {
 			// without IF [NOT] EXISTS: PARTITIONS_ALREADY_EXIST / PARTITIONS_NOT_FOUND
-			vector<string> checks;
-			for (idx_t i = 3; i < args.size(); i++) {
+			for (idx_t i = 3; i < args.size(); i += step) {
 				checks.push_back("system.spark.spark_check_partition(" + SparkSqlString(name) + ", " +
-				                 SparkSqlString(args[i]) + ", " + (kind == "add_partitions" ? "false" : "true") + ")");
+				                 SparkSqlString(args[i]) + ", " + (add ? "false" : "true") + ")");
 			}
+		}
+		for (idx_t i = 4; add && i < args.size(); i += step) {
+			if (!args[i].empty()) {
+				checks.push_back("system.spark.spark_check_partition_location(" + SparkSqlString(args[i]) + ")");
+			}
+		}
+		if (!checks.empty()) {
 			statements.push_back("SET VARIABLE __spark_check = " + StringUtil::Join(checks, " AND "));
 			statements.push_back("RESET VARIABLE __spark_check");
 		}
 		EnsureSideTable(statements, side);
 		vector<pair<string, string>> specs;
-		for (idx_t i = 3; i < args.size(); i++) {
+		for (idx_t i = 3; i < args.size(); i += step) {
 			specs.emplace_back(PartitionKey(args[i]), "1");
 		}
 		auto check = "system.spark.spark_check_partition_spec(" + SparkSqlString(name) + ", k)";
-		if (kind == "add_partitions") {
+		if (add) {
 			statements.push_back(InsertRows(side, id, "partition", specs, false, check));
 		} else {
 			statements.push_back(InsertRows(side, id, "partition", specs, true, check));
@@ -1744,6 +1788,16 @@ static unique_ptr<Expression> CheckPartitionSpecBind(FunctionBindExpressionInput
 		                      "`spark_catalog`.`%s`.`%s`.",
 		                      SparkDatabaseName(entry->ParentSchema().name.GetIdentifierName()),
 		                      entry->name.GetIdentifierName());
+	}
+	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+}
+
+//! spark_check_partition_location(location): ALTER TABLE ... ADD PARTITION ... LOCATION over existing files would add
+//! their rows to the table in Spark
+static unique_ptr<Expression> CheckPartitionLocationBind(FunctionBindExpressionInput &input) {
+	auto location = ConstantArgument(input, 0);
+	if (LocationHasFiles(input.context, location)) {
+		ThrowLocationTable("ADD PARTITION over the existing files of " + location);
 	}
 	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 }
@@ -2513,6 +2567,7 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	constant_helper("spark_check_partition", {varchar, varchar, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
 	                CheckPartitionBind);
 	constant_helper("spark_check_partition_spec", {varchar, varchar}, LogicalType::BOOLEAN, CheckPartitionSpecBind);
+	constant_helper("spark_check_partition_location", {varchar}, LogicalType::BOOLEAN, CheckPartitionLocationBind);
 	ScalarFunction check_unset(Identifier("spark_check_unset"), {PropsType(), varchar, varchar}, LogicalType::BOOLEAN,
 	                           CheckUnsetFunction);
 	check_unset.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);

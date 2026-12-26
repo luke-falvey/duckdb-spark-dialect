@@ -433,8 +433,8 @@ rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dia
 - file-based tables (`USING parquet ... LOCATION`, `LOAD DATA`, `INSERT OVERWRITE DIRECTORY`, a temporary view over
   files). `CREATE TABLE` raises where the `LOCATION` or `path` has files, with `AS SELECT` and without a column list;
   over a new location it stores the definition (for `SHOW CREATE TABLE`, `DESCRIBE`, ...), and reading or writing the
-  table raises;
-- Hive tables and SerDes;
+  table raises. `ALTER TABLE ... ADD PARTITION ... LOCATION` raises where the location has files;
+- Hive tables (`STORED AS`, `USING hive`) and SerDes;
 - JVM UDFs (`CREATE FUNCTION ... USING JAR`, `ADD JAR`);
 - script `TRANSFORM`.
 
@@ -442,7 +442,8 @@ rounds a computed one through a double (9.99999999999999999 is 9 or 10); the dia
 `spark_strict` and run as DuckDB's in the lenient dialect.
 
 **Leniency by design.** The lenient `spark` dialect accepts DuckDB SQL, and many statements Spark's analyzer rejects
-(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability.
+(implicit casts, DuckDB functions and syntax). `CREATE TABLE ... USING` a data source Spark does not include (`delta`,
+`iceberg`, ...) makes an ordinary table. Use `spark_strict` to check portability.
 
 The rule (owner decision D11): the lenient dialect rejects, with Spark's error class, only the statements whose lenient
 result would mislead a Spark user. Everything else Spark rejects, it accepts. The rejected shapes are listed in
