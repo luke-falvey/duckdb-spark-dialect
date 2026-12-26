@@ -307,7 +307,7 @@ reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script T
 file = "grammar_audit.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [131, 133, 183]
+cases = [133, 183]
 
 [[xfail]]
 id = "strict-double-quoted-relation"
