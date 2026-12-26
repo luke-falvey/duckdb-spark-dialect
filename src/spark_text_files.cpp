@@ -139,13 +139,29 @@ public:
 		}
 		if (!options.encoding.empty()) {
 			buffer = SparkDecodeText(buffer, options.encoding);
+		} else if (options.json && buffer.size() >= 2) {
+			// (Jackson detects UTF-16 and UTF-32 by the mark or the first characters)
+			auto mark = [&](const char *bytes, idx_t size) { return buffer.compare(0, size, bytes, size) == 0; };
+			auto zeros = [&](idx_t i) { return i < buffer.size() && buffer[i] == 0; };
+			string charset = mark("\xFF\xFE\0\0", 4) || (zeros(1) && zeros(2) && zeros(3))   ? "UTF-32LE"
+			                 : mark("\0\0\xFE\xFF", 4) || (zeros(0) && zeros(1) && zeros(2)) ? "UTF-32BE"
+			                 : mark("\xFF\xFE", 2) || zeros(1)                              ? "UTF-16LE"
+			                 : mark("\xFE\xFF", 2) || zeros(0)                              ? "UTF-16BE"
+			                                                                             : "";
+			if (!charset.empty()) {
+				buffer = SparkDecodeText(buffer, charset);
+				SkipMark();
+				buffer.erase(0, position);
+				position = 0;
+			}
 		}
 		return buffer;
 	}
 
 	//! The next line. It stays valid until the next call
 	bool Next(string_t &line) {
-		if (!options.encoding.empty() && StringUtil::StartsWith(options.encoding, "UTF") && !ended) {
+		if (!options.encoding.empty() && StringUtil::StartsWith(options.encoding, "UTF") && !started) {
+			started = true;
 			Whole(true);
 		}
 		if (!started) {
@@ -377,6 +393,9 @@ struct RecordScanGlobal : public GlobalTableFunctionState {
 unique_ptr<GlobalTableFunctionState> RecordScanInit(ClientContext &, TableFunctionInitInput &input) {
 	auto &data = input.bind_data->Cast<RecordScanData>();
 	if (!data.error.empty()) {
+		if (StringUtil::StartsWith(data.error, "[INTERNAL_ERROR]")) {
+			throw BinderException(data.error); // (Spark's, not DuckDB's: the database stays usable)
+		}
 		throw InvalidInputException(data.error);
 	}
 	auto result = make_uniq<RecordScanGlobal>();
@@ -393,7 +412,7 @@ unique_ptr<GlobalTableFunctionState> RecordScanInit(ClientContext &, TableFuncti
 		}
 	}
 	if (data.options->json && result->corrupt && result->required.empty()) {
-		throw BinderException("[UNSUPPORTED_FEATURE.QUERY_ONLY_CORRUPT_RECORD_COLUMN] Since Spark 2.3, the queries from raw "
+		throw BinderException("[_LEGACY_ERROR_TEMP_1285] Since Spark 2.3, the queries from raw "
 		                      "JSON/CSV files are disallowed when the referenced columns only include the internal corrupt "
 		                      "record column (named _corrupt_record by default).");
 	}
@@ -1214,7 +1233,7 @@ child_list_t<LogicalType> SparkRecordSchema(ClientContext &context, const string
 void SparkCheckRecordTypes(const string &format, const child_list_t<LogicalType> &schema) {
 	for (auto &column : schema) {
 		auto &type = column.second;
-		bool supported = format == "text"  ? type.id() == LogicalTypeId::VARCHAR
+		bool supported = format == "text"  ? type == LogicalType::VARCHAR
 		                 : format == "csv" ? !type.IsNested() && type.id() != LogicalTypeId::BLOB
 		                                   : true;
 		if (!supported) {

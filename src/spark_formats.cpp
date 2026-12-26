@@ -658,18 +658,46 @@ public:
 		if (!executor) {
 			Bind();
 		}
-		vector<string> texts(pending.begin(), pending.end());
+		vector<string> texts, instants;
+		for (auto &text : pending) {
+			(IsInstant(text) ? instants : texts).push_back(text);
+		}
 		pending.clear();
+		if (!instants.empty() && !instant_executor) {
+			instant_bound = Lenient();
+			instant_executor = make_uniq<ExpressionExecutor>(context, *instant_bound);
+		}
+		Evaluate(*executor, texts, 0);
+		if (!instants.empty()) {
+			Evaluate(*instant_executor, instants, 1);
+		}
+		if (normalizer) {
+			// the later documents of the chunk read their plain strings with the tables again
+			normalizer = make_uniq<SparkWallNormalizer>(context, zone_name);
+		}
+	}
+
+	//! the text of an instant (ISO with its zone), read without the format option
+	static string InstantText(const string &iso) {
+		return "\x01" + iso;
+	}
+
+private:
+	static bool IsInstant(const string &text) {
+		return !text.empty() && text[0] == '\x01';
+	}
+
+	void Evaluate(ExpressionExecutor &expression, const vector<string> &texts, idx_t skip) {
 		for (idx_t start = 0; start < texts.size(); start += STANDARD_VECTOR_SIZE) {
 			idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, texts.size() - start);
 			chunk.Reset();
 			auto data = FlatVector::GetDataMutable<string_t>(chunk.data[0]);
 			for (idx_t i = 0; i < count; i++) {
-				data[i] = StringVector::AddString(chunk.data[0], texts[start + i]);
+				data[i] = StringVector::AddString(chunk.data[0], texts[start + i].substr(skip));
 			}
 			chunk.SetCardinality(count);
 			Vector out(LogicalType::TIMESTAMP, count);
-			executor->ExecuteExpression(chunk, out);
+			expression.ExecuteExpression(chunk, out);
 			UnifiedVectorFormat out_data;
 			out.ToUnifiedFormat(count, out_data);
 			auto values = UnifiedVectorFormat::GetData<timestamp_t>(out_data);
@@ -683,13 +711,8 @@ public:
 				results[texts[start + i]] = std::move(result);
 			}
 		}
-		if (normalizer) {
-			// the later documents of the chunk read their plain strings with the tables again
-			normalizer = make_uniq<SparkWallNormalizer>(context, zone_name);
-		}
 	}
 
-private:
 	const string *Lookup(const string &text) {
 		auto found = results.find(text);
 		if (found == results.end()) {
@@ -702,6 +725,9 @@ private:
 
 	//! whether the text is plain and outside a gap: read without the expression (Direct())
 	bool Plain(const string &text) {
+		if (IsInstant(text)) {
+			return false;
+		}
 		int64_t wall;
 		if (format.empty()) {
 			if (!PlainIsoWall(text, wall)) {
@@ -756,14 +782,18 @@ private:
 		return &scratch;
 	}
 
+	ExprP Lenient() {
+		vector<ExprP> args;
+		args.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0));
+		args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::TIMESTAMP)));
+		FunctionBinder binder(context);
+		return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+	}
+
 	void Bind() {
 		auto reference = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0);
 		if (format.empty()) {
-			vector<ExprP> args;
-			args.push_back(std::move(reference));
-			args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::TIMESTAMP)));
-			FunctionBinder binder(context);
-			bound = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+			bound = Lenient();
 		} else {
 			bound = ParseWithFormat(context, std::move(reference), format, LogicalType::TIMESTAMP, false, fallback);
 		}
@@ -784,8 +814,8 @@ private:
 	ClientContext &context;
 	string format;
 	bool fallback;
-	ExprP bound;
-	unique_ptr<ExpressionExecutor> executor;
+	ExprP bound, instant_bound;
+	unique_ptr<ExpressionExecutor> executor, instant_executor;
 	DataChunk chunk;
 	std::unordered_set<string> pending;
 	struct Result {
@@ -808,8 +838,9 @@ struct SparkJsonSanitizer {
 	NestedTimestampReader *nested = nullptr;
 	bool top_struct = false;
 	vector<string> path;
-	bool NestedLeaf() const {
-		return context && path.size() > (top_struct ? 1 : 0);
+	//! a datetime value converted here: below a top-level field, or a top-level field with a format option
+	bool NestedLeaf(const string &format) const {
+		return context && (path.size() > (top_struct ? 1 : 0) || !format.empty());
 	}
 	bool NtzLeaf() const {
 		string text;
@@ -1006,7 +1037,11 @@ struct SparkJsonSanitizer {
 						p = save;
 					}
 				}
-				AppendUtf8(out, cp);
+				if (cp >= 0xD800 && cp <= 0xDFFF) {
+					out += '?'; // (half a pair: Java writes it so)
+				} else {
+					AppendUtf8(out, cp);
+				}
 				break;
 			}
 			default:
@@ -1366,6 +1401,38 @@ struct SparkJsonSanitizer {
 		AppendJsonString(out, date ? Date::ToString(Timestamp::GetDate(parsed)) : Timestamp::ToString(parsed));
 		return true;
 	}
+	//! a number for a TIMESTAMP: seconds since the epoch (getLongValue * 1000000)
+	bool EpochSeconds(string &out) {
+		int64_t seconds;
+		if (!TryCast::Operation(string_t(ReadNumber()), seconds)) {
+			return false;
+		}
+		timestamp_t instant(int64_t(uint64_t(seconds) * uint64_t(1000000)));
+		auto iso = Timestamp::ToString(instant) + "Z";
+		if (!NestedLeaf(ts_format)) {
+			AppendJsonString(out, iso); // (converted with the other texts of the column)
+			return true;
+		}
+		if (nested) {
+			auto json = nested->Read(NestedTimestampReader::InstantText(iso));
+			out += json ? *json : string();
+			return json != nullptr;
+		}
+		// a fixed offset (SanitizeJsonKernel's `direct`): GMT+hh:mm[:ss], or UTC
+		Value zone;
+		string canonical;
+		if (context->TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull() &&
+		    SparkParseZoneOffset(zone.ToString(), canonical) == ZoneOffsetForm::VALID) {
+			auto sign = canonical.find_first_of("+-");
+			auto digits = [&](idx_t at) {
+				return sign != string::npos && canonical.size() > sign + at + 1 ? std::stoi(canonical.substr(sign + at, 2)) : 0;
+			};
+			int64_t offset = digits(1) * 3600 + digits(4) * 60 + digits(7);
+			instant.value += (sign != string::npos && canonical[sign] == '-' ? -offset : offset) * 1000000;
+		}
+		AppendJsonString(out, Timestamp::ToString(instant));
+		return true;
+	}
 	//! read a value for a field of `type`, write what json_transform should convert; false: Spark's value is NULL
 	bool Convert(const LogicalType &type, string &out, idx_t depth) {
 		if (depth > MAX_DEPTH) {
@@ -1588,7 +1655,7 @@ struct SparkJsonSanitizer {
 		case LogicalTypeId::DATE:
 		case LogicalTypeId::BLOB:
 			if (token == Token::STRING) {
-				if (type.id() == LogicalTypeId::DATE && NestedLeaf() && !date_format.empty()) {
+				if (type.id() == LogicalTypeId::DATE && NestedLeaf(date_format) && !date_format.empty()) {
 					return NestedDatetime(true, false, out);
 				}
 				Raw(out, depth);
@@ -1597,14 +1664,17 @@ struct SparkJsonSanitizer {
 			break;
 		case LogicalTypeId::TIMESTAMP:
 		case LogicalTypeId::TIMESTAMP_TZ:
-			if (type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf() && NtzLeaf()) {
+			if (type.id() == LogicalTypeId::TIMESTAMP && NtzLeaf() && NestedLeaf(ntz_format)) {
 				if (token == Token::STRING) {
 					return NestedDatetime(false, true, out);
 				}
 				break;
 			}
-			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf()) {
+			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && !NtzLeaf() && NestedLeaf(ts_format)) {
 				return NestedDatetime(false, false, out);
+			}
+			if (token == Token::INT && type.id() == LogicalTypeId::TIMESTAMP) {
+				return EpochSeconds(out);
 			}
 			if (token == Token::STRING || token == Token::INT) {
 				Raw(out, depth);
@@ -2018,35 +2088,6 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	return make_uniq<BoundCaseExpression>(std::move(valid), std::move(row), make_uniq<BoundConstantExpression>(Value(type)));
 }
 
-//! from_json FAILFAST: a DATE / TIMESTAMP field read with a format option whose text does not parse (the pattern does
-//! not match it, or the formatter rejects the pattern) makes the record malformed (Spark expert, live 3.5.10)
-void MalformedIfUnparsedKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	UnifiedVectorFormat parsed, text;
-	args.data[0].ToUnifiedFormat(args.size(), parsed);
-	args.data[1].ToUnifiedFormat(args.size(), text);
-	for (idx_t i = 0; i < args.size(); i++) {
-		if (text.validity.RowIsValid(text.sel->get_index(i)) && !parsed.validity.RowIsValid(parsed.sel->get_index(i))) {
-			throw InvalidInputException(
-			    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: "
-			    "[null].\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option "
-			    "'mode' as 'PERMISSIVE'.");
-		}
-	}
-	result.Reference(args.data[0]);
-}
-
-ExprP MalformedIfUnparsed(ClientContext &context, ExprP parsed, ExprP text) {
-	auto type = parsed->GetReturnType();
-	ScalarFunction function(Identifier("spark_json_malformed_if_unparsed"), {type, LogicalType::VARCHAR}, type,
-	                        MalformedIfUnparsedKernel);
-	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	function.SetFallible();
-	vector<ExprP> args;
-	args.push_back(std::move(parsed));
-	args.push_back(std::move(text));
-	return BindSparkKernel(context, std::move(function), std::move(args));
-}
-
 ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
 		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `from_json` requires [2, 3] parameters but the "
@@ -2124,40 +2165,20 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 	auto is_ntz = [&](const Identifier &name) {
 		return std::find(mode.ntz_fields.begin(), mode.ntz_fields.end(), name.GetIdentifierName()) != mode.ntz_fields.end();
 	};
-	// the format option of a field: TIMESTAMP_NTZ fields read timestampNTZFormat only, never timestampFormat
-	auto format_of = [&](const Identifier &name, const LogicalType &field_type) {
-		return field_type.id() == LogicalTypeId::DATE ? date_format : is_ntz(name) ? ntz_format : ts_format;
-	};
 	// a DATE / TIMESTAMP field without a format option is read by Spark's DefaultDateFormatter / DefaultTimestampFormatter:
 	// the lenient string conversion, then the strict yyyy-MM-dd / yyyy-MM-dd HH:mm:ss pattern, which raises
-	// PARSE_DATETIME_BY_NEW_PARSER where only the legacy parser reads the text (and rolls 2024-02-30 over under LEGACY)
-	bool default_fields = false;
+	// PARSE_DATETIME_BY_NEW_PARSER where only the legacy parser reads the text (and rolls 2024-02-30 over under LEGACY).
+	// One with a format option is parsed where the document is (a text that does not match makes the record malformed);
+	// here it is ISO text, or the seconds of a number
+	bool datetimes = false;
 	if (type.id() == LogicalTypeId::STRUCT) {
 		for (auto &field : StructType::GetChildTypes(type)) {
-			default_fields = default_fields || ((field.second.id() == LogicalTypeId::TIMESTAMP ||
-			                                     field.second.id() == LogicalTypeId::DATE) &&
-			                                    format_of(field.first, field.second).empty());
+			datetimes = datetimes || field.second.id() == LogicalTypeId::TIMESTAMP || field.second.id() == LogicalTypeId::DATE;
 		}
 	}
-	bool any_format = false;
-	if (type.id() == LogicalTypeId::STRUCT) {
-		for (auto &field : StructType::GetChildTypes(type)) {
-			any_format = any_format || ((field.second.id() == LogicalTypeId::TIMESTAMP ||
-			                             field.second.id() == LogicalTypeId::DATE) &&
-			                            !format_of(field.first, field.second).empty());
-		}
-	}
-	if (type.id() == LogicalTypeId::STRUCT && (any_format || default_fields)) {
-		// parse the formatted fields as strings first
-		child_list_t<LogicalType> raw_fields;
-		for (auto &field : StructType::GetChildTypes(type)) {
-			bool formatted = (field.second.id() == LogicalTypeId::TIMESTAMP || field.second.id() == LogicalTypeId::DATE) &&
-			                 !format_of(field.first, field.second).empty();
-			raw_fields.emplace_back(field.first, formatted ? LogicalType::VARCHAR : field.second);
-		}
-		auto raw_type = LogicalType::STRUCT(raw_fields);
+	if (datetimes) {
 		vector<ExprP> raw_args;
-		auto sanitized = SanitizeJson(input.context, std::move(input.children[0]), raw_type, mode);
+		auto sanitized = SanitizeJson(input.context, std::move(input.children[0]), type, mode);
 		auto json_text = BoundCastExpression::AddCastToType(input.context, std::move(sanitized), LogicalType::JSON());
 		// every DATE / TIMESTAMP field is extracted as text; the default-format ones are converted below like Spark's
 		// string conversions (a number stays its text)
@@ -2180,22 +2201,6 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 			// a constant NULL input folds json_transform (declared ANY) and struct_extract to untyped NULLs: the field
 			// is typed as the text it was extracted as, for the expressions built over it (DuckDB engine expert)
 			field = BoundCastExpression::AddCastToType(input.context, std::move(field), text_fields[i].second);
-			if (raw_fields[i].second != fields[i].second) {
-				// (the copy of the field's text: in a projection DuckDB's common-subexpression pass shares the
-				// json_transform under it; in a WHERE clause it runs once more per formatted field, FAILFAST only.
-				// A volatile input would be read twice, as the other field copies here already are; DuckDB engine
-				// expert)
-				auto text = mode.fail_fast ? field->Copy() : nullptr;
-				field = ParseWithFormat(input.context, std::move(field), format_of(fields[i].first, fields[i].second),
-				                        fields[i].second, is_ntz(fields[i].first), mode.legacy_fallback);
-				if (text) {
-					field = MalformedIfUnparsed(input.context, std::move(field), std::move(text));
-				}
-			}
-			if (raw_fields[i].second != fields[i].second) {
-				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));
-				continue;
-			}
 			if (text_fields[i].second.id() != LogicalTypeId::VARCHAR || fields[i].second.id() == LogicalTypeId::VARCHAR) {
 				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));
 				continue;
@@ -2503,7 +2508,7 @@ struct JsonTypes {
 			return JsonType(Kind::DOUBLE);
 		}
 		if (scale < 0) {
-			throw InvalidInputException("[INTERNAL_ERROR] Negative scale is not allowed: %lld. Set the config "
+			throw BinderException("[INTERNAL_ERROR] Negative scale is not allowed: %lld. Set the config "
 			                            "\"spark.sql.legacy.allowNegativeScaleOfDecimal\" to \"true\" to allow it.",
 			                            (long long)scale);
 		}
@@ -3929,7 +3934,7 @@ struct SparkJsonInference::State {
 	JsonType root;
 
 	[[noreturn]] static void Malformed(const string &detail) {
-		throw InvalidInputException("[_LEGACY_ERROR_TEMP_2165] Malformed records are detected in schema inference. Parse "
+		throw InvalidInputException("Malformed records are detected in schema inference. Parse "
 		                            "Mode: FAILFAST. %s",
 		                            detail);
 	}

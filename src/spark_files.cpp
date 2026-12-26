@@ -976,6 +976,16 @@ string TypeSql(const LogicalType &type) {
 	return type.ToString();
 }
 
+//! CharVarcharCodegenUtils.readSidePadding for a CHAR(n) column
+string PaddedSql(const string &text, const LogicalType &type) {
+	auto length = SparkCharLength(type);
+	if (length <= 0) {
+		return text;
+	}
+	return "CASE WHEN \"system\".main.length(" + text + ") < " + to_string(length) + " THEN \"system\".main.rpad(" + text +
+	       ", " + to_string(length) + ", ' ') ELSE " + text + " END";
+}
+
 struct ConversionSql {
 	const ParquetGroup &group;
 	idx_t depth = 0;
@@ -1120,13 +1130,7 @@ private:
 			auto text = column.type.id() == LogicalTypeId::BLOB
 			                ? "\"system\".spark.cast_value(" + own + ", CAST(NULL AS VARCHAR))"
 			                : own;
-			auto length = SparkCharLength(type);
-			if (length > 0) {
-				// CharVarcharCodegenUtils.readSidePadding
-				text = "CASE WHEN " + Main("length") + "(" + text + ") < " + to_string(length) + " THEN " + Main("rpad") +
-				       "(" + text + ", " + to_string(length) + ", ' ') ELSE " + text + " END";
-			}
-			return text;
+			return PaddedSql(text, type);
 		}
 		if (column.type.id() == LogicalTypeId::VARCHAR && type.id() == LogicalTypeId::BLOB) {
 			return Main("encode") + "(" + own + ")";
@@ -1272,7 +1276,9 @@ string RecordQuery(const string &format, const vector<string> &files, const vect
 		for (idx_t i = 0; value.empty() && i < data.size(); i++) {
 			if (names[i] == name) {
 				value = "__spark_files.c" + to_string(i);
-				if (data[i].second.id() == LogicalTypeId::TIMESTAMP_TZ) {
+				if (data[i].second.id() == LogicalTypeId::VARCHAR) {
+					value = PaddedSql(value, data[i].second);
+				} else if (data[i].second.id() == LogicalTypeId::TIMESTAMP_TZ) {
 					value = "\"system\".spark.instant_wall(" + value + ")";
 				}
 			}
@@ -1763,6 +1769,14 @@ bool ReadsFiles(const LogicalOperator &op) {
 	return false;
 }
 
+//! A relation of one row that reads nothing (the wrapper of a view's query)
+bool IsOneRow(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		return IsOneRow(*op.children[0]);
+	}
+	return op.type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
+}
+
 //! The file name as an output of `op`, or nothing where its rows are not those of one scan
 bool ExposeFileName(LogicalOperator &op, ColumnBinding &binding) {
 	switch (op.type) {
@@ -1785,6 +1799,10 @@ bool ExposeFileName(LogicalOperator &op, ColumnBinding &binding) {
 	}
 	case LogicalOperatorType::LOGICAL_LIMIT:
 		return ExposeFileName(*op.children[0], binding);
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		return IsOneRow(*op.children[0])   ? ExposeFileName(*op.children[1], binding)
+		       : IsOneRow(*op.children[1]) ? ExposeFileName(*op.children[0], binding)
+		                                   : false;
 	case LogicalOperatorType::LOGICAL_PROJECTION: {
 		ColumnBinding child;
 		if (!ExposeFileName(*op.children[0], child)) {

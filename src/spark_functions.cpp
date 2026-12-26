@@ -13934,6 +13934,10 @@ static void CollectCharComputedColumns(LogicalOperator &op, column_binding_set_t
 		while (BoundCastExpression::IsCast(*inner)) {
 			inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
 		}
+		if (inner->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		    inner->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "spark_file_text") {
+			return true; // a CHAR column of a table over files
+		}
 		return inner->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 		       !computed.count(inner->Cast<BoundColumnRefExpression>().Binding());
 	};
