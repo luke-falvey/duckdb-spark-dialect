@@ -12204,11 +12204,32 @@ unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, uniq
 
 void CreateDuplicateNames(SelectStatement &query, bool case_sensitive);
 
+//! The data source of CREATE TABLE ... USING. A Hive table is rejected in both dialects, like STORED AS (CREATE OR
+//! REPLACE raises Spark's error for that first)
+void CheckProvider(const CreateInfo &info, bool strict) {
+	auto entry = info.tags.find("spark.provider");
+	if (info.type != CatalogType::TABLE_ENTRY || entry == info.tags.end()) {
+		return;
+	}
+	if (StringUtil::CIEquals(entry->second, "hive")) {
+		if (strict && info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+			return;
+		}
+		throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not "
+		                      "supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to "
+		                      "\"hive\".");
+	}
+	if (strict) {
+		SparkCheckDataSource(entry->second);
+	}
+}
+
 unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                            idx_t state) {
 	statement = CreateViewPost(t, pr, std::move(statement), state);
 	if (statement->type == StatementType::CREATE_STATEMENT) {
 		auto &info = *statement->Cast<CreateStatement>().info;
+		CheckProvider(info, false);
 		bool case_sensitive = t.options.context && SparkConfBool(*t.options.context, "spark.sql.caseSensitive");
 		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
 			CreateDuplicateNames(*info.Cast<CreateTableInfo>().query, case_sensitive);
@@ -12297,6 +12318,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 	}
 	statement = CreateViewPost(t, pr, std::move(statement), 0);
 	auto &info = *statement->Cast<CreateStatement>().info;
+	CheckProvider(info, true);
 	SelectStatement *query = nullptr;
 	if (info.type == CatalogType::TABLE_ENTRY) {
 		auto &table = info.Cast<CreateTableInfo>();

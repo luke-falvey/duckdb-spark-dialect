@@ -109,6 +109,13 @@ LOCATION = [
     ("view", [_NEW, "create temporary view v as select * from t"], "select * from v", _LOCATION_ERROR),
     ("if_not_exists", ["create table t (id int) using parquet", "insert into t values (1)",
                        f"create table if not exists t (id int) using parquet location '{_FILES}'"], "select * from t", [[1]]),
+    ("add_partition", ["create table t (id int, p int) using parquet partitioned by (p)"],
+     f"alter table t add partition (p = 1) partition (p = 2) location '{_FILES}'", _LOCATION_ERROR),
+    ("add_partition_uri", ["create table t (id int, p int) using parquet partitioned by (p)"],
+     f"alter table t add if not exists partition (p = 2) location 'file://{_FILES}'", _LOCATION_ERROR),
+    ("add_partition_new", ["create table t (id int, p int) using parquet partitioned by (p)",
+                           "alter table t add partition (p = 1) location '/nonexistent/x' partition (p = 2)"],
+     "show partitions t", [["p=1"], ["p=2"]]),
     ("none", ["create table t (id int) using parquet", "insert into t values (1)"], "select * from t", [[1]]),
 ]
 

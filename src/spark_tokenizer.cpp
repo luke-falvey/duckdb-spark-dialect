@@ -3845,8 +3845,11 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 		while (WordAt(ts, k, "PARTITION") && OpAt(ts, k + 1, "(")) {
 			arguments.push_back(PartitionSpecJson(ts, k + 1));
 			k = SkipParens(ts, k + 1);
-			if (add && WordAt(ts, k, "LOCATION") && k + 1 < ts.size()) {
-				k += 2;
+			if (add) {
+				// (each partition of ADD: its spec, then its LOCATION or '')
+				bool location = WordAt(ts, k, "LOCATION") && k + 1 < ts.size();
+				arguments.push_back(location ? LiteralText(ts[k + 1]) : string());
+				k += location ? 2 : 0;
 			}
 			if (!add && OpAt(ts, k, ",")) {
 				k++;
@@ -4045,7 +4048,7 @@ void RewriteQualifiers(Tokens &ts) {
 
 //! CREATE TEMPORARY VIEW v (c TYPE, ...) USING format [OPTIONS (...)]: a data source view. Without a path it is an
 //! empty relation of that schema (what Spark reads); a view over files is not supported (plan section 2, D1)
-bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset, bool global_view) {
+bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset, bool global_view, bool strict) {
 	idx_t i = view + 1;
 	if (WordAt(ts, i, "IF") && WordAt(ts, i + 1, "NOT") && WordAt(ts, i + 2, "EXISTS")) {
 		i += 3;
@@ -4064,9 +4067,18 @@ bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset, bool global_vie
 	if (!WordAt(ts, i, "USING") || i + 1 >= ts.size()) {
 		return false;
 	}
+	auto provider = LiteralText(ts[i + 1]);
 	i += 2;
 	while (OpAt(ts, i, ".") && i + 1 < ts.size()) {
+		provider += "." + LiteralText(ts[i + 1]);
 		i += 2;
+	}
+	if (StringUtil::CIEquals(provider, "hive")) {
+		throw ParserException("[_LEGACY_ERROR_TEMP_1293] Hive data source can only be used with tables, you can't use it "
+		                      "with CREATE TEMP VIEW USING.");
+	}
+	if (strict) {
+		SparkCheckDataSource(provider);
 	}
 	if (WordAt(ts, i, "OPTIONS") && OpAt(ts, i + 1, "(")) {
 		for (auto &option : PropertyList(ts, i + 1)) {
@@ -6268,7 +6280,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
 			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
 		}
-		if (WordAt(ts, i, "VIEW") && RewriteDataSourceView(ts, i, offset, global_view)) {
+		if (WordAt(ts, i, "VIEW") && RewriteDataSourceView(ts, i, offset, global_view, strict)) {
 			return RewriteStatement(ts, strict);
 		}
 		if (WordAt(ts, i, "VIEW") && current_sql) {

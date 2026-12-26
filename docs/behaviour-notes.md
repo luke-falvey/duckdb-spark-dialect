@@ -235,8 +235,8 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   is `file:/spark-warehouse/<table>`, partition and table statistics (`numFiles`, `totalSize`, bytes after `ANALYZE
   TABLE`) are absent (`parquet-file-statistics`). Session-catalog (v1) tables reject what Spark's reject, in both
   dialects: `RENAME COLUMN`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` to another type, a `NOT NULL` change, a column
-  position, partition transforms, generated columns, Hive tables (`STORED AS`, `ROW FORMAT`); `spark_strict` also
-  rejects `UPDATE`, `DELETE` and `MERGE`, which the lenient dialect runs as DuckDB's. Partition existence checks
+  position, partition transforms, generated columns, Hive tables (`STORED AS`, `ROW FORMAT`, `USING hive`);
+  `spark_strict` also rejects a data source Spark does not include (`USING delta`: `DATA_SOURCE_NOT_FOUND`) and `UPDATE`, `DELETE` and `MERGE`, which the lenient dialect runs as DuckDB's. Partition existence checks
   (`DESC ... PARTITION`, `ADD` / `DROP` / `RENAME PARTITION`) read the table through a connection of their own (a bind
   cannot query its own context): inside an open explicit transaction they do not see its uncommitted rows. Out of
   scope (plan section 2) and rejected with `[UNSUPPORTED_FEATURE]` in both dialects: `CREATE FUNCTION`, `ADD` /
