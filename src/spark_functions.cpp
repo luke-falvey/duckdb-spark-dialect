@@ -1054,6 +1054,42 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	return BindSharingSubqueriesInner(input, bind);
 }
 
+//! Counts the uses of invoke()'s parameters in its bound body; false where one is below an expression that does not
+//! evaluate all its children (invoke evaluates its arguments first)
+static bool CountParameterUses(const Expression &expr, vector<idx_t> &uses) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		auto index = expr.Cast<BoundReferenceExpression>().Index();
+		if (index >= uses.size()) {
+			return false;
+		}
+		uses[index]++;
+		return true;
+	}
+	bool found = false, ok = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		auto before = uses;
+		ok = ok && CountParameterUses(child, uses);
+		found = found || before != uses;
+	});
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION:
+	case ExpressionClass::BOUND_CONSTANT:
+		return ok;
+	default:
+		return ok && !found;
+	}
+}
+
+//! Puts the arguments of invoke() in the place of its parameters (each used once)
+static void InlineParameters(ExprP &expr, vector<ExprP> &sources) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		auto index = expr->Cast<BoundReferenceExpression>().Index();
+		expr = std::move(sources[sources.size() - 1 - index]);
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { InlineParameters(child, sources); });
+}
+
 static ExprP BindSharingSubqueriesInner(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
 	bool subquery = false;
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
@@ -1126,6 +1162,14 @@ static ExprP BindSharingSubqueriesInner(FunctionBindExpressionInput &input, cons
 				return std::move(sources[k]);
 			}
 		}
+	}
+	// every argument used once: nothing is shared, and a comparison with a subquery stays one DuckDB can make a hash
+	// join of (invoke() hides it: a nested loop over the rows, TPC-DS Q06)
+	vector<idx_t> uses(shared.size(), 0);
+	if (CountParameterUses(*body, uses) &&
+	    std::all_of(uses.begin(), uses.end(), [](idx_t count) { return count == 1; })) {
+		InlineParameters(body, sources);
+		return body;
 	}
 	std::reverse(names.begin(), names.end());
 	auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(body),
