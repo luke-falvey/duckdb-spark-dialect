@@ -3337,7 +3337,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			for (auto &field : row_fields) {
 				all.push_back(field->Copy());
 			}
-			any_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, SparkCall("all_not_null", std::move(all)));
+			// (first: a disjunction stops at the first true operand; the others keep a constant that raises in sight)
+			any_null = make_uniq<ConjunctionExpression>(
+			    ExpressionType::CONJUNCTION_OR,
+			    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, SparkCall("all_not_null", std::move(all))),
+			    std::move(any_null));
 		}
 		auto row = make_uniq<FunctionExpression>(Identifier("row"), std::move(row_fields));
 		auto guarded = make_uniq<CaseExpression>();
@@ -3839,7 +3843,11 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			for (auto &field : row_fields) {
 				all.push_back(field->Copy());
 			}
-			any_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, SparkCall("all_not_null", std::move(all)));
+			// (first: a disjunction stops at the first true operand; the others keep a constant that raises in sight)
+			any_null = make_uniq<ConjunctionExpression>(
+			    ExpressionType::CONJUNCTION_OR,
+			    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, SparkCall("all_not_null", std::move(all))),
+			    std::move(any_null));
 			auto guarded = make_uniq<CaseExpression>();
 			CaseCheck check;
 			check.when_expr = std::move(any_null);

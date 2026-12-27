@@ -17537,6 +17537,33 @@ static string DateSumNames(const Expression &expr, string name) {
 					if (add) {
 						name = StringUtil::Replace(name, "(" + days + " + " + date + ")", call);
 					}
+				} else if (!days.empty()) {
+					// a computed date (max(d) + 1): the one group of the name that ends with the days
+					auto suffix = string(add ? " + " : " - ") + days + ")";
+					auto at = name.find(suffix);
+					if (at != string::npos && name.find(suffix, at + 1) == string::npos) {
+						idx_t level = 0, open = string::npos;
+						bool single = true;
+						for (idx_t k = at; k-- > 0;) {
+							if (name[k] == ')') {
+								level++;
+							} else if (name[k] == '(') {
+								if (level == 0) {
+									open = k;
+									break;
+								}
+								level--;
+							} else if (level == 0 && name[k] == ' ') {
+								single = false;
+							}
+						}
+						bool call = open != string::npos && open > 0 &&
+						            (StringUtil::CharacterIsAlphaNumeric(name[open - 1]) || name[open - 1] == '_');
+						if (open != string::npos && single && !call) {
+							name = name.substr(0, open) + (add ? "date_add(" : "date_sub(") +
+							       name.substr(open + 1, at - open - 1) + ", " + days + name.substr(at + suffix.size() - 1);
+						}
+					}
 				}
 			}
 		}
@@ -17549,8 +17576,57 @@ static string DateSumNames(const Expression &expr, string name) {
 //! Generated column names that depend on what binding finds (the parser names the statement before any types are
 //! known): a RANGE frame's offset against the ORDER BY key's type; a bare CURRENT_DATE / CURRENT_TIMESTAMP /
 //! CURRENT_USER / USER that resolved to the function, not a column. Only the result's names change, not the plan.
+//! The operator of a plan that binds a table index, or null
+LogicalOperator *OperatorOfIndex(LogicalOperator &op, TableIndex index) {
+	for (auto &own : op.GetTableIndex()) {
+		if (own == index) {
+			return &op;
+		}
+	}
+	for (auto &child : op.children) {
+		if (auto *found = OperatorOfIndex(*child, index)) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+//! A select item with the references to its query block's grouping keys, aggregates and window functions replaced by
+//! what they compute
+void InlineBlockColumns(LogicalOperator &plan, ExprP &expr, idx_t depth = 0) {
+	if (depth > 64) {
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto binding = expr->Cast<BoundColumnRefExpression>().Binding();
+		auto *found = OperatorOfIndex(plan, binding.table_index);
+		const Expression *source = nullptr;
+		idx_t column = binding.column_index;
+		if (found && found->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			auto &aggregate = found->Cast<LogicalAggregate>();
+			if (binding.table_index == aggregate.group_index && column < aggregate.groups.size()) {
+				source = aggregate.groups[column].get();
+			} else if (binding.table_index == aggregate.aggregate_index && column < aggregate.expressions.size()) {
+				source = aggregate.expressions[column].get();
+			}
+		} else if (found && found->type == LogicalOperatorType::LOGICAL_WINDOW && column < found->expressions.size()) {
+			source = found->expressions[column].get();
+		}
+		if (!source || source->HasSubquery()) {
+			return;
+		}
+		expr = source->Copy();
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			InlineBlockColumns(plan, expr, depth + 1);
+			return;
+		}
+	}
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](ExprP &child) { InlineBlockColumns(plan, child, depth + 1); });
+}
+
 //! The projection and the position in it of the expression that computes a result column: followed through the projections
-//! that only pass it on (the one that drops ORDER BY's columns, a subquery's outer select list) and into the first
+//! that only pass it on (the one that drops ORDER BY's columns, a subquery's outer select list, a CTE's reader) and into the first
 //! branch of a set operation, whose names Spark gives the result
 std::pair<LogicalProjection *, idx_t> SourceExpression(LogicalOperator &plan, LogicalProjection &result, idx_t column) {
 	std::pair<LogicalProjection *, idx_t> source {&result, column};
@@ -17560,18 +17636,7 @@ std::pair<LogicalProjection *, idx_t> SourceExpression(LogicalOperator &plan, Lo
 			break;
 		}
 		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
-		LogicalOperator *found = nullptr;
-		std::function<void(LogicalOperator &)> find = [&](LogicalOperator &op) {
-			for (auto &index : op.GetTableIndex()) {
-				if (!found && index == binding.table_index) {
-					found = &op;
-				}
-			}
-			for (idx_t c = 0; !found && c < op.children.size(); c++) {
-				find(*op.children[c]);
-			}
-		};
-		find(plan);
+		auto *found = OperatorOfIndex(plan, binding.table_index);
 		if (!found) {
 			break;
 		}
@@ -17579,6 +17644,12 @@ std::pair<LogicalProjection *, idx_t> SourceExpression(LogicalOperator &plan, Lo
 		if (found->type == LogicalOperatorType::LOGICAL_UNION || found->type == LogicalOperatorType::LOGICAL_EXCEPT ||
 		    found->type == LogicalOperatorType::LOGICAL_INTERSECT) {
 			next = ResultProjection(*found, binding.column_index + 1, true).get();
+		}
+		if (found->type == LogicalOperatorType::LOGICAL_CTE_REF) {
+			auto *cte = OperatorOfIndex(plan, found->Cast<LogicalCTERef>().cte_index);
+			if (cte && cte->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+				next = ResultProjection(*cte->children[0], binding.column_index + 1, true).get();
+			}
 		}
 		if (!next || next == source.first || idx_t(binding.column_index) >= next->expressions.size()) {
 			break;
@@ -17626,7 +17697,12 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	for (idx_t i = 0; i < statement.names.size(); i++) {
 		auto source = SourceExpression(*statement.plan, *result, i);
 		auto projection = source.first;
-		auto &item = *projection->expressions[source.second];
+		ExprP inlined;
+		if (!projection->expressions[source.second]->HasSubquery()) {
+			inlined = projection->expressions[source.second]->Copy();
+			InlineBlockColumns(*statement.plan, inlined);
+		}
+		auto &item = inlined ? *inlined : *projection->expressions[source.second];
 		auto &expr = WithoutCasts(item);
 		auto name = statement.names[i].GetIdentifierName();
 		if (name.find("__regexcols_") != string::npos) {
@@ -17656,8 +17732,8 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 			auto fixed = RangeFrameName(name, *window);
 			if (fixed != name) {
 				statement.names[i] = Identifier(fixed);
+				name = fixed;
 			}
-			continue;
 		}
 		// lpad(b, n) of a binary column: the default pad is X'00' (the parser named it with a space)
 		if (name.find(",  )") != string::npos && name.find(",  )") == name.rfind(",  )")) {
@@ -19405,6 +19481,11 @@ static bool IsMultiArgumentCountCase(const Expression &expr) {
 		bool found = false;
 		if (e.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
 			auto &operand = *e.Cast<BoundOperatorExpression>().GetChildren()[0];
+			if (operand.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    operand.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "all_not_null") {
+				// (count(DISTINCT a, b) and count(a, b) OVER evaluate every argument first)
+				return;
+			}
 			// (every field it is: count(c, m, c) checks c once)
 			for (idx_t i = 0; i < fields.size(); i++) {
 				if (operand.Equals(*fields[i])) {

@@ -3904,7 +3904,24 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				return false;
 			};
 			// (a clause word that is the relation's name is quoted, QuoteClauseNames)
-			if (!is_stop(k)) {
+			// tblName is not optional: a clause word followed by one column name is the name too (explode(r) distribute e)
+			auto clause_name = [&]() {
+				if (!is_stop(k) || k + 1 >= ts.size() || !IsWord(ts[k]) || WordAt(ts, k, "AS") || is_stop(k + 1)) {
+					return false;
+				}
+				for (auto w : {"BY", "SELECT", "VIEW", "ALL", "DISTINCT", "OUTER"}) {
+					if (WordAt(ts, k + 1, w)) {
+						return false;
+					}
+				}
+				return (is_stop(k + 2) && !WordAt(ts, k + 2, "AS") && !WordAt(ts, k + 2, "ON") &&
+				        !WordAt(ts, k + 2, "USING") && (k + 2 >= ts.size() || IsEnd(ts[k + 2]) || IsWord(ts[k + 2]) ||
+				                                         OpAt(ts, k + 2, ")") || OpAt(ts, k + 2, ",")));
+			};
+			if (!is_stop(k) || clause_name()) {
+				if (is_stop(k)) {
+					ts[k] = MatcherToken("\"" + ts[k].text + "\"", ts[k].offset, TokenType::IDENTIFIER);
+				}
 				QuoteName(ts, k);
 				table_alias.push_back(ts[k]);
 				k++;

@@ -241,6 +241,12 @@ def main():
               "CAST_INVALID_INPUT, the dialect answers NULL. And `corr(n, s), regr_count(n, s)` in one query, where `s` is "
               "no number in a row whose `n` is NULL: Spark's generated code shares the cast between the two and raises, "
               "while either call alone skips the row, as the dialect does for both (D7).",
+              "- Generated column names that depend on a type the parser does not know follow Spark in every probed form "
+              "but these: a DATE plus a number inside a lambda (`date_add(namedlambdavariable(), 1)`) or inside "
+              "`grouping(...)`, two sums of the same number nested in each other (`max(d) + 1 + 1`), an aggregate of "
+              "a BOOLEAN compared with 1 (`max(b) = 1`), and a reference to such a name from an outer query "
+              "(``SELECT `date_add(d, 1)` FROM (SELECT d + 1 FROM t)``), which is a column that is not found.",
+              "- `LATERAL VIEW explode(r) join e`: Spark reads `join` as the view's name; the dialect reads a join.",
               "- EXISTS / IN correlated over a GROUP BY: Spark 3.5.10 raises an IllegalStateException while optimizing "
               "some of them; the dialect returns the rows the query asks for.",
               "- `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a "
