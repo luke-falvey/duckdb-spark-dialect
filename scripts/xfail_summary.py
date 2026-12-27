@@ -248,6 +248,11 @@ def main():
               "(``SELECT `date_add(d, 1)` FROM (SELECT d + 1 FROM t)``), which is a column that is not found.",
               "- Two windows of one WINDOW clause whose names differ only in case (`WINDOW w AS ..., W AS ...`): Spark "
               "keeps both; DuckDB refuses the second as already defined.",
+              "- The generated name of a scalar subquery whose outer reference sits in a WITH of a derived table "
+              "(``SELECT (SELECT count(*) FROM (WITH v AS (SELECT * FROM t) SELECT * FROM v WHERE c = o.c)) FROM o``) is "
+              "`scalarsubquery()`, not `scalarsubquery(c)`.",
+              "- A correlated condition that is NULL whatever the row (`HAVING NULL = o.c`): Spark gives the aggregate's "
+              "value over no rows, the dialect NULL.",
               "- `LATERAL VIEW explode(r) join e`: Spark reads `join` as the view's name; the dialect reads a join.",
               "- EXISTS / IN correlated over a GROUP BY: Spark 3.5.10 raises an IllegalStateException while optimizing "
               "some of them; the dialect returns the rows the query asks for.",

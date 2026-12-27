@@ -1234,6 +1234,12 @@ void QuoteDefaultNames(Tokens &ts) {
 	}
 }
 
+} // namespace
+
+vector<pair<idx_t, idx_t>> SplitTopLevel(const Tokens &ts, idx_t start, idx_t end);
+
+namespace {
+
 //! One pass over a statement as written that settles what Spark's grammar decides by position, before the rewrites below
 //! look for clause words: which words of a FROM clause, of a BY list and before a dot are names (FROM t sort JOIN u limit,
 //! GROUP BY window WITH ROLLUP, limit.a), where an inline table's rows end, and the forms DuckDB writes another way:
@@ -2119,6 +2125,20 @@ private:
 				}
 			}
 			bool unpivot = WordAt(ts, i, "UNPIVOT");
+			if (strict && unpivot) {
+				// (a) FOR n IN ((x), (y)): columns in parentheses for values in parentheses, and only for those
+				idx_t in = open + 1;
+				while (in < end && !WordAt(ts, in, "IN")) {
+					in = OpAt(ts, in, "(") ? Past(in) : in + 1;
+				}
+				if (OpAt(ts, in + 1, "(")) {
+					for (auto &column : SplitTopLevel(ts, in + 2, Past(in + 1) - 1)) {
+						if (column.first < column.second && OpAt(ts, open + 1, "(") != OpAt(ts, column.first, "(")) {
+							SyntaxError(column.first);
+						}
+					}
+				}
+			}
 			if (unpivot && WordAt(ts, end, "AS") && IsName(end + 1)) {
 				// (any name: the alias of UNPIVOT is no strictIdentifier)
 				if (In(end + 1, JoinWords()) || In(end + 1, ClauseWords())) {

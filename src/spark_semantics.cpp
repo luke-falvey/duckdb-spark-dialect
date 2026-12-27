@@ -11458,6 +11458,25 @@ private:
 	}
 };
 
+//! TABLESAMPLE (n ROWS) is a limit in Spark (USING SAMPLE keeps DuckDB's reservoir): marked by a sample_rate only
+//! percentages of a pushed-down sample use, for SampleRowsPlan (spark_functions.cpp)
+void MarkSampleRows(QueryNode &node) {
+	std::function<void(unique_ptr<ParsedExpression> &)> expression = [&](unique_ptr<ParsedExpression> &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr->Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				MarkSampleRows(*subquery.SubqueryMutable()->node);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, expression);
+	};
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expression, [&](TableRef &ref) {
+		if (ref.sample && !ref.sample->is_percentage) {
+			ref.sample->sample_rate = SPARK_SAMPLE_ROWS;
+		}
+	});
+}
+
 void AliasReferencesInStatement(ClientContext &context, SQLStatement &statement, bool strict) {
 	EachQuery(statement, [&](QueryNode &node) { AliasReferences(context, strict).Walk(node, CteScope()); });
 }
@@ -12919,6 +12938,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	SubqueryOuterReferenceNames(input, statement);
 	LateralAliasReferenceNames(input, statement);
 	LateralOuterReferenceNames(input, statement);
+	EachQuery(statement, [](QueryNode &node) { MarkSampleRows(node); });
 	AliasReferencesInStatement(input.context, statement, settings.strict);
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)

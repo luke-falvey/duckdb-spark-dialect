@@ -328,6 +328,8 @@ void SparkTrackErrorClasses(ClientContext &context);
 //! AnsiTypeCoercion's rules in every context of it (spark_types.cpp; set by the pre-bind pass, cleared after the bind)
 bool SparkAnsiStringCombineEverywhere(ClientContext &context);
 void SparkSetAnsiStringCombine(ClientContext &context, bool value);
+//! The sample_rate that marks TABLESAMPLE (n ROWS), a limit in Spark
+constexpr double SPARK_SAMPLE_ROWS = -2.0;
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
 void SparkConfCheck(const string &key, const string &value, ClientContext *context = nullptr);
 void SparkConfCheckStatic(const string &key, ClientContext *context = nullptr);

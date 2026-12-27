@@ -58,6 +58,7 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_sample.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -15390,14 +15391,156 @@ void GroupCorrelatedAggregates(LogicalOperator &op, const CorrelationScope &scop
 		GroupCorrelatedAggregates(*op.children[0], scope, below);
 		return;
 	}
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op.children.size() == 2) {
+		// (SELECT (WITH t AS (...) SELECT count(*) ...): the body is the subquery's own)
+		GroupCorrelatedAggregates(*op.children[0], scope, false);
+		GroupCorrelatedAggregates(*op.children[1], scope, top);
+		return;
+	}
 	for (auto &child : op.children) {
 		GroupCorrelatedAggregates(*child, scope, below);
 	}
 }
 
-void CorrelatedCountBug(LogicalOperator &op) {
+//! The definitions of the CTEs above an operator
+using CteDefinitions = unordered_map<TableIndex, reference<LogicalOperator>>;
+
+//! `expr` with its columns replaced by their values over an aggregate without input rows (the aggregate itself is
+//! reached through the projections of `chain`, from the top)
+static void ValueOverNoRows(unique_ptr<Expression> &expr, const vector<reference<LogicalOperator>> &chain) {
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		ExpressionIterator::EnumerateChildren(*expr,
+		                                      [&](unique_ptr<Expression> &child) { ValueOverNoRows(child, chain); });
+		return;
+	}
+	auto binding = expr->Cast<BoundColumnRefExpression>().Binding();
+	for (auto &item : chain) {
+		auto &op = item.get();
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		    op.Cast<LogicalProjection>().table_index == binding.table_index) {
+			expr = op.expressions[binding.column_index]->Copy();
+			ValueOverNoRows(expr, chain);
+			return;
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_CTE_REF && op.Cast<LogicalCTERef>().table_index == binding.table_index) {
+			// (the definition's top operator is the next one of the chain)
+			auto &definition = (&item + 1)->get();
+			expr = make_uniq<BoundColumnRefExpression>(expr->GetReturnType(),
+			                                           definition.GetColumnBindings()[binding.column_index]);
+			ValueOverNoRows(expr, chain);
+			return;
+		}
+		if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+		    op.Cast<LogicalAggregate>().aggregate_index != binding.table_index) {
+			continue;
+		}
+		static const case_insensitive_set_t COUNTS = {"count", "count_star", "count_if", "regr_count",
+		                                              "approx_count_distinct"};
+		static const case_insensitive_set_t LISTS = {"collect_list", "collect_set", "array_agg"};
+		auto &aggregate = op.expressions[binding.column_index];
+		auto type = expr->GetReturnType();
+		Value value(type);
+		if (aggregate->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+			auto name = aggregate->Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
+			if (COUNTS.count(name)) {
+				value = Value::BIGINT(0).DefaultCastAs(type);
+			} else if (LISTS.count(name) && type.id() == LogicalTypeId::LIST) {
+				value = Value::LIST(ListType::GetChildType(type), vector<Value>());
+			}
+		}
+		expr = make_uniq<BoundConstantExpression>(std::move(value));
+		return;
+	}
+}
+
+//! (SELECT n FROM (SELECT count(*) n FROM t) WHERE n = outer.c), HAVING count(*) = outer.c: the correlated condition is
+//! the condition of Spark's outer join, and an outer row without a match gets the value of the aggregate over no rows
+//! (evalSubqueryOnZeroTups), 0 for a count, not NULL
+static void ConditionOverGlobalAggregate(LogicalOperator &top, const CorrelationScope &scope, const CteDefinitions &ctes) {
+	auto *projection = &top;
+	while (projection->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && projection->children.size() == 2) {
+		projection = projection->children[1].get();
+	}
+	while (projection->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+	       projection->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		projection = projection->children[0].get();
+	}
+	if (projection->type != LogicalOperatorType::LOGICAL_PROJECTION ||
+	    projection->children[0]->type != LogicalOperatorType::LOGICAL_FILTER) {
+		return;
+	}
+	auto &filter = projection->children[0]->Cast<LogicalFilter>();
+	vector<reference<LogicalOperator>> chain;
+	auto *below = filter.children[0].get();
+	bool projected = false;
+	while (below->type == LogicalOperatorType::LOGICAL_PROJECTION || below->type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		chain.push_back(*below);
+		if (below->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			below = below->children[0].get();
+			if (projected || below->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+				return; // (Spark looks through no Project below the condition; one is the aggregate's own select list)
+			}
+			projected = true;
+			continue;
+		}
+		auto definition = ctes.find(below->Cast<LogicalCTERef>().cte_index);
+		if (definition == ctes.end()) {
+			return;
+		}
+		below = &definition->second.get();
+	}
+	if (!filter.projection_map.empty() || below->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+	    !below->Cast<LogicalAggregate>().groups.empty() || below->Cast<LogicalAggregate>().grouping_sets.size() > 1) {
+		return;
+	}
+	chain.push_back(*below);
+	for (auto &expr : projection->expressions) {
+		if (expr->IsVolatile()) {
+			return;
+		}
+	}
+	LogicalFilter::SplitPredicates(filter.expressions);
+	unique_ptr<Expression> matched, kept;
+	for (auto &condition : filter.expressions) {
+		auto &target = ExpressionHasOuter(*condition, scope) ? matched : kept;
+		target = target ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(target),
+		                                                        condition->Copy())
+		                : condition->Copy();
+	}
+	if (!matched) {
+		return;
+	}
+	unique_ptr<Expression> kept_over_none;
+	if (kept) {
+		kept_over_none = kept->Copy();
+		ValueOverNoRows(kept_over_none, chain);
+	}
+	auto null_unless = [](const unique_ptr<Expression> &condition, unique_ptr<Expression> value) {
+		if (!condition) {
+			return value;
+		}
+		auto none = make_uniq<BoundConstantExpression>(Value(value->GetReturnType()));
+		unique_ptr<Expression> result =
+		    make_uniq<BoundCaseExpression>(condition->Copy(), std::move(value), std::move(none));
+		return result;
+	};
+	for (auto &expr : projection->expressions) {
+		auto alias = expr->GetAlias();
+		auto over_none = expr->Copy();
+		ValueOverNoRows(over_none, chain);
+		expr = make_uniq<BoundCaseExpression>(matched->Copy(), null_unless(kept, std::move(expr)),
+		                                      null_unless(kept_over_none, std::move(over_none)));
+		expr->SetAlias(alias);
+	}
+	projection->children[0] = std::move(filter.children[0]);
+}
+
+void CorrelatedCountBug(LogicalOperator &op, CteDefinitions &ctes) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op.children.size() == 2) {
+		ctes.emplace(op.Cast<LogicalMaterializedCTE>().table_index, *op.children[0]);
+	}
 	for (auto &child : op.children) {
-		CorrelatedCountBug(*child);
+		CorrelatedCountBug(*child, ctes);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || op.children.size() != 2) {
 		return;
@@ -15409,6 +15552,91 @@ void CorrelatedCountBug(LogicalOperator &op) {
 	CorrelationScope scope;
 	CollectProducedTables(*op.children[1], scope.produced);
 	GroupCorrelatedAggregates(*op.children[1], scope, type == JoinType::SINGLE);
+	if (type == JoinType::SINGLE) {
+		ConditionOverGlobalAggregate(*op.children[1], scope, ctes);
+	}
+}
+
+//! Spark's maxRows of a plan is at most one; `unknown`: an operator this does not judge
+static bool AtMostOneRow(LogicalOperator &op, const CteDefinitions &ctes, bool &unknown) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+		return AtMostOneRow(*op.children[0], ctes, unknown);
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		return op.Cast<LogicalAggregate>().groups.empty() && op.Cast<LogicalAggregate>().grouping_sets.size() <= 1;
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+	case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
+		return true;
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		return op.Cast<LogicalExpressionGet>().expressions.size() <= 1;
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+		return op.Cast<LogicalColumnDataGet>().collection->Count() <= 1;
+	case LogicalOperatorType::LOGICAL_GET:
+		if (!op.Cast<LogicalGet>().GetTable()) {
+			unknown = true;
+		}
+		return false;
+	case LogicalOperatorType::LOGICAL_UNION:
+		return false; // (the sum of its inputs' rows)
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		return AtMostOneRow(*op.children[0], ctes, unknown) && AtMostOneRow(*op.children[1], ctes, unknown);
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		if (op.Cast<LogicalJoin>().join_type == JoinType::INNER) {
+			return AtMostOneRow(*op.children[0], ctes, unknown) && AtMostOneRow(*op.children[1], ctes, unknown);
+		}
+		unknown = true;
+		return false;
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		return AtMostOneRow(*op.children[1], ctes, unknown);
+	case LogicalOperatorType::LOGICAL_CTE_REF: {
+		auto entry = ctes.find(op.Cast<LogicalCTERef>().cte_index);
+		if (entry == ctes.end()) {
+			unknown = true;
+			return false;
+		}
+		return AtMostOneRow(entry->second.get(), ctes, unknown);
+	}
+	default:
+		unknown = true;
+		return false;
+	}
+}
+
+//! CheckAnalysis of a correlated scalar subquery: it is an aggregate with aggregate functions (or a HAVING over one), or
+//! has at most one row. A derived table, ORDER BY or DISTINCT over a grouping is neither.
+static void CheckScalarSubqueryRows(LogicalOperator &op, CteDefinitions &ctes) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op.children.size() == 2) {
+		ctes.emplace(op.Cast<LogicalMaterializedCTE>().table_index, *op.children[0]);
+	}
+	for (auto &child : op.children) {
+		CheckScalarSubqueryRows(*child, ctes);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || op.children.size() != 2 ||
+	    op.Cast<LogicalDependentJoin>().join_type != JoinType::SINGLE) {
+		return;
+	}
+	auto *query = op.children[1].get();
+	while (query->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	       (query->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && query->children.size() == 2)) {
+		query = query->children.back().get();
+	}
+	if (query->type == LogicalOperatorType::LOGICAL_FILTER) {
+		query = query->children[0].get();
+	}
+	bool unknown = false;
+	if (query->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && !query->expressions.empty()) {
+		return;
+	}
+	if (AtMostOneRow(*query, ctes, unknown) || unknown) {
+		return;
+	}
+	throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.MUST_AGGREGATE_CORRELATED_SCALAR_SUBQUERY] "
+	                      "Unsupported subquery expression: Correlated scalar subqueries must be aggregated to return at "
+	                      "most one row.");
 }
 
 //! Check simple correlated SELECTs before decorrelation removes their dependent join.
@@ -15419,10 +15647,11 @@ void CheckScalarSubquery(LogicalOperator &op) {
 		return;
 	}
 	auto *rhs = op.children[1].get();
-	while (rhs->children.size() == 1 && (rhs->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-	                                     rhs->type == LogicalOperatorType::LOGICAL_FILTER ||
-	                                     rhs->type == LogicalOperatorType::LOGICAL_ORDER_BY)) {
-		rhs = rhs->children[0].get();
+	while ((rhs->children.size() == 1 && (rhs->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	                                      rhs->type == LogicalOperatorType::LOGICAL_FILTER ||
+	                                      rhs->type == LogicalOperatorType::LOGICAL_ORDER_BY)) ||
+	       (rhs->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && rhs->children.size() == 2)) {
+		rhs = rhs->children.back().get(); // (a CTE's body is its last child)
 	}
 	if ((rhs->type == LogicalOperatorType::LOGICAL_EXPRESSION_GET && rhs->Cast<LogicalExpressionGet>().expressions.size() > 1) ||
 	    (rhs->type == LogicalOperatorType::LOGICAL_CHUNK_GET && rhs->Cast<LogicalColumnDataGet>().collection->Count() > 1) ||
@@ -18205,8 +18434,11 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 			CheckSubqueryCorrelationsPlan(*statement.plan);
 			if (*dialect == "spark_strict") {
 				CheckScalarSubqueryHosts(*statement.plan);
+				CteDefinitions ctes;
+				CheckScalarSubqueryRows(*statement.plan, ctes);
 			}
-			CorrelatedCountBug(*statement.plan);
+			CteDefinitions definitions;
+			CorrelatedCountBug(*statement.plan, definitions);
 		}
 		CheckPostBindPlan(b, *statement.plan, *dialect == "spark_strict", AnsiEnabled(input.context));
 		if (!HasInsert(*statement.plan)) {
@@ -29627,7 +29859,26 @@ static void RemoveConstantOrders(unique_ptr<LogicalOperator> &op) {
 	}
 }
 
+//! TABLESAMPLE (n ROWS), marked by MarkSampleRows (spark_semantics.cpp): Spark's Limit
+static void SampleRowsPlan(unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		SampleRowsPlan(child);
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_SAMPLE) {
+		return;
+	}
+	auto &options = *op->Cast<LogicalSample>().sample_options;
+	if (options.is_percentage || options.sample_rate != SPARK_SAMPLE_ROWS) {
+		return;
+	}
+	auto limit = make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(options.sample_size.GetValue<int64_t>()),
+	                                     BoundLimitNode());
+	limit->children = std::move(op->children);
+	op = std::move(limit);
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	SampleRowsPlan(plan);
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
 	// spark.sql.legacy.createHiveTableByDefault=false: CREATE TABLE without USING is a data source table
