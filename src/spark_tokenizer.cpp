@@ -9563,6 +9563,14 @@ Tokens JoinBindings(const Tokens &source) {
 
 void NameWindowField(Tokens &ts, idx_t begin, idx_t end, const string &column);
 
+//! SELECT x window(t, '1 hour'): the comma is missing, and the column that replaces the call would be the alias of x
+void RejectAfterOperand(const Tokens &ts, idx_t call) {
+	if (call > 0 && EndsOperand(ts, call - 1) && !WordAt(ts, call - 1, "QUALIFY")) {
+		throw ParserException::SyntaxError(string(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '('",
+		                                   QueryLocation(ts[call + 1].offset, ts[call + 1].length));
+	}
+}
+
 //! the same window(...) call in this block's select list, also inside another expression, is the grouping column too (a
 //! nested query block has its own windows; Spark does not resolve the call's columns in HAVING and ORDER BY)
 bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const Tokens &column) {
@@ -9583,6 +9591,7 @@ bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const T
 			if (OpAt(ts, k, "(") && (WordAt(ts, k + 1, "SELECT") || WordAt(ts, k + 1, "WITH") || WordAt(ts, k + 1, "FROM"))) {
 				k = SkipParens(ts, k) - 1;
 			} else if (same_call(k, end)) {
+				RejectAfterOperand(ts, k);
 				calls.push_back(k);
 				k += call_tokens.size() - 1;
 			}
@@ -10085,6 +10094,7 @@ bool RewriteSelectWindow(Tokens &ts) {
 				}
 				if ((IsWord(ts[k], "window") || IsWord(ts[k], "session_window")) && OpAt(ts, k + 1, "(") &&
 				    !(k > 0 && OpAt(ts, k - 1, "."))) {
+					RejectAfterOperand(ts, k);
 					string text;
 					for (idx_t m = k; m < SkipParens(ts, k + 1); m++) {
 						text += StringUtil::Lower(ts[m].text) + " ";
