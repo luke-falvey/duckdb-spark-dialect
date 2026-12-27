@@ -200,3 +200,13 @@ SELECT * FROM ar_ow ORDER BY v;
 INSERT OVERWRITE ar_ow WITH q AS (SELECT 5 AS a) SELECT a, 'e' FROM q;
 
 SELECT * FROM ar_ow;
+
+SELECT map_filter(map(1, 2), 1);
+
+SELECT map_filter(map(1, 2), (k, v) -> k);
+
+SELECT map_filter(map(1, 2), 'true');
+
+SELECT map_filter(map(1, 2, 3, 4), (k, v) -> k > 1);
+
+SELECT map_filter(map(1, 2), (k, v) -> NULL);

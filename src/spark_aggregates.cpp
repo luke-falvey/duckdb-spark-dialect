@@ -1261,6 +1261,23 @@ AggregateFunction MakeDoubleAvg() {
 //! aggregate (OVER, DISTINCT and FILTER work): the arguments are cast and DuckDB's own function over DOUBLE is used.
 unique_ptr<Expression> StringAsDouble(ClientContext &context, unique_ptr<Expression> arg);
 
+//! regr_avgx / regr_avgy / regr_sxx / regr_syy with a constant NULL argument: Spark folds If(y IS NULL OR x IS NULL, ..)
+void FoldNullOperand(ClientContext &context, const string &name, vector<unique_ptr<Expression>> &arguments) {
+	if (arguments.size() != 2 ||
+	    !(name == "regr_avgx" || name == "regr_avgy" || name == "regr_sxx" || name == "regr_syy")) {
+		return;
+	}
+	for (idx_t i = 0; i < 2; i++) {
+		auto &argument = *arguments[i];
+		Value value;
+		if (argument.GetReturnType().id() == LogicalTypeId::SQLNULL ||
+		    (argument.IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, argument, value) && value.IsNull())) {
+			arguments[1 - i] = make_uniq<BoundConstantExpression>(Value(LogicalType::DOUBLE));
+			return;
+		}
+	}
+}
+
 unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 	auto &function = input.GetBoundFunction();
 	auto &context = input.GetClientContext();
@@ -1276,6 +1293,7 @@ unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 	}
 	auto function_name = function.GetName().GetIdentifierName();
 	auto &arguments = input.GetArguments();
+	FoldNullOperand(context, function_name, arguments);
 	if ((function_name == "regr_avgx" || function_name == "regr_avgy") && arguments.size() == 2) {
 		// Spark's RegrAvgX / RegrAvgY: Average(If(y IS NULL OR x IS NULL, NULL, x)), so a DECIMAL keeps Average's
 		// decimal(p + 4, s + 4)
@@ -1769,15 +1787,23 @@ namespace {
 // Spark's rounding. A result Spark divides by zero for (one row for the sample statistics, a zero second moment for
 // skewness / kurtosis) is NULL, or NaN under spark.sql.legacy.statisticalAggregate=true (read when the call is bound).
 
+[[noreturn]] void ThrowStatDivideByZero() {
+	throw InvalidInputException("[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and "
+	                            "return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
+	                            "this error.");
+}
+
 struct StatAggregateBindData : public FunctionData {
-	explicit StatAggregateBindData(bool legacy_p) : legacy(legacy_p) {
+	StatAggregateBindData(bool legacy_p, bool ansi_p) : legacy(legacy_p), ansi(ansi_p) {
 	}
 	bool legacy;
+	bool ansi;
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<StatAggregateBindData>(legacy);
+		return make_uniq<StatAggregateBindData>(legacy, ansi);
 	}
 	bool Equals(const FunctionData &other) const override {
-		return legacy == other.Cast<StatAggregateBindData>().legacy;
+		auto &o = other.Cast<StatAggregateBindData>();
+		return legacy == o.legacy && ansi == o.ansi;
 	}
 };
 
@@ -1980,6 +2006,10 @@ struct CoMomentOperation {
 		} else if (CORR) {
 			double divisor = std::sqrt(state.x_mk * state.y_mk);
 			if (divisor == 0.0) {
+				// Corr divides with Divide: NULL, or an error under ANSI
+				if (finalize_data.input.bind_data->Cast<StatAggregateBindData>().ansi) {
+					ThrowStatDivideByZero();
+				}
 				finalize_data.ReturnNull();
 			} else {
 				target = state.ck / divisor;
@@ -2136,17 +2166,25 @@ unique_ptr<FunctionData> BindStatAggregate(BindAggregateFunctionInput &input) {
 			                      "has the type \"%s\".",
 			                      name);
 		}
+	}
+	auto name = function.GetName();
+	FoldNullOperand(context, name.GetIdentifierName(), input.GetArguments());
+	for (auto &arg : input.GetArguments()) {
+		bool is_string = arg->GetReturnType().id() == LogicalTypeId::VARCHAR;
 		arg = is_string ? StringAsDouble(context, std::move(arg))
 		                : BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE);
 	}
-	auto name = function.GetName();
 	function.ReplaceImplementation(MAKE());
 	function.SetName(name);
 	for (auto &type : function.GetArguments()) {
 		type = LogicalType::DOUBLE;
 	}
 	function.SetReturnType(LogicalType::DOUBLE);
-	return make_uniq<StatAggregateBindData>(SparkConfBool(context, "spark.sql.legacy.statisticalAggregate"));
+	if (name == Identifier("corr") && SparkAnsiEnabled(context)) {
+		function.SetFallible();
+	}
+	return make_uniq<StatAggregateBindData>(SparkConfBool(context, "spark.sql.legacy.statisticalAggregate"),
+	                                        SparkAnsiEnabled(context));
 }
 
 template <AggregateFunction (*MAKE)()>
@@ -2884,13 +2922,23 @@ template <class T>
 inline bool CollectSetLess(const T &a, const T &b) {
 	return a < b;
 }
+// (NaN is the greatest; no NaN equals another, so the set keeps every one, as Spark's mutable.HashSet does; -0.0 is
+// 0.0, and the first of the two is kept as it is)
+inline bool CollectSetLess(const double &a, const double &b) {
+	return std::isnan(b) ? !std::isnan(a) : a < b;
+}
+inline bool CollectSetLess(const float &a, const float &b) {
+	return std::isnan(b) ? !std::isnan(a) : a < b;
+}
 
 inline void SortCollectSet(vector<string_t>::iterator begin, vector<string_t>::iterator end) {
 	SortByteStrings(begin, end);
 }
 template <class IT>
 inline void SortCollectSet(IT begin, IT end) {
-	duckdb_pdqsort::pdqsort(begin, end);
+	duckdb_pdqsort::pdqsort(begin, end, [](const typename IT::value_type &a, const typename IT::value_type &b) {
+		return CollectSetLess(a, b);
+	});
 }
 
 //! Sorts the appended entries into the sorted run and drops duplicates
@@ -3159,8 +3207,8 @@ void CollectSetValueUpdate(Vector inputs[], AggregateInputData &aggr_input, idx_
 	}
 }
 
-//! collect_set over the values themselves: a fixed-width type whose equality is bitwise (integers, dates, times,
-//! timestamps, booleans), or VARCHAR / BLOB (Spark compares strings and binaries by their bytes)
+//! collect_set over the values themselves: a fixed-width type (integers, dates, times, timestamps, booleans, floating
+//! point numbers), or VARCHAR / BLOB (Spark compares strings and binaries by their bytes)
 template <class T, bool DEDUP = true>
 AggregateFunction CollectSetOfValues(const LogicalType &type) {
 	using STATE = CollectSetEntries<T>;
@@ -3208,6 +3256,12 @@ unique_ptr<FunctionData> BindCollectSet(BindAggregateFunctionInput &input) {
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
 		function.ReplaceImplementation(CollectSetOfValues<int64_t>(type));
+		break;
+	case LogicalTypeId::FLOAT:
+		function.ReplaceImplementation(CollectSetOfValues<float>(type));
+		break;
+	case LogicalTypeId::DOUBLE:
+		function.ReplaceImplementation(CollectSetOfValues<double>(type));
 		break;
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:

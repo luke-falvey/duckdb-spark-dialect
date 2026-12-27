@@ -328,6 +328,8 @@ void SparkTrackErrorClasses(ClientContext &context);
 //! AnsiTypeCoercion's rules in every context of it (spark_types.cpp; set by the pre-bind pass, cleared after the bind)
 bool SparkAnsiStringCombineEverywhere(ClientContext &context);
 void SparkSetAnsiStringCombine(ClientContext &context, bool value);
+//! The sample_rate that marks TABLESAMPLE (n ROWS), a limit in Spark
+constexpr double SPARK_SAMPLE_ROWS = -2.0;
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
 void SparkConfCheck(const string &key, const string &value, ClientContext *context = nullptr);
 void SparkConfCheckStatic(const string &key, ClientContext *context = nullptr);
@@ -346,6 +348,8 @@ ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical);
 bool SparkIsRegionZoneId(const string &id, bool include_validation_only = false);
 //! A zone id ZoneId.of rejects because of its case (utc, america/los_angeles, gmt+5) that ICU accepts
 bool SparkZoneIdCaseMismatch(const string &id);
+//! ZoneId.of (with Spark's short ids) accepts the id
+bool SparkZoneIdKnown(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
 class TableRef;
 //! A FROM subquery written with LATERAL (the grammar marks it; DuckDB's transformer drops the keyword)
@@ -493,6 +497,16 @@ unique_ptr<Expression> SparkConstructorItem(ClientContext &context, unique_ptr<E
 bool SparkNonNullable(const Expression &expr);
 //! Whether each item of a bound select list is not nullable to Spark (its columns over VALUES without a NULL)
 vector<bool> SparkNonNullableItems(LogicalOperator &plan);
+//! The columns of a table with a DEFAULT, and its text as written
+vector<pair<string, string>> SparkColumnDefaults(const CatalogEntry &entry);
+//! ALTER TABLE ... ALTER COLUMN of a partition column is an error: Spark looks among the data columns only
+void SparkCheckDataColumn(const CatalogEntry &entry, const string &column_name);
+
+//! How Spark brings a column's DEFAULT to the column's type (ResolveDefaultColumns.coerceDefaultValue): as it is, by an
+//! up-cast, or a literal by a TRY cast that must give a value; REJECT is INVALID_DEFAULT_VALUE.DATA_TYPE
+enum class SparkDefaultCoercionKind { SAME, UP_CAST, LITERAL_CAST, REJECT };
+SparkDefaultCoercionKind SparkDefaultValueCoercion(const LogicalType &source, const LogicalType &target);
+
 //! Spark's Cast.forceNullable: a cast of a value that is not NULL may be NULL
 bool SparkCastMayBeNull(const LogicalType &from, const LogicalType &to);
 

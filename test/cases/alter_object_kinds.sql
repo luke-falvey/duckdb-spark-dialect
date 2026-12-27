@@ -1,0 +1,23 @@
+-- ALTER TABLE names a table and ALTER VIEW a view.
+
+-- @setup
+CREATE TABLE aok_t(a INT, b STRING) USING parquet;
+
+-- @setup
+CREATE VIEW aok_v AS SELECT * FROM aok_t;
+
+ALTER TABLE aok_v SET TBLPROPERTIES ('a'='b');
+
+ALTER VIEW aok_t SET TBLPROPERTIES ('a'='b');
+
+ALTER TABLE aok_v UNSET TBLPROPERTIES IF EXISTS ('a');
+
+ALTER VIEW aok_v SET TBLPROPERTIES ('a'='b');
+
+ALTER TABLE aok_t SET TBLPROPERTIES ('a'='b');
+
+SHOW TBLPROPERTIES aok_t ('a');
+
+ALTER VIEW aok_v UNSET TBLPROPERTIES ('a');
+
+ALTER TABLE aok_t UNSET TBLPROPERTIES ('a');

@@ -3620,32 +3620,60 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 }
 
 //===----------------------------------------------------------------------===//
-// sentences(str[, lang, country]) approximating java.text.BreakIterator
+// sentences(str[, lang, country]): java.text.BreakIterator's sentences and words
 //===----------------------------------------------------------------------===//
-//! Whether Sentences keeps a word: Character.isLetterOrDigit of its first UTF-16 char. A supplementary character's
-//! first char is a surrogate, which is neither (an emoji, but also a letter outside the BMP).
-bool SentenceWordKept(const string &word) {
-	auto first = static_cast<unsigned char>(word[0]);
-	if (first < 0x80) {
-		return isalnum(first);
+struct BreakRange {
+	uint32_t start;
+	uint8_t value; // (class << 1) | Character.isLetterOrDigit
+};
+
+#include "spark_break_rules.inc"
+
+//! A break iterator's tables: see scripts/gen_break_rules.py, which derives them from the JDK's behaviour
+struct BreakRules {
+	template <size_t RANGES, size_t STATES, size_t CLASSES>
+	BreakRules(const BreakRange (&ranges_p)[RANGES], const int8_t (&next_p)[STATES][CLASSES], const uint8_t (&flags_p)[STATES])
+	    : ranges(ranges_p), range_count(RANGES), next(&next_p[0][0]), classes(CLASSES), flags(flags_p) {
+		for (uint32_t cp = 0; cp < 0x80; cp++) {
+			ascii[cp] = Find(cp);
+		}
 	}
-	utf8proc_int32_t cp;
-	if (utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(word.data()), utf8proc_ssize_t(word.size()), &cp) <= 0 ||
-	    cp >= 0x10000) {
-		return false;
+
+	const BreakRange *ranges;
+	idx_t range_count;
+	const int8_t *next;
+	idx_t classes;
+	const uint8_t *flags;
+	uint8_t ascii[0x80];
+
+	uint8_t Find(uint32_t cp) const {
+		auto after = std::upper_bound(ranges, ranges + range_count, cp,
+		                              [](uint32_t value, const BreakRange &range) { return value < range.start; });
+		return (after - 1)->value;
 	}
-	switch (utf8proc_category(cp)) {
-	case UTF8PROC_CATEGORY_LU:
-	case UTF8PROC_CATEGORY_LL:
-	case UTF8PROC_CATEGORY_LT:
-	case UTF8PROC_CATEGORY_LM:
-	case UTF8PROC_CATEGORY_LO:
-	case UTF8PROC_CATEGORY_ND:
-		return true;
-	default:
-		return false;
+	uint8_t Value(uint32_t cp) const {
+		return cp < 0x80 ? ascii[cp] : Find(cp);
 	}
-}
+
+	//! The end of the token of values[start, end) that begins at start
+	idx_t Next(const vector<uint8_t> &values, idx_t start, idx_t end) const {
+		idx_t accepted = start + 1, candidate = start + 1, at = start;
+		idx_t state = 0;
+		while (at < end) {
+			auto following = next[state * classes + (values[at] >> 1)];
+			if (following < 0) {
+				return following == -2 ? candidate : accepted;
+			}
+			state = idx_t(following);
+			at++;
+			if (flags[state] & 1) {
+				(flags[state] & 2 ? candidate : accepted) = at;
+			}
+		}
+		// at the end of the text a break no later character confirmed holds only at the end itself
+		return (flags[state] & 2) && candidate == at ? at : accepted;
+	}
+};
 
 void SentencesKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
@@ -3655,47 +3683,47 @@ void SentencesKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto entries = FlatVector::GetDataMutable<list_entry_t>(result);
 	vector<vector<vector<string>>> rows(count);
 	idx_t total = 0;
+	static const BreakRules sentence_rules(SENTENCE_RANGES, SENTENCE_NEXT, SENTENCE_FLAGS);
+	static const BreakRules word_rules(WORD_RANGES, WORD_NEXT, WORD_FLAGS);
+	vector<idx_t> offsets;
+	vector<uint8_t> sentence_values, word_values;
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = format.sel->get_index(i);
 		if (!format.validity.RowIsValid(idx)) {
 			continue;
 		}
-		auto text = UnifiedVectorFormat::GetData<string_t>(format)[idx].GetString();
-		vector<string> sentence;
-		string word;
-		// the sentence has text other than white space and terminators: Spark keeps it even without words
-		bool content = false;
-		for (idx_t k = 0; k <= text.size(); k++) {
-			char c = k < text.size() ? text[k] : '.';
-			// an apostrophe joins letters and digits (don't), elsewhere it breaks like other punctuation ('1')
-			bool apostrophe = c == '\'' && !word.empty() && isalnum((unsigned char)word.back()) && k + 1 < text.size() &&
-			                  (isalnum((unsigned char)text[k + 1]) || (unsigned char)text[k + 1] >= 0x80);
-			// BreakIterator keeps a '.' or ',' between digits inside the number (1.5, 1,000)
-			bool numeric_sep = (c == '.' || c == ',') && !word.empty() && isdigit((unsigned char)word.back()) &&
-			                   k + 1 < text.size() && isdigit((unsigned char)text[k + 1]);
-			if (isalnum((unsigned char)c) || apostrophe || numeric_sep || (unsigned char)c >= 0x80) {
-				word += c;
-				continue;
+		auto text = UnifiedVectorFormat::GetData<string_t>(format)[idx];
+		auto data = text.GetData();
+		// the code points' byte offsets and classes
+		offsets.clear();
+		sentence_values.clear();
+		word_values.clear();
+		for (idx_t at = 0; at < text.GetSize();) {
+			utf8proc_int32_t cp = static_cast<unsigned char>(data[at]);
+			idx_t size = 1;
+			if (cp >= 0x80) {
+				auto length = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(data + at),
+				                               utf8proc_ssize_t(text.GetSize() - at), &cp);
+				size = length > 0 ? idx_t(length) : 1;
+				cp = length > 0 ? cp : 0xFFFD;
 			}
-			if (!word.empty()) {
-				if (SentenceWordKept(word)) {
-					sentence.push_back(word);
-				}
-				word.clear();
-				content = true;
-			}
-			bool terminator = c == '.' || c == '!' || c == '?';
-			if (terminator && (!sentence.empty() || content)) {
-				rows[i].push_back(sentence);
-				sentence.clear();
-				content = false;
-			} else if (!terminator && !isspace((unsigned char)c)) {
-				content = true;
-			}
+			offsets.push_back(at);
+			sentence_values.push_back(sentence_rules.Value(uint32_t(cp)));
+			word_values.push_back(word_rules.Value(uint32_t(cp)));
+			at += size;
 		}
-		if (rows[i].empty() && !text.empty()) {
-			// BreakIterator gives a non-empty text one sentence at least (' ' and '!' are [[]])
-			rows[i].emplace_back();
+		offsets.push_back(text.GetSize());
+		for (idx_t start = 0, count_cp = word_values.size(); start < count_cp;) {
+			auto end = sentence_rules.Next(sentence_values, start, count_cp);
+			vector<string> sentence;
+			while (start < end) {
+				auto word_end = word_rules.Next(word_values, start, end);
+				if (word_values[start] & 1) { // Spark keeps a word that begins with a letter or digit
+					sentence.emplace_back(data + offsets[start], offsets[word_end] - offsets[start]);
+				}
+				start = word_end;
+			}
+			rows[i].push_back(std::move(sentence));
 		}
 		total += rows[i].size();
 	}
@@ -3929,15 +3957,31 @@ void HllEstimateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //===----------------------------------------------------------------------===//
-// monotonically_increasing_id: unique, increasing within the process
+// monotonically_increasing_id: unique within the query, from 0; every call written counts for itself
 //===----------------------------------------------------------------------===//
-std::atomic<int64_t> monotonic_counter {0};
+struct RowIdData : public FunctionData {
+	shared_ptr<std::atomic<int64_t>> next = make_shared_ptr<std::atomic<int64_t>>(0);
 
-void MonotonicIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	unique_ptr<FunctionData> Copy() const override {
+		auto copy = make_uniq<RowIdData>();
+		copy->next = next;
+		return std::move(copy);
+	}
+	bool Equals(const FunctionData &) const override {
+		return true;
+	}
+};
+
+unique_ptr<FunctionData> BindMonotonicId(BindScalarFunctionInput &) {
+	return make_uniq<RowIdData>();
+}
+
+void MonotonicIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<int64_t>(result);
-	auto start = monotonic_counter.fetch_add(int64_t(count));
+	auto &data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<RowIdData>();
+	auto start = data.next->fetch_add(int64_t(count));
 	for (idx_t i = 0; i < count; i++) {
 		out[i] = start + int64_t(i);
 	}
@@ -4369,6 +4413,7 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("hll_estimate"), {LogicalType::BLOB}, LogicalType::BIGINT, HllEstimateKernel));
 	ScalarFunction monotonic(Identifier("monotonically_increasing_id"), {}, LogicalType::BIGINT, MonotonicIdKernel);
+	monotonic.SetBindCallback(BindMonotonicId);
 	monotonic.SetVolatile();
 	RegisterFallible(loader, monotonic);
 	for (auto name : {"from_json", "from_csv", "to_csv", "schema_of_csv", "sentences",

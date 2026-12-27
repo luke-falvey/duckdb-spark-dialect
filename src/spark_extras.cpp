@@ -1344,12 +1344,13 @@ void LocateFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto out = FlatVector::GetDataMutable<int32_t>(result);
 	for (idx_t i = 0; i < count; i++) {
 		auto si = subs.sel->get_index(i), ti = strings.sel->get_index(i), pi = starts.sel->get_index(i);
-		if (!starts.validity.RowIsValid(pi) || start_data[pi] < 1) {
+		// StringLocate.eval: a NULL start is 0 before the strings are looked at, a start below 1 only after them
+		if (!starts.validity.RowIsValid(pi)) {
 			out[i] = 0;
 		} else if (!subs.validity.RowIsValid(si) || !strings.validity.RowIsValid(ti)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 		} else {
-			out[i] = LocateFrom(sub_data[si], string_data[ti], start_data[pi]);
+			out[i] = start_data[pi] < 1 ? 0 : LocateFrom(sub_data[si], string_data[ti], start_data[pi]);
 		}
 	}
 	if (args.AllConstant()) {
@@ -1684,12 +1685,30 @@ void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 			break;
 		}
 		auto mapped = SparkNormalizeTimeZone(id);
-		if (mapped.empty() && SparkZoneIdCaseMismatch(id)) {
+		if (mapped.empty() && !SparkIsRegionZoneId(id, true)) {
 			// java.time's ZoneId.of is case-sensitive: Spark raises at run time in both dialects
-			throw InvalidInputException("Unknown time-zone ID: %s", id);
+			if (id.size() < 2) {
+				throw InvalidInputException("Invalid ID for ZoneOffset, invalid format: %s", id);
+			}
+			bool region = StringUtil::CharacterIsAlpha(id[0]);
+			for (auto c : id) {
+				region = region && (StringUtil::CharacterIsAlphaNumeric(c) || strchr("~/._+-", c));
+			}
+			throw InvalidInputException(
+			    region ? "Unknown time-zone ID: %s" : "Invalid ID for region-based ZoneId, invalid format: %s", id);
 		}
 		return answer(mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped));
 	});
+}
+
+void ZoneIdKnownKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	Vector text(LogicalType::VARCHAR);
+	bool cast = args.data[0].GetType().id() != LogicalTypeId::VARCHAR;
+	if (cast) {
+		VectorOperations::DefaultCast(args.data[0], text, args.size());
+	}
+	UnaryExecutor::Execute<string_t, bool>(cast ? text : args.data[0], result, args.size(),
+	                                       [&](string_t id) { return SparkZoneIdKnown(id.GetString()); });
 }
 
 unique_ptr<Expression> BindZoneId(FunctionBindExpressionInput &input) {
@@ -1709,7 +1728,20 @@ unique_ptr<Expression> BindZoneId(FunctionBindExpressionInput &input) {
 
 } // namespace
 
+bool SparkZoneIdKnown(const string &id) {
+	string canonical;
+	auto form = SparkParseZoneOffset(id, canonical);
+	if (form != ZoneOffsetForm::NONE) {
+		return form == ZoneOffsetForm::VALID;
+	}
+	return id == "Z" || id == "UT" || !SparkNormalizeTimeZone(id).empty() || SparkIsRegionZoneId(id, true);
+}
+
 void RegisterSparkExtras(ExtensionLoader &loader) {
+	{
+		RegisterFallible(loader, ScalarFunction(Identifier("zone_id_known"), {LogicalType::ANY}, LogicalType::BOOLEAN,
+		                                        ZoneIdKnownKernel));
+	}
 	{
 		ScalarFunction zone_id(Identifier("zone_id"), {LogicalType::ANY}, LogicalType::VARCHAR, ZoneIdKernel);
 		zone_id.SetBindCallback(ZoneIdBind);
@@ -1784,6 +1816,8 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	RegisterFallible(loader, count_min_sketch_impl);
 	ScalarFunction to_char_impl(Identifier("to_char_impl"), {varchar, varchar}, varchar, ToCharKernel);
 	to_char_impl.SetBindCallback(ToCharBind);
+	// (a NULL value does not keep Spark from checking the format)
+	to_char_impl.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, to_char_impl);
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("to_number_impl"), {varchar, varchar}, varchar, ToNumberKernel<false>));

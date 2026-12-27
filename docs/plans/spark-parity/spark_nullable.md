@@ -52,6 +52,9 @@ Keyed by the DuckDB function name, or `kernel:` + the dialect kernel's key. The 
 | `list_sort` | CHILDREN | SortArray / ArraySort (nullable as the array; the order arguments are constants) | SortArray collectionOperations.scala; ArraySort higherOrderFunctions.scala |
 | `list_reverse_sort` | CHILDREN | SortArray descending (nullable as the array) | SortArray collectionOperations.scala |
 | `list_filter` | CUSTOM | ArrayFilter / MapFilter / ArrayDistinct / ArrayCompact (argument.nullable) | ArrayFilter / MapFilter higherOrderFunctions.scala; ArrayDistinct collectionOperations.scala |
+| `generate_series` | CHILDREN | Sequence over integers | — |
+| `kernel:spark_sequence_step` | CHILDREN | Sequence's step after its check, which raises | — |
+| `kernel:spark_temporal_sequence@@` | CHILDREN | Sequence over dates and timestamps | — |
 | `list_concat` | ANY | array_union's body (DuckDB's list_concat skips a NULL list) | — |
 | `array_insert_at` | NEVER | ArrayInsert over a non-NULL array and position (the macro's CASE tests both) | ArrayInsert collectionOperations.scala |
 | `||` | CHILDREN | Concat | Concat collectionOperations.scala:2557 |

@@ -6,6 +6,7 @@
 #include "spark_dialect.hpp"
 #include "spark_json.hpp"
 #include "mbedtls_wrapper.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -34,6 +35,7 @@
 #include "utf8proc_wrapper.hpp"
 #include "spark_fdlibm_math.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/function/function_binder.hpp"
 
 namespace duckdb {
 
@@ -2170,58 +2172,340 @@ void Sha2Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 struct ParsedUrl {
 	bool valid = false;
 	string protocol, authority, userinfo, host, path, query, ref;
-	bool has_query = false, has_ref = false, has_authority = false, has_userinfo = false;
+	bool has_protocol = false, has_path = false, has_query = false, has_ref = false, has_authority = false,
+	     has_userinfo = false, has_host = false;
 };
 
-ParsedUrl ParseUrl(const string &url) {
-	ParsedUrl result;
-	auto scheme_end = url.find(':');
-	if (scheme_end == string::npos || scheme_end == 0) {
+//! A URI reference as java.net.URI(String) reads it: RFC 2396 with its documented deviations (non-ASCII characters are
+//! allowed where an escape is, an authority may be empty before a path, an IPv6 host). `valid` is false where the
+//! constructor raises a URISyntaxException.
+class UriReader {
+public:
+	explicit UriReader(const string &text) : text(text), size(text.size()) {
+	}
+
+	ParsedUrl Read() {
+		ParsedUrl result;
+		result.valid = Reference(result);
 		return result;
 	}
-	for (idx_t i = 0; i < scheme_end; i++) {
-		char c = url[i];
-		if (!(StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '-' || c == '.')) {
-			return result;
+
+private:
+	const string &text;
+	const idx_t size;
+
+	static bool Alnum(char c) {
+		return StringUtil::CharacterIsAlphaNumeric(c);
+	}
+	static bool Among(char c, const char *set) {
+		return c != '\0' && strchr(set, c) != nullptr;
+	}
+	bool At(idx_t p, char c) const {
+		return p < size && text[p] == c;
+	}
+	//! The first of `stop` from p on, or `end`
+	idx_t Until(idx_t p, idx_t end, const char *stop) const {
+		while (p < end && !Among(text[p], stop)) {
+			p++;
 		}
+		return p;
 	}
-	for (auto c : url) {
-		if (c == ' ') {
-			return result;
+	//! The end of the run from p of letters, digits, -_.!~*'() and `more`, escapes and non-ASCII characters. `broken`:
+	//! an escape without two hexadecimal digits
+	idx_t Run(idx_t p, idx_t end, const char *more, bool &broken) const {
+		while (p < end) {
+			char c = text[p];
+			if (Alnum(c) || Among(c, "-_.!~*'()") || Among(c, more)) {
+				p++;
+			} else if (c == '%') {
+				if (p + 3 > end || !StringUtil::CharacterIsHex(text[p + 1]) || !StringUtil::CharacterIsHex(text[p + 2])) {
+					broken = true;
+					return p;
+				}
+				p += 3;
+			} else if (static_cast<unsigned char>(c) >= 0x80) {
+				int length = 0;
+				auto code = Utf8Proc::UTF8ToCodepoint(text.data() + p, length, end - p);
+				bool space = code == 0xA0 || code == 0x1680 || (code >= 0x2000 && code <= 0x200A) || code == 0x2028 ||
+				             code == 0x2029 || code == 0x202F || code == 0x205F || code == 0x3000;
+				if (length <= 0 || code <= 0x9F || space) {
+					return p;
+				}
+				p += idx_t(length);
+			} else {
+				return p;
+			}
 		}
+		return p;
 	}
-	result.protocol = url.substr(0, scheme_end);
-	string rest = url.substr(scheme_end + 1);
-	auto hash = rest.find('#');
-	if (hash != string::npos) {
-		result.ref = rest.substr(hash + 1);
-		result.has_ref = true;
-		rest = rest.substr(0, hash);
+	bool All(idx_t p, idx_t end, const char *more) const {
+		bool broken = false;
+		return Run(p, end, more, broken) == end && !broken;
 	}
-	if (StringUtil::StartsWith(rest, "//")) {
-		rest = rest.substr(2);
-		auto end = rest.find_first_of("/?");
-		result.authority = rest.substr(0, end);
-		result.has_authority = true;
-		rest = end == string::npos ? "" : rest.substr(end);
-		auto at = result.authority.find('@');
-		string hostport = result.authority;
-		if (at != string::npos) {
-			result.userinfo = result.authority.substr(0, at);
-			result.has_userinfo = true;
-			hostport = result.authority.substr(at + 1);
+
+	bool Reference(ParsedUrl &uri) const {
+		static const char *URIC = ";/?:@&=+$,[]";
+		idx_t p = Until(0, size, "/?#:");
+		if (At(p, ':')) {
+			if (p == 0 || !StringUtil::CharacterIsAlpha(text[0])) {
+				return false;
+			}
+			for (idx_t i = 1; i < p; i++) {
+				if (!Alnum(text[i]) && !Among(text[i], "+-.")) {
+					return false;
+				}
+			}
+			uri.protocol = text.substr(0, p);
+			uri.has_protocol = true;
+			p++;
+			if (At(p, '/')) {
+				if (!Hierarchical(uri, p)) {
+					return false;
+				}
+			} else {
+				// opaque (mailto:a@b): no authority, path or query
+				auto end = Until(p, size, "#");
+				if (end == p || !All(p, end, URIC)) {
+					return false;
+				}
+				p = end;
+			}
+		} else {
+			p = 0;
+			if (!Hierarchical(uri, p)) {
+				return false;
+			}
 		}
-		auto colon = hostport.rfind(':');
-		result.host = colon == string::npos ? hostport : hostport.substr(0, colon);
+		if (At(p, '#')) {
+			if (!All(p + 1, size, URIC)) {
+				return false;
+			}
+			uri.ref = text.substr(p + 1);
+			uri.has_ref = true;
+			p = size;
+		}
+		return p == size;
 	}
-	auto q = rest.find('?');
-	if (q != string::npos) {
-		result.query = rest.substr(q + 1);
-		result.has_query = true;
-		rest = rest.substr(0, q);
+
+	bool Hierarchical(ParsedUrl &uri, idx_t &p) const {
+		if (At(p, '/') && At(p + 1, '/')) {
+			p += 2;
+			auto end = Until(p, size, "/?#");
+			if (end > p) {
+				if (!Authority(uri, p, end)) {
+					return false;
+				}
+				p = end;
+			} else if (end == size) {
+				return false;
+			}
+		}
+		auto end = Until(p, size, "?#");
+		if (!All(p, end, ":@&=+$,;/")) {
+			return false;
+		}
+		uri.path = text.substr(p, end - p);
+		uri.has_path = true;
+		p = end;
+		if (At(p, '?')) {
+			end = Until(++p, size, "#");
+			if (!All(p, end, ";/?:@&=+$,[]")) {
+				return false;
+			}
+			uri.query = text.substr(p, end - p);
+			uri.has_query = true;
+			p = end;
+		}
+		return true;
 	}
-	result.path = rest;
-	result.valid = true;
+
+	bool Authority(ParsedUrl &uri, idx_t p, idx_t end) const {
+		// a server ([user@]host[:port]), or else a registry name, which has no host
+		bool broken = false;
+		bool server;
+		if (Until(p, end, "]") < end) {
+			// (an IPv6 address: a scope id follows a '%')
+			idx_t i = p;
+			while (i < end && !broken) {
+				i = Run(i, end, ";:&=+$,@[]", broken);
+				if (broken && text[i] == '%') {
+					broken = false;
+					i++;
+				} else if (i < end) {
+					break;
+				}
+			}
+			server = i == end;
+		} else {
+			server = Run(p, end, ";:&=+$,@[]", broken) == end;
+		}
+		bool name_broken = false;
+		bool registry = Run(p, end, "$,;:@&=+", name_broken) == end;
+		if (broken || name_broken) {
+			if (!server) {
+				return false;
+			}
+			registry = false;
+		}
+		ParsedUrl parts;
+		if (server && Server(parts, p, end)) {
+			uri.userinfo = parts.userinfo;
+			uri.has_userinfo = parts.has_userinfo;
+			uri.host = parts.host;
+			uri.has_host = true;
+		} else if (!registry) {
+			return false;
+		}
+		uri.authority = text.substr(p, end - p);
+		uri.has_authority = true;
+		return true;
+	}
+
+	bool Server(ParsedUrl &uri, idx_t p, idx_t end) const {
+		auto at = Until(p, end, "@");
+		if (at < end) {
+			if (!All(p, at, ";:&=+$,")) {
+				return false;
+			}
+			uri.userinfo = text.substr(p, at - p);
+			uri.has_userinfo = true;
+			p = at + 1;
+		}
+		idx_t host_end;
+		if (p < end && text[p] == '[') {
+			auto close = Until(p + 1, end, "]");
+			if (close == end || close == p + 1) {
+				return false;
+			}
+			auto scope = Until(p + 1, close, "%");
+			if (scope < close) {
+				if (scope + 1 == close) {
+					return false;
+				}
+				for (idx_t i = scope + 1; i < close; i++) {
+					if (!Alnum(text[i]) && !Among(text[i], "_.")) {
+						return false;
+					}
+				}
+			}
+			if (!Ipv6(text.substr(p + 1, scope - p - 1))) {
+				return false;
+			}
+			host_end = close + 1;
+		} else {
+			host_end = Until(p, end, ":");
+			auto host = text.substr(p, host_end - p);
+			if (!Ipv4(host) && !HostName(host)) {
+				return false;
+			}
+		}
+		uri.host = text.substr(p, host_end - p);
+		if (host_end < end) {
+			if (text[host_end] != ':') {
+				return false;
+			}
+			int64_t port = 0;
+			for (idx_t i = host_end + 1; i < end; i++) {
+				if (!StringUtil::CharacterIsDigit(text[i]) || (port = port * 10 + (text[i] - '0')) > 2147483647) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	static bool Ipv4(const string &host) {
+		auto bytes = StringUtil::Split(host, '.');
+		if (bytes.size() != 4 || host.back() == '.') {
+			return false;
+		}
+		for (auto &byte : bytes) {
+			if (byte.empty() || byte.find_first_not_of("0123456789") != string::npos) {
+				return false;
+			}
+			auto digits = byte.find_first_not_of('0');
+			auto value = digits == string::npos ? string("0") : byte.substr(digits);
+			if (value.size() > 3 || std::stoi(value) > 255) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	//! Labels of letters, digits and inner '-', a last '.' allowed; the last of several labels starts with a letter
+	static bool HostName(const string &host) {
+		idx_t last = 0, start = 0;
+		for (idx_t i = 0; i <= host.size(); i++) {
+			if (i < host.size() && host[i] != '.') {
+				if (!Alnum(host[i]) && host[i] != '-') {
+					return false;
+				}
+				continue;
+			}
+			if (i == start) {
+				if (i == host.size() && i > 0) {
+					break; // (the last '.')
+				}
+				return false;
+			}
+			if (host[start] == '-' || host[i - 1] == '-') {
+				return false;
+			}
+			last = start;
+			start = i + 1;
+		}
+		return last == 0 || StringUtil::CharacterIsAlpha(host[last]);
+	}
+
+	//! Eight groups of one to four hexadecimal digits, an IPv4 address for the last two, one '::' for some
+	static bool Ipv6(const string &address) {
+		auto gap = address.find("::");
+		if (gap != string::npos && address.find("::", gap + 1) != string::npos) {
+			return false;
+		}
+		idx_t groups = 0;
+		auto count = [&](const string &part, bool last) {
+			if (part.empty()) {
+				return true;
+			}
+			idx_t start = 0;
+			while (true) {
+				auto colon = part.find(':', start);
+				auto group = part.substr(start, colon == string::npos ? string::npos : colon - start);
+				if (colon == string::npos && last && group.find('.') != string::npos) {
+					groups += 2;
+					return Ipv4(group);
+				}
+				if (group.empty() || group.size() > 4) {
+					return false;
+				}
+				for (auto c : group) {
+					if (!StringUtil::CharacterIsHex(c)) {
+						return false;
+					}
+				}
+				groups++;
+				if (colon == string::npos) {
+					return true;
+				}
+				start = colon + 1;
+			}
+		};
+		if (gap == string::npos) {
+			return count(address, true) && groups == 8;
+		}
+		return count(address.substr(0, gap), false) && count(address.substr(gap + 2), true) && groups < 8;
+	}
+};
+
+//! `ansi`: an invalid URL raises
+ParsedUrl ParseUrl(const string &url, bool ansi) {
+	auto result = UriReader(url).Read();
+	if (!result.valid && ansi) {
+		throw InvalidInputException("[INVALID_URL] The url is invalid: %s. If necessary set \"spark.sql.ansi.enabled\" to "
+		                            "\"false\" to bypass this error.",
+		                            url);
+	}
 	return result;
 }
 
@@ -2255,13 +2539,16 @@ bool UrlQueryValue(const string &query, const string &key, string &out) {
 	return true;
 }
 
-bool UrlPart(const string &url, const string &part, const string *key, string &out) {
-	auto parsed = ParseUrl(url);
+bool UrlPart(const string &url, const string &part, const string *key, string &out, bool ansi) {
+	if (key && part != "QUERY") {
+		return false; // (ParseUrl.parseUrlWithKey)
+	}
+	auto parsed = ParseUrl(url, ansi);
 	if (!parsed.valid) {
 		return false;
 	}
 	if (part == "HOST") {
-		if (!parsed.has_authority || parsed.host.empty()) {
+		if (!parsed.has_host) {
 			return false;
 		}
 		out = parsed.host;
@@ -2269,7 +2556,7 @@ bool UrlPart(const string &url, const string &part, const string *key, string &o
 	}
 	if (part == "PATH") {
 		out = parsed.path;
-		return true;
+		return parsed.has_path;
 	}
 	if (part == "QUERY") {
 		if (!parsed.has_query) {
@@ -2290,11 +2577,11 @@ bool UrlPart(const string &url, const string &part, const string *key, string &o
 	}
 	if (part == "PROTOCOL") {
 		out = parsed.protocol;
-		return true;
+		return parsed.has_protocol;
 	}
 	if (part == "FILE") {
 		out = parsed.path + (parsed.has_query ? "?" + parsed.query : "");
-		return true;
+		return parsed.has_path;
 	}
 	if (part == "AUTHORITY") {
 		if (!parsed.has_authority) {
@@ -2313,24 +2600,26 @@ bool UrlPart(const string &url, const string &part, const string *key, string &o
 	return false;
 }
 
+template <bool ANSI>
 void ParseUrlKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t url, string_t part) -> optional<string_t> {
 		    string out;
-		    if (!UrlPart(url.GetString(), part.GetString(), nullptr, out)) {
+		    if (!UrlPart(url.GetString(), part.GetString(), nullptr, out, ANSI)) {
 			    return optional<string_t>();
 		    }
 		    return StringVector::AddString(result, out);
 	    });
 }
 
+template <bool ANSI>
 void ParseUrlKeyKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, string_t, string_t, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
 	    [&](string_t url, string_t part, string_t key) -> optional<string_t> {
 		    string out;
 		    auto k = key.GetString();
-		    if (!UrlPart(url.GetString(), part.GetString(), &k, out)) {
+		    if (!UrlPart(url.GetString(), part.GetString(), &k, out, ANSI)) {
 			    return optional<string_t>();
 		    }
 		    return StringVector::AddString(result, out);
@@ -3892,17 +4181,22 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		// SPECIAL_HANDLING (the executors still make a NULL input NULL): DuckDB's binder would fold a call with a NULL
 		// constant argument to NULL and drop the others, which Spark's ConstantFolding folds (ParseUrl is not
 		// NullIntolerant: parse_url(CAST(NULL AS STRING), regexp_extract('0', '', 3)) over no rows raises, live 3.5.10)
-		ScalarFunction parse_url(Identifier("parse_url_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
-		                         LogicalType::VARCHAR, ParseUrlKernel);
-		parse_url.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-		reg(parse_url);
 		// the key is a Java regex: an invalid one raises PatternSyntaxException when the row is read
-		ScalarFunction parse_url_key(Identifier("parse_url_impl"),
-		                             {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-		                             LogicalType::VARCHAR, ParseUrlKeyKernel);
-		parse_url_key.SetFallible();
-		parse_url_key.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-		reg(parse_url_key);
+		auto varchar = LogicalType::VARCHAR;
+		for (bool ansi : {false, true}) {
+			Identifier name(ansi ? "parse_url_impl_ansi" : "parse_url_impl");
+			ScalarFunction parse_url(name, {varchar, varchar}, varchar, ansi ? ParseUrlKernel<true> : ParseUrlKernel<false>);
+			ScalarFunction parse_url_key(name, {varchar, varchar, varchar}, varchar,
+			                             ansi ? ParseUrlKeyKernel<true> : ParseUrlKeyKernel<false>);
+			parse_url.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			parse_url_key.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			if (ansi) {
+				parse_url.SetFallible();
+			}
+			parse_url_key.SetFallible();
+			reg(parse_url);
+			reg(parse_url_key);
+		}
 	}
 	// (value as exact decimal text, digits or pattern, whether the value is a FLOAT / DOUBLE)
 	reg_fallible(ScalarFunction(Identifier("format_number_double"), {LogicalType::DOUBLE, LogicalType::INTEGER},
@@ -4783,6 +5077,244 @@ static bool JavaHashCode(const Value &value, int32_t &out) {
 	}
 }
 
+//! java.math.BigInteger.hashCode
+static int32_t JavaBigIntegerHash(hugeint_t value) {
+	bool negative = value < hugeint_t(0);
+	auto magnitude = negative ? -value : value;
+	uint32_t words[4] = {uint32_t(uint64_t(magnitude.upper) >> 32), uint32_t(uint64_t(magnitude.upper)),
+	                     uint32_t(magnitude.lower >> 32), uint32_t(magnitude.lower)};
+	uint32_t hash = 0;
+	bool leading = true;
+	for (auto word : words) {
+		leading = leading && word == 0;
+		hash = leading ? 0 : 31 * hash + word;
+	}
+	return int32_t(negative ? 0 - hash : hash);
+}
+
+//! Scala's BigInt.hashCode: a value within a long as Scala hashes the number, BigInteger's beyond
+static int32_t ScalaBigIntHash(hugeint_t value) {
+	int64_t narrow;
+	if (Hugeint::TryCast(value, narrow)) {
+		return narrow == int32_t(narrow) ? int32_t(narrow)
+		                                 : int32_t(uint32_t(uint64_t(narrow) ^ (uint64_t(narrow) >> 32)));
+	}
+	return JavaBigIntegerHash(value);
+}
+
+//! Decimal.hashCode in Spark is scala.math.BigDecimal's: a whole number hashes as its BigInt, a value a double writes
+//! exactly (Double.toString) as that double, any other from its unscaled value and scale without trailing zeros
+static int32_t ScalaDecimalHash(const Value &value) {
+	uint8_t width, scale;
+	value.type().GetDecimalProperties(width, scale);
+	auto unscaled = value.DefaultCastAs(LogicalType::DECIMAL(38, scale)).GetValueUnsafe<hugeint_t>();
+	while (scale > 0 && unscaled % hugeint_t(10) == hugeint_t(0)) {
+		unscaled = unscaled / hugeint_t(10);
+		scale--;
+	}
+	if (scale == 0) {
+		return ScalaBigIntHash(unscaled);
+	}
+	auto text = Decimal::ToString(unscaled, 38, scale);
+	auto d = std::strtod(text.c_str(), nullptr);
+	auto digits = JavaDoubleDigitsAsDecimal(d);
+	if (digits == text) {
+		// Statics.doubleHash of a fraction: a float's bits when the float holds the value
+		auto f = float(d);
+		if (double(f) == d) {
+			int32_t bits;
+			memcpy(&bits, &f, sizeof(bits));
+			return bits;
+		}
+		uint64_t bits;
+		memcpy(&bits, &d, sizeof(bits));
+		return int32_t(uint32_t(bits ^ (bits >> 32)));
+	}
+	uint32_t h = uint32_t(JavaBigIntegerHash(unscaled));
+	uint32_t k = uint32_t(scale) * 0xcc9e2d51u;
+	k = ((k << 15) | (k >> 17)) * 0x1b873593u;
+	return int32_t(h ^ k);
+}
+
+//! The bytes of Spark's UnsafeRow (fields of a struct) or UnsafeArrayData: a null bit set, fixed-width values (8 bytes
+//! a field in a row, their own width in an array) and variable-length data at 8-byte boundaries, whose offset and size
+//! the fixed part holds. false for a type it does not cover
+static bool UnsafeBytes(const vector<Value> &values, const vector<LogicalType> &types, bool is_array, string &out) {
+	auto put = [&](idx_t at, uint64_t value, idx_t width) {
+		for (idx_t i = 0; i < width; i++) {
+			out[at + i] = char(uint8_t(value >> (8 * i)));
+		}
+	};
+	auto align = [&](idx_t boundary) {
+		out.resize((out.size() + boundary - 1) / boundary * boundary, '\0');
+	};
+	auto fixed_width = [](const LogicalType &type) -> idx_t {
+		int start = 2, end = 5;
+		switch (type.id()) {
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::TINYINT:
+			return 1;
+		case LogicalTypeId::SMALLINT:
+			return 2;
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::FLOAT:
+			return 4;
+		case LogicalTypeId::INTERVAL:
+			SparkIntervalRange(type, start, end);
+			return start < 2 ? 4 : 8;
+		default:
+			return 8;
+		}
+	};
+	auto count = values.size();
+	idx_t bits_at = is_array ? 8 : 0;
+	auto fixed_at = bits_at + (count + 63) / 64 * 8;
+	idx_t width = is_array && count > 0 ? fixed_width(types[0]) : 8;
+	out.assign(fixed_at + count * width, '\0');
+	if (is_array) {
+		put(0, count, 8);
+	}
+	align(8);
+	for (idx_t i = 0; i < count; i++) {
+		auto &value = values[i];
+		auto at = fixed_at + i * width;
+		if (value.IsNull()) {
+			out[bits_at + i / 8] = char(uint8_t(out[bits_at + i / 8]) | (1u << (i % 8)));
+			if (!is_array && types[i].id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(types[i]) > 18) {
+				// (a wide decimal keeps its 16 bytes for a later update)
+				put(at, uint64_t(out.size()) << 32, 8);
+				out.resize(out.size() + 16, '\0');
+			}
+			continue;
+		}
+		string data;
+		bool variable = false;
+		uint64_t word = 0;
+		switch (types[i].id()) {
+		case LogicalTypeId::BOOLEAN:
+			word = value.GetValue<bool>() ? 1 : 0;
+			break;
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT: {
+			word = uint64_t(value.GetValue<int64_t>());
+			break;
+		}
+		case LogicalTypeId::DATE:
+			word = uint32_t(value.GetValue<date_t>().days);
+			break;
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+			word = uint64_t(value.GetValue<timestamp_t>().value);
+			break;
+		case LogicalTypeId::FLOAT: {
+			auto f = value.GetValue<float>();
+			uint32_t bits = 0x7fc00000;
+			if (!std::isnan(f)) {
+				memcpy(&bits, &f, sizeof(bits));
+			}
+			word = bits;
+			break;
+		}
+		case LogicalTypeId::DOUBLE: {
+			auto d = value.GetValue<double>();
+			word = 0x7ff8000000000000ULL;
+			if (!std::isnan(d)) {
+				memcpy(&word, &d, sizeof(word));
+			}
+			break;
+		}
+		case LogicalTypeId::INTERVAL: {
+			auto interval = value.GetValue<interval_t>();
+			word = fixed_width(types[i]) == 4 ? uint64_t(uint32_t(interval.months))
+			                                  : uint64_t(Interval::GetMicro(interval));
+			break;
+		}
+		case LogicalTypeId::DECIMAL: {
+			auto scale = DecimalType::GetScale(types[i]);
+			auto unscaled = value.DefaultCastAs(LogicalType::DECIMAL(38, scale)).GetValueUnsafe<hugeint_t>();
+			if (DecimalType::GetWidth(types[i]) <= 18) {
+				word = unscaled.lower;
+			} else {
+				data = BigIntegerBytes(unscaled);
+				variable = true;
+			}
+			break;
+		}
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::BLOB:
+			data = StringValue::Get(value);
+			variable = true;
+			break;
+		case LogicalTypeId::LIST: {
+			auto &children = ListValue::GetChildren(value);
+			vector<LogicalType> child_types(children.size(), ListType::GetChildType(types[i]));
+			if (!UnsafeBytes(children, child_types, true, data)) {
+				return false;
+			}
+			variable = true;
+			break;
+		}
+		case LogicalTypeId::STRUCT: {
+			vector<LogicalType> child_types;
+			for (auto &child : StructType::GetChildTypes(types[i])) {
+				child_types.push_back(child.second);
+			}
+			if (!UnsafeBytes(StructValue::GetChildren(value), child_types, false, data)) {
+				return false;
+			}
+			variable = true;
+			break;
+		}
+		default:
+			return false;
+		}
+		if (!variable) {
+			put(at, word, width);
+			continue;
+		}
+		put(at, (uint64_t(out.size()) << 32) | uint64_t(data.size()), 8);
+		auto start = out.size();
+		out += data;
+		align(8);
+		if (!is_array && types[i].id() == LogicalTypeId::DECIMAL) {
+			out.resize(start + 16, '\0');
+		}
+	}
+	return true;
+}
+
+//! The hashCode of a Mode key of any type: JavaHashCode, a decimal, an interval (its months or microseconds), an array
+//! or a struct (Murmur3 of its unsafe bytes). A binary is a byte[] in Spark, hashed by its identity
+static bool ModeKeyHash(const Value &value, int32_t &out) {
+	switch (value.type().id()) {
+	case LogicalTypeId::DECIMAL:
+		out = ScalaDecimalHash(value);
+		return true;
+	case LogicalTypeId::INTERVAL: {
+		int start = 2, end = 5;
+		SparkIntervalRange(value.type(), start, end);
+		auto interval = value.GetValue<interval_t>();
+		return JavaHashCode(start < 2 ? Value::INTEGER(interval.months) : Value::BIGINT(Interval::GetMicro(interval)),
+		                    out);
+	}
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::STRUCT: {
+		// (the value's bytes as those of a field: its data follows the null bits and the offset)
+		string row;
+		if (!UnsafeBytes({value}, {value.type()}, false, row)) {
+			return false;
+		}
+		out = int32_t(Murmur3::HashBytes(row.substr(16), 42));
+		return true;
+	}
+	default:
+		return JavaHashCode(value, out);
+	}
+}
+
 //! The Java hashCode format_string's %h prints (Formatter: Integer.toHexString(arg.hashCode())), or false
 bool SparkJavaHashCodeOf(const Value &value, int32_t &out) {
 	return JavaHashCode(value, out);
@@ -4800,6 +5332,19 @@ void ModePickKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			result.SetValue(row, Value(result.GetType()));
 			continue;
 		}
+		// (zero_mark's -0.0 back)
+		auto key_of = [](const Value &entry) {
+			auto &key = StructValue::GetChildren(entry)[0];
+			if (!key.IsNull() && key.type().id() == LogicalTypeId::DOUBLE &&
+			    key.GetValue<double>() == -std::numeric_limits<double>::denorm_min()) {
+				return Value::DOUBLE(-0.0);
+			}
+			if (!key.IsNull() && key.type().id() == LogicalTypeId::FLOAT &&
+			    key.GetValue<float>() == -std::numeric_limits<float>::denorm_min()) {
+				return Value::FLOAT(-0.0f);
+			}
+			return key;
+		};
 		auto &entries = MapValue::GetChildren(map);
 		uint64_t best_count = 0;
 		for (auto &entry : entries) {
@@ -4819,11 +5364,12 @@ void ModePickKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			}
 			int32_t hash;
 			uint32_t slot = 0;
-			if (JavaHashCode(kv[0], hash)) {
+			auto key = key_of(entry);
+			if (ModeKeyHash(key, hash)) {
 				slot = Murmur3::HashInt(hash, 0) & uint32_t(capacity - 1);
 			}
 			if (!found || slot < best_slot) {
-				best = kv[0];
+				best = std::move(key);
 				best_slot = slot;
 				found = true;
 			}
@@ -4865,6 +5411,27 @@ bool ContainsMapType(const LogicalType &type) {
 	}
 }
 
+//! The type with every TIMESTAMP in it a TIMESTAMPTZ (a TIMESTAMP_NTZ stays)
+LogicalType InstantType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::TIMESTAMP:
+		return type.HasAlias() ? type : LogicalType::TIMESTAMP_TZ;
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(InstantType(ListType::GetChildType(type)));
+	case LogicalTypeId::MAP:
+		return LogicalType::MAP(InstantType(MapType::KeyType(type)), InstantType(MapType::ValueType(type)));
+	case LogicalTypeId::STRUCT: {
+		child_list_t<LogicalType> fields;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			fields.emplace_back(field.first, InstantType(field.second));
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	default:
+		return type;
+	}
+}
+
 //! Spark's HashExpression rejects a map argument (DATATYPE_MISMATCH.HASH_MAP_TYPE) unless
 //! spark.sql.legacy.allowHashOnMapType is true: in spark_strict (the lenient dialect hashes it)
 template <bool XX>
@@ -4875,6 +5442,30 @@ unique_ptr<FunctionData> HashBind(BindScalarFunctionInput &input) {
 	for (auto &argument : input.GetArguments()) {
 		if (auto bytes = SparkBinaryOfCastString(context, argument)) {
 			argument = std::move(bytes);
+		}
+	}
+	// Spark hashes a TIMESTAMP's instant: the wall clock the dialect holds goes back to it outside UTC
+	Value zone;
+	bool utc = !context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull();
+	if (!utc) {
+		auto name = zone.ToString();
+		utc = name == "UTC" || name == "Etc/UTC" || name == "GMT";
+	}
+	for (auto &argument : input.GetArguments()) {
+		if (utc) {
+			break;
+		}
+		auto &type = argument->GetReturnType();
+		if (type == LogicalType::TIMESTAMP) {
+			vector<unique_ptr<Expression>> args;
+			args.push_back(std::move(argument));
+			FunctionBinder binder(context);
+			argument = binder.BindScalarFunction(Identifier("spark"), Identifier("session_wall_instant"), std::move(args));
+		} else if (type.IsNested()) {
+			auto instants = InstantType(type);
+			if (instants != type) {
+				argument = BoundCastExpression::AddCastToType(context, std::move(argument), instants);
+			}
 		}
 	}
 	auto &dialect = ClientConfig::GetConfig(context).current_dialect;

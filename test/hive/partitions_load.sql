@@ -52,7 +52,6 @@ INSERT INTO tt SELECT 1;
 -- differs: the wording of the error
 INSERT INTO tt PARTITION (k=5) SELECT 1;
 
--- differs: the wording of the error
 INSERT INTO tt PARTITION (z=5) SELECT 1, 'a';
 
 CREATE TABLE l1 (a INT, b STRING) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',';

@@ -271,7 +271,7 @@ jobs:
           SPARK_DIALECT_TEST_HOOKS: "1"
         run: |
           pip install pytest
-          python -m pytest -rA test/test_spark_nullable.py
+          python -m pytest -rA test/test_spark_nullable.py test/test_reopen_defaults.py
 
       - name: Upload test results
         if: always()
