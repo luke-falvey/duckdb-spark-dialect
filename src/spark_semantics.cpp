@@ -1066,25 +1066,26 @@ public:
 		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { CallBareNames(child); });
 	}
 
-	//! A DEFAULT's constant for the catalog. A date or a timestamp is written as a call: the INSERT's type checks read
-	//! the type under a plain CAST as the value's own
+	//! A DEFAULT's constant for the catalog, in DuckDB's own terms: a database file is opened, and its log replayed (which
+	//! binds the DEFAULT of an added column), before the extension is loaded. A CASE around CAST(<constant> AS <type>): the
+	//! INSERT's type checks read the type under a plain CAST as the value's own
 	static ExprPtr DefaultConstant(const ParsedExpression &written, const Value &value, const LogicalType &type,
 	                               SparkDefaultCoercionKind kind) {
 		if (TypeVisitor::Contains(type, [](const LogicalType &t) { return t.HasAlias(); })) {
 			// (the name of one of the dialect's types cannot be written in a constant)
 			return kind == SparkDefaultCoercionKind::SAME ? nullptr : SparkCast(written, type);
 		}
-		if (!value.IsNull() && (type.id() == LogicalTypeId::DATE || type.IsFloating())) {
-			return SparkCast(*ConstantExpression::String(value.ToString()), type);
-		}
-		if (!value.IsNull() && (type.id() == LogicalTypeId::TIMESTAMP || type.id() == LogicalTypeId::TIMESTAMP_TZ)) {
-			vector<ExprPtr> args;
-			args.push_back(ConstantExpression::Integer(value.GetValueUnsafe<timestamp_t>().value));
-			return make_uniq<FunctionExpression>(
-			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("timestamp_micros")),
-			    std::move(args));
-		}
-		return SparkCast(*ConstantExpression::FromValue(value), type);
+		bool as_text = !value.IsNull() && (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP ||
+		                                   type.id() == LogicalTypeId::TIMESTAMP_TZ || type.IsFloating());
+		auto constant = as_text ? ConstantExpression::String(value.ToString()) : ConstantExpression::FromValue(value);
+		auto cast = make_uniq<CastExpression>(ParsedType(type), std::move(constant));
+		auto result = make_uniq<CaseExpression>();
+		CaseCheck check;
+		check.when_expr = ConstantExpression::FromValue(Value::BOOLEAN(true));
+		check.then_expr = cast->Copy();
+		result->CaseChecksMutable().push_back(std::move(check));
+		result->ElseMutable() = std::move(cast);
+		return result;
 	}
 
 	//! The DEFAULT brought to the column's type, or nothing to keep it as it is
@@ -4986,6 +4987,59 @@ private:
 		}
 	}
 
+	//! A RANGE frame whose lower / upper offset is NULL (a NULL literal, a string that does not convert to the key's
+	//! type): Spark compares the keys with a NULL bound (RangeBoundOrdering), which sorts like a NULL key. It is the
+	//! partition's edge where the NULL keys sort on that side; on the other side only the NULL keys are in a frame.
+	static unique_ptr<ParsedExpression> NullBoundFrame(const WindowExpression &window, bool lower,
+	                                                   const ParsedExpression &empty) {
+		auto copy = window.Copy();
+		auto &frame = copy->Cast<WindowExpression>();
+		auto &order = window.OrderBy()[0];
+		bool nulls_first = order.null_order == OrderByNullType::NULLS_FIRST ||
+		                   (order.null_order != OrderByNullType::NULLS_LAST && order.type != OrderType::DESCENDING);
+		auto other = lower ? window.WindowEnd() : window.WindowStart();
+		auto &other_offset = lower ? window.EndExpr() : window.StartExpr();
+		bool other_null = other_offset && other_offset->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		                  other_offset->Cast<ConstantExpression>().GetLiteral().IsNull();
+		bool other_unbounded = other_null || other == WindowBoundary::UNBOUNDED_FOLLOWING ||
+		                       other == WindowBoundary::UNBOUNDED_PRECEDING;
+		if (lower == nulls_first) {
+			// (a row with a NULL key has a NULL value bound on the other side too)
+			if (lower) {
+				frame.WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+				frame.StartExprMutable().reset();
+			} else {
+				frame.WindowEndMutable() = WindowBoundary::UNBOUNDED_FOLLOWING;
+				frame.EndExprMutable().reset();
+			}
+			unique_ptr<ParsedExpression> result = std::move(copy);
+			ExprPtr holder = std::move(result);
+			RangeOffsets(holder, false);
+			return holder;
+		}
+		auto is_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, order.expression->Copy());
+		frame.StartExprMutable().reset();
+		frame.EndExprMutable().reset();
+		// (DuckDB has no FILTER for these; the rows of a non-NULL key then have an empty frame)
+		static const unordered_set<string> NO_FILTER = {"first", "last", "first_value", "last_value", "nth_value", "any_value"};
+		bool filter = !frame.Filter() && !NO_FILTER.count(StringUtil::Lower(window.FunctionName().GetIdentifierName()));
+		if (other_unbounded && filter) {
+			frame.WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+			frame.WindowEndMutable() = WindowBoundary::UNBOUNDED_FOLLOWING;
+			frame.FilterMutable() = std::move(is_null);
+			return copy;
+		}
+		frame.WindowStartMutable() = WindowBoundary::CURRENT_ROW_RANGE;
+		frame.WindowEndMutable() = WindowBoundary::CURRENT_ROW_RANGE;
+		auto result = make_uniq<CaseExpression>();
+		CaseCheck check;
+		check.when_expr = std::move(is_null);
+		check.then_expr = std::move(copy);
+		result->CaseChecksMutable().push_back(std::move(check));
+		result->ElseMutable() = empty.Copy();
+		return result;
+	}
+
 	//! A RANGE frame offset next to its ORDER BY key: range_offset(offset, key) is bound with the key's type (Spark's
 	//! WindowFrameCoercion casts an interval offset to a numeric key; DuckDB binds key - offset, which has no such
 	//! overload). The key's copy only gives its type.
@@ -5017,8 +5071,33 @@ private:
 			       call.GetArguments().size() == 1 && interval_call(call.GetArguments()[0].GetExpression());
 		};
 		auto is_literal = [](const ParsedExpression &offset) {
-			return offset.GetExpressionClass() == ExpressionClass::CONSTANT &&
-			       !offset.Cast<ConstantExpression>().GetLiteral().IsNull();
+			return offset.GetExpressionClass() == ExpressionClass::CONSTANT;
+		};
+		// (1L, CAST(1 AS TINYINT), 1 + 1)
+		auto constant_offset = [](const ParsedExpression &offset) {
+			std::function<bool(const ParsedExpression &)> constant = [&](const ParsedExpression &e) {
+				switch (e.GetExpressionClass()) {
+				case ExpressionClass::CONSTANT:
+				case ExpressionClass::FUNCTION:
+				case ExpressionClass::CAST:
+				case ExpressionClass::OPERATOR: {
+					bool result = true;
+					ParsedExpressionIterator::EnumerateChildren(
+					    e, [&](const ParsedExpression &child) { result = result && constant(child); });
+					return result;
+				}
+				default:
+					return false;
+				}
+			};
+			return constant(offset);
+		};
+		auto maybe_null = [&](const ParsedExpression &offset) {
+			if (!is_literal(offset)) {
+				return !is_interval(offset); // CAST(NULL AS INT)
+			}
+			auto &literal = offset.Cast<ConstantExpression>().GetLiteral();
+			return literal.IsNull() || !literal.ToValue().type().IsIntegral();
 		};
 		auto value_bound = [](WindowBoundary boundary) {
 			return boundary == WindowBoundary::EXPR_PRECEDING_RANGE || boundary == WindowBoundary::EXPR_FOLLOWING_RANGE;
@@ -5038,21 +5117,31 @@ private:
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_frame_bounds")),
 			    std::move(bounds)));
 		}
-		auto wrap = [&](WindowBoundary boundary, unique_ptr<ParsedExpression> &offset) {
+		// the lower / upper bound's range_offset_null(offset, key) when the literal may be a NULL bound
+		unique_ptr<ParsedExpression> null_bound[2];
+		auto wrap = [&](WindowBoundary boundary, unique_ptr<ParsedExpression> &offset, idx_t side) {
 			if ((boundary != WindowBoundary::EXPR_PRECEDING_RANGE && boundary != WindowBoundary::EXPR_FOLLOWING_RANGE) ||
 			    !offset) {
 				return;
 			}
-			// interval offsets (a typed literal, a range cast, make_*_interval) and literals (a string is cast to the
-			// key's type, a number is checked against the key's range under ANSI); other offsets stay DuckDB's, and the
-			// key is not copied into an offset that a planning error binds again
-			if (!is_interval(*offset) && !is_literal(*offset)) {
+			// interval offsets (a typed literal, a range cast, make_*_interval) and constants (a string is cast to the
+			// key's type, a number is checked against the key's range under ANSI); an offset that reads a column stays
+			// DuckDB's, and the key is not copied into an offset that a planning error binds again
+			if (!is_interval(*offset) && !is_literal(*offset) && !constant_offset(*offset)) {
 				return;
 			}
 			// Spark's bound is Add(key, offset), the offset negated for PRECEDING in ascending order and for FOLLOWING
 			// in descending order (WindowExecBase.createBoundOrdering)
 			bool descending = window.OrderBy()[0].type == OrderType::DESCENDING;
 			bool negated = (boundary == WindowBoundary::EXPR_PRECEDING_RANGE) != descending;
+			if (maybe_null(*offset)) {
+				vector<unique_ptr<ParsedExpression>> is_null;
+				is_null.push_back(offset->Copy());
+				is_null.push_back(window.OrderBy()[0].expression->Copy());
+				null_bound[side] = make_uniq<FunctionExpression>(
+				    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_offset_null")),
+				    std::move(is_null));
+			}
 			vector<unique_ptr<ParsedExpression>> check;
 			check.push_back(offset->Copy());
 			check.push_back(window.OrderBy()[0].expression->Copy());
@@ -5064,12 +5153,14 @@ private:
 			args.push_back(std::move(offset));
 			args.push_back(window.OrderBy()[0].expression->Copy());
 			args.push_back(ConstantExpression::Integer(negated ? -1 : 1));
+			args.push_back(ConstantExpression::Integer(boundary == WindowBoundary::EXPR_PRECEDING_RANGE ? 1 : 0));
 			offset = make_uniq<FunctionExpression>(
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_offset")),
 			    std::move(args));
 		};
-		wrap(window.WindowStart(), window.StartExprMutable());
-		wrap(window.WindowEnd(), window.EndExprMutable());
+		auto original = window.Copy();
+		wrap(window.WindowStart(), window.StartExprMutable(), 0);
+		wrap(window.WindowEnd(), window.EndExprMutable(), 1);
 		if (empty_checks.empty()) {
 			return;
 		}
@@ -5095,6 +5186,14 @@ private:
 		}
 		auto alias = expr_ptr->GetAlias();
 		auto result = make_uniq<CaseExpression>();
+		for (idx_t side = 0; side < 2; side++) {
+			if (null_bound[side]) {
+				CaseCheck null_check;
+				null_check.when_expr = std::move(null_bound[side]);
+				null_check.then_expr = NullBoundFrame(original->Cast<WindowExpression>(), side == 0, *empty);
+				result->CaseChecksMutable().push_back(std::move(null_check));
+			}
+		}
 		CaseCheck check;
 		check.when_expr = std::move(condition);
 		check.then_expr = std::move(empty);

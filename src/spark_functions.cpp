@@ -16903,6 +16903,8 @@ const Expression &WithoutCasts(const Expression &expr) {
 //! A RANGE frame offset printed as Spark does once its type is known: `n PRECEDING` when the offset already has the
 //! ORDER BY key's type (or the key is a DATE / TIMESTAMP), else coerced and printed signed, `(- n) FOLLOWING`.
 //! The parser names it by a guess (an INT literal matches); `bound` is the text of the frame side as named.
+constexpr const char *RANGE_OFFSET_CAST = "spark_range_offset_cast@@key";
+
 string RangeOffsetText(const string &bound, const unique_ptr<Expression> &frame_bound, const LogicalType &order_type) {
 	// the binder makes the bound `key - offset` (DuckDB's arithmetic, with its casts): the offset as written is the
 	// second argument without them
@@ -16910,7 +16912,13 @@ string RangeOffsetText(const string &bound, const unique_ptr<Expression> &frame_
 	    frame_bound->Cast<BoundFunctionExpression>().GetChildren().size() != 2) {
 		return bound;
 	}
-	auto offset_type = WithoutCasts(*frame_bound->Cast<BoundFunctionExpression>().GetChildren()[1]).GetReturnType();
+	auto &offset = WithoutCasts(*frame_bound->Cast<BoundFunctionExpression>().GetChildren()[1]);
+	auto offset_type = offset.GetReturnType();
+	bool cast = false;
+	if (offset.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto *kernel = dynamic_cast<const SparkKernelData *>(offset.Cast<BoundFunctionExpression>().BindInfo().get());
+		cast = kernel && StringUtil::StartsWith(kernel->key, RANGE_OFFSET_CAST);
+	}
 	if (offset_type.id() == LogicalTypeId::VARCHAR) {
 		offset_type = LogicalType::DOUBLE; // UnaryMinus casts a string offset to DOUBLE first
 	}
@@ -16922,7 +16930,7 @@ string RangeOffsetText(const string &bound, const unique_ptr<Expression> &frame_
 	auto digits = bound.substr(StringUtil::StartsWith(bound, "(- ") ? 3 : 0);
 	digits = digits.substr(0, digits.find_first_of(") "));
 	bool fraction = !interval && order_type.IsIntegral() && digits.find_first_of(".eE") != string::npos;
-	bool kept = datetime_key || (!interval && !fraction && offset_type == order_type);
+	bool kept = datetime_key || (!interval && !fraction && !cast && offset_type == order_type);
 	static const string PRECEDING = " PRECEDING", FOLLOWING = ") FOLLOWING";
 	if (kept && StringUtil::StartsWith(bound, "(- ") && StringUtil::EndsWith(bound, FOLLOWING)) {
 		return bound.substr(3, bound.size() - 3 - FOLLOWING.size()) + PRECEDING;
@@ -17375,19 +17383,23 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		}
 		const BoundWindowExpression *window = nullptr;
 		if (name.find(" RANGE BETWEEN ") != string::npos) {
-			// (a RANGE frame whose bound can wrap is CASE WHEN range_frame_empty(...) THEN ... ELSE <window> END)
-			auto *target = &expr;
-			if (target->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
-				auto &case_expr = target->Cast<BoundCaseExpression>();
-				if (case_expr.CaseChecks().size() == 1) {
-					target = &WithoutCasts(case_expr.Else());
+			// (a RANGE frame whose bound can wrap is CASE WHEN range_frame_empty(...) THEN ... ELSE <window> END, the
+			// window of collect_list is an argument)
+			std::function<void(const Expression &)> find = [&](const Expression &e) {
+				if (window) {
+					return;
 				}
-			}
-			window = target->GetExpressionClass() == ExpressionClass::BOUND_WINDOW
-			             ? &target->Cast<BoundWindowExpression>()
-			             : target->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF
-			                   ? WindowOfColumn(*projection, target->Cast<BoundColumnRefExpression>().Binding())
-			                   : nullptr;
+				if (e.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+					window = &e.Cast<BoundWindowExpression>();
+				} else if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					window = WindowOfColumn(*projection, e.Cast<BoundColumnRefExpression>().Binding());
+				} else if (e.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+					find(e.Cast<BoundCaseExpression>().Else());
+				} else {
+					ExpressionIterator::EnumerateChildren(e, find);
+				}
+			};
+			find(expr);
 		}
 		if (window) {
 			auto fixed = RangeFrameName(name, *window);
@@ -33337,12 +33349,13 @@ ExprP RangeBoundWrapCheck(Builder &b, ExprP offset, ExprP key, int64_t sign, boo
 	return b.Kernel(function, std::move(args));
 }
 
-//! A string offset next to a numeric key that Spark's cast makes NULL ('NaN' over a DECIMAL or an integral key): a NULL
-//! bound, which RangeBoundOrdering sorts like a NULL key, so the frame is empty (under ANSI the cast raises
-//! CAST_INVALID_INPUT, BindRangeOffset)
+//! An offset next to a numeric key that Spark's cast makes NULL ('NaN' over a DECIMAL or an integral key): a NULL
+//! bound, which RangeBoundOrdering sorts like a NULL key (under ANSI the cast raises CAST_INVALID_INPUT,
+//! BindRangeOffset)
 bool RangeOffsetCastsToNull(Builder &b, const Expression &offset, const LogicalType &key_type) {
-	if (AnsiEnabled(b.context) || !IsString(Normalize(offset.GetReturnType())) || !offset.IsFoldable() ||
-	    !(IsIntegral(key_type) || IsDecimal(key_type))) {
+	auto type = Normalize(offset.GetReturnType());
+	if (AnsiEnabled(b.context) || !(IsString(type) || IsNumeric(type)) || !offset.IsFoldable() ||
+	    !IsNumeric(key_type)) {
 		return false;
 	}
 	try {
@@ -33353,16 +33366,76 @@ bool RangeOffsetCastsToNull(Builder &b, const Expression &offset, const LogicalT
 	}
 }
 
+//! range_offset_null(offset, key): the offset is a NULL bound (NullBoundFrame in spark_semantics.cpp)
+ExprP BindRangeOffsetNull(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "range_offset_null", 2, 2);
+	Builder b(input.context);
+	auto offset = Arg(input, 0);
+	return b.Constant(Value::BOOLEAN(IsNull(offset->GetReturnType()) ||
+	                                 RangeOffsetCastsToNull(b, *offset, Normalize(input.children[1]->GetReturnType()))));
+}
+
+//! The checks of a RANGE frame offset next to its key. WindowFrameCoercion.createBoundaryCast casts the offset to the
+//! key's type where Cast.canCast allows it (not for DATE and TIMESTAMP keys), SpecifiedWindowFrame wants a number or an
+//! interval, and WindowSpecDefinition.isValidFrameType a type that goes with the key's
+void CheckRangeOffsetType(const LogicalType &offset, const LogicalType &key, bool preceding) {
+	auto key_type = Normalize(key);
+	auto type = Normalize(offset);
+	bool is_null = IsNull(offset);
+	if (preceding && (is_null || IsString(type))) {
+		// UnaryMinus casts its operand to DOUBLE
+		type = LogicalType::DOUBLE;
+		is_null = false;
+	}
+	int start = 0, end = 0, key_start = 0, key_end = 0;
+	bool interval = !is_null && type.id() != LogicalTypeId::DOUBLE && SparkIntervalRange(offset, start, end);
+	bool interval_key = SparkIntervalRange(key, key_start, key_end);
+	bool date = key_type.id() == LogicalTypeId::DATE;
+	bool ntz = IsNtzType(key);
+	bool timestamp = !ntz && (key_type.id() == LogicalTypeId::TIMESTAMP_TZ || key_type.id() == LogicalTypeId::TIMESTAMP);
+	bool same = !is_null && (interval ? interval_key && start == key_start && end == key_end : type == key_type);
+	bool coerced = !same && !date && !timestamp &&
+	               (is_null || (!(interval && interval_key && (start < 2) != (key_start < 2)) &&
+	                            SparkCanCast(interval ? offset : type, ntz || interval_key ? key : key_type, false)));
+	auto accepted = [](const LogicalType &t, bool is_interval) {
+		return is_interval || IsNumeric(t) || t.id() == LogicalTypeId::INTERVAL;
+	};
+	auto shown = is_null ? string("VOID") : StringUtil::Upper(SparkTypeName(interval ? offset : type));
+	if (coerced ? !accepted(key_type, interval_key) : is_null || !accepted(type, interval)) {
+		throw BinderException("[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_UNACCEPTED_TYPE] Cannot resolve the window frame "
+		                      "due to data type mismatch: The data type of the %s bound \"%s\" does not match the "
+		                      "expected data type \"(NUMERIC or INTERVAL DAY TO SECOND or INTERVAL YEAR TO MONTH or "
+		                      "INTERVAL)\".",
+		                      preceding ? "lower" : "upper", coerced ? StringUtil::Upper(SparkTypeName(key)) : shown);
+	}
+	bool valid = coerced || same;
+	if (date) {
+		valid = type.id() == LogicalTypeId::INTEGER || (interval && (start < 2 || (start == 2 && end == 2)));
+	} else if (timestamp || ntz) {
+		valid = interval || type.id() == LogicalTypeId::INTERVAL;
+	}
+	if (!valid) {
+		throw BinderException("[DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE] Cannot resolve the window frame due to data "
+		                      "type mismatch: The data type \"%s\" used in the order specification does not match "
+		                      "the data type \"%s\" which is used in the range frame.",
+		                      StringUtil::Upper(SparkTypeName(key)), shown);
+	}
+}
+
 //! range_frame_empty(offset, key, sign): Spark's frame is empty for this row (see RangeOffsets in spark_semantics.cpp)
 ExprP BindRangeFrameEmpty(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "range_frame_empty", 3, 3);
 	Builder b(input.context);
 	auto key_type = Normalize(input.children[1]->GetReturnType());
 	auto offset = Arg(input, 0);
-	if (RangeOffsetCastsToNull(b, *offset, key_type)) {
-		return b.Constant(Value::BOOLEAN(true));
-	}
 	int start, end;
+	auto offset_type = Normalize(offset->GetReturnType());
+	if (!AnsiEnabled(input.context) && IsIntegral(key_type) && offset->IsFoldable() && offset_type != key_type &&
+	    (IsString(offset_type) || IsNumeric(offset_type))) {
+		// createBoundaryCast: the offset with the key's type
+		auto value = ExpressionExecutor::EvaluateScalar(input.context, *SparkCast(b, offset->Copy(), key_type));
+		offset = b.Constant(value.DefaultCastAs(key_type));
+	}
 	if (!AnsiEnabled(input.context) && !SparkIntervalRange(offset->GetReturnType(), start, end) &&
 	    IsIntegral(key_type) && IsIntegral(Normalize(offset->GetReturnType()))) {
 		auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
@@ -33393,9 +33466,10 @@ ExprP BindRangeFrameBounds(FunctionBindExpressionInput &input) {
 	double bounds[2];
 	for (idx_t i = 0; i < 2; i++) {
 		auto &bound = i == 0 ? lower : upper;
-		auto value = ExpressionExecutor::EvaluateScalar(
-		    input.context, intervals ? *bound : *SparkCast(b, bound->Copy(), key_type));
-		if (value.IsNull()) {
+		Value value;
+		if (!ExpressionExecutor::TryEvaluateScalar(
+		        input.context, intervals ? *bound : *SparkCast(b, bound->Copy(), key_type), value) ||
+		    value.IsNull()) {
 			return b.Constant(Value::BOOLEAN(false));
 		}
 		bounds[i] = intervals ? double(Interval::GetMicro(value.GetValue<interval_t>()))
@@ -33410,50 +33484,121 @@ ExprP BindRangeFrameBounds(FunctionBindExpressionInput &input) {
 	return b.Constant(Value::BOOLEAN(false));
 }
 
+//! The bound key + sign * offset of an interval key: Spark's addExact raises INTERVAL_ARITHMETIC_OVERFLOW past the
+//! months or the microseconds there are
+ExprP IntervalBoundCheck(Builder &b, ExprP offset, ExprP key, int64_t sign) {
+	auto type = offset->GetReturnType();
+	ScalarFunction function(Identifier("spark_interval_bound_check@@" + to_string(sign)), {type, key->GetReturnType()}, type,
+	                        [sign](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto count = args.size();
+		                        UnifiedVectorFormat offsets, keys;
+		                        args.data[0].ToUnifiedFormat(count, offsets);
+		                        args.data[1].ToUnifiedFormat(count, keys);
+		                        auto o = UnifiedVectorFormat::GetData<interval_t>(offsets);
+		                        auto k = UnifiedVectorFormat::GetData<interval_t>(keys);
+		                        auto micros = [](const interval_t &v) {
+			                        return __int128(v.days) * Interval::MICROS_PER_DAY + v.micros;
+		                        };
+		                        for (idx_t i = 0; i < count; i++) {
+			                        auto oi = offsets.sel->get_index(i), ki = keys.sel->get_index(i);
+			                        if (!offsets.validity.RowIsValid(oi) || !keys.validity.RowIsValid(ki)) {
+				                        continue;
+			                        }
+			                        auto months = int64_t(k[ki].months) + sign * int64_t(o[oi].months);
+			                        auto time = micros(k[ki]) + __int128(sign) * micros(o[oi]);
+			                        bool long_overflow = time > NumericLimits<int64_t>::Maximum() ||
+			                                             time < __int128(NumericLimits<int64_t>::Minimum());
+			                        if (long_overflow || months > NumericLimits<int32_t>::Maximum() ||
+			                            months < NumericLimits<int32_t>::Minimum()) {
+				                        throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] %s overflow.",
+				                                                    long_overflow ? "long" : "integer");
+			                        }
+		                        }
+		                        result.Reference(args.data[0]);
+	                        });
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
+	vector<ExprP> args;
+	args.push_back(std::move(offset));
+	args.push_back(std::move(key));
+	return b.Kernel(function, std::move(args));
+}
+
 ExprP BindRangeOffset(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "range_offset", 2, 3);
+	CheckArgs(input, "range_offset", 2, 4);
 	Builder b(input.context);
 	auto key = input.children[1]->GetReturnType();
 	auto offset = Arg(input, 0);
 	int start, end;
+	bool strict = InStrictDialect(input.context);
+	if (strict && input.children.size() == 4) {
+		CheckRangeOffsetType(offset->GetReturnType(), key,
+		                     input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>() == 1);
+	}
+	bool interval_key = SparkIntervalRange(key, start, end);
+	// UnaryMinus of a PRECEDING offset gives a string or a NULL literal the type DOUBLE; an offset of another type than
+	// the key's is cast to it, which the frame's name shows (RangeOffsetText)
+	auto key_copy = input.children[1]->Copy();
+	auto named = [&](ExprP typed, const LogicalType &written) -> ExprP {
+		auto type = typed->GetReturnType();
+		auto negated = IsString(written) || IsNull(written) ? LogicalType(LogicalType::DOUBLE) : written;
+		if (negated == type) {
+			return typed;
+		}
+		// (the key keeps the call from being folded to its value)
+		auto key_arg = std::move(key_copy);
+		ScalarFunction function(Identifier(RANGE_OFFSET_CAST), {type, key_arg->GetReturnType()}, type,
+		                        [](DataChunk &args, ExpressionState &, Vector &result) { result.Reference(args.data[0]); });
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		vector<ExprP> args;
+		args.push_back(std::move(typed));
+		args.push_back(std::move(key_arg));
+		return b.Kernel(function, std::move(args));
+	};
+	if (IsNull(offset->GetReturnType())) {
+		// a NULL bound (range_offset_null): any valid offset for DuckDB
+		if (!IsNumeric(Normalize(key))) {
+			return b.Constant(Value::INTERVAL(0, 0, 0));
+		}
+		return named(b.Constant(Value::INTEGER(0).DefaultCastAs(Normalize(key))), LogicalType::SQLNULL);
+	}
+	if (interval_key && (IsNumeric(Normalize(offset->GetReturnType())) || IsString(Normalize(offset->GetReturnType())))) {
+		// WindowFrameCoercion casts a number to the key's interval type: 1 is a second of INTERVAL DAY TO SECOND
+		vector<ExprP> args;
+		args.push_back(std::move(offset));
+		args.push_back(b.Constant(Value(StringUtil::Upper(SparkIntervalRangeName(start, end)))));
+		args.push_back(b.Constant(Value::BOOLEAN(false)));
+		offset = b.Spark("interval_range_cast", std::move(args));
+	}
+	if (interval_key && input.children.size() >= 3) {
+		auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+		return IntervalBoundCheck(b, std::move(offset), Arg(input, 1), sign);
+	}
 	if (!SparkIntervalRange(offset->GetReturnType(), start, end)) {
 		auto key_type = Normalize(key);
-		if (input.children.size() == 3 && AnsiEnabled(input.context) && IsIntegral(key_type) &&
-		    IsIntegral(Normalize(offset->GetReturnType()))) {
-			auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
-			return RangeBoundOverflowCheck(b, std::move(offset), Arg(input, 1), sign);
-		}
-		if (input.children.size() == 3 && RangeOffsetCastsToNull(b, *offset, key_type)) {
-			// an empty frame (range_frame_empty): any valid offset for DuckDB
-			return b.Constant(Value::INTEGER(0).DefaultCastAs(key_type));
-		}
-		if (input.children.size() == 3 && !AnsiEnabled(input.context) && IsIntegral(key_type) &&
-		    IsIntegral(Normalize(offset->GetReturnType()))) {
-			auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
-			return RangeBoundWrapCheck(b, std::move(offset), Arg(input, 1), sign, true);
-		}
-		if (AnsiEnabled(input.context) && IsString(Normalize(offset->GetReturnType())) &&
-		    (IsIntegral(key_type) || IsDecimal(key_type) || IsFloating(key_type))) {
-			// Spark casts a string offset to the key's type, with ANSI semantics under ANSI: a constant that does not
-			// convert is CAST_INVALID_INPUT while the query is analyzed
-			// (the offset itself is left as it is: DuckDB's binding and the frame's name keep their behavior)
-			auto cast = AnsiCastValue(b, offset->Copy(), key_type);
-			if (cast->IsFoldable() && !cast->HasParameter()) {
-				ExpressionExecutor::EvaluateScalar(input.context, *cast);
-			}
+		auto offset_type = Normalize(offset->GetReturnType());
+		if (input.children.size() < 3 || !IsNumeric(key_type) || !(IsNumeric(offset_type) || IsString(offset_type))) {
 			return offset;
 		}
-		auto offset_type = Normalize(offset->GetReturnType());
-		if (input.children.size() == 3 && IsIntegral(key_type) && (IsDecimal(offset_type) || IsFloating(offset_type)) &&
-		    offset->IsFoldable()) {
-			// createBoundaryCast: 1.4 over an INT key is 1 (written 1.0: RangeOffsetText reads the type as written)
-			auto value = ExpressionExecutor::EvaluateScalar(input.context, *SparkCast(b, offset->Copy(), key_type));
-			if (!value.IsNull()) {
-				return BoundCastExpression::AddCastToType(input.context, b.Constant(value.DefaultCastAs(offset_type)),
-				                                          key_type);
+		bool ansi = AnsiEnabled(input.context);
+		if (offset_type != key_type && offset->IsFoldable() && !offset->HasParameter()) {
+			// createBoundaryCast: 1.4 over an INT key is 1; under ANSI a constant that does not convert raises when the
+			// query runs
+			auto cast = ansi ? AnsiCastValue(b, std::move(offset), key_type) : SparkCast(b, std::move(offset), key_type);
+			Value value;
+			if (ExpressionExecutor::TryEvaluateScalar(input.context, *cast, value)) {
+				// (a NULL bound, range_offset_null: any valid offset for DuckDB)
+				offset = b.Constant((value.IsNull() ? Value::INTEGER(0) : value).DefaultCastAs(key_type));
+			} else {
+				offset = std::move(cast);
 			}
 		}
-		return offset;
+		if (IsIntegral(key_type) && IsIntegral(Normalize(offset->GetReturnType()))) {
+			auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+			offset = ansi ? RangeBoundOverflowCheck(b, std::move(offset), Arg(input, 1), sign)
+			              : RangeBoundWrapCheck(b, std::move(offset), Arg(input, 1), sign, true);
+		}
+		return Normalize(offset->GetReturnType()) == key_type ? named(std::move(offset), offset_type) : std::move(offset);
 	}
 	auto key_type = Normalize(key);
 	if (IsIntegral(key_type) || IsLargeIntegral(key_type) || IsDecimal(key_type)) {
@@ -43567,6 +43712,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
 	    {"range_offset", BindRangeOffset},
+	    {"range_offset_null", BindRangeOffsetNull},
 	    {"range_frame_empty", BindRangeFrameEmpty},
 	    {"range_frame_bounds", BindRangeFrameBounds},
 	    {"ansi_flag", BindAnsiFlag},
