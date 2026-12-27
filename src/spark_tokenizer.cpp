@@ -3993,6 +3993,47 @@ string SourceText(const Tokens &ts, idx_t from, idx_t to) {
 	return Join(ts, from, to, " ");
 }
 
+//! The end of the DEFAULT expression of a column definition that starts at ts[k]
+idx_t DefaultEnd(const Tokens &ts, idx_t k) {
+	int64_t inner = 0;
+	for (; k < ts.size() && !IsEnd(ts[k]); k++) {
+		if (IsOp(ts[k], "(")) {
+			inner++;
+		} else if (IsOp(ts[k], ")")) {
+			if (inner == 0) {
+				break;
+			}
+			inner--;
+		} else if (inner == 0 && (IsOp(ts[k], ",") || IsWord(ts[k], "COMMENT") || IsWord(ts[k], "FIRST") ||
+		                          IsWord(ts[k], "AFTER") || IsWord(ts[k], "DEFAULT") ||
+		                          (IsWord(ts[k], "NOT") && WordAt(ts, k + 1, "NULL") && !WordAt(ts, k - 1, "IS")) ||
+		                          IsWord(ts[k], "PRIMARY") || IsWord(ts[k], "GENERATED"))) {
+			break;
+		}
+	}
+	return k;
+}
+
+//! ALTER TABLE: the DEFAULT expression at ts[start] becomes system.spark.column_default('<text as written>', expression),
+//! which DESCRIBE and SHOW CREATE TABLE read (CREATE TABLE keeps the texts in the table's tags). Returns its end
+idx_t KeepDefaultText(Tokens &ts, idx_t start) {
+	auto end = DefaultEnd(ts, start);
+	if (end == start) {
+		return end;
+	}
+	auto offset = ts[start].offset;
+	auto open = Lex("system . spark . column_default ( " + DuckStringLiteral(SourceText(ts, start, end)) + " ,", offset);
+	auto close = Lex(")", offset);
+	for (auto tokens : {&open, &close}) {
+		for (auto &token : *tokens) {
+			token.length = 0;
+		}
+	}
+	ts.insert(ts.begin() + NumericCast<int64_t>(end), close.begin(), close.end());
+	ts.insert(ts.begin() + NumericCast<int64_t>(start), open.begin(), open.end());
+	return end + open.size() + close.size();
+}
+
 string JsonQuote(const string &value) {
 	string out = "\"";
 	for (auto c : value) {
@@ -4496,21 +4537,7 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 		if (meta && depth == 1 && angle == 0 && IsWord(t, "DEFAULT") && !column.empty()) {
 			// the default's text as written (Spark's DESCRIBE prints it)
 			idx_t k = i + 1;
-			int64_t inner = 0;
-			while (k < ts.size() && !IsEnd(ts[k])) {
-				if (IsOp(ts[k], "(")) {
-					inner++;
-				} else if (IsOp(ts[k], ")")) {
-					if (inner == 0) {
-						break;
-					}
-					inner--;
-				} else if (inner == 0 && (IsOp(ts[k], ",") || IsWord(ts[k], "COMMENT") || IsWord(ts[k], "NOT") ||
-				                          IsWord(ts[k], "PRIMARY") || IsWord(ts[k], "GENERATED"))) {
-					break;
-				}
-				k++;
-			}
+			k = DefaultEnd(ts, k);
 			column_defaults.emplace_back(column, SourceText(ts, i + 1, k));
 			i = k;
 			continue;
@@ -5409,6 +5436,7 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 		string comment;
 		string position;
 		if (WordAt(ts, k, "SET") && WordAt(ts, k + 1, "DEFAULT")) {
+			KeepDefaultText(ts, k + 2);
 			if (change) {
 				ts[i] = MatcherToken("ALTER", ts[i].offset, TokenType::KEYWORD);
 			}
@@ -8670,6 +8698,24 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			if_not_exists = overwrite && static_partition;
 			Erase(ts, name_end, name_end + 3);
 		}
+		// the end of a column list or of BY NAME; the names listed
+		idx_t list_end = name_end;
+		vector<string> listed;
+		bool by_name = WordAt(ts, name_end, "BY") && WordAt(ts, name_end + 1, "NAME");
+		if (by_name) {
+			list_end = name_end + 2;
+		} else if (InsertColumnListAt(ts, name_end)) {
+			list_end = SkipParens(ts, name_end);
+			for (idx_t k = name_end + 1; k + 1 < list_end; k++) {
+				if (ts[k].type != TokenType::OPERATOR) {
+					listed.push_back(LiteralText(ts[k]));
+				}
+			}
+		}
+		if (strict && WordAt(ts, name_end, "DEFAULT") && WordAt(ts, name_end + 1, "VALUES")) {
+			throw ParserException(QueryLocation(ts[name_end].offset, ts[name_end].text.size()),
+			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near 'DEFAULT'.");
+		}
 		string static_condition;
 		vector<pair<string, string>> static_values;
 		if (static_partition) {
@@ -8685,7 +8731,33 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 			}
 			static_condition = StringUtil::Join(conditions, " AND ");
-			idx_t query_start = name_end;
+			if (by_name) {
+				spec.emplace_back("\x01" "byname", "");
+			}
+			for (auto &name : listed) {
+				spec.emplace_back("\x01" "column", name);
+			}
+			if (!listed.empty()) {
+				// the static columns follow the ones listed, as spark_static_partition writes them; one that is listed too
+				// is that function's error
+				Tokens more;
+				for (auto &value : static_values) {
+					bool twice = false;
+					for (auto &name : listed) {
+						twice = twice || StringUtil::CIEquals(name, value.first);
+					}
+					if (!twice) {
+						more.emplace_back(",", offset, TokenType::OPERATOR);
+						Append(more, Lex(QuoteIdentifierText(value.first), offset));
+					}
+				}
+				for (auto &token : more) {
+					token.length = 0;
+				}
+				ts.insert(ts.begin() + NumericCast<int64_t>(list_end - 1), more.begin(), more.end());
+				list_end += more.size();
+			}
+			idx_t query_start = list_end;
 			if (query_start < ts.size() && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
 			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
 			                                WordAt(ts, query_start, "TABLE") || OpAt(ts, query_start, "("))) {
@@ -8751,10 +8823,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (overwrite) {
 			ts[1] = MatcherToken("INTO", ts[1].offset, TokenType::KEYWORD);
 			// the query starts after an optional column list
-			idx_t query_start = name_end;
-			if (InsertColumnListAt(ts, name_end)) {
-				query_start = SkipParens(ts, name_end);
-			}
+			idx_t query_start = list_end;
 			idx_t query_end = query_start;
 			while (query_end < ts.size() && !IsEnd(ts[query_end])) {
 				query_end++;
@@ -8795,7 +8864,15 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					Append(prefix, Lex("system . spark . overwrite_scope ( EXISTS (", offset));
 					prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
 					              ts.begin() + NumericCast<int64_t>(query_end));
-					Append(prefix, Lex(name_end == query_start ? ") , false ," : ") , true ,", offset));
+					Append(prefix, Lex(") ,", offset));
+					if (!listed.empty()) {
+						for (auto &value : static_values) {
+							listed.push_back(value.first);
+						}
+					}
+					prefix.emplace_back(DuckStringLiteral(by_name ? string("BY NAME") : JsonList(listed)), offset,
+					                    TokenType::STRING_LITERAL);
+					prefix.emplace_back(",", offset, TokenType::OPERATOR);
 					prefix.emplace_back(DuckStringLiteral(JsonPairs(static_values)), offset, TokenType::STRING_LITERAL);
 					prefix.emplace_back(")", offset, TokenType::OPERATOR);
 				}
@@ -9073,6 +9150,15 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		Tokens head(ts.begin(), ts.begin() + NumericCast<int64_t>(name_end));
 		if (WordAt(ts, name_end, "ADD")) {
+			int64_t nested = 0;
+			for (idx_t k = name_end + 3; k < ts.size(); k++) {
+				nested += IsOp(ts[k], "<") ? 1 : IsOp(ts[k], ">") ? -1 : IsOp(ts[k], ">>") ? -2 : 0;
+				if (nested <= 0 && IsWord(ts[k], "DEFAULT") && !OpAt(ts, k - 1, "(") && !OpAt(ts, k - 1, ",") &&
+				    !WordAt(ts, k - 1, "COLUMN") && !WordAt(ts, k - 1, "COLUMNS")) {
+					k = KeepDefaultText(ts, k + 1) - 1;
+					nested = 0;
+				}
+			}
 			// an added CHAR(n) / VARCHAR(n) column keeps its type, as CREATE TABLE's columns do
 			for (idx_t k = name_end + 1; k + 3 < ts.size(); k++) {
 				if (!OpAt(ts, k + 1, "(") || ts[k + 2].type != TokenType::NUMBER_LITERAL || !OpAt(ts, k + 3, ")")) {

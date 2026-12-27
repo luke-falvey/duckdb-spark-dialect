@@ -493,6 +493,16 @@ unique_ptr<Expression> SparkConstructorItem(ClientContext &context, unique_ptr<E
 bool SparkNonNullable(const Expression &expr);
 //! Whether each item of a bound select list is not nullable to Spark (its columns over VALUES without a NULL)
 vector<bool> SparkNonNullableItems(LogicalOperator &plan);
+//! The columns of a table with a DEFAULT, and its text as written
+vector<pair<string, string>> SparkColumnDefaults(const CatalogEntry &entry);
+//! ALTER TABLE ... ALTER COLUMN of a partition column is an error: Spark looks among the data columns only
+void SparkCheckDataColumn(const CatalogEntry &entry, const string &column_name);
+
+//! How Spark brings a column's DEFAULT to the column's type (ResolveDefaultColumns.coerceDefaultValue): as it is, by an
+//! up-cast, or a literal by a TRY cast that must give a value; REJECT is INVALID_DEFAULT_VALUE.DATA_TYPE
+enum class SparkDefaultCoercionKind { SAME, UP_CAST, LITERAL_CAST, REJECT };
+SparkDefaultCoercionKind SparkDefaultValueCoercion(const LogicalType &source, const LogicalType &target);
+
 //! Spark's Cast.forceNullable: a cast of a value that is not NULL may be NULL
 bool SparkCastMayBeNull(const LogicalType &from, const LogicalType &to);
 

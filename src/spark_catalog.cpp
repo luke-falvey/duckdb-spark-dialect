@@ -29,6 +29,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -1045,6 +1046,40 @@ string SparkCatalogTypeName(const LogicalType &type) {
 	return SparkTypeNameOf(type);
 }
 
+vector<pair<string, string>> SparkColumnDefaults(const CatalogEntry &entry) {
+	auto created = SparkMetaPairs(SparkTag(entry, "spark.column_defaults"));
+	vector<pair<string, string>> result;
+	if (entry.type != CatalogType::TABLE_ENTRY) {
+		return result;
+	}
+	for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+		if (column.Generated() || !column.HasDefaultValue()) {
+			continue;
+		}
+		auto name = column.Name().GetIdentifierName();
+		auto &value = column.DefaultValue();
+		if (value.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &call = value.Cast<FunctionExpression>();
+			if (call.FunctionName() == Identifier("column_default") && call.GetArguments().size() == 2 &&
+			    call.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+				result.emplace_back(name, call.GetArguments()[0]
+				                              .GetExpression()
+				                              .Cast<ConstantExpression>()
+				                              .GetLiteral()
+				                              .ToValue()
+				                              .ToString());
+				continue;
+			}
+		}
+		for (auto &item : created) {
+			if (StringUtil::CIEquals(item.first, name)) {
+				result.push_back(item);
+			}
+		}
+	}
+	return result;
+}
+
 string SparkTag(const CatalogEntry &entry, const string &key) {
 	auto it = entry.tags.find(key);
 	return it == entry.tags.end() ? string() : it->second;
@@ -1366,7 +1401,7 @@ static void DescribeColumnRows(RowsBuilder &rows, ClientContext &context, SparkR
 			for (auto stat : {"min", "max", "num_nulls", "distinct_count", "avg_col_len", "max_col_len", "histogram"}) {
 				rows.AddLiterals({stat, "NULL"});
 			}
-			for (auto &item : SparkMetaPairs(SparkTag(*relation.entry, "spark.column_defaults"))) {
+			for (auto &item : SparkColumnDefaults(*relation.entry)) {
 				if (StringUtil::CIEquals(item.first, column.name)) {
 					rows.AddLiterals({"default", item.second});
 				}
@@ -1568,7 +1603,7 @@ static unique_ptr<TableRef> DescribeTableBind(ClientContext &context, TableFunct
 			rows.Add({RowsBuilder::Literal(item.first), item.second, RowsBuilder::Literal("")}, item.second + " IS NOT NULL");
 		}
 	}
-	auto defaults = SparkMetaPairs(SparkTag(entry, "spark.column_defaults"));
+	auto defaults = SparkColumnDefaults(entry);
 	if (!defaults.empty()) {
 		rows.AddLiterals({"", "", ""});
 		rows.AddLiterals({"# Column Default Values", "", ""});
@@ -1991,7 +2026,7 @@ static unique_ptr<TableRef> ShowCreateTableBind(ClientContext &context, TableFun
 	}
 	text = (hive ? "CREATE TABLE " : "CREATE TABLE spark_catalog.") + QuoteIfNeeded(database) + "." +
 	       QuoteIfNeeded(relation.name) + " ";
-	auto defaults = SparkMetaPairs(SparkTag(entry, "spark.column_defaults"));
+	auto defaults = SparkColumnDefaults(entry);
 	for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
 		auto line = QuoteIfNeeded(column.Name().GetIdentifierName()) + " " + SparkSqlTypeName(column.Type());
 		for (auto &name : SparkMetaList(SparkTag(entry, "spark.not_null"))) {
@@ -2797,6 +2832,19 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 		                      "instead.");
 	}
 	auto spec = SparkMetaPairs(input.inputs[1].GetValue<string>());
+	// with a column list or BY NAME the static columns follow the query's
+	bool by_name = false;
+	vector<string> listed;
+	for (idx_t i = 0; i < spec.size();) {
+		by_name = by_name || spec[i].first == "\x01" "byname";
+		if (spec[i].first == "\x01" "column") {
+			listed.push_back(spec[i].second);
+		} else if (spec[i].first != "\x01" "byname") {
+			i++;
+			continue;
+		}
+		spec.erase(spec.begin() + NumericCast<int64_t>(i));
+	}
 	auto partition_columns = SparkMetaList(SparkTag(*relation.entry, "spark.partition_columns"));
 	auto table_name = "`spark_catalog`.`" + SparkDatabaseName(relation.schema) + "`.`" + relation.name + "`";
 	for (auto &item : spec) {
@@ -2805,14 +2853,44 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 			found = found || StringUtil::CIEquals(column, item.first);
 		}
 		if (!found) {
-			throw BinderException("[NON_PARTITION_COLUMN] PARTITION clause cannot contain the non-partition column: `%s`.",
-			                      item.first);
+			throw BinderException("[_LEGACY_ERROR_TEMP_1231] %s is not a valid partition column in table %s.", item.first,
+			                      table_name);
 		}
 	}
 	auto result = make_uniq<StaticPartitionData>();
 	idx_t next_input = 0;
 	auto &columns = relation.entry->Cast<TableCatalogEntry>().GetColumns();
 	idx_t needed = 0;
+	auto written = listed;
+	if (by_name) {
+		for (auto &name : input.input_table_names) {
+			written.push_back(name.GetIdentifierName());
+		}
+	}
+	if (!written.empty()) {
+		if (written.size() != input.input_table_types.size()) {
+			bool fewer = input.input_table_types.size() < written.size();
+			throw BinderException("[INSERT_COLUMN_ARITY_MISMATCH.%s] Cannot write to %s, the reason is %s data columns:\n"
+			                      "Table columns: %d.\nData columns: %d.",
+			                      fewer ? "NOT_ENOUGH_DATA_COLUMNS" : "TOO_MANY_DATA_COLUMNS", table_name,
+			                      fewer ? "not enough" : "too many", written.size(), input.input_table_types.size());
+		}
+		for (idx_t i = 0; i < written.size(); i++) {
+			bool extra = by_name && !columns.ColumnExists(Identifier(written[i]));
+			for (auto &item : spec) {
+				extra = extra || (StringUtil::CIEquals(item.first, written[i]) && item.second != string("\x01dynamic", 8));
+			}
+			if (extra) {
+				throw BinderException("[INCOMPATIBLE_DATA_FOR_TABLE.EXTRA_COLUMNS] Cannot write incompatible data for the "
+				                      "table %s: Cannot write extra columns `%s`.",
+				                      table_name, written[i]);
+			}
+			result->input_column.emplace_back(i);
+			result->constants.emplace_back();
+			names.push_back(Identifier(written[i]));
+			return_types.push_back(input.input_table_types[i]);
+		}
+	}
 	for (auto &column : columns.Logical()) {
 		bool is_static = false;
 		for (auto &item : spec) {
@@ -2821,12 +2899,25 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 		}
 		needed += is_static ? 0 : 1;
 	}
-	if (needed != input.input_table_types.size()) {
+	if (written.empty() && needed != input.input_table_types.size()) {
 		throw BinderException("[INSERT_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS] Cannot write to %s, the reason is "
 		                      "not enough data columns:\nTable columns: %d.\nData columns: %d.",
 		                      table_name, needed, input.input_table_types.size());
 	}
-	for (auto &column : columns.Logical()) {
+	vector<string> output;
+	if (written.empty()) {
+		for (auto &column : columns.Logical()) {
+			output.push_back(column.Name().GetIdentifierName());
+		}
+	} else {
+		for (auto &item : spec) {
+			if (item.second != string("\x01dynamic", 8)) {
+				output.push_back(item.first); // (in the order the tokenizer lists them)
+			}
+		}
+	}
+	for (auto &output_name : output) {
+		auto &column = columns.GetColumn(Identifier(output_name));
 		auto name = column.Name().GetIdentifierName();
 		optional_ptr<const pair<string, string>> static_value;
 		for (auto &item : spec) {
@@ -3297,6 +3388,38 @@ static string NormalizedTypeText(const string &text) {
 	return compact;
 }
 
+void SparkCheckDataColumn(const CatalogEntry &entry, const string &column_name) {
+	bool found = false;
+	string schema = "root\n";
+	for (auto &c : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+		found = found || StringUtil::CIEquals(c.Name().GetIdentifierName(), column_name);
+		auto simple = SparkTypeNameOf(c.Type());
+		schema += " |-- " + c.Name().GetIdentifierName() + ": " + (simple == "int" ? string("integer") : simple) +
+		          " (nullable = true)\n";
+	}
+	if (!found) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1331] Missing field %s in table spark_catalog.%s.%s with schema:\n%s",
+		                      column_name, SparkDatabaseName(entry.Cast<TableCatalogEntry>().ParentSchema().name.GetIdentifierName()),
+		                      entry.name.GetIdentifierName(), schema);
+	}
+	auto partitions = SparkMetaList(SparkTag(entry, "spark.partition_columns"));
+	auto partition = [&](const string &name) {
+		return std::any_of(partitions.begin(), partitions.end(),
+		                   [&](const string &other) { return StringUtil::CIEquals(name, other); });
+	};
+	if (!partition(column_name)) {
+		return;
+	}
+	vector<string> data;
+	for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+		if (!partition(column.Name().GetIdentifierName())) {
+			data.push_back("`" + column.Name().GetIdentifierName() + "`");
+		}
+	}
+	throw BinderException("[_LEGACY_ERROR_TEMP_1246] Can't find column `%s` given table data columns [%s].", column_name,
+	                      StringUtil::Join(data, ", "));
+}
+
 static unique_ptr<Expression> CheckChangeColumnBind(FunctionBindExpressionInput &input) {
 	auto name = ConstantArgument(input, 0);
 	auto column_name = ConstantArgument(input, 1);
@@ -3312,20 +3435,8 @@ static unique_ptr<Expression> CheckChangeColumnBind(FunctionBindExpressionInput 
 		                      entry->name.GetIdentifierName(), temporary ? "temp view" : "view");
 	}
 	auto &columns = entry->Cast<TableCatalogEntry>().GetColumns();
-	optional_ptr<const ColumnDefinition> column;
-	string schema = "root\n";
-	for (auto &c : columns.Logical()) {
-		if (StringUtil::CIEquals(c.Name().GetIdentifierName(), column_name)) {
-			column = &c;
-		}
-		auto simple = SparkTypeNameOf(c.Type());
-		schema += " |-- " + c.Name().GetIdentifierName() + ": " + (simple == "int" ? string("integer") : simple) +
-		          " (nullable = true)\n";
-	}
-	if (!column) {
-		throw BinderException("[_LEGACY_ERROR_TEMP_1331] Missing field %s in table spark_catalog.%s.%s with schema:\n%s",
-		                      column_name, database, entry->name.GetIdentifierName(), schema);
-	}
+	SparkCheckDataColumn(*entry, column_name);
+	optional_ptr<const ColumnDefinition> column = &columns.GetColumn(Identifier(column_name));
 	if (!position.empty()) {
 		throw BinderException("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table %s does not "
 		                      "support ALTER COLUMN ... FIRST | ALTER. Please check the current catalog and namespace "

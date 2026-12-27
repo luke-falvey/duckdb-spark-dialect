@@ -16337,6 +16337,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 
 	// Expression is the entry point used everywhere (select list, WHERE, function arguments, ...)
 	g.ReplaceRule("Expression <- SpExpression", ExprProcess<TransformForward>);
+	g.ReplaceRule("ColumnDefaultExpr <- SpExpression", ExprProcess<TransformForward>);
 	g.ReplaceRule("OverClause <- SpOverKeyword WindowFrame", g.GetRule("OverClause")->transform_process);
 
 	// hooks on DuckDB's rules (HookRule keeps each rule's recipe and transform and post-processes the result).

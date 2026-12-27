@@ -919,13 +919,295 @@ public:
 				    !func.GetArguments().empty() &&
 				    func.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::SUBQUERY) {
 					auto &query = func.GetArgumentsMutable()[0].GetExpressionMutable()->Cast<SubqueryExpression>();
-					InsertDefaults(*query.SubqueryMutable(), node.table->Cast<BaseTableRef>().GetQualifiedName(), {}, false);
+					InsertDefaults(*query.SubqueryMutable(), node.table->Cast<BaseTableRef>().GetQualifiedName(),
+					               OverwriteColumnList(func), false);
 					return;
 				}
 			}
 			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child); });
 		};
 		visit(node.condition);
+	}
+
+	//! CREATE TABLE, ALTER TABLE ADD COLUMNS and ALTER COLUMN SET DEFAULT: Spark checks a DEFAULT when it is declared and
+	//! brings it to the column's type (ResolveDefaultColumns.analyze). The dialect keeps the coerced value in the catalog
+	//! (the text as written is the table's spark.column_defaults); spark_strict raises Spark's errors.
+	void ColumnDefaults(SQLStatement &statement, bool strict) {
+		if (statement.type == StatementType::CREATE_STATEMENT) {
+			auto &info = *statement.Cast<CreateStatement>().info;
+			if (info.type != CatalogType::TABLE_ENTRY) {
+				return;
+			}
+			for (auto &column : info.Cast<CreateTableInfo>().columns.Logical()) {
+				if (!column.Generated() && column.HasDefaultValue()) {
+					auto value = CoercedDefault(column.DefaultValue(), column.Type(), column.Name(), "CREATE TABLE", strict);
+					if (value) {
+						const_cast<ColumnDefinition &>(column).SetDefaultValue(std::move(value));
+					}
+				}
+			}
+			return;
+		}
+		auto find = [&](const QualifiedName &name) -> optional_ptr<CatalogEntry> {
+			try {
+				auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name),
+				                               OnEntryNotFound::RETURN_NULL);
+				return entry && entry->type == CatalogType::TABLE_ENTRY ? entry : nullptr;
+			} catch (std::exception &) {
+				return nullptr;
+			}
+		};
+		if (statement.type == StatementType::UPDATE_STATEMENT) {
+			// DuckDB's parser splits ADD COLUMN c DEFAULT <no constant>: the column without the default, an UPDATE of the
+			// rows there are, SET DEFAULT
+			auto &node = *statement.Cast<UpdateStatement>().node;
+			if (!node.set_info || !node.table || node.table->type != TableReferenceType::BASE_TABLE ||
+			    node.set_info->columns.size() != 1 || node.set_info->expressions.size() != 1 ||
+			    !IsDefaultWithText(*node.set_info->expressions[0])) {
+				return;
+			}
+			auto entry = find(node.table->Cast<BaseTableRef>().GetQualifiedName());
+			auto &name = node.set_info->columns[0];
+			if (!entry || !entry->Cast<TableCatalogEntry>().GetColumns().ColumnExists(name)) {
+				return;
+			}
+			auto &type = entry->Cast<TableCatalogEntry>().GetColumns().GetColumn(name).Type();
+			auto &value = node.set_info->expressions[0];
+			if (auto coerced = CoercedDefault(*value, type, name, "ALTER TABLE ADD COLUMNS", strict)) {
+				value = std::move(coerced);
+			}
+			return;
+		}
+		if (statement.type != StatementType::ALTER_STATEMENT) {
+			return;
+		}
+		auto &info = *statement.Cast<AlterStatement>().info;
+		if (info.type != AlterType::ALTER_TABLE) {
+			return;
+		}
+		auto &alter = info.Cast<AlterTableInfo>();
+		if (alter.alter_table_type == AlterTableType::ADD_COLUMN) {
+			auto &column = alter.Cast<AddColumnInfo>().new_column;
+			if (!column.Generated() && column.HasDefaultValue()) {
+				auto value =
+				    CoercedDefault(column.DefaultValue(), column.Type(), column.Name(), "ALTER TABLE ADD COLUMNS", strict);
+				if (value) {
+					column.SetDefaultValue(std::move(value));
+				}
+			}
+			return;
+		}
+		if (alter.alter_table_type != AlterTableType::SET_DEFAULT) {
+			return;
+		}
+		auto &set = alter.Cast<SetDefaultInfo>();
+		auto entry = find(alter.GetQualifiedName());
+		if (set.column_path.size() != 1) {
+			return;
+		}
+		auto &name = set.column_path[0];
+		if (!entry) {
+			return; // (the ALTER's own error)
+		}
+		if (strict) {
+			SparkCheckDataColumn(*entry, name.GetIdentifierName());
+		}
+		if (!entry->Cast<TableCatalogEntry>().GetColumns().ColumnExists(name)) {
+			return;
+		}
+		if (!set.expression) {
+			return; // DROP DEFAULT
+		}
+		auto &column = entry->Cast<TableCatalogEntry>().GetColumns().GetColumn(name);
+		if (auto value = CoercedDefault(*set.expression, column.Type(), name, "ALTER TABLE ALTER COLUMN", strict)) {
+			set.expression = std::move(value);
+		}
+	}
+
+	//! system.spark.column_default('<text as written>', value), as the tokenizer writes a DEFAULT of ALTER TABLE
+	static bool IsDefaultWithText(const ParsedExpression &value) {
+		return value.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		       value.Cast<FunctionExpression>().FunctionName() == Identifier("column_default") &&
+		       value.Cast<FunctionExpression>().GetArguments().size() == 2;
+	}
+
+	static bool ContainsClass(const ParsedExpression &expr, ExpressionClass expression_class) {
+		bool found = expr.GetExpressionClass() == expression_class;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || ContainsClass(child, expression_class); });
+		return found;
+	}
+
+	//! current_date() and the like: their value is that of the INSERT, though they bind to a constant of the statement
+	static bool DependsOnSession(const ParsedExpression &expr) {
+		static const case_insensitive_set_t NAMES = {
+		    "current_date",     "current_timestamp", "current_user",   "current_database", "current_schema",
+		    "current_catalog",  "current_timezone",  "localtimestamp", "now",              "curdate",
+		    "unix_timestamp",   "user",              "date_format",    "from_unixtime",    "to_unix_timestamp",
+		    "current_timestamp_ntz", "version"};
+		bool found = expr.GetExpressionClass() == ExpressionClass::COLUMN_REF ||
+		             (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		              NAMES.count(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName()));
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || DependsOnSession(child); });
+		return found;
+	}
+
+	//! current_date and the like, written without parentheses, as the function
+	static void CallBareNames(ExprPtr &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto name = expr->Cast<ColumnRefExpression>().GetColumnName();
+			expr = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+			                  Identifier(StringUtil::Lower(name.GetIdentifierName()))),
+			    vector<ExprPtr>());
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { CallBareNames(child); });
+	}
+
+	//! A DEFAULT's constant for the catalog. A date or a timestamp is written as a call: the INSERT's type checks read
+	//! the type under a plain CAST as the value's own
+	static ExprPtr DefaultConstant(const ParsedExpression &written, const Value &value, const LogicalType &type,
+	                               SparkDefaultCoercionKind kind) {
+		if (TypeVisitor::Contains(type, [](const LogicalType &t) { return t.HasAlias(); })) {
+			// (the name of one of the dialect's types cannot be written in a constant)
+			return kind == SparkDefaultCoercionKind::SAME ? nullptr : SparkCast(written, type);
+		}
+		if (!value.IsNull() && (type.id() == LogicalTypeId::DATE || type.IsFloating())) {
+			return SparkCast(*ConstantExpression::String(value.ToString()), type);
+		}
+		if (!value.IsNull() && (type.id() == LogicalTypeId::TIMESTAMP || type.id() == LogicalTypeId::TIMESTAMP_TZ)) {
+			vector<ExprPtr> args;
+			args.push_back(ConstantExpression::Integer(value.GetValueUnsafe<timestamp_t>().value));
+			return make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("timestamp_micros")),
+			    std::move(args));
+		}
+		return SparkCast(*ConstantExpression::FromValue(value), type);
+	}
+
+	//! The DEFAULT brought to the column's type, or nothing to keep it as it is
+	ExprPtr CoercedDefault(const ParsedExpression &value, const LogicalType &declared, const Identifier &column,
+	                       const char *command, bool strict) {
+		if (IsDefaultWithText(value)) {
+			auto &call = value.Cast<FunctionExpression>();
+			auto inner = CoercedDefault(call.GetArguments()[1].GetExpression(), declared, column, command, strict);
+			if (!inner) {
+				return nullptr;
+			}
+			vector<ExprPtr> args;
+			args.push_back(call.GetArguments()[0].GetExpression().Copy());
+			args.push_back(std::move(inner));
+			return make_uniq<FunctionExpression>(call.GetQualifiedName(), std::move(args));
+		}
+		auto fail = [&](const char *error_class, const string &reason) {
+			return BinderException("[INVALID_DEFAULT_VALUE.%s] Failed to execute %s command because the destination table "
+			                       "column `%s` has a DEFAULT value %s, %s.",
+			                       error_class, command, column.GetIdentifierName(), value.ToString(), reason);
+		};
+		vector<ExprPtr> null_value;
+		vector<Value> null_values;
+		vector<LogicalType> null_types;
+		null_value.push_back(make_uniq<CastExpression>(ParsedType(declared), ConstantExpression::Null()));
+		if (!ConstantValues(std::move(null_value), null_values, null_types)) {
+			return nullptr; // (the type's own error)
+		}
+		auto &type = null_types[0];
+		if (ContainsClass(value, ExpressionClass::SUBQUERY)) {
+			if (strict) {
+				throw fail("SUBQUERY_EXPRESSION", "which contains subquery expressions");
+			}
+			return nullptr;
+		}
+		BoundStatement bound;
+		try {
+			SelectStatement statement;
+			auto probe = make_uniq<SelectNode>();
+			probe->select_list.push_back(value.Copy());
+			probe->from_table = make_uniq<EmptyTableRef>();
+			statement.node = std::move(probe);
+			bound = ProbeBind(context, statement.Cast<SQLStatement>());
+		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
+			ErrorData error(ex);
+			if (strict && (ContainsClass(value, ExpressionClass::COLUMN_REF) ||
+			               StringUtil::Contains(error.RawMessage(), "[UNRESOLVED_"))) {
+				throw fail("UNRESOLVED_EXPRESSION", "which fails to resolve as a valid expression");
+			}
+			return nullptr;
+		}
+		if (bound.types.size() != 1 || !bound.plan || bound.plan->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+			return nullptr;
+		}
+		auto &expr = *bound.plan->expressions[0];
+		if (expr.IsVolatile()) {
+			if (strict) {
+				throw fail("NOT_CONSTANT", "which is not a constant expression whose equivalent value is known at query "
+				                           "planning time");
+			}
+			return nullptr;
+		}
+		auto kind = SparkDefaultValueCoercion(bound.types[0], type);
+		auto mismatch = [&]() {
+			return fail("DATA_TYPE", "which requires " + type.ToString() + " type, but the statement provided a value of "
+			                         "incompatible " + bound.types[0].ToString() + " type");
+		};
+		if (kind == SparkDefaultCoercionKind::REJECT) {
+			if (strict) {
+				throw mismatch();
+			}
+			return nullptr;
+		}
+		if (!expr.IsConsistent() || DependsOnSession(value)) {
+			// current_date() and the like are evaluated by the INSERT
+			if (kind == SparkDefaultCoercionKind::SAME) {
+				return nullptr;
+			}
+			auto call = value.Copy();
+			CallBareNames(call);
+			return SparkCast(*call, type);
+		}
+		vector<ExprPtr> cast;
+		if (kind == SparkDefaultCoercionKind::SAME) {
+			cast.push_back(value.Copy());
+		} else if (kind == SparkDefaultCoercionKind::UP_CAST) {
+			cast.push_back(SparkCast(value, type));
+		} else {
+			vector<FunctionArgument> args;
+			args.emplace_back(value.Copy());
+			args.emplace_back(make_uniq<CastExpression>(ParsedType(type), ConstantExpression::Null()));
+			cast.push_back(make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("try_cast_value")),
+			    std::move(args)));
+		}
+		vector<Value> values;
+		vector<LogicalType> types;
+		if (!ConstantValues(std::move(cast), values, types)) {
+			return nullptr;
+		}
+		if (values[0].IsNull() && kind == SparkDefaultCoercionKind::LITERAL_CAST) {
+			if (strict) {
+				throw mismatch();
+			}
+			return nullptr;
+		}
+		return DefaultConstant(value, values[0], type, kind);
+	}
+
+	//! The column list of an INSERT OVERWRITE, from its overwrite_scope(EXISTS (query), <list>, <static values>)
+	static vector<Identifier> OverwriteColumnList(const FunctionExpression &func) {
+		vector<Identifier> result;
+		auto &args = func.GetArguments();
+		if (args.size() == 3 && args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto text = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+			if (text != "BY NAME") {
+				for (auto &name : SparkMetaList(text)) {
+					result.push_back(Identifier(name));
+				}
+			}
+		}
+		return result;
 	}
 
 	static bool IsDefaultColumn(const ParsedExpression &expr) {
@@ -8930,21 +9212,40 @@ ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref,
 		return ConstantExpression::Boolean(true);
 	}
 	auto &args = func.GetArgumentsMutable();
-	auto &column_list = args[1].GetExpression();
-	if (column_list.GetExpressionClass() == ExpressionClass::CONSTANT &&
-	    column_list.Cast<ConstantExpression>().GetLiteral().ToValue() == Value::BOOLEAN(true)) {
-		throw NotImplementedException("[UNSUPPORTED_FEATURE] spark_dialect does not emulate "
-		                              "spark.sql.sources.partitionOverwriteMode = DYNAMIC for an INSERT OVERWRITE with a "
-		                              "column list");
+	auto listed = SemanticRewriter::OverwriteColumnList(func);
+	if (args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+	    args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString() == "BY NAME") {
+		// the query's own names are the list
+		try {
+			auto probe = args[0].GetExpression().Cast<SubqueryExpression>().Subquery()->Copy();
+			for (auto &name : ProbeBind(context, *probe).names) {
+				listed.push_back(name);
+			}
+		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
+			return ConstantExpression::Boolean(true); // (the INSERT's own error)
+		}
 	}
 	auto &table = entry->Cast<TableCatalogEntry>();
 	auto &columns = table.GetColumns();
 	vector<Identifier> aliases;
 	ExprPtr condition;
 	idx_t index = 0;
+	for (idx_t i = 0; i < listed.size(); i++) {
+		aliases.push_back(Identifier("__spark_overwrite_" + to_string(i)));
+	}
 	for (auto &column : columns.Logical()) {
-		auto alias = Identifier("__spark_overwrite_" + to_string(index++));
-		aliases.push_back(alias);
+		Identifier alias;
+		if (listed.empty()) {
+			alias = Identifier("__spark_overwrite_" + to_string(index++));
+			aliases.push_back(alias);
+		} else {
+			for (idx_t i = 0; i < listed.size(); i++) {
+				if (listed[i] == column.Name()) {
+					alias = aliases[i];
+				}
+			}
+		}
 		bool partition = false;
 		for (auto &name : partition_columns) {
 			partition = partition || StringUtil::CIEquals(name, column.Name().GetIdentifierName());
@@ -8953,7 +9254,14 @@ ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref,
 			continue;
 		}
 		// a static partition column's rows are already the static condition's; its query value is that value
-		auto value = make_uniq<CastExpression>(ParsedType(column.Type()), make_uniq<ColumnRefExpression>(alias, Identifier("__spark_overwrite")));
+		ExprPtr written;
+		if (!alias.empty()) {
+			written = make_uniq<ColumnRefExpression>(alias, Identifier("__spark_overwrite"));
+		} else {
+			// (a column that is not listed gets its default)
+			written = column.HasDefaultValue() ? column.DefaultValue().Copy() : ConstantExpression::Null();
+		}
+		auto value = make_uniq<CastExpression>(ParsedType(column.Type()), std::move(written));
 		auto target = make_uniq<ColumnRefExpression>(column.Name(), table_ref.GetQualifiedName().Name());
 		auto equal = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOT_DISTINCT_FROM, std::move(value),
 		                                              std::move(target));
@@ -12156,6 +12464,9 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		OverwriteScope(context, statement.Cast<DeleteStatement>());
 	}
 	DefaultColumnChecks(context, statement);
+	auto &current_dialect = ClientConfig::GetConfig(context).current_dialect;
+	bool strict_dialect = current_dialect.has_value() && *current_dialect == "spark_strict";
+	SemanticRewriter(context, settings).ColumnDefaults(statement, strict_dialect);
 	// both dialects (owner decision D11 for the lenient one)
 	CheckStarDuplicateColumns(context, statement, settings.case_sensitive);
 	OrderByDuplicateAlias(context, statement, settings.case_sensitive, settings.strict);

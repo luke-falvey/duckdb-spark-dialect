@@ -21100,6 +21100,30 @@ static const Expression &CoalescedConstructor(const Expression &base) {
 	return base;
 }
 
+//! date_trunc(<format of a row>, t) under ANSI: Spark's generated code evaluates t before it looks at the format, so a t
+//! that raises does also where the format is no unit (DuckDB skips the arguments after a constant NULL)
+static void TruncatedTimeFirst(ClientContext &context, unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { TruncatedTimeFirst(context, child); });
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &call = expr->Cast<BoundFunctionExpression>();
+	auto &args = call.GetChildrenMutable();
+	if (call.Function().GetName() != Identifier("date_trunc") || args.size() != 2 || args[0]->IsFoldable() ||
+	    args[0]->IsVolatile() || args[1]->IsVolatile() || !args[1]->CanThrow()) {
+		return;
+	}
+	Builder b(context);
+	vector<unique_ptr<Expression>> discard;
+	discard.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)));
+	discard.push_back(args[1]->Copy());
+	vector<unique_ptr<Expression>> unit;
+	unit.push_back(std::move(args[0]));
+	unit.push_back(b.Spark("spark_eval_discard", std::move(discard)));
+	args[0] = b.Coalesce(std::move(unit));
+}
+
 static void NullConditionalConstantItems(ClientContext &context, unique_ptr<Expression> &expr, bool conditional) {
 	if (conditional && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr->Cast<BoundFunctionExpression>();
@@ -24959,6 +24983,9 @@ static void NullPropagationOperator(ClientContext &context, LogicalOperator &op,
 	if (AnsiEnabled(context)) {
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			NullConditionalConstantItems(context, *expr, false);
+			if (!local) {
+				TruncatedTimeFirst(context, *expr);
+			}
 		});
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
@@ -43730,6 +43757,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"elt_list", BindEltList},
 	    {"elt_value", BindElt},
 	    {"insert_by_name", BindInsertByName},
+	    {"column_default", [](FunctionBindExpressionInput &input) { return Arg(input, 1); }},
 	    {"insert_store_check", BindInsertStoreCheck},
 	    {"elt_index", BindEltIndex},
 	    {"map_from_entries_value", BindMapFromEntries},
@@ -44255,6 +44283,57 @@ ExprP SparkConstructorItem(ClientContext &context, ExprP base, ExprP index) {
 	}
 	// the grammar writes the literal array() / array(NULL, ...) subscript as void_subscript (BindVoidSubscript)
 	return void_items ? TagVoidItem(context, std::move(result)) : std::move(result);
+}
+
+static bool SparkDefaultUpCasts(const LogicalType &source, const LogicalType &target) {
+	if (IsNull(Normalize(source)) || (Normalize(source) == Normalize(target) && !source.IsNested())) {
+		return SparkKindOf(source) == SparkKindOf(target) || IsNull(Normalize(source));
+	}
+	if (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) {
+		return SparkDefaultUpCasts(ListType::GetChildType(source), ListType::GetChildType(target));
+	}
+	if (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP) {
+		return SparkDefaultUpCasts(MapType::KeyType(source), MapType::KeyType(target)) &&
+		       SparkDefaultUpCasts(MapType::ValueType(source), MapType::ValueType(target));
+	}
+	if (StructType::IsStruct(source.id()) && StructType::IsStruct(target.id())) {
+		bool ok = StructType::GetChildCount(source) == StructType::GetChildCount(target);
+		for (idx_t i = 0; ok && i < StructType::GetChildCount(source); i++) {
+			ok = SparkDefaultUpCasts(StructType::GetChildType(source, i), StructType::GetChildType(target, i));
+		}
+		return ok;
+	}
+	if (source.IsNested() || target.IsNested()) {
+		return false;
+	}
+	return SparkModelCanUpCast(source, target) || SparkCanUpCast(source, target);
+}
+
+SparkDefaultCoercionKind SparkDefaultValueCoercion(const LogicalType &source, const LogicalType &target) {
+	if (IsNull(Normalize(source))) {
+		return SparkDefaultCoercionKind::UP_CAST;
+	}
+	if (IsSparkCharVarchar(target)) {
+		return SparkDefaultCoercionKind::REJECT; // (Spark compares a STRING with the CHAR(n) itself)
+	}
+	if (source == target) {
+		return SparkDefaultCoercionKind::SAME;
+	}
+	if (SparkDefaultUpCasts(source, target)) {
+		return SparkDefaultCoercionKind::UP_CAST;
+	}
+	auto from = SparkKindOf(source), to = SparkKindOf(target);
+	auto unrelated = [](const LogicalType &type) {
+		return type.IsNested() || type.id() == LogicalTypeId::BOOLEAN;
+	};
+	// (a cast that needs the session's time zone stays unresolved)
+	if (unrelated(source) || unrelated(target) ||
+	    (to == SparkTypeKind::TIMESTAMP && from == SparkTypeKind::STRING) ||
+	    (to == SparkTypeKind::DATE && from != SparkTypeKind::STRING) ||
+	    (from == SparkTypeKind::DATE && to != SparkTypeKind::STRING)) {
+		return SparkDefaultCoercionKind::REJECT;
+	}
+	return SparkDefaultCoercionKind::LITERAL_CAST;
 }
 
 bool SparkCastMayBeNull(const LogicalType &from, const LogicalType &to) {
