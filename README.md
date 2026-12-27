@@ -432,6 +432,13 @@ Where `t` has no alias, Spark reads `FROM t WHERE (flag)`, a list of plain colum
 `where` with column names, and does not filter. `spark_strict` does the same; `spark` filters by `flag`. Spark refuses an
 alias before `TABLESAMPLE (...)` and after `PIVOT (...)`; `spark` accepts both. Closed by: not planned.
 
+**Repeated column names.** A derived table may have two columns of one name (`SELECT a FROM (SELECT 1 a, 2 a)`). Reading
+such a name is `AMBIGUOUS_REFERENCE` in Spark and `spark_strict`; `spark` reads the first. Closed by: not planned.
+
+**Repeated `PIVOT` values.** Spark casts each value to the pivot column's type, so `IN ('2', '02')` over an `INT` column
+names one value twice; its result then has `NULL` in place of the aggregates. Both dialects refuse the statement
+(`specified multiple times`) instead. Closed by: not planned.
+
 **Spark 3.5.10 bugs.** Where Spark 3.5.10 fails deterministically with an unclassified exception or `INTERNAL_ERROR`,
 `spark_strict` reproduces the failure (owner decision D7) and the lenient dialect gives the result or error Spark
 intends:

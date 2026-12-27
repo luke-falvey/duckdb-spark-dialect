@@ -15111,6 +15111,23 @@ private:
 		return false;
 	}
 
+	//! The FROM at `index` belongs to a call (extract(DAY FROM a - left))
+	static bool IsArgumentFrom(const TokenIterator &tokens, idx_t start, idx_t index) {
+		static const case_insensitive_set_t CALLS = {"EXTRACT", "TRIM", "SUBSTRING", "SUBSTR", "OVERLAY"};
+		idx_t depth = 0;
+		for (idx_t i = index; i-- > start;) {
+			auto &text = tokens.GetToken(i).text;
+			if (text == ")") {
+				depth++;
+			} else if (text == "(" && depth-- == 0) {
+				return i > start && CALLS.count(tokens.GetToken(i - 1).text) > 0;
+			} else if (depth == 0 && StringUtil::CIEquals(text, "SELECT")) {
+				return false;
+			}
+		}
+		return false;
+	}
+
 	//! Whether Spark reads the word at `index` as no name: as a table alias (strictIdentifier) it takes none of
 	//! strictNonReserved, the words that continue a relation (FROM t left is a syntax error, SELECT a left is not)
 	static bool RefusedAsName(const TokenIterator &tokens, idx_t start, idx_t index) {
@@ -15148,6 +15165,8 @@ private:
 					return false;
 				}
 				depth--;
+			} else if (depth == 0 && StringUtil::CIEquals(text, "FROM") && IsArgumentFrom(tokens, start, i)) {
+				return false;
 			} else if (depth == 0 && (RELATIONS.count(text) || (StringUtil::CIEquals(text, "USING") &&
 			                                                    StringUtil::CIEquals(tokens.GetToken(start).text, "MERGE")))) {
 				return true;
@@ -15530,6 +15549,10 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		g.ReplaceRule("SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'",
 		              ExprProcess<TransformExistsFunction<true>>);
 		g.ReplaceRule("SpExtractCall <- 'EXTRACT' '(' List(Expression)? ')'", ExprProcess<TransformExtractCall<true>>);
+		// (integer(x) is no function of Spark's; the lenient dialect casts)
+		g.ReplaceRule("SpCastFunctionName <- 'INT' / 'BIGINT' / 'SMALLINT' / 'TINYINT' / 'DOUBLE' / 'FLOAT' / 'DECIMAL' / "
+		              "'STRING' / 'BOOLEAN' / 'DATE' / 'TIMESTAMP' / 'BINARY'",
+		              nullptr);
 		HookRule<ExprPtr, TrimCallArguments<StrictFunctionCallPost>, StrictFunctionCallPre>(g, "FunctionExpression");
 	} else {
 		HookRule<ExprPtr, TrimCallArguments<FunctionCallPost>, FunctionCallPre>(g, "FunctionExpression");

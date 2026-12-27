@@ -1827,6 +1827,13 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 		if (StringUtil::StartsWith(message, "Could not find key ") && StringUtil::Contains(message, " in struct")) {
 			// a struct field a column path or a subscript names that the struct lacks (st.x, st.b.d, st['x']):
 			// ExtractValue.findField
+			auto end = message.find('"', strlen("Could not find key \""));
+			if (end != string::npos && StringUtil::Contains(message, "__spark_dup_")) {
+				auto key = message.substr(strlen("Could not find key \""), end - strlen("Could not find key \""));
+				if (StringUtil::Contains(StringUtil::Lower(message), "_" + StringUtil::Lower(key) + "\"")) {
+					return "[AMBIGUOUS_REFERENCE_TO_FIELDS] "; // (a repeated field: __spark_dup_<position>_<name>)
+				}
+			}
 			return "[FIELD_NOT_FOUND] ";
 		}
 		if (StringUtil::StartsWith(message, "Cannot extract field '") &&
@@ -33977,6 +33984,27 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 	vector<ExprP> args;
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		args.push_back(Arg(input, i));
+	}
+	// s IN ((1, 2)): the tuples next to a struct are structs of col1, col2
+	bool has_struct = false;
+	for (auto &arg : args) {
+		has_struct = has_struct || arg->GetReturnType().id() == LogicalTypeId::STRUCT;
+	}
+	std::function<LogicalType(const LogicalType &)> named = [&](const LogicalType &type) {
+		if (type.id() != LogicalTypeId::TUPLE) {
+			return type;
+		}
+		child_list_t<LogicalType> children;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			children.emplace_back(Identifier("col" + to_string(children.size() + 1)), named(child.second));
+		}
+		return LogicalType::STRUCT(std::move(children));
+	};
+	for (auto &arg : args) {
+		if (has_struct && arg->GetReturnType().id() == LogicalTypeId::TUPLE) {
+			auto type = named(arg->GetReturnType());
+			arg = BoundCastExpression::AddCastToType(input.context, std::move(arg), type);
+		}
 	}
 	auto kind = [](const LogicalType &type) {
 		switch (type.id()) {
