@@ -70,7 +70,7 @@ GROUPS = [
         "join-keyword-alias",                  # POSITIONAL stays DuckDB's join in the lenient dialect
     ]),
     ("F", "Engine limits", [
-        "regex-lookbehind", "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
+        "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
         "types-struct-field-names", "elt-*", "collect-set-*", "membership-*", "insert-nested-by-name",
         "date-subtract-right-subquery",        # lazy evaluation of right subqueries (phase 6)
         "decimal-sum-distinct-partitions",     # depends on Spark's partition layout
@@ -83,7 +83,7 @@ GROUPS = [
         "tz-zone-names",                       # zone abbreviations / long names need the time zone database
         # promoted Spark corpus (phase 6)
         "corpus-random", "corpus-grouping-analytics", "corpus-subquery-semantics", "range-frame-bounds",
-        "regex-lookahead-count", "central-moment-partitions", "strict-filter-nondeterministic",
+        "central-moment-partitions", "strict-filter-nondeterministic",
         "window-bool-aggregates",              # every / some / any as window functions (phase 6)
         "duckdb-*",                            # DuckDB limits: no empty STRUCT type, no zero-length identifier,
                                                # unique STRUCT field names

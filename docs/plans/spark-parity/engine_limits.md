@@ -30,8 +30,6 @@ source. The table shows the corrected kinds; [signoff.md](signoff.md) has the ev
 | `table-argument` | 0 | **fixed** (phase 3) | `TABLE t` / `TABLE(t)` as an argument of `range` or a generator in FROM: the call becomes `spark_table_command_error(<relation>, <message>)`, which resolves the relation (TABLE_OR_VIEW_NOT_FOUND) and raises Spark's UNEXPECTED_INPUT_TYPE / DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE. `TABLE(query)` stays a syntax error (no case). | U20 withdrawn |
 | `strict-unbound-parameters` | 0 | **fixed** (phase 3) | `:p` where an operand starts becomes DuckDB's `$p` (tokenizer); `ClientContextState::QueryEnd` rewrites DuckDB's missing-values error to UNBOUND_SQL_PARAMETER in spark_strict (prototyped: the CLI and `execute()` see it; the Python relation API raises `?`'s before the query starts). | U21 resolved in the dialect |
 | `parquet-file-statistics` | 7 | not reproducible | The parquet byte counts depend on the writer and the task count. Case 54 is a JSON CTAS whose `transient_lastDdlTime` is a wall-clock value. Spark's own suite masks both. | D1, D8 |
-| `regex-lookbehind` | 7 | decision | Java regex lookbehind. Not audited. | D4 |
-| `regex-lookahead-count` | 1 | decision | Java regex lookahead in `regexp_count`. Not audited. | D4 |
 | `central-moment-partitions` | 2 | partition-dependent | `local[2]`, two 2-row partitions, gives 2.5 (the golden); `local[1]` and `local[4]` give 2.5000000049670534. `var_pop` / `stddev_pop` now use the dialect's CentralMomentAgg (as `var_samp`) and give 2.5000000049670534, Spark's `local[1]` value. | D5 |
 | `decimal-sum-distinct-partitions` | 3 | plan-dependent | `CheckOverflowInSum` raises at final evaluation. The class depends on whether the sum went through an UnsafeRow buffer: AQE and the shuffle partitions decide, never the master. (220 and 221 moved to `decimal-sum-distinct-one-distinct-plan`.) | none |
 | `decimal-sum-distinct-one-distinct-plan` | 33 | decision (D10) | Deterministic per input, shaped by Spark's one-distinct plan: next to one DISTINCT column set (after EliminateDistinct), a decimal sum / avg is summed per distinct key first, checked on every row (ARITHMETIC_OVERFLOW / NULL), then the partials are added exactly (NUMERIC_VALUE_OUT_OF_RANGE). Emulation is available at a cost, not enabled: a keyed aggregate (PR #56, c59daa5) is 6-38x slower on `sum(DECIMAL(38)), count(DISTINCT)` and its map does not spill (20M keys: 37.8 s / 3.2 GB against 0.98 s / 442 MB); Spark's two-stage plan (inner aggregate by the distinct columns) is parked. | D10 |
@@ -108,7 +106,6 @@ No `corpus-*` id remains in group F. The renamed ids:
 
 - `corpus-window-frames` → `range-frame-bounds` (U11)
 - `corpus-numeric-precision` → `central-moment-partitions`
-- `corpus-regex-engine` → `regex-lookahead-count` (D4)
 
 Group D (settings) also keeps one engine limit, outside group F (confirmed by the phase 8 audit): `conf-rejected` for
 `spark.sql.legacy.allowNegativeScaleOfDecimal` (1 case). Spark expert (live 3.5.10): under true `1E10BD` is

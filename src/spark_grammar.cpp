@@ -2097,7 +2097,10 @@ ExprPtr TransformSubstrFrom(PEGTransformer &t, ParseResult &pr) {
 	// SUBSTRING(x FROM p) and SUBSTR(x FROM p) are both Spark's substring (the FROM form is parsed to Substring); its
 	// INT parameters wrap a BIGINT like the call form's (narrow_int, which the qualified call does not get)
 	for (idx_t i = 1; i < args.size(); i++) {
-		args[i] = SparkCall("narrow_int", std::move(args[i]));
+		vector<ExprPtr> checked;
+		checked.push_back(std::move(args[i]));
+		checked.push_back(ConstantExpression::String("substring:" + to_string(i) + ":" + to_string(args.size())));
+		args[i] = SparkCall("narrow_int", SparkCall("check_arg", std::move(checked)));
 	}
 	return SparkCall("substring", std::move(args));
 }
@@ -9951,18 +9954,6 @@ void NamePivotAggregates(TableRef &ref) {
 			SetGeneratedColumnName(*copy);
 		}
 		auto name = copy->GetAlias().GetIdentifierName();
-		if (WrittenSourceStartsWith(*aggregate, "count")) {
-			// count(x) / count(*), which the dialect counts as sum(CASE WHEN (x IS NOT NULL) THEN 1 ELSE 0 END) / sum(1)
-			static const string PREFIX = "sum(CASE WHEN (", SUFFIX = " IS NOT NULL) THEN 1 ELSE 0 END)";
-			if (name == "sum(1)") {
-				name = "count(1)";
-			} else if (StringUtil::StartsWith(name, PREFIX) && StringUtil::EndsWith(name, SUFFIX) &&
-			           name.size() > PREFIX.size() + SUFFIX.size()) {
-				name = "count(" + name.substr(PREFIX.size(), name.size() - PREFIX.size() - SUFFIX.size()) + ")";
-			} else if (!StringUtil::StartsWith(name, "count(")) {
-				name.clear();
-			}
-		}
 		if (!name.empty()) {
 			aggregate->SetAlias(Identifier(name));
 		}
@@ -10628,7 +10619,7 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 		} else if (!name.empty() && !StringUtil::CharacterIsAlpha(name[0]) && name[0] != '_') {
 			where = "expression `" + name + "`";
 		}
-	} else {
+	} else if (expr->GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
 		where = "expression `" + StringUtil::Lower(ExpressionTypeToString(expr->GetExpressionType())) + "`";
 	}
 	bool found = false;
@@ -10657,9 +10648,24 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 		if (func.Filter()) {
 			visit(func.FilterMutable(), "expression `filter`");
 		}
+		auto &arguments = func.GetArgumentsMutable();
+		if (!label && arguments.size() == 1 && StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "count") &&
+		    arguments[0].GetExpression().GetExpressionType() == ExpressionType::OPERATOR_UNPACK) {
+			// count(`a|b`): count(a, b), the rows where every column has a value (with DISTINCT the distinct ones)
+			auto columns = std::move(arguments[0].GetExpressionMutable());
+			// (one star: DuckDB expands no second copy of it in an expression)
+			ExprPtr counted = SparkCall(func.Distinct() ? "row_if_not_null" : "all_not_null", std::move(columns));
+			arguments.clear();
+			arguments.emplace_back(std::move(counted));
+		}
 		return found;
 	}
 	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) { visit(child, where); });
+	if (label && found && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// (named as the call it was written as)
+		expr = make_uniq<FunctionExpression>(Identifier("coalesce"),
+		                                     std::move(expr->Cast<OperatorExpression>().GetChildrenMutable()));
+	}
 	return found;
 }
 
@@ -12442,6 +12448,12 @@ idx_t GroupingPre(PEGTransformer &, ParseResult &pr) {
 ExprPtr GroupingPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t is_grouping) {
 	GroupingCallsSeen()++;
 	if (is_grouping) {
+		if (expr->GetExpressionType() == ExpressionType::GROUPING_FUNCTION &&
+		    expr->Cast<OperatorExpression>().GetChildren().size() != 1) {
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `grouping` requires 1 parameters but the actual "
+			                      "number is %llu.",
+			                      (unsigned long long)expr->Cast<OperatorExpression>().GetChildren().size());
+		}
 		return make_uniq<CastExpression>(LogicalType::TINYINT, std::move(expr));
 	}
 	auto alias = expr->GetAlias();
@@ -15713,10 +15725,6 @@ SparkTimestampTypeGuard::~SparkTimestampTypeGuard() {
 
 bool SparkTimestampTypeSuppressed() {
 	return spark_timestamp_type_suppressed;
-}
-
-bool SparkRunOnLargeStack(const std::function<void()> &fn, idx_t stack_size) {
-	return RunOnLargeStack(fn, stack_size);
 }
 
 unique_ptr<SQLStatement> SparkParseExpandedStatement(ClientContext &context, const string &text, StatementType type,

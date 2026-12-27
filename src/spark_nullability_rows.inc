@@ -33,6 +33,8 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"regexp_extract", SparkNullRule::CHILDREN, "RegExpExtract"},
     {"regexp_extract_index", SparkNullRule::CHILDREN, "RegExpExtract"},
     {"regexp_extract_row", SparkNullRule::CHILDREN, "RegExpExtract (a group index that is not a constant: '' when nothing matches)"},
+    {"regexp_extract_all_row", SparkNullRule::CHILDREN, "RegExpExtractAll"},
+    {"regexp_instr_row", SparkNullRule::CHILDREN, "RegExpInStr"},
     {"regex_pattern_arg", SparkNullRule::CHILDREN, "RegExpExtract (its pattern)"},
     {"regex_group_check", SparkNullRule::GUARD, "RegExpExtract's group index check (raises or passes)"},
     // math and conditional

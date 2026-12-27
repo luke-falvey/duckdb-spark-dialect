@@ -38,15 +38,6 @@ live 3.5.10)."""
 example = "SELECT levenshtein('kitten', 'sitting', x) FROM VALUES (CAST(NULL AS INT)), (2) AS t(x)"
 
 [[difference]]
-signature = "mismatch|regexp_*|*"
-sql = '[\U00010000-\U0010FFFF]'
-reason = """java.util.regex runs over UTF-16 chars: a character outside the BMP (an emoji) is two chars, and a pattern that
-matches the empty string matches between its surrogates too (regexp_count('😀', '(a|b)*') is 3 in Spark 3.5.10: before,
-between and after the two surrogates). The dialect's regex engine (RE2) works on code points and finds 2. Matching
-Java would need UTF-16 positions in the engine (owner decision D4: no second regex engine)."""
-example = "SELECT regexp_count('😀', '(a|b)*')"
-
-[[difference]]
 signature = "mismatch|*"
 sql = '(?i)(CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)|\bstring\(\s*(\w+\.)?bin\s*\))'
 reason = """A BINARY cast to STRING whose bytes are not valid UTF-8: Spark's UTF8String keeps the bytes, DuckDB's VARCHAR must
@@ -91,17 +82,6 @@ Unsafe_GetLong, twice in fresh local[1] sessions, live 3.5.10). Undefined and me
 dialect keeps its deterministic error (spark_strict: the unclassified ArrayIndexOutOfBoundsException). The example is the
 literal-array form, which cannot crash the replaying JVM."""
 example = "SELECT element_at(array(1, 2, 3), -2147483648)"
-
-[[difference]]
-signature = "*|format_number|*"
-sql = "E0'"
-reason = """format_number with a malformed literal pattern that commits exponent notation before applyPattern throws
-('#,E0'): Spark swallows the first such IllegalArgumentException in a query (ConstantFolding throws while the formatted
-plan description is built; the second planning pass reuses the half-applied DecimalFormat) and prints the value in
-the leftover exponent state, '1234567.891E0'. The dialect emulates that swallow for every other malformed pattern
-(fresh DecimalFormat state), but raises Spark's 'Malformed pattern' error here. Owner-accepted residual (coordinator,
-2026-12-08)."""
-example = "SELECT format_number(1234567.891, '#,E0')"
 
 [[difference]]
 signature = "mismatch|*"
@@ -285,36 +265,6 @@ math function Spark calls through StrictMath (or Math methods that delegate to i
 example = "SELECT CAST(cos(-7.466015348994606D) * 1e16D AS BIGINT) % 10 AS c, CAST(tan(1.4788237585620156D) * 1e14D AS BIGINT) % 10 AS t"
 
 [[difference]]
-signature = "strict_lenient|?DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE? Cannot resolve*"
-sql = '(?is)(\b(coalesce|nvl2?|ifnull|if|elt|concat|upper|lower|case)\b|\|\|).*[-+]\s*INTERVAL\b|\bINTERVAL\b.*\+.*(\b(coalesce|nvl2?|ifnull|if|elt|concat|upper|lower|case)\b|\|\|)'
-reason = """A STRING operand of + / - with a day-time interval that Spark 3.5 resolves inside its type-coercion pass:
-ResolveBinaryArithmetic (which makes TimeAdd of a STRING and a day-time interval, the string read as a timestamp)
-only sees an Add whose children are resolved, and an operand such as coalesce(tn, ''), nvl(tn, ''),
-CASE ... tn ELSE '' END, if(true, '2020-01-01', 1), concat(i, '') or CAST(coalesce(tn, '') AS STRING) first
-resolves in the same CombinedTypeCoercionRule pass in which PromoteStrings casts a STRING operand of Add to DOUBLE;
-the next iteration makes TimeAdd(DOUBLE, ...) and analysis fails (UNEXPECTED_INPUT_TYPE, the operand shown as
-DOUBLE). A literal, a typed column, coalesce(s, ''), a coercion that inserts a time-zone cast (nvl(dt, '...'),
-concat(dt, '')), or a named function around the operand (upper(coalesce(tn, ''))) resolves at another point and
-is accepted (Spark expert, live 3.5.10; the predicate over analyzer iterations is in known_differences.md). ANSI
-mode has no such rejection. Both dialects read the string as a timestamp and add the interval: deterministic, but
-the rule depends on the analyzer's iteration timing, so spark_strict does not emulate it (coordinator ruling,
-rule D7 option c). A STRING with a year-month interval, and interval - STRING, are rejected in every shape, in
-both dialects too."""
-example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'2020-01-01 00:00:00') AS t(tn)"
-
-[[difference]]
-signature = "strict_lenient|?DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE? Cannot resolve*"
-sql = '(?is)[-+]\s*\(?\s*\b(coalesce|nvl|ifnull)\s*\(\s*NULL\b|\b(coalesce|nvl|ifnull)\s*\(\s*NULL\b[^()]*\)\s*\)?\s*[-+]'
-reason = """The same analyzer timing with a DATE or TIMESTAMP on the other side: a STRING minus a date (SubtractDates /
-SubtractTimestamps from ResolveBinaryArithmetic), or a date plus or minus a STRING (DateAdd / DateSub), where one
-operand is coalesce(NULL, x) / nvl(NULL, x), which resolves only in the type-coercion pass (the NULL's implicit
-cast), so PromoteStrings has already made the STRING a DOUBLE: g - coalesce(NULL, dt) and coalesce(NULL, g) - dt are
-UNEXPECTED_INPUT_TYPE in Spark, g - dt, g - coalesce(dt, dt) and g - CAST(dt AS DATE) are not (live 3.5.10, conf
-fuzz seed 9127). Both dialects subtract (or reject the date-first shapes with another class). Not emulated, as for
-the interval shape above (coordinator ruling, rule D7 option c)."""
-example = "SELECT g - coalesce(NULL, dt) FROM VALUES ('2024-01-05', DATE'2024-01-01') AS t(g, dt)"
-
-[[difference]]
 signature = "mismatch|*"
 sql = '(?is)(\bcount\s*\(|\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b|\bis(not)?null\s*\().*\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\)|\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\).*\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b'
 reason = """A Spark 3.5.10 nullability defect: Cast(DATE -> TIMESTAMP / TIMESTAMP_NTZ).nullable is false (Cast.canNullSafeCast
@@ -423,32 +373,3 @@ raising where Spark succeeds. Masking risk (accepted by the coordinator): Spark'
 "long overflow" message, which the dialect keeps, so a genuine over-raise elsewhere in a statement with sum( is
 covered too; the signature cannot tell where the overflow came from."""
 example = "SELECT sum(v) FROM VALUES (9223372036854775807L), (1L), (-1L) AS t(v)"
-
-[[difference]]
-signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?is)\bsize\s*\(\s*map\s*\(.*\bif\s*\(.*\bJOIN\b'
-reason = """Plan-dependent (sign-off rule: documented, not fixed; conf-fuzz seed 209185): in the select list above a join Spark
-does not build a map that only size() reads, so size(map(k, 2)) is 1 for a NULL k (without the join it raises
-NULL_MAP_KEY). The dialect does the same, except when the select list also holds an if() whose constant condition folds
-to a struct field or column (`if(NULL, a.st.a, a.bi)`): there it builds the map and raises. An error where Spark has a
-value, never a wrong value."""
-example = "SELECT size(map(a.st.b, 2)) AS n, if(NULL, a.st.a, a.v) AS x FROM VALUES (1, named_struct('a', 1, 'b', 'x'), 5), (2, named_struct('a', 2, 'b', CAST(NULL AS STRING)), 6) AS a(k, st, v) JOIN VALUES (1), (2) AS b(k) ON a.k = b.k"
-
-[[difference]]
-signature = "duck_error|*ARITHMETIC_OVERFLOW?*overflow*"
-sql = '(?is)\barray_(?:union|except|intersect)\s*\(.*\bCASE\b.*\bWHEN\s*\(\s*-'
-conf = { "spark.sql.ansi.enabled" = "true" }
-reason = """A CASE whose branches are all the same value, as an input of a set function under ANSI: Spark drops the CASE
-with its condition (SimplifyConditionals), so an overflow in the condition (-i for the smallest INT) is never raised; the
-dialect does the same for a CASE on its own, and inside array_union where the branches read no column. An error where Spark has a value, never a wrong
-value (sign-off rule: documented, not fixed; tables conf-fuzz seed 109201)."""
-example = "SELECT array_union(array(id), CASE id WHEN (-CAST(id - 2147483648 AS INT)) THEN array(id) ELSE array(id) END) FROM range(1)"
-
-[[difference]]
-signature = "duck_error|*NULL_MAP_KEY*"
-sql = '(?is)\bsize\s*\(\s*map\s*\(.*\b(?:to_timestamp|AS\s+TIMESTAMP)\b.*\bJOIN\b'
-reason = """Plan-dependent, like the entry for size(map(..)) next to an if(): in the select list above a join Spark does not
-build a map that only size() reads, so its size is 1 for a NULL key. The dialect does the same for a key that is a
-column or a cast to DATE, but builds the map and raises when the key is a string cast to TIMESTAMP. An error where Spark
-has a value, never a wrong value (sign-off rule: documented, not fixed; tables seed 409206)."""
-example = "SELECT size(map(to_timestamp(b.s), a.id)) FROM VALUES (1), (2) AS a(id) JOIN VALUES (0, 'x'), (1, CAST(NULL AS STRING)) AS b(id, s) ON a.id = b.id + 1"

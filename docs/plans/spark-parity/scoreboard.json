@@ -46,9 +46,9 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 40,
-      "ids": 20,
-      "cases": 120,
+      "entries": 38,
+      "ids": 18,
+      "cases": 112,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-one-distinct-plan": 33,
@@ -60,8 +60,6 @@
         "histogram-numeric-partitions": 9,
         "parquet-file-statistics": 7,
         "plan-dependent-join-deferral": 0,
-        "regex-lookahead-count": 1,
-        "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
         "spark-defect-element-at-int-min-index": 3,
         "spark-defect-in-subquery-in-aggregate": 7,
@@ -83,9 +81,9 @@
     }
   },
   "xfail": {
-    "entries": 59,
-    "ids": 26,
-    "cases": 196
+    "entries": 57,
+    "ids": 24,
+    "cases": 188
   },
   "run": {
     "spark": {

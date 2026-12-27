@@ -65,7 +65,6 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include <algorithm>
-#include <regex>
 
 namespace duckdb {
 
@@ -997,7 +996,7 @@ static void MetaPropsFunction(DataChunk &args, ExpressionState &, Vector &result
 }
 
 //! spark.redaction.regex (default): a key or value that matches is shown as `*********(redacted)`
-//! (?i)secret|password|token|access[.]?key, searched by hand (std::regex recursed per character of a long value)
+//! (?i)secret|password|token|access[.]?key, searched by hand (a value can be long)
 bool SparkRedacted(const string &key, const string &value) {
 	auto contains = [](const string &text) {
 		auto lower = StringUtil::Lower(text);
@@ -1364,36 +1363,8 @@ bool SparkNameMatches(const string &name, const string &pattern) {
 	StringUtil::Trim(trimmed);
 	for (auto &part : StringUtil::Split(trimmed, '|')) {
 		auto regex = StringUtil::Replace(part, "*", ".*");
-		// std::regex compiles and matches by recursion: both run on a stack sized for the longer text. The pattern
-		// is compiled once per thread while it stays the same (SHOW FUNCTIONS matches it against every name)
-		struct CompiledNamePattern {
-			string text;
-			shared_ptr<std::regex> regex; // nullptr: does not compile
-		};
-		static thread_local CompiledNamePattern cached;
-		if (!cached.regex && cached.text == regex && !regex.empty()) {
-			continue; // known not to compile: Spark ignores it
-		}
-		if (cached.text != regex || !cached.regex) {
-			cached.text = regex;
-			cached.regex.reset();
-			// (the helper thread has its own thread_local `cached`: the result comes back through a local)
-			shared_ptr<std::regex> compiled;
-			try {
-				SparkRunRegexFallback(regex.size(), [&]() {
-					compiled = make_shared_ptr<std::regex>(regex, std::regex::icase);
-				});
-				cached.regex = std::move(compiled);
-			} catch (std::regex_error &) {
-				// Spark ignores a pattern that does not compile
-				continue;
-			}
-		}
-		bool matched = false;
-		auto compiled = cached.regex;
-		SparkRunRegexFallback(MaxValue(name.size(), regex.size()),
-		                      [&]() { matched = std::regex_match(name, *compiled); });
-		if (matched) {
+		// (Spark ignores a pattern that does not compile)
+		if (SparkRegexMatches(regex, true, name)) {
 			return true;
 		}
 	}
@@ -3529,7 +3500,7 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	ScalarFunction name_matches(Identifier("spark_name_matches"), {varchar, varchar}, LogicalType::BOOLEAN,
 	                            NameMatchesFunction);
 	name_matches.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	name_matches.SetFallible(); // (no stack for a match over a 1 MB pattern: SparkRunRegexFallback; sign-off seed 9204)
+	name_matches.SetFallible(); // (a pattern that backtracks too deeply)
 	loader.RegisterFunction(name_matches);
 	ScalarFunction db_props_text(Identifier("spark_meta_db_props_text"), {PropsType()}, varchar,
 	                             MetaDbPropsTextFunction);

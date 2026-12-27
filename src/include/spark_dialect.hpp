@@ -78,12 +78,6 @@ unique_ptr<SQLStatement> SparkParseExpandedStatement(ClientContext &context, con
                                                      const set<idx_t> &star_columns);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
-//! Runs `fn` on a thread with a stack of `stack_size` bytes (mapped lazily) and waits for it, rethrowing its
-//! exception; false (nothing run) where a thread's stack size cannot be chosen or the thread cannot be created
-bool SparkRunOnLargeStack(const std::function<void()> &fn, idx_t stack_size);
-//! Runs a std::regex operation (the fallback for lookaround / backreferences) over a subject of `subject_size` bytes
-//! without overflowing the stack: libstdc++ matches by recursion, frames per subject character
-void SparkRunRegexFallback(idx_t subject_size, const std::function<void()> &fn);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
 static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:";
 //! the qualifier of a LATERAL (SELECT *) star without FROM, whose item the grammar drops
@@ -293,8 +287,13 @@ LogicalType SparkCalendarIntervalType();
 bool IsCalendarInterval(const LogicalType &type);
 //! the range of an interval alias type; false for a plain INTERVAL or any other type
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
-//! Whether a regex pattern uses Java syntax RE2 lacks (lookaround, backreferences): the dialect then uses std::regex
-bool SparkJavaOnlyRegex(const string &pattern);
+//! Whether java.util.regex compiles a pattern
+bool SparkRegexCompiles(const string &pattern);
+//! The pattern with which DuckDB's regexp functions (RE2) match any subject as java.util.regex matches `pattern`; false
+//! when there is none. groups: a group is read; all: every match, not only the first
+bool SparkRe2Pattern(const string &pattern, bool groups, bool all, string &re2);
+//! String.matches; false for a pattern that does not compile
+bool SparkRegexMatches(const string &pattern, bool insensitive, const string &text);
 //! The BINARY a STRING value was cast from (CAST(bin AS STRING)), or null: functions of the bytes read them from it
 //! (a VARCHAR is valid UTF-8, the cast replaced malformed bytes with U+FFFD; Spark's string keeps them). Also a
 //! CASE / IF / COALESCE with such a branch. On a result it has taken the parts of e: the caller replaces e by it.
@@ -492,5 +491,9 @@ unique_ptr<Expression> SparkConstructorItem(ClientContext &context, unique_ptr<E
                                             unique_ptr<Expression> index);
 //! Spark's Expression.nullable == false (an allow-list): the one nullability table of the dialect's rules
 bool SparkNonNullable(const Expression &expr);
+//! Whether each item of a bound select list is not nullable to Spark (its columns over VALUES without a NULL)
+vector<bool> SparkNonNullableItems(LogicalOperator &plan);
+//! Spark's Cast.forceNullable: a cast of a value that is not NULL may be NULL
+bool SparkCastMayBeNull(const LogicalType &from, const LogicalType &to);
 
 } // namespace duckdb

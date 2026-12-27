@@ -12,6 +12,7 @@ set(EXTENSION_SOURCES
     src/spark_functions.cpp
     src/spark_macros.cpp
     src/spark_library.cpp
+    src/spark_java_regex.cpp
     src/spark_datetime.cpp
     src/spark_formats.cpp
     src/spark_json_path.cpp
