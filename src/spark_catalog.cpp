@@ -2240,7 +2240,7 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 	if (kind == "set_tblproperties" || kind == "unset_tblproperties") {
 		auto &name = arg(1);
 		auto side = SideTableFor(name);
-		auto id = "system.spark.spark_entry_id(" + SparkSqlString(name) + ", 'relation')";
+		auto id = "system.spark.spark_entry_id(" + SparkSqlString(name) + ", '" + arg(arg_count_kind(args)) + "')";
 		EnsureSideTable(statements, side);
 		// the property `comment` is the table's comment (Spark keeps both in one map)
 		auto comment_target = string(arg(arg_count_kind(args)) == "view" ? "VIEW " : "TABLE ") + name;
@@ -2483,7 +2483,18 @@ static optional_ptr<CatalogEntry> CommandEntry(ClientContext &context, const str
 static unique_ptr<Expression> EntryIdBind(FunctionBindExpressionInput &input) {
 	auto name = ConstantArgument(input, 0);
 	auto kind = ConstantArgument(input, 1);
-	auto entry = CommandEntry(input.context, name, kind);
+	// ('table' / 'view': the relation ALTER TABLE / ALTER VIEW ... TBLPROPERTIES names)
+	bool typed = kind == "table" || kind == "view";
+	auto entry = CommandEntry(input.context, name, typed ? string("relation") : kind);
+	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
+	if (typed && dialect.has_value() && *dialect == "spark_strict" &&
+	    (entry->type == CatalogType::VIEW_ENTRY) != (kind == "view")) {
+		bool view = kind == "view";
+		throw BinderException("[_LEGACY_ERROR_TEMP_%s] %s is a %s. 'ALTER %s ... SET TBLPROPERTIES' expects a %s. Please use "
+		                      "ALTER %s instead.",
+		                      view ? "1015" : "1013", entry->name.GetIdentifierName(), view ? "table" : "view",
+		                      view ? "VIEW" : "TABLE", view ? "view" : "table", view ? "TABLE" : "VIEW");
+	}
 	string id = SparkTag(*entry, SPARK_TAG_ID);
 	if (id.empty()) {
 		// an entry created outside the Spark dialects (DuckDB SQL, DuckDB's own main schema): keyed by name

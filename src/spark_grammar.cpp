@@ -3582,7 +3582,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		vector<ExprPtr> replacements;
 		replacements.push_back(StructField("__spark_entry", "key"));
 		replacements.push_back(StructField("__spark_entry", "value"));
-		auto body = InlineLambda(args, 1, "map_filter", std::move(replacements));
+		auto body = SparkCall("filter_predicate", InlineLambda(args, 1, "map_filter", std::move(replacements)));
 		return SparkCall("map_from_entries_value",
 		                DuckCall("list_filter", DuckCall("map_entries", std::move(args[0])),
 		                         MakeLambda({"__spark_entry"}, std::move(body))));

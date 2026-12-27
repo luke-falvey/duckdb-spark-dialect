@@ -219,6 +219,19 @@ def main():
               "- Under ANSI, `s = 12 AND id = 1` where the first condition can raise and the second is one Spark pushes to "
               "Parquet: Spark raises for a row the second would drop, unless the file's statistics skip it first; the "
               "dialect drops the row first, as a file whose row groups hold few values would.",
+              "- Without ANSI, a RANGE frame whose bound (key plus offset) leaves the range of its integer type (live "
+              "3.5.10): Spark wraps the bound, which empties or widens the frame of rows next to the type's extremes; "
+              "the dialect computes the bound without a wrap.",
+              "- `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT` followed by an INSERT in the same Spark session: Spark "
+              "can still use the column's earlier default from its cached relation; the dialect uses the new one.",
+              "- Two correlated `count(*)` relations of one LATERAL subquery (`t, LATERAL (SELECT c, d FROM (SELECT "
+              "count(*) c ...) y, (SELECT count(*) d ...) z)`) fail with an internal error of DuckDB's "
+              "projection_pullup optimizer rule, which stock DuckDB raises too.",
+              "- A lambda whose body reads the alias of a scalar subquery of the same select list, and a lambda over a "
+              "column of untyped NULLs that does not read its parameter (`transform(a, x -> 1)`; Spark: "
+              "DATATYPE_MISMATCH, the dialect: NULL).",
+              "- EXISTS / IN correlated over a GROUP BY: Spark 3.5.10 raises an IllegalStateException while optimizing "
+              "some of them; the dialect returns the rows the query asks for.",
               "- `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a "
               "NullPointerException (over `range()` or a table), its interpreted path (VALUES) and a folded literal give "
               "NULL; codegen-dependent (D7), the dialect answers NULL. Fuzzer known difference.",
