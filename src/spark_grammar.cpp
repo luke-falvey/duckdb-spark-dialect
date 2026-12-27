@@ -3637,6 +3637,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			field_names.push_back(arg.GetExpressionClass() == ExpressionClass::COLUMN_REF ? DefaultFieldName(arg, i)
 			                                                                               : to_string(i));
 		}
+		SparkStructFieldNames(field_names);
 		// a subquery cannot be used inside the lambda: the arguments are passed in through invoke()
 		bool has_subquery = false;
 		for (auto &arg : args) {
@@ -7966,6 +7967,18 @@ bool ContainsNestedWindow(const ParsedExpression &expr) {
 }
 
 void OrderUsingSideStars(SelectNode &select) {
+	if (select.from_table && select.from_table->type == TableReferenceType::JOIN && select.from_table->Cast<JoinRef>().right &&
+	    select.from_table->Cast<JoinRef>().right->alias == Identifier("__spark_w")) {
+		// the column RewriteSelectWindow adds for window(...) / session_window(...) is none of the source's
+		for (auto &item : select.select_list) {
+			if (item->GetExpressionClass() == ExpressionClass::STAR && item->Cast<StarExpression>().RelationName().empty() &&
+			    !item->Cast<StarExpression>().IsColumns()) {
+				auto &helper = select.from_table->Cast<JoinRef>().right->Cast<SubqueryRef>();
+				auto &column = helper.subquery->node->Cast<SelectNode>().select_list[0]->GetAlias();
+				item->Cast<StarExpression>().ExcludeListMutable().insert(QualifiedColumnName(Identifier("__spark_w"), column));
+			}
+		}
+	}
 	// (not where LiftNestedWindows reads t.* as a struct: it takes an unmodified star only)
 	for (auto &item : select.select_list) {
 		if (ContainsNestedWindow(*item)) {
@@ -11392,6 +11405,20 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 					item->SetAlias(column->GetColumnName());
 				}
 			}
+			// (window_time(w) is a column by then: ResolveWindowTime computes it below the projection)
+			if (item->GetAlias().empty() && item->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &cast = item->Cast<FunctionExpression>();
+				auto &args = cast.GetArguments();
+				if (cast.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) &&
+				    (cast.FunctionName() == "cast_value" || cast.FunctionName() == "try_cast_value") && !args.empty() &&
+				    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+				    args[0].GetExpression().Cast<FunctionExpression>().FunctionName() == "window_time") {
+					string name;
+					if (SparkNameText(args[0].GetExpression(), name)) {
+						item->SetAlias(Identifier(name));
+					}
+				}
+			}
 			string text;
 			if (item->GetAlias().empty() && !(select.having && HasSubquery(*select.having))) {
 				SetGeneratedColumnName(*item);
@@ -12583,6 +12610,17 @@ void StrictJoinConditions(TableRef &ref) {
 	               StringUtil::CIEquals(join.condition->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
 	                                    "join_condition");
 	if (join.condition && !wrapped) {
+		// (ResolveWindowTime handles operators with one child only)
+		std::function<void(const ParsedExpression &)> window_times = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "window_time")) {
+				throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column, variable, or function parameter with name "
+				                      "%s cannot be resolved.",
+				                      expr.ToString());
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, window_times);
+		};
+		window_times(*join.condition);
 		join.condition = SparkCall("join_condition", std::move(join.condition));
 	}
 }
@@ -12602,17 +12640,47 @@ void StrictCheckGenerators(SelectNode &node) {
 			nested(child);
 		});
 	};
-	// window_time(window) over GROUP BY window(...): not the grouping expression (window.start is its field)
+	// window_time(w) over GROUP BY w: Spark computes it below the aggregation, where it is no grouping expression
 	auto &groups = node.groups.group_expressions;
-	bool time_window = groups.size() == 1 && groups[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
-	                   groups[0]->Cast<ColumnRefExpression>().GetColumnName() == Identifier("window") &&
-	                   node.from_table && node.from_table->type == TableReferenceType::JOIN &&
-	                   StringUtil::StartsWith(node.from_table->Cast<JoinRef>().right->alias.GetIdentifierName(), "__spark_w");
-	for (auto &item : node.select_list) {
-		if (time_window && item->GetExpressionClass() == ExpressionClass::FUNCTION &&
-		    StringUtil::CIEquals(item->Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "window_time")) {
+	bool time_window = !groups.empty();
+	for (auto &group : groups) {
+		time_window = time_window && group->GetExpressionClass() == ExpressionClass::COLUMN_REF;
+	}
+	std::function<void(const ParsedExpression &)> window_times = [&](const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY || ContainsAggregateCall(expr)) {
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "window_time")) {
 			throw BinderException("[MISSING_AGGREGATION] The non-aggregating expression \"window\" is based on columns which "
 			                      "are not participating in the GROUP BY clause.");
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, window_times);
+	};
+	for (auto &item : node.select_list) {
+		if (time_window) {
+			window_times(*item);
+		}
+	}
+	// (HAVING and ORDER BY hold it as a TempResolvedColumn, which has lost the window column's mark)
+	std::function<void(const ParsedExpression &)> lost_window = [&](const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY || ContainsAggregateCall(expr)) {
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "window_time")) {
+			throw BinderException("The input is not a correct window column: %s", expr.ToString());
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, lost_window);
+	};
+	if (time_window && node.having) {
+		lost_window(*node.having);
+	}
+	for (auto &modifier : node.modifiers) {
+		if (time_window && modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				lost_window(*order.expression);
+			}
 		}
 	}
 	idx_t generators = 0;

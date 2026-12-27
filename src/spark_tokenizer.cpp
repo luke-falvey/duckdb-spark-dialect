@@ -8750,6 +8750,12 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				static_partition = static_partition || property.has_value;
 			}
 			Erase(ts, name_end, SkipParens(ts, name_end + 1));
+			// (the static values are written around the query: a SELECT without a list is refused here)
+			auto query = name_end + (WordAt(ts, name_end, "BY") && WordAt(ts, name_end + 1, "NAME") ? 2 : 0);
+			if (static_partition && WordAt(ts, query, "SELECT") && (query + 1 >= ts.size() || IsEnd(ts[query + 1]))) {
+				throw ParserException(QueryLocation(ts[query].offset, ts[query].text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near end of input.");
+			}
 		}
 		bool if_not_exists = false;
 		if (!overwrite && WordAt(ts, name_end, "IF") && WordAt(ts, name_end + 1, "NOT") &&
@@ -9488,8 +9494,10 @@ Tokens JoinBindings(const Tokens &source) {
 	return names;
 }
 
+void NameWindowField(Tokens &ts, idx_t begin, idx_t end, const string &column);
+
 //! the same window(...) call in this block's select list is the grouping column too
-bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const string &column, idx_t offset) {
+bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const Tokens &column) {
 	auto same_call = [&](idx_t at) {
 		if (at + call_tokens.size() > from) {
 			return false;
@@ -9515,15 +9523,39 @@ bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const s
 			break;
 		}
 		if (level == 0 && same_call(i)) {
-			Replace(ts, i, i + call_tokens.size(), {MatcherToken(column, offset, TokenType::IDENTIFIER)});
+			NameWindowField(ts, i, i + call_tokens.size(), column.back().text);
+			Replace(ts, i, i + call_tokens.size(), column);
 		}
 	}
 	return true;
 }
 
+//! The time of an event of session_window(t, gap): a TIMESTAMP_NTZ as it is, another value cast to TIMESTAMP
+Tokens SessionEvent(const Tokens &time, idx_t offset) {
+	Tokens event = Lex("system . spark . session_event ( system . spark . window_input (", offset);
+	Append(event, time);
+	Append(event, Lex(", 'session_window' ) , CAST ( system . spark . window_input (", offset));
+	Append(event, time);
+	Append(event, Lex(", 'session_window' ) AS TIMESTAMP ) )", offset));
+	return event;
+}
+
+void RenameTumblingWindowCalls(Tokens &ts);
+
 //! The window column of window(t, d[, s[, startTime]]): __spark_window for a tumbling window, the unnested
 //! sliding_windows (one row per window) otherwise; durations that are not string / INT / LONG literals are checked
-Tokens WindowColumnCall(const vector<Tokens> &args, idx_t offset) {
+Tokens WindowColumnCall(const vector<Tokens> &args, idx_t offset, bool session = false) {
+	if (session) {
+		Tokens fn = Lex("__spark_struct_pack ( start :=", offset);
+		auto event = SessionEvent(args[0], offset);
+		Append(fn, event);
+		Append(fn, Lex(", \"end\" := ", offset));
+		Append(fn, event);
+		Append(fn, Lex("+ CAST ( system . spark . session_gap (", offset));
+		Append(fn, args[1]);
+		Append(fn, Lex(") AS INTERVAL ) )", offset));
+		return fn;
+	}
 	Tokens fn = Lex(args.size() <= 2 ? "system . spark . __spark_window (" : "__spark_unnest ( system . spark . sliding_windows (", offset);
 	for (idx_t a = 0; a < args.size(); a++) {
 		if (a > 0) {
@@ -9548,7 +9580,14 @@ Tokens WindowColumnCall(const vector<Tokens> &args, idx_t offset) {
 		if (invalid) {
 			Append(fn, Lex("system . spark . window_duration_check (", offset));
 		}
-		Append(fn, arg);
+		if (a == 0) {
+			// window(window(t, '1 hour'), '2 hours'): the inner window is a function of its row
+			Tokens time = arg;
+			RenameTumblingWindowCalls(time);
+			Append(fn, time);
+		} else {
+			Append(fn, arg);
+		}
 		if (invalid) {
 			fn.emplace_back(")", offset, TokenType::OPERATOR);
 		}
@@ -9558,6 +9597,41 @@ Tokens WindowColumnCall(const vector<Tokens> &args, idx_t offset) {
 		fn.emplace_back(")", offset, TokenType::OPERATOR);
 	}
 	return fn;
+}
+
+//! window(...).start as a whole select item is named window.start (a field of the column `window`)
+void NameWindowField(Tokens &ts, idx_t begin, idx_t end, const string &column) {
+	bool item = begin > 0 && (OpAt(ts, begin - 1, ",") || WordAt(ts, begin - 1, "SELECT") || WordAt(ts, begin - 1, "DISTINCT")) &&
+	            OpAt(ts, end, ".") && end + 1 < ts.size() &&
+	            (end + 2 >= ts.size() || IsEnd(ts[end + 2]) || OpAt(ts, end + 2, ",") || OpAt(ts, end + 2, ")") ||
+	             WordAt(ts, end + 2, "FROM"));
+	if (item) {
+		auto offset = ts[begin].offset;
+		auto field = ts[end + 1].text;
+		if (!field.empty() && (field[0] == '"' || field[0] == '`')) {
+			field = field.substr(1, field.size() - 2);
+		}
+		auto name = column.substr(0, column.size() - 1) + "." + field + "\"";
+		Replace(ts, end + 2, end + 2, {MatcherToken("AS", offset, TokenType::KEYWORD), MatcherToken(name, offset, TokenType::IDENTIFIER)});
+	}
+}
+
+[[noreturn]] void ThrowMultipleTimeWindows() {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1039] Multiple time/session window expressions would result in a "
+	                      "cartesian product of rows, therefore they are currently not supported.");
+}
+
+//! The added window column where the query uses its call: qualified when the call's own time is a column `window`
+Tokens WindowColumnReference(const string &column, const Tokens &time, idx_t offset) {
+	Tokens result;
+	for (auto &token : time) {
+		if (IsWord(token, "window") || IsWord(token, "session_window")) {
+			result = Lex("__spark_w .", offset);
+			break;
+		}
+	}
+	result.emplace_back(column, offset, TokenType::IDENTIFIER);
+	return result;
 }
 
 //! GROUP BY ..., window(ts, ...) / session_window(ts, gap): Spark adds a struct column named `window` /
@@ -9590,6 +9664,13 @@ bool RewriteGroupingWindow(Tokens &ts) {
 		for (auto &item : items) {
 			if (item.second - item.first >= 3 && (IsWord(ts[item.first], "window") || IsWord(ts[item.first], "session_window")) &&
 			    OpAt(ts, item.first + 1, "(") && SkipParens(ts, item.first + 1) == item.second) {
+				auto same = call != DConstants::INVALID_INDEX && item.second - item.first == SkipParens(ts, call + 1) - call;
+				for (idx_t k = item.first; same && k < item.second; k++) {
+					same = StringUtil::CIEquals(ts[k].text, ts[call + k - item.first].text);
+				}
+				if (call != DConstants::INVALID_INDEX && !same) {
+					ThrowMultipleTimeWindows();
+				}
 				call = item.first;
 				kind = StringUtil::Lower(ts[item.first].text);
 			}
@@ -9657,6 +9738,7 @@ bool RewriteGroupingWindow(Tokens &ts) {
 			// tumbling and sliding windows: the window column comes from a lateral join, so the source (and its
 			// aliases) stays as it is; rows without a window are dropped by the WHERE
 			Tokens fn = WindowColumnCall(args, offset);
+			auto reference = WindowColumnReference(column, args.empty() ? Tokens() : args[0], offset);
 			Tokens replacement = source;
 			Append(replacement, Lex(", LATERAL ( SELECT", offset));
 			Append(replacement, fn);
@@ -9668,13 +9750,13 @@ bool RewriteGroupingWindow(Tokens &ts) {
 				Append(replacement, Parenthesized(user_condition, offset));
 				Append(replacement, Lex("AND", offset));
 			}
-			replacement.emplace_back(column, offset, TokenType::IDENTIFIER);
+			Append(replacement, reference);
 			Append(replacement, Lex(". start IS NOT NULL AND", offset));
-			replacement.emplace_back(column, offset, TokenType::IDENTIFIER);
+			Append(replacement, reference);
 			Append(replacement, Lex(". \"end\" IS NOT NULL", offset));
-			Replace(ts, call, call_end, {MatcherToken(column, offset, TokenType::IDENTIFIER)});
+			Replace(ts, call, call_end, reference);
 			Replace(ts, from + 1, g, replacement);
-			return RewriteSameCalls(ts, from, call_tokens, column, offset);
+			return RewriteSameCalls(ts, from, call_tokens, reference);
 		} else {
 			if (args.size() != 2) {
 				return false;
@@ -9701,14 +9783,12 @@ bool RewriteGroupingWindow(Tokens &ts) {
 				t.emplace_back(")", offset, TokenType::OPERATOR);
 				return t;
 			};
-			Tokens event = Lex("CAST (", offset);
-			Append(event, args[0]);
-			Append(event, Lex("AS TIMESTAMP )", offset));
+			Tokens event = SessionEvent(args[0], offset);
 			Tokens event_end = Parenthesized(event, offset);
 			event_end.emplace_back("+", offset, TokenType::OPERATOR);
-			Tokens gap = Lex("CAST (", offset);
+			Tokens gap = Lex("CAST ( system . spark . session_gap (", offset);
 			Append(gap, args[1]);
-			Append(gap, Lex("AS INTERVAL )", offset));
+			Append(gap, Lex(") AS INTERVAL )", offset));
 			Append(event_end, gap);
 			if (!bindings.empty()) {
 				// a join: the levels below cannot keep the joined tables' names, so level 0 computes the user's
@@ -9751,6 +9831,19 @@ bool RewriteGroupingWindow(Tokens &ts) {
 				event_end = Parenthesized(event, offset);
 				Append(event_end, Lex("+ __spark_gap", offset));
 			}
+			// (SessionWindowing drops an event whose own window is empty: a gap of 0 or less)
+			Tokens nonempty = Parenthesized(event_end, offset);
+			nonempty.emplace_back(">", offset, TokenType::OPERATOR);
+			Append(nonempty, event);
+			if (condition.empty()) {
+				condition = Lex("WHERE", offset);
+			} else {
+				Tokens user_condition(condition.begin() + 1, condition.end());
+				condition = Lex("WHERE", offset);
+				Append(condition, Parenthesized(user_condition, offset));
+				Append(condition, Lex("AND", offset));
+			}
+			Append(condition, nonempty);
 			// level 1: does this event start a new session?
 			Tokens level1 = Lex("( SELECT * , __spark_event AS __spark_ts , CASE WHEN __spark_event < max (", offset);
 			level1 = Lex("( SELECT * , CASE WHEN", offset);
@@ -9832,7 +9925,7 @@ bool RewriteGroupingWindow(Tokens &ts) {
 			Erase(ts, where, g);
 		}
 		Replace(ts, from + 1, source_end, subquery);
-		return RewriteSameCalls(ts, from, call_tokens, column, offset);
+		return RewriteSameCalls(ts, from, call_tokens, {MatcherToken(column, offset, TokenType::IDENTIFIER)});
 	}
 	return false;
 }
@@ -9874,6 +9967,8 @@ bool RewriteSelectWindow(Tokens &ts) {
 				for (auto word : QUERY_CLAUSES) {
 					clause = clause || WordAt(ts, k, word);
 				}
+				// (... AS window, ...: the name of a column)
+				clause = clause && !(WordAt(ts, k, "WINDOW") && !WordAt(ts, k + 2, "AS"));
 				if (clause) {
 					list_end = k;
 					break;
@@ -9888,72 +9983,112 @@ bool RewriteSelectWindow(Tokens &ts) {
 			// no FROM: Spark's one-row relation
 			from = list_end;
 		}
-		idx_t call = DConstants::INVALID_INDEX;
-		vector<string> distinct_calls;
-		for (idx_t k = sel + 1; k + 1 < from; k++) {
-			if (WordAt(ts, k, "SELECT")) {
-				// a nested query block in the select list is rewritten on its own
-				break;
-			}
-			if (IsWord(ts[k], "window") && OpAt(ts, k + 1, "(") && !(k > 0 && OpAt(ts, k - 1, "."))) {
-				string text;
-				for (idx_t m = k; m < SkipParens(ts, k + 1); m++) {
-					text += StringUtil::Lower(ts[m].text) + " ";
-				}
-				if (std::find(distinct_calls.begin(), distinct_calls.end(), text) == distinct_calls.end()) {
-					distinct_calls.push_back(text);
-				}
-				call = k;
-			}
-		}
-		if (distinct_calls.size() > 1) {
-			// TimeWindowing: one window expression per query block
-			throw BinderException("[_LEGACY_ERROR_TEMP_1039] Multiple time/session window expressions would result in a "
-			                      "cartesian product of rows, therefore they are currently not supported.");
-		}
-		if (distinct_calls.size() != 1) {
-			continue;
-		}
-		auto call_end = SkipParens(ts, call + 1);
-		auto args = CallArguments(ts, call + 1, call_end);
-		if (args.size() < 3 || args.size() > 4) {
-			continue;
-		}
-		if (one_row) {
-			auto offset = ts[call].offset;
-			Tokens from_one = Lex("FROM ( SELECT 1 ) AS __spark_one", offset);
-			ts.insert(ts.begin() + NumericCast<int64_t>(from), from_one.begin(), from_one.end());
-		}
-		auto source_end = ClauseEnd(ts, from + 1, QUERY_CLAUSES);
+		auto source_end = one_row ? from : ClauseEnd(ts, from + 1, QUERY_CLAUSES);
 		idx_t where = DConstants::INVALID_INDEX, block_end = source_end;
 		if (source_end < ts.size() && WordAt(ts, source_end, "WHERE")) {
 			where = source_end;
 			block_end = ClauseEnd(ts, where + 1, QUERY_CLAUSES);
 		}
+		vector<idx_t> calls;
+		vector<string> distinct_calls;
+		auto collect = [&](idx_t begin, idx_t end) {
+			for (idx_t k = begin; k + 1 < end; k++) {
+				if (OpAt(ts, k, "(") && (WordAt(ts, k + 1, "SELECT") || WordAt(ts, k + 1, "WITH") || WordAt(ts, k + 1, "FROM"))) {
+					// a nested query block is rewritten on its own
+					k = SkipParens(ts, k) - 1;
+					continue;
+				}
+				if ((IsWord(ts[k], "window") || IsWord(ts[k], "session_window")) && OpAt(ts, k + 1, "(") &&
+				    !(k > 0 && OpAt(ts, k - 1, "."))) {
+					string text;
+					for (idx_t m = k; m < SkipParens(ts, k + 1); m++) {
+						text += StringUtil::Lower(ts[m].text) + " ";
+					}
+					if (std::find(distinct_calls.begin(), distinct_calls.end(), text) == distinct_calls.end()) {
+						distinct_calls.push_back(text);
+					}
+					calls.push_back(k);
+					k = SkipParens(ts, k + 1) - 1;
+				}
+			}
+		};
+		collect(sel + 1, from);
+		if (where != DConstants::INVALID_INDEX) {
+			collect(where + 1, block_end);
+		}
+		// ORDER BY and the other clauses after WHERE, up to the block's end
+		idx_t tail_end = block_end;
+		while (!one_row && tail_end < ts.size() && !IsEnd(ts[tail_end]) && !OpAt(ts, tail_end, ")") &&
+		       !WordAt(ts, tail_end, "UNION") && !WordAt(ts, tail_end, "INTERSECT") && !WordAt(ts, tail_end, "EXCEPT") &&
+		       !WordAt(ts, tail_end, "MINUS")) {
+			tail_end = OpAt(ts, tail_end, "(") ? SkipParens(ts, tail_end) : tail_end + 1;
+		}
+		collect(block_end, tail_end);
+		if (distinct_calls.size() > 1) {
+			// TimeWindowing: one window expression per query block
+			ThrowMultipleTimeWindows();
+		}
+		if (distinct_calls.size() != 1) {
+			continue;
+		}
+		auto call = calls[0];
+		bool session = IsWord(ts[call], "session_window");
+		auto call_size = SkipParens(ts, call + 1) - call;
+		auto args = CallArguments(ts, call + 1, call + call_size);
+		if (session ? args.size() != 2 : args.size() < 2 || args.size() > 4) {
+			continue;
+		}
 		if (block_end < ts.size() && (WordAt(ts, block_end, "GROUP") || WordAt(ts, block_end, "LATERAL"))) {
 			continue;
 		}
 		auto offset = ts[call].offset;
-		Tokens source(ts.begin() + NumericCast<int64_t>(from + 1), ts.begin() + NumericCast<int64_t>(source_end));
-		const string column = "\"window\"";
-		Tokens replacement = source;
+		const string column = session ? "\"session_window\"" : "\"window\"";
+		auto reference = WindowColumnReference(column, args[0], offset);
+		Tokens replacement = one_row ? Lex("FROM ( SELECT 1 ) AS __spark_one", offset)
+		                             : Tokens(ts.begin() + NumericCast<int64_t>(from + 1),
+		                                      ts.begin() + NumericCast<int64_t>(source_end));
 		Append(replacement, Lex(", LATERAL ( SELECT", offset));
-		Append(replacement, WindowColumnCall(args, offset));
+		Append(replacement, WindowColumnCall(args, offset, session));
 		replacement.emplace_back("AS", offset, TokenType::KEYWORD);
 		replacement.emplace_back(column, offset, TokenType::IDENTIFIER);
 		Append(replacement, Lex(") AS __spark_w WHERE", offset));
 		if (where != DConstants::INVALID_INDEX) {
-			Tokens user_condition(ts.begin() + NumericCast<int64_t>(where + 1), ts.begin() + NumericCast<int64_t>(block_end));
-			Append(replacement, Parenthesized(user_condition, offset));
+			Tokens condition;
+			for (idx_t k = where + 1; k < block_end; k++) {
+				if (std::find(calls.begin(), calls.end(), k) != calls.end()) {
+					Append(condition, reference);
+					k += call_size - 1;
+				} else {
+					condition.push_back(ts[k]);
+				}
+			}
+			Append(replacement, Parenthesized(condition, offset));
 			Append(replacement, Lex("AND", offset));
 		}
-		replacement.emplace_back(column, offset, TokenType::IDENTIFIER);
-		Append(replacement, Lex(". start IS NOT NULL AND", offset));
-		replacement.emplace_back(column, offset, TokenType::IDENTIFIER);
-		Append(replacement, Lex(". \"end\" IS NOT NULL", offset));
-		// the source (after the call) first, so that the call's indexes stay valid
-		Replace(ts, from + 1, block_end, replacement);
-		Replace(ts, call, call_end, {MatcherToken(column, offset, TokenType::IDENTIFIER)});
+		Append(replacement, reference);
+		if (session) {
+			// (a gap of 0 or less has no window)
+			Append(replacement, Lex(". \"end\" >", offset));
+			Append(replacement, reference);
+			Append(replacement, Lex(". start", offset));
+		} else {
+			Append(replacement, Lex(". start IS NOT NULL AND", offset));
+			Append(replacement, reference);
+			Append(replacement, Lex(". \"end\" IS NOT NULL", offset));
+		}
+		for (idx_t k = calls.size(); k-- > 0;) {
+			if (calls[k] >= block_end) {
+				Replace(ts, calls[k], calls[k] + call_size, reference);
+			}
+		}
+		// the source (after the calls) first, so that the calls' indexes stay valid
+		Replace(ts, one_row ? from : from + 1, block_end, replacement);
+		for (idx_t k = calls.size(); k-- > 0;) {
+			if (calls[k] < from) {
+				NameWindowField(ts, calls[k], calls[k] + call_size, column);
+				Replace(ts, calls[k], calls[k] + call_size, reference);
+			}
+		}
 		return true;
 	}
 	return false;
@@ -10123,6 +10258,16 @@ void RewritePivotClauses(Tokens &ts, bool strict) {
 				end = RewritePivotValues(ts, k, end);
 				break;
 			}
+		}
+	}
+}
+
+void RenameTumblingWindowCalls(Tokens &ts) {
+	for (idx_t i = 0; i + 1 < ts.size(); i++) {
+		if (IsWord(ts[i], "window") && OpAt(ts, i + 1, "(") && !(i > 0 && OpAt(ts, i - 1, ".")) &&
+		    CallArguments(ts, i + 1, SkipParens(ts, i + 1)).size() == 2) {
+			Replace(ts, i, i + 1, Lex("system . spark . __spark_window", ts[i].offset));
+			i += 4;
 		}
 	}
 }

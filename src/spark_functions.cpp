@@ -33279,6 +33279,11 @@ ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 		auto type = Normalize(value->GetReturnType());
 		bool literal = value->IsFoldable() && !value->HasSubquery() &&
 		               (IsString(type) || type.id() == LogicalTypeId::INTEGER || type.id() == LogicalTypeId::BIGINT);
+		if (literal && value->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && !BoundCastExpression::IsCast(*value)) {
+			// (concat('1', ' hour'); a typed literal is a call too)
+			auto name = value->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+			literal = !IsString(type) || StringUtil::Contains(name, "literal");
+		}
 		if (literal) {
 			Value constant;
 			literal = FoldScalar(input.context, *value, constant) && !constant.IsNull();
@@ -33317,6 +33322,106 @@ ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 		return b.Call("to_microseconds", b.Cast(std::move(value), LogicalType::BIGINT));
 	}
 	return b.Cast(std::move(value), LogicalType::INTERVAL);
+}
+
+//! window_spans(duration[, slide[, start]]): the duration, after TimeWindow.checkInputDataTypes' checks (spark_strict)
+ExprP BindWindowSpans(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window", 1, 3);
+	if (InStrictDialect(input.context)) {
+		int64_t micros[3] = {0, 0, 0};
+		for (idx_t i = 0; i < input.children.size(); i++) {
+			Value value;
+			if (!input.children[i]->IsFoldable() || !FoldScalar(input.context, *input.children[i], value) || value.IsNull()) {
+				return Arg(input, 0);
+			}
+			auto interval = value.GetValue<interval_t>();
+			if (interval.months != 0) {
+				throw BinderException("[FAILED_FUNCTION_CALL] Failed preparing of the function `window` for call. Please, "
+				                      "double check function's arguments: intervals of a month or more are not supported.");
+			}
+			micros[i] = Interval::GetMicro(interval);
+		}
+		static const char *NAMES[] = {"window_duration", "slide_duration"};
+		for (idx_t i = 0; i < 2 && i < input.children.size(); i++) {
+			if (micros[i] <= 0) {
+				throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve the time window due to data type "
+				                      "mismatch: The %s must be between (0, 9223372036854775807] (current value = %lld).",
+				                      NAMES[i], (long long)micros[i]);
+			}
+		}
+		if (input.children.size() > 1 && (micros[1] > micros[0] || (micros[2] < 0 ? -micros[2] : micros[2]) >= micros[1])) {
+			throw BinderException("[DATATYPE_MISMATCH.PARAMETER_CONSTRAINT_VIOLATION] Cannot resolve the time window due to "
+			                      "data type mismatch: The slide_duration must be at most the window_duration, and the "
+			                      "start_time less than the slide_duration.");
+		}
+	}
+	return Arg(input, 0);
+}
+
+//! window_input(t, function): the time of window() / session_window(): a TIMESTAMP (or what is cast to one implicitly),
+//! or for window() the window column of another one, whose time is window_time(w)
+ExprP BindWindowInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window", 2, 2);
+	Builder b(input.context);
+	auto name = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+	auto &type = input.children[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::STRUCT && name == "window") {
+		auto &fields = StructType::GetChildTypes(type);
+		if (fields.size() == 2 && StringUtil::CIEquals(fields[0].first.GetIdentifierName(), "start") &&
+		    StringUtil::CIEquals(fields[1].first.GetIdentifierName(), "end") &&
+		    (fields[1].second.InternalType() == PhysicalType::INT64)) {
+			ScalarFunction function(Identifier("spark_window_time@@end"), {type}, fields[1].second,
+			                        [](DataChunk &args, ExpressionState &, Vector &result) {
+				                        result.SetVectorType(VectorType::FLAT_VECTOR);
+				                        auto times = FlatVector::GetDataMutable<int64_t>(result);
+				                        for (idx_t i = 0; i < args.size(); i++) {
+					                        auto window = args.data[0].GetValue(i);
+					                        auto end = window.IsNull() ? Value() : StructValue::GetChildren(window)[1];
+					                        if (end.IsNull()) {
+						                        FlatVector::SetNull(result, i, true);
+					                        } else {
+						                        times[i] = end.GetValueUnsafe<int64_t>() - 1;
+					                        }
+				                        }
+			                        });
+			function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			vector<ExprP> args;
+			args.push_back(Arg(input, 0));
+			return b.Kernel(function, std::move(args));
+		}
+	}
+	auto id = Normalize(type).id();
+	bool time = id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::TIMESTAMP_TZ || id == LogicalTypeId::DATE;
+	if (InStrictDialect(input.context) && !time && !IsString(Normalize(type)) && !IsNull(type) && !IsNtzType(type)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type mismatch: "
+		                      "Parameter 1 requires the (\"TIMESTAMP\" or \"TIMESTAMP_NTZ\") type, however the argument has "
+		                      "the type \"%s\".",
+		                      name, StringUtil::Upper(SparkTypeName(type)));
+	}
+	return Arg(input, 0);
+}
+
+//! window_column(w): window_time's argument, the column window() makes (no constant)
+ExprP BindWindowColumn(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window_time", 1, 1);
+	if (InStrictDialect(input.context) && input.children[0]->IsFoldable()) {
+		throw BinderException("The input is not a correct window column: window_time(%s)", input.children[0]->ToString());
+	}
+	return Arg(input, 0);
+}
+
+//! session_gap(g): session_window's gap duration, a string or a CalendarIntervalType
+ExprP BindSessionGap(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "session_window", 1, 1);
+	auto &type = input.children[0]->GetReturnType();
+	int start, end;
+	if (InStrictDialect(input.context) && !IsString(Normalize(type)) && !IsNull(type) &&
+	    (type.id() != LogicalTypeId::INTERVAL || SparkIntervalRange(type, start, end))) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1040] Gap duration expression used in session window must be "
+		                      "CalendarIntervalType, but got %s.",
+		                      SparkTypeName(type));
+	}
+	return Arg(input, 0);
 }
 
 //! when the query is analyzed (Spark's SECOND_FUNCTION_ARGUMENT_NOT_INTEGER; not under ANSI), other values are cast
@@ -39136,6 +39241,47 @@ ExprP BindSessionUtcOr(FunctionBindExpressionInput &input) {
 	return Arg(input, utc ? 0 : 1);
 }
 
+//! window_wall(t, timestamp): the wall clock of a TIMESTAMP_NTZ t as it is, else t as a TIMESTAMP
+ExprP BindWindowWall(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window", 2, 2);
+	bool ntz = IsNtzType(input.children[0]->GetReturnType());
+	return ntz ? RawNtzWall(Arg(input, 0)) : Arg(input, 1);
+}
+
+//! window_time_as(end, time): the time of a window with this end, a TIMESTAMP_NTZ when the bounds are
+ExprP BindWindowTimeAs(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window_time", 2, 2);
+	Builder b(input.context);
+	bool ntz = IsNtzType(input.children[0]->GetReturnType());
+	return ntz ? b.Cast(Arg(input, 1), NtzType()) : Arg(input, 1);
+}
+
+//! window_zone_or(t, when_utc, otherwise): session_utc_or for the windows of t; those of a TIMESTAMP_NTZ do not depend
+//! on the session zone, and their bounds are TIMESTAMP_NTZ
+ExprP BindWindowZoneOr(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window", 3, 3);
+	Builder b(input.context);
+	if (IsNtzType(input.children[0]->GetReturnType())) {
+		auto window = LogicalType::STRUCT({{"start", NtzType()}, {"end", NtzType()}});
+		auto windows = Arg(input, 1);
+		bool list = windows->GetReturnType().id() == LogicalTypeId::LIST;
+		return b.Cast(std::move(windows), list ? LogicalType::LIST(window) : window);
+	}
+	Value zone;
+	bool utc = !b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull();
+	if (!utc) {
+		auto name = zone.ToString();
+		utc = name == "UTC" || name == "Etc/UTC" || name == "GMT";
+	}
+	return Arg(input, utc ? 1 : 2);
+}
+
+//! session_event(t, timestamp): t when it is a TIMESTAMP_NTZ, else its cast to TIMESTAMP
+ExprP BindSessionEvent(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "session_window", 2, 2);
+	return Arg(input, IsNtzType(input.children[0]->GetReturnType()) ? 0 : 1);
+}
+
 //! unix_timestamp's instant of a timestamp: a TIMESTAMP_NTZ is read as UTC (Spark divides its microseconds), a
 //! TIMESTAMP as the wall clock of the session zone
 ExprP BindUnixWallToInstant(FunctionBindExpressionInput &input) {
@@ -43920,6 +44066,14 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"seconds_exact", BindSecondsExact},
 	    {"millis_exact", BindMillisExact},
 	    {"window_duration", BindWindowDuration},
+	    {"window_spans", BindWindowSpans},
+	    {"window_input", BindWindowInput},
+	    {"session_gap", BindSessionGap},
+	    {"window_wall", BindWindowWall},
+	    {"window_time_as", BindWindowTimeAs},
+	    {"window_zone_or", BindWindowZoneOr},
+	    {"session_event", BindSessionEvent},
+	    {"window_column", BindWindowColumn},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},
 	    {"cmp_ne", BindComparison<ExpressionType::COMPARE_NOTEQUAL>},

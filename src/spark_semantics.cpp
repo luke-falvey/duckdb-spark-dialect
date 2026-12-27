@@ -2309,6 +2309,9 @@ private:
 			JoinKeysFirst(select);
 		}
 		IdentifierFieldsAsColumns(select);
+		if (select.from_table) {
+			StructStars(select);
+		}
 		if (settings.strict) {
 			OrderBySubqueryPredicates(select);
 		}
@@ -7295,6 +7298,126 @@ private:
 				}
 				vector<string> lambda_parameters;
 				CheckLateralReferences(select, *select.select_list[i], others, lambda_parameters);
+			}
+		}
+	}
+
+	//! st.* and t.st.* of a struct column: Spark expands the star to its fields before it resolves ORDER BY and later
+	//! items, which can read a field by its name. DuckDB knows no name of them, so they are written out here.
+	void StructStars(SelectNode &select) {
+		bool order_by = false;
+		for (auto &modifier : select.modifiers) {
+			order_by = order_by || modifier->type == ResultModifierType::ORDER_MODIFIER;
+		}
+		case_insensitive_set_t relations, tables;
+		unordered_set<string> expanded;
+		vector<string> names;
+		vector<LogicalType> types;
+		bool resolved = false;
+		for (idx_t i = 0; i < select.select_list.size(); i++) {
+			bool read = order_by || i + 1 < select.select_list.size(); // ORDER BY or a later item can name a field
+			auto &item = *select.select_list[i];
+			vector<Identifier> path;
+			case_insensitive_set_t excluded;
+			if (read && item.GetExpressionClass() == ExpressionClass::STAR) {
+				auto &star = item.Cast<StarExpression>();
+				if (star.RelationName().empty() || star.IsColumns() || star.Expression() || !star.ReplaceList().empty() ||
+				    !star.RenameList().empty()) {
+					continue;
+				}
+				for (auto &column : star.ExcludeList()) {
+					excluded.insert(column.column.GetIdentifierName());
+				}
+				path.push_back(star.RelationName());
+			} else if (read && item.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			           StringUtil::CIEquals(item.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "unnest") &&
+			           item.Cast<FunctionExpression>().GetArguments().size() == 1 &&
+			           item.Cast<FunctionExpression>().GetArguments()[0].GetExpression().GetExpressionClass() ==
+			               ExpressionClass::COLUMN_REF) {
+				path = item.Cast<FunctionExpression>().GetArguments()[0].GetExpression().Cast<ColumnRefExpression>().ColumnNames();
+			}
+			if (path.empty() || path.size() > 2) {
+				auto &alias = item.GetAlias().GetIdentifierName();
+				string before, after;
+				if (!expanded.empty() && !alias.empty() && item.GetExpressionClass() != ExpressionClass::COLUMN_REF &&
+				    SparkNameTextInBlock(item, select.from_table.get(), before) && before == alias) {
+					// (LateralAliasReferenceNames knows no alias of a star)
+					auto columns = make_shared_ptr<unordered_set<string>>();
+					for (auto &name : names) {
+						columns->insert(StringUtil::Lower(name));
+					}
+					if (SparkLateralAliasName(item, columns, expanded, select.from_table.get(), after)) {
+						item.SetAlias(Identifier(after));
+					}
+				}
+				continue;
+			}
+			if (!resolved) {
+				resolved = true;
+				RelationNames(*select.from_table, relations, tables);
+				if (!FromColumns(select, names, types)) {
+					return;
+				}
+			}
+			if (path.size() == 1 && (relations.count(path[0].GetIdentifierName()) ||
+			                         tables.count(path[0].GetIdentifierName()))) {
+				continue;
+			}
+			idx_t found = names.size(), matches = 0;
+			for (idx_t c = 0; c < names.size() && c < types.size(); c++) {
+				if (StringUtil::CIEquals(names[c], path.back().GetIdentifierName())) {
+					found = c;
+					matches++;
+				}
+			}
+			if (matches != 1 || types[found].id() != LogicalTypeId::STRUCT) {
+				continue;
+			}
+			vector<ExprPtr> fields;
+			vector<string> field_names;
+			bool plain = true;
+			for (auto &field : StructType::GetChildTypes(types[found])) {
+				auto &name = field.first.GetIdentifierName();
+				plain = plain && !name.empty() && !StringUtil::StartsWith(name, "__spark_");
+				if (excluded.count(name)) {
+					continue;
+				}
+				auto parts = path;
+				parts.push_back(field.first);
+				fields.push_back(make_uniq<ColumnRefExpression>(std::move(parts)));
+				fields.back()->SetAlias(field.first);
+				field_names.push_back(StringUtil::Lower(name));
+			}
+			if (!plain || fields.empty()) {
+				continue;
+			}
+			expanded.insert(field_names.begin(), field_names.end());
+			auto size = fields.size();
+			select.select_list.erase(select.select_list.begin() + NumericCast<int64_t>(i));
+			select.select_list.insert(select.select_list.begin() + NumericCast<int64_t>(i),
+			                          std::make_move_iterator(fields.begin()), std::make_move_iterator(fields.end()));
+			i += size - 1;
+		}
+		if (expanded.empty() || !settings.strict) {
+			return;
+		}
+		// ORDER BY a name of two output columns
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+				continue;
+			}
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				auto name = BareName(*order.expression);
+				if (name.empty() || !expanded.count(StringUtil::Lower(name)) || Contains(names, name)) {
+					continue;
+				}
+				idx_t outputs = 0;
+				for (auto &item : select.select_list) {
+					outputs += StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), name) ? 1 : 0;
+				}
+				if (outputs > 1) {
+					throw BinderException(UnresolvedColumn(select, name));
+				}
 			}
 		}
 	}

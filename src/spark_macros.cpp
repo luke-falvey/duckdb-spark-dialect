@@ -312,11 +312,11 @@ const SparkMacro SPARK_MACROS[] = {
     // session zone the wall clock goes to its UTC wall clock, is bucketed there, and the bounds come back (tz-window)
     // invoke(lambda ...) binds a parameter that is used twice once: a macro copies its argument per use, so window()
     // nested in its own argument would bind 2^depth copies (test/fuzz/parse_budget.py)
-    {"window", "(t, d) AS invoke(lambda ts, iv: " S "session_utc_or(" S "window_bounds(ts, iv), " S "window_zoned(ts, iv)), " S "as_timestamp(t), " S "window_duration(d))"},
-    {"__spark_window", "(t, d) AS invoke(lambda ts, iv: " S "session_utc_or(" S "window_bounds(ts, iv), " S "window_zoned(ts, iv)), " S "as_timestamp(t), " S "window_duration(d))"},
+    {"window", "(t, d) AS invoke(lambda raw, iv: " S "window_zone_or(raw, " S "window_bounds(" S "window_wall(raw, " S "as_timestamp(raw)), iv), " S "window_zoned(" S "window_wall(raw, " S "as_timestamp(raw)), iv)), " S "window_input(t, 'window'), " S "window_spans(" S "window_duration(d)))"},
+    {"__spark_window", "(t, d) AS invoke(lambda raw, iv: " S "window_zone_or(raw, " S "window_bounds(" S "window_wall(raw, " S "as_timestamp(raw)), iv), " S "window_zoned(" S "window_wall(raw, " S "as_timestamp(raw)), iv)), " S "window_input(t, 'window'), " S "window_spans(" S "window_duration(d)))"},
     {"window_zoned", "(t, d) AS " S "window_from_utc(" S "window_bounds(timezone('UTC', " S "session_wall_instant(t)), d))"},
     {"window_from_utc", "(w) AS invoke(lambda b: struct_pack(\"start\" := " S "instant_wall(timezone('UTC', b['start'])), \"end\" := " S "instant_wall(timezone('UTC', b['end']))), w)"},
-    {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
+    {"window_time", "(w) AS invoke(lambda b: " S "window_time_as(b['end'], b['end'] - INTERVAL 1 MICROSECOND), " S "window_column(w))"},
 
     // ---- collections ----
     {"array_contains", "(a, v) AS " S "spark_call_mark(CASE WHEN " S "null_type_check(a, 'array_contains') IS NULL OR " S "null_type_check(v, 'array_contains') IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END)"},
@@ -398,10 +398,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"try_avg", "(x) AS " S "spark_try_avg(" S "as_sum_operand(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
-    {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), " S "window_duration(d), " S "window_duration(s)), "
-                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), " S "window_duration(d), " S "window_duration(s)), lambda __l_w: " S "window_from_utc(__l_w))), "
-                        "(t, d, s, o) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), " S "window_duration(d), " S "window_duration(s), " S "window_duration(o)), "
-                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), " S "window_duration(d), " S "window_duration(s), " S "window_duration(o)), lambda __l_w: " S "window_from_utc(__l_w)))"},
+    {"sliding_windows", "(t, d, s) AS " S "window_zone_or(" S "window_input(t, 'window'), " S "sliding_windows_impl(" S "window_wall(" S "window_input(t, 'window'), " S "as_timestamp(" S "window_input(t, 'window'))), " S "window_spans(" S "window_duration(d), " S "window_duration(s)), " S "window_duration(s)), "
+                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "window_wall(" S "window_input(t, 'window'), " S "as_timestamp(" S "window_input(t, 'window'))))), " S "window_spans(" S "window_duration(d), " S "window_duration(s)), " S "window_duration(s)), lambda __l_w: " S "window_from_utc(__l_w))), "
+                        "(t, d, s, o) AS " S "window_zone_or(" S "window_input(t, 'window'), " S "sliding_windows_impl(" S "window_wall(" S "window_input(t, 'window'), " S "as_timestamp(" S "window_input(t, 'window'))), " S "window_spans(" S "window_duration(d), " S "window_duration(s), " S "window_duration(o)), " S "window_duration(s), " S "window_duration(o)), "
+                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "window_wall(" S "window_input(t, 'window'), " S "as_timestamp(" S "window_input(t, 'window'))))), " S "window_spans(" S "window_duration(d), " S "window_duration(s), " S "window_duration(o)), " S "window_duration(s), " S "window_duration(o)), lambda __l_w: " S "window_from_utc(__l_w)))"},
     {"bool_and", "(x) AS bool_and(x)"},
     {"bool_or", "(x) AS bool_or(x)"},
     {"first", "(x) AS first(x), (x, n) AS CASE WHEN n THEN first(x) FILTER (WHERE x IS NOT NULL) ELSE first(x) END"},
