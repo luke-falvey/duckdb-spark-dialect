@@ -67,6 +67,7 @@ GROUPS = [
         "corpus-describe", "corpus-open", "grammar-*",
         # Spark syntax the dialect's grammar cannot take or must leave to DuckDB's clients (phase 3 parser rules)
         "table-argument", "strict-unbound-parameters", "strict-double-quoted-relation",
+        "join-keyword-alias",                  # POSITIONAL stays DuckDB's join in the lenient dialect
     ]),
     ("F", "Engine limits", [
         "regex-lookbehind", "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
