@@ -1234,7 +1234,7 @@ static string OperatorMismatchClass(const string &call, vector<LogicalType> type
 		bool timestamp_add = ansi && name == "add" && IsString(Normalize(types[i])) &&
 		                     Normalize(types[1 - i]).id() == LogicalTypeId::TIMESTAMP;
 		if ((literal_string[i] || timestamp_add) && !IsString(Normalize(types[1 - i])) &&
-		    Normalize(types[1 - i]).id() != LogicalTypeId::INTERVAL) { // (no string becomes an interval)
+		    Normalize(types[1 - i]).id() != LogicalTypeId::INTERVAL && !types[1 - i].IsNested()) { // (atomic types)
 			types[i] = types[1 - i];
 			promoted = true;
 		}
@@ -1341,6 +1341,7 @@ bool IsUnclassifiedTypeError(const ErrorData &error) {
 }
 
 bool InStrictDialect(ClientContext &context);
+LogicalType SparkWiderCommonType(ClientContext &context, const vector<LogicalType> &types);
 
 //! DuckDB's "No function matches the given name and argument types 'upper(VARCHAR, VARCHAR)'" for a Spark function that
 //! is DuckDB's own, when no overload takes that number of arguments
@@ -8642,6 +8643,13 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 			throw BinderException("[_LEGACY_ERROR_TEMP_1035] Cannot specify window frame for %s function.",
 			                      window_function);
 		}
+		if (InStrictDialect(input.context) && arity == 2 && !input.children[0]->IsFoldable()) {
+			// (with a default BindOffsetWindow checks it, after the default's type)
+			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: the input `offset` should be a foldable \"INT\" expression; however, got "
+			                      "\"%s\".",
+			                      window_function, input.children[0]->ToString());
+		}
 		return std::move(input.children[0]);
 	}
 	if (function == "is_unknown") {
@@ -10572,11 +10580,84 @@ static void FoldedSourceLeaves(LogicalOperator &op, const ColumnBinding &binding
 	}
 }
 
+enum class SetOpWiden { OK, NONE, UNKNOWN };
+SetOpWiden StrictInlineWiderType(const LogicalType &a, const LogicalType &b, LogicalType &result);
+SetOpWiden SetOpWiderType(const LogicalType &a, const LogicalType &b, bool ansi, LogicalType &result,
+                          bool string_promotion = true);
+
 struct StoreAssignRewriter {
 	Builder &b;
 	const string &table;
 	//! the source reads no relation (no scan): its constants are folded on the driver
 	bool driver;
+
+	//! A VALUES column whose rows have several types: Spark's inline table gives it their common type first, so
+	//! INSERT INTO t(s) VALUES (1), (2.50) stores '1.00' (DuckDB casts each row to the column's type directly). Rows
+	//! without a common type are InlineTableTypes' to report.
+	void InlineColumnType(LogicalExpressionGet &get, idx_t index) {
+		vector<LogicalType> types; // the column's distinct types
+		auto source = [&](ExprP &cell) -> ExprP & {
+			if (!BoundCastExpression::IsCast(*cell)) {
+				return cell;
+			}
+			auto &cast = cell->Cast<BoundFunctionExpression>();
+			auto outer = cell->GetQueryLocation(), inner = BoundCastExpression::Child(cast).GetQueryLocation();
+			// (a cast with a location of its own is part of the value: see Rewrite)
+			bool added = !BoundCastExpression::IsTryCast(cast) && outer.offset == inner.offset && outer.length == inner.length;
+			return added ? BoundCastExpression::ChildMutable(cast) : cell;
+		};
+		// DuckDB's INTERVAL without an alias is the full range of its kind, the column's
+		int start = 2, end = 5;
+		if (!get.expressions.empty() && index < get.expressions[0].size()) {
+			SparkIntervalRange(get.expressions[0][index]->GetReturnType(), start, end);
+		}
+		auto full_range = start < 2 ? SparkIntervalType(0, 1) : SparkIntervalType(2, 5);
+		auto range_type = [&](const LogicalType &type) {
+			return type == LogicalType::INTERVAL ? full_range : type;
+		};
+		for (auto &row : get.expressions) {
+			if (index >= row.size()) {
+				return;
+			}
+			auto type = range_type(source(row[index])->GetReturnType());
+			if (IsKnownNtz(*source(row[index]))) {
+				return;
+			}
+			if (IsNull(Normalize(type))) {
+				continue;
+			}
+			if (std::find(types.begin(), types.end(), type) == types.end()) {
+				types.push_back(type);
+			}
+		}
+		if (types.size() < 2) {
+			return;
+		}
+		LogicalType common = LogicalType::SQLNULL;
+		for (auto &type : types) {
+			LogicalType wider;
+			if (StrictInlineWiderType(common, type, wider) != SetOpWiden::OK) {
+				return;
+			}
+			common = wider;
+		}
+		if (common.id() != LogicalTypeId::INTERVAL) { // (the check above only knows the kinds)
+			common = SparkWiderCommonType(b.context, types);
+		}
+		for (auto &row : get.expressions) {
+			auto &value = source(row[index]);
+			if (&value == &row[index] || IsNull(Normalize(value->GetReturnType())) ||
+			    range_type(value->GetReturnType()) == common) {
+				continue; // (a row that has the column's type is stored as it is)
+			}
+			auto location = value->GetQueryLocation();
+			auto target = row[index]->GetReturnType();
+			auto widened = SparkCast(b, std::move(value), common);
+			widened->SetQueryLocation(location);
+			row[index] = BoundCastExpression::AddCastToType(b.context, std::move(widened), target);
+			row[index]->SetQueryLocation(location);
+		}
+	}
 
 	//! Replace the cast DuckDB added for the column (at the root of `expr`) by Spark's store assignment; follow a
 	//! plain column reference into a VALUES list (directly or through projections that only pass columns on). In a
@@ -10661,6 +10742,7 @@ struct StoreAssignRewriter {
 						all_null = all_null && IsNull(Normalize(value.GetReturnType()));
 					}
 				}
+				InlineColumnType(get, index);
 				for (auto &row : get.expressions) {
 					if (index < row.size()) {
 						Rewrite(row[index], get, column, true, !all_null);
@@ -15175,7 +15257,6 @@ void CheckScalarSubquery(LogicalOperator &op) {
 //===----------------------------------------------------------------------===//
 // spark_strict: set operations of types without a Spark common type (WidenSetOperationTypes + CheckAnalysis)
 //===----------------------------------------------------------------------===//
-enum class SetOpWiden { OK, NONE, UNKNOWN };
 
 enum class SetOpKind { NONE, NUMBER, BOOLEAN, DATETIME, BINARY, STRING, INTERVAL, LIST, MAP, STRUCT, OTHER };
 
@@ -15249,7 +15330,7 @@ bool SetOpStructurallyEqual(const LogicalType &a_p, const LogicalType &b_p) {
 //! types; `result` is a stand-in of the right kind (only kinds matter for the later steps). UNKNOWN for types the
 //! model does not cover (intervals, DuckDB-only types): the caller then leaves the set operation alone.
 SetOpWiden SetOpWiderType(const LogicalType &a, const LogicalType &b, bool ansi, LogicalType &result,
-                          bool string_promotion = true) {
+                          bool string_promotion) {
 	auto ka = SetOpKindOf(a), kb = SetOpKindOf(b);
 	int a_start, a_end, b_start, b_end;
 	bool a_range = SparkIntervalRange(a, a_start, a_end), b_range = SparkIntervalRange(b, b_start, b_end);

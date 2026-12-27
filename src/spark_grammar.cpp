@@ -3734,7 +3734,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			auto &offset = window_args[1].GetExpressionMutable();
 			vector<ExprPtr> check;
 			check.push_back(std::move(offset));
-			check.push_back(ConstantExpression::String(name + "_offset:1"));
+			check.push_back(ConstantExpression::String(name + "_offset:1:" + to_string(window_args.size())));
 			offset = SparkCall("check_arg", std::move(check));
 		}
 		if (name == "rank" || name == "dense_rank" || name == "row_number" || name == "ntile") {
@@ -12594,9 +12594,12 @@ void StrictCheckLimitColumns(QueryNode &node) {
 		}
 		vector<string> names;
 		auto &limit = modifier->Cast<LimitModifier>();
+		auto &from = node.Cast<SelectNode>().from_table;
+		bool plain = true; // (a lambda's parameter is no column)
 		for (auto expr : {limit.limit.get(), limit.offset.get()}) {
 			if (expr) {
 				CollectColumnNames(*expr, names);
+				plain = plain && !ContainsLambda(*expr);
 			}
 		}
 		for (auto &name : names) {
@@ -12606,6 +12609,11 @@ void StrictCheckLimitColumns(QueryNode &node) {
 					                      "invalid. The limit expression must evaluate to a constant value.",
 					                      name);
 				}
+			}
+			if (from && from->type == TableReferenceType::EMPTY_FROM && plain) {
+				throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
+				                      "cannot be resolved.",
+				                      name);
 			}
 		}
 	}
