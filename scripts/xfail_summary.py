@@ -230,6 +230,13 @@ def main():
               "- A lambda whose body reads the alias of a scalar subquery of the same select list, and a lambda over a "
               "column of untyped NULLs that does not read its parameter (`transform(a, x -> 1)`; Spark: "
               "DATATYPE_MISMATCH, the dialect: NULL).",
+              "- `levenshtein(a, b, NULL)` over an inline table: Spark's interpreted path answers -1 or 0, its generated "
+              "code (tables, `range()`) NULL; codegen-dependent (D7), the dialect answers NULL.",
+              "- `JOIN ... USING (id) WHERE b.id IN (SELECT ...)` where the alias `b` is also the name of a column of "
+              "both tables: Spark raises AMBIGUOUS_REFERENCE; the dialect resolves `b.id` and returns the rows.",
+              "- A table's TIMESTAMP values written under one `spark.sql.session.timeZone` and read under another: the "
+              "dialect stores the session's wall clock (docs/perf-log.md), so the wall clock stays and the instant "
+              "moves, where Spark keeps the instant.",
               "- EXISTS / IN correlated over a GROUP BY: Spark 3.5.10 raises an IllegalStateException while optimizing "
               "some of them; the dialect returns the rows the query asks for.",
               "- `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a "

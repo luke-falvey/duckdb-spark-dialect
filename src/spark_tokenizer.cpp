@@ -9496,10 +9496,11 @@ Tokens JoinBindings(const Tokens &source) {
 
 void NameWindowField(Tokens &ts, idx_t begin, idx_t end, const string &column);
 
-//! the same window(...) call in this block's select list is the grouping column too
+//! the same window(...) call in this block's select list, also inside another expression, is the grouping column too (a
+//! nested query block has its own windows; Spark does not resolve the call's columns in HAVING and ORDER BY)
 bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const Tokens &column) {
-	auto same_call = [&](idx_t at) {
-		if (at + call_tokens.size() > from) {
+	auto same_call = [&](idx_t at, idx_t end) {
+		if (at + call_tokens.size() > end || (at > 0 && OpAt(ts, at - 1, "."))) {
 			return false;
 		}
 		for (idx_t m = 0; m < call_tokens.size(); m++) {
@@ -9509,6 +9510,20 @@ bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const T
 		}
 		return true;
 	};
+	auto collect = [&](idx_t begin, idx_t end) {
+		vector<idx_t> calls;
+		for (idx_t k = begin; k < end; k++) {
+			if (OpAt(ts, k, "(") && (WordAt(ts, k + 1, "SELECT") || WordAt(ts, k + 1, "WITH") || WordAt(ts, k + 1, "FROM"))) {
+				k = SkipParens(ts, k) - 1;
+			} else if (same_call(k, end)) {
+				calls.push_back(k);
+				k += call_tokens.size() - 1;
+			}
+		}
+		return calls;
+	};
+	// the select list
+	idx_t list_start = 0;
 	int64_t level = 0;
 	for (idx_t k = from; k > 0; k--) {
 		idx_t i = k - 1;
@@ -9516,16 +9531,19 @@ bool RewriteSameCalls(Tokens &ts, idx_t from, const Tokens &call_tokens, const T
 			level++;
 		} else if (IsOp(ts[i], "(")) {
 			if (level == 0) {
+				list_start = k;
 				break;
 			}
 			level--;
 		} else if (level == 0 && WordAt(ts, i, "SELECT")) {
+			list_start = k;
 			break;
 		}
-		if (level == 0 && same_call(i)) {
-			NameWindowField(ts, i, i + call_tokens.size(), column.back().text);
-			Replace(ts, i, i + call_tokens.size(), column);
-		}
+	}
+	auto calls = collect(list_start, from);
+	for (idx_t k = calls.size(); k-- > 0;) {
+		NameWindowField(ts, calls[k], calls[k] + call_tokens.size(), column.back().text);
+		Replace(ts, calls[k], calls[k] + call_tokens.size(), column);
 	}
 	return true;
 }

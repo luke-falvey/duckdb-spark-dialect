@@ -1769,15 +1769,23 @@ namespace {
 // Spark's rounding. A result Spark divides by zero for (one row for the sample statistics, a zero second moment for
 // skewness / kurtosis) is NULL, or NaN under spark.sql.legacy.statisticalAggregate=true (read when the call is bound).
 
+[[noreturn]] void ThrowStatDivideByZero() {
+	throw InvalidInputException("[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and "
+	                            "return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
+	                            "this error.");
+}
+
 struct StatAggregateBindData : public FunctionData {
-	explicit StatAggregateBindData(bool legacy_p) : legacy(legacy_p) {
+	StatAggregateBindData(bool legacy_p, bool ansi_p) : legacy(legacy_p), ansi(ansi_p) {
 	}
 	bool legacy;
+	bool ansi;
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<StatAggregateBindData>(legacy);
+		return make_uniq<StatAggregateBindData>(legacy, ansi);
 	}
 	bool Equals(const FunctionData &other) const override {
-		return legacy == other.Cast<StatAggregateBindData>().legacy;
+		auto &o = other.Cast<StatAggregateBindData>();
+		return legacy == o.legacy && ansi == o.ansi;
 	}
 };
 
@@ -1980,6 +1988,10 @@ struct CoMomentOperation {
 		} else if (CORR) {
 			double divisor = std::sqrt(state.x_mk * state.y_mk);
 			if (divisor == 0.0) {
+				// Corr divides with Divide: NULL, or an error under ANSI
+				if (finalize_data.input.bind_data->Cast<StatAggregateBindData>().ansi) {
+					ThrowStatDivideByZero();
+				}
 				finalize_data.ReturnNull();
 			} else {
 				target = state.ck / divisor;
@@ -2146,7 +2158,11 @@ unique_ptr<FunctionData> BindStatAggregate(BindAggregateFunctionInput &input) {
 		type = LogicalType::DOUBLE;
 	}
 	function.SetReturnType(LogicalType::DOUBLE);
-	return make_uniq<StatAggregateBindData>(SparkConfBool(context, "spark.sql.legacy.statisticalAggregate"));
+	if (name == Identifier("corr") && SparkAnsiEnabled(context)) {
+		function.SetFallible();
+	}
+	return make_uniq<StatAggregateBindData>(SparkConfBool(context, "spark.sql.legacy.statisticalAggregate"),
+	                                        SparkAnsiEnabled(context));
 }
 
 template <AggregateFunction (*MAKE)()>

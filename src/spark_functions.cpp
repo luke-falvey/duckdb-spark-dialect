@@ -17751,7 +17751,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		if (computed && (name.find(" + ") != string::npos || name.find(" - ") != string::npos)) {
 			// a datetime or string plus or minus an interval column inside the item (day(c - j), CAST(x + i AS
 			// STRING)): TimeAdd / DatetimeSub print `x - i` without parentheses, which the parser could not tell
-			unordered_set<string> interval_columns;
+			unordered_set<string> interval_columns, intervals;
 			idx_t visited = 0;
 			std::function<void(const Expression &)> find = [&](const Expression &node) {
 				if (++visited > 4096) {
@@ -17761,12 +17761,36 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					auto &children = node.Cast<BoundFunctionExpression>().GetChildren();
 					if (children.size() == 2) {
 						for (idx_t c = 0; c < 2; c++) {
-							auto &interval = WithoutCasts(*children[c]);
+							auto &operand = WithoutCasts(*children[c]);
+							// (the column of a negated one)
+							const Expression *column = &operand;
+							while (column->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+							       column->GetReturnType().id() == LogicalTypeId::INTERVAL) {
+								const Expression *inner = nullptr;
+								for (auto &child : column->Cast<BoundFunctionExpression>().GetChildren()) {
+									if (child->GetReturnType().id() == LogicalTypeId::INTERVAL && !child->IsFoldable()) {
+										inner = &WithoutCasts(*child);
+									}
+								}
+								if (!inner) {
+									break;
+								}
+								column = inner;
+							}
+							auto &interval = *column;
 							auto &other = WithoutCasts(*children[1 - c]);
 							auto other_type = other.GetReturnType().id();
+							int start = 0, end = 0;
+							if (interval.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+							    interval.GetReturnType().id() == LogicalTypeId::INTERVAL) {
+								intervals.insert(interval.GetAlias().GetIdentifierName());
+							}
+							// (a DATE and an INTERVAL DAY column is date_add(d, extractansiintervaldays(i)), below)
+							bool date = other_type == LogicalTypeId::DATE &&
+							            !(SparkIntervalRange(interval.GetReturnType(), start, end) && start == 2 && end == 2);
 							if (interval.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 							    interval.GetReturnType().id() == LogicalTypeId::INTERVAL &&
-							    (other_type == LogicalTypeId::TIMESTAMP || other_type == LogicalTypeId::TIMESTAMP_TZ ||
+							    (date || other_type == LogicalTypeId::TIMESTAMP || other_type == LogicalTypeId::TIMESTAMP_TZ ||
 							     other_type == LogicalTypeId::VARCHAR)) {
 								interval_columns.insert(interval.GetAlias().GetIdentifierName());
 							}
@@ -17776,6 +17800,15 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 				ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
 			};
 			find(*projection->expressions[i]);
+			// (a negated interval: ts + (- i))
+			for (auto names : {&interval_columns, &intervals}) {
+				auto plain = *names;
+				for (auto &column : plain) {
+					if (!column.empty()) {
+						names->insert("(- " + column + ")");
+					}
+				}
+			}
 			auto renamed = name;
 			for (auto &column : interval_columns) {
 				if (column.empty()) {
@@ -17801,8 +17834,9 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 								operators++;
 							}
 						}
-						// not a call's own parenthesis (the operand group of day((c - j)) is the inner one)
-						if (open == string::npos || operators != 1 ||
+						// not a call's own parenthesis (the operand group of day((c - j)) is the inner one), nor the sum of
+						// two intervals
+						if (open == string::npos || intervals.count(renamed.substr(open + 1, at - open - 1)) || operators != 1 ||
 						    (open > 0 && (StringUtil::CharacterIsAlphaNumeric(renamed[open - 1]) || renamed[open - 1] == '_'))) {
 							continue;
 						}
@@ -17811,17 +17845,50 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					}
 				}
 			}
+			for (auto &column : interval_columns) {
+				// the interval first: TimeAdd(ts, i) prints the datetime first
+				auto prefix = "(" + column + " + ";
+				idx_t at = 0;
+				while (!column.empty() && (at = renamed.find(prefix, at)) != string::npos) {
+					idx_t level = 0, close = string::npos;
+					bool single = at == 0 || !(StringUtil::CharacterIsAlphaNumeric(renamed[at - 1]) || renamed[at - 1] == '_');
+					for (idx_t k = at + prefix.size(); k < renamed.size(); k++) {
+						if (renamed[k] == '(') {
+							level++;
+						} else if (renamed[k] == ')') {
+							if (level == 0) {
+								close = k;
+								break;
+							}
+							level--;
+						} else if (level == 0 && (renamed.compare(k, 3, " + ") == 0 || renamed.compare(k, 3, " - ") == 0)) {
+							single = false;
+						}
+					}
+					auto other = close == string::npos ? string() : renamed.substr(at + prefix.size(), close - at - prefix.size());
+					if (close == string::npos || !single || intervals.count(other)) {
+						at++;
+						continue;
+					}
+					renamed = renamed.substr(0, at) + other + " + " + column + renamed.substr(close + 1);
+					// (the other operand, now at this place, may be such a sum too)
+				}
+			}
 			if (renamed != name && renamed.front() != '(' ) {
 				statement.names[i] = Identifier(renamed);
 				name = renamed;
 			}
 		}
 		auto result_type = projection->expressions[i]->GetReturnType().id();
+		// (SparkDateAddInterval: a DATE and a calendar interval column is a CASE on the interval's time part)
+		auto &sum = result_type == LogicalTypeId::DATE && expr.GetExpressionClass() == ExpressionClass::BOUND_CASE
+		                ? expr.Cast<BoundCaseExpression>().Else()
+		                : expr;
 		// (a string next to a day-time interval gives the string of TimeAdd / DatetimeSub, printed the same)
 		if (computed && (result_type == LogicalTypeId::TIMESTAMP || result_type == LogicalTypeId::DATE ||
 		                 result_type == LogicalTypeId::TIMESTAMP_TZ || result_type == LogicalTypeId::VARCHAR) &&
-		    name.size() > 2 && name.front() == '(' && name.back() == ')' && expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-			auto &func = expr.Cast<BoundFunctionExpression>();
+		    name.size() > 2 && name.front() == '(' && name.back() == ')' && sum.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &func = sum.Cast<BoundFunctionExpression>();
 			bool interval_operand = false;
 			for (auto &child : func.GetChildren()) {
 				interval_operand = interval_operand || WithoutCasts(*child).GetReturnType().id() == LogicalTypeId::INTERVAL;
@@ -17838,8 +17905,12 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					}
 					if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 						auto &children = node.Cast<BoundFunctionExpression>().GetChildren();
-						for (auto &child : children) {
-							if (children.size() == 2 && WithoutCasts(*child).GetReturnType().id() == LogicalTypeId::INTERVAL) {
+						for (idx_t c = 0; children.size() == 2 && c < 2; c++) {
+							// (not the string of the sum of two intervals)
+							auto other = children[1 - c]->GetReturnType().id();
+							if (WithoutCasts(*children[c]).GetReturnType().id() == LogicalTypeId::INTERVAL &&
+							    (other == LogicalTypeId::TIMESTAMP || other == LogicalTypeId::TIMESTAMP_TZ ||
+							     other == LogicalTypeId::DATE)) {
 								interval_operand = true;
 								return;
 							}
@@ -29920,17 +29991,46 @@ void DatePlusIntervalKernel(DataChunk &args, ExpressionState &, Vector &result) 
 	    });
 }
 
+void DayTimeNormalizedKernel(DataChunk &args, ExpressionState &, Vector &result);
+
+void IntervalHasTimeKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<interval_t, bool>(args.data[0], result, args.size(),
+	                                         [](interval_t interval) { return interval.micros != 0; });
+}
+
 //! DATE +/- INTERVAL (ResolveBinaryArithmetic). A day or year-month interval gives a DATE (DateAdd /
 //! DateAddYMInterval); a day-time interval with a time part gives TimeAdd(CAST(date AS TIMESTAMP), interval), a
 //! TIMESTAMP: Spark adds its whole days to the local date-time and the rest to the instant
 //! (timestampAddDayTime), so across a DST change in the session time zone the wall clock moves by the elapsed time.
 //! The interval type is known only for a constant: a constant with microseconds (and no months) is a day-time
 //! interval; a non-constant one with microseconds raises at run time.
-ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract) {
+ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract, bool checked = false) {
 	int range_start, range_end;
 	if (IsCalendarInterval(interval->GetReturnType())) {
-		// DateAddInterval: non-ANSI drops the time part, ANSI raises
-		if (AnsiEnabled(b.context)) {
+		// DateAddInterval: an interval with a time part is added to the date's midnight in the session zone, whose date
+		// is the result; ANSI raises
+		bool ansi = AnsiEnabled(b.context);
+		Value value;
+		bool constant = interval->IsFoldable() && FoldScalar(b.context, *interval, value);
+		bool no_time = constant && (value.IsNull() || value.GetValue<interval_t>().micros == 0);
+		if ((!ansi || checked) && !no_time) {
+			// (try_add / try_subtract: the ANSI error is NULL)
+			auto midnight = b.Cast(date->Copy(), LogicalType::TIMESTAMP);
+			auto timed = checked ? b.NullOf(LogicalType::DATE)
+			                     : b.Cast(b.Spark(subtract ? "subtract" : "add", std::move(midnight), interval->Copy()),
+			                              LogicalType::DATE);
+			if (constant) {
+				return timed;
+			}
+			ScalarFunction has_time(Identifier("spark_interval_has_time"), {LogicalType::INTERVAL}, LogicalType::BOOLEAN,
+			                        IntervalHasTimeKernel);
+			auto when = b.Kernel(has_time, b.Cast(interval->Copy(), LogicalType::INTERVAL));
+			return b.Case(std::move(when), std::move(timed),
+			              b.Spark(subtract ? "date_minus_interval" : "date_plus_interval",
+			                      b.Cast(std::move(date), LogicalType::DATE),
+			                      b.Cast(std::move(interval), LogicalType::INTERVAL)));
+		}
+		if (ansi) {
 			ScalarFunction check(Identifier("spark_date_calendar_interval_ansi"), {LogicalType::INTERVAL},
 			                     LogicalType::INTERVAL, DateCalendarIntervalAnsiKernel);
 			check.SetFallible();
@@ -30219,7 +30319,14 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 				// TimeAdd: the days in the session's calendar, the time to the instant (across a DST change the wall
 				// clock moves by the elapsed time), as TIMESTAMPTZ + INTERVAL does in the session time zone
 				auto instant = b.Call("timezone", b.Constant(Value(name)), std::move(ts));
+				bool calendar = IsCalendarInterval(interval->GetReturnType());
 				auto plain = b.Cast(std::move(interval), LogicalType::INTERVAL);
+				if (!calendar) {
+					// (timestampAddDayTime, as BindNtzAddSub: '48' HOUR is two local days)
+					plain = b.Kernel(ScalarFunction(Identifier("spark_day_time_normalized"), {LogicalType::INTERVAL},
+					                                LogicalType::INTERVAL, DayTimeNormalizedKernel),
+					                 std::move(plain));
+				}
 				auto moved = b.Op(subtract ? "-" : "+", std::move(instant), std::move(plain));
 				return ToSparkString(b, b.Call("timezone", b.Constant(Value(name)), std::move(moved)));
 			}
@@ -30299,10 +30406,10 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 			    b.Call("to_days", b.Cast(b.Op("-", std::move(left), std::move(right)), LogicalType::INTEGER)), 2, 2);
 		}
 		if (lt.id() == LogicalTypeId::DATE && rt.id() == LogicalTypeId::INTERVAL) {
-			return SparkDateAddInterval(b, std::move(left), std::move(right), op == "-");
+			return SparkDateAddInterval(b, std::move(left), std::move(right), op == "-", CHECKED);
 		}
 		if (op == "+" && lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::DATE) {
-			return SparkDateAddInterval(b, std::move(right), std::move(left), false);
+			return SparkDateAddInterval(b, std::move(right), std::move(left), false, CHECKED);
 		}
 	}
 	if ((op == "+" || op == "-") && lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL) {
@@ -31106,6 +31213,8 @@ void UtcTimestampDifference(DataChunk &args, ExpressionState &, Vector &result) 
 	    });
 }
 
+void DayTimeNormalizedKernel(DataChunk &args, ExpressionState &, Vector &result);
+
 //! + / - with a TIMESTAMP_NTZ operand: Spark computes with its wall clock (a TIMESTAMP next to it is cast to
 //! TIMESTAMP_NTZ, which keeps the wall clock), never moving a DST gap time; NTZ +/- interval is a TIMESTAMP_NTZ
 template <class OP, class CHECKED_OP, bool CHECKED>
@@ -31150,7 +31259,14 @@ ExprP BindNtzAddSub(FunctionBindExpressionInput &input, const char *duck_op) {
 			Value zone;
 			if (input.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
 				auto name = zone.ToString();
+				bool calendar = IsCalendarInterval(input.children[1 - ts]->GetReturnType());
 				auto interval = b.Cast(Arg(input, 1 - ts), LogicalType::INTERVAL);
+				if (!calendar) {
+					// timestampAddDayTime: the whole days of a day-time interval ('26' HOUR: one) move the local date
+					interval = b.Kernel(ScalarFunction(Identifier("spark_day_time_normalized"), {LogicalType::INTERVAL},
+					                                   LogicalType::INTERVAL, DayTimeNormalizedKernel),
+					                    std::move(interval));
+				}
 				auto instant = b.Call("timezone", b.Constant(Value(name)), Arg(input, ts));
 				auto moved = b.Op(duck_op, std::move(instant), std::move(interval));
 				return b.Call("timezone", b.Constant(Value(name)), std::move(moved));
@@ -39914,6 +40030,123 @@ ExprP BindConcatWs(FunctionBindExpressionInput &input) {
 	return b.Call("concat_ws", std::move(args));
 }
 
+//! sequence over TIMESTAMPs in a session zone that is not UTC: args are the wall clock and the instant of start, the
+//! instant of stop, and the step. As Spark's TemporalSequenceImpl over instants: a step of microseconds alone moves the
+//! instant; else element i is start's local date-time + i * (months, days) in the zone, then i * microseconds later.
+//! `to_instant` is the instant of a wall clock (column 0). The elements are instants.
+template <SequenceStepKind KIND>
+void ZonedSequence(DataChunk &args, ExpressionState &state, Vector &result, const Expression &to_instant) {
+	auto count = args.size();
+	UnifiedVectorFormat walls, starts, stops, steps;
+	args.data[0].ToUnifiedFormat(count, walls);
+	args.data[1].ToUnifiedFormat(count, starts);
+	args.data[2].ToUnifiedFormat(count, stops);
+	args.data[3].ToUnifiedFormat(count, steps);
+	auto wall_data = UnifiedVectorFormat::GetData<timestamp_t>(walls);
+	auto start_data = UnifiedVectorFormat::GetData<timestamp_t>(starts);
+	auto stop_data = UnifiedVectorFormat::GetData<timestamp_t>(stops);
+	auto step_data = UnifiedVectorFormat::GetData<interval_t>(steps);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	idx_t total = 0;
+	auto append = [&](timestamp_t value) {
+		if (total >= ListVector::GetListCapacity(result)) {
+			ListVector::Reserve(result, total + 1);
+		}
+		FlatVector::GetDataMutable<timestamp_t>(ListVector::GetChildMutable(result))[total++] = value;
+	};
+	ExpressionExecutor executor(state.GetContext(), to_instant);
+	for (idx_t i = 0; i < count; i++) {
+		auto w = walls.sel->get_index(i), a = starts.sel->get_index(i), z = stops.sel->get_index(i),
+		     s = steps.sel->get_index(i);
+		entries[i] = list_entry_t(total, 0);
+		if (!walls.validity.RowIsValid(w) || !starts.validity.RowIsValid(a) || !stops.validity.RowIsValid(z) ||
+		    !steps.validity.RowIsValid(s)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		auto wall = wall_data[w], start = start_data[a], stop = stop_data[z];
+		auto step = step_data[s];
+		if (KIND == SequenceStepKind::DAY_TIME) {
+			// the whole days of a day-time step are days of the local date
+			auto day = hugeint_t(Interval::MICROS_PER_DAY);
+			auto micros = hugeint_t(step.days) * day + hugeint_t(step.micros);
+			step.days = Hugeint::Cast<int32_t>(micros / day);
+			step.micros = Hugeint::Cast<int64_t>(micros - hugeint_t(step.days) * day);
+		}
+		// (a DST change can fit one element more than the estimate: Spark's loop runs to the stop)
+		auto limit = CheckTemporalSequence<false, KIND>(start, stop, step);
+		auto estimated = hugeint_t(step.micros) + hugeint_t(step.days) * hugeint_t(Interval::MICROS_PER_DAY) +
+		                 hugeint_t(step.months) * hugeint_t(28 * Interval::MICROS_PER_DAY);
+		bool descending = estimated < hugeint_t(0);
+		auto past = [&](hugeint_t instant) {
+			return descending ? instant < hugeint_t(stop.value) : instant > hugeint_t(stop.value);
+		};
+		if (estimated == hugeint_t(0)) {
+			append(start);
+		} else if (step.months == 0 && step.days == 0) {
+			for (int64_t k = 0; k < limit; k++) {
+				auto instant = hugeint_t(start.value) + hugeint_t(step.micros) * hugeint_t(k);
+				if (past(instant)) {
+					break;
+				}
+				append(timestamp_t(Hugeint::Cast<int64_t>(instant)));
+			}
+		} else {
+			append(start);
+			DataChunk local;
+			local.Initialize(Allocator::DefaultAllocator(), {LogicalType::TIMESTAMP});
+			Vector instants(LogicalType::TIMESTAMP_TZ);
+			bool done = false;
+			for (int64_t k = 1; !done;) {
+				local.Reset();
+				auto rows = FlatVector::GetDataMutable<timestamp_t>(local.data[0]);
+				idx_t batch = 0;
+				idx_t size = MinValue<idx_t>(idx_t(limit) + 1, STANDARD_VECTOR_SIZE);
+				for (; batch < size; batch++) {
+					auto months = hugeint_t(step.months) * hugeint_t(k + int64_t(batch));
+					auto days = hugeint_t(step.days) * hugeint_t(k + int64_t(batch));
+					int32_t month_count, day_count;
+					timestamp_t moved;
+					if (!Hugeint::TryCast(months, month_count) || !Hugeint::TryCast(days, day_count)) {
+						break;
+					}
+					try {
+						moved = Interval::Add(wall, interval_t {month_count, day_count, 0});
+					} catch (std::exception &) {
+						// outside TIMESTAMP's range in the step's direction: past stop
+						break;
+					}
+					rows[batch] = moved;
+				}
+				if (batch == 0) {
+					break;
+				}
+				local.SetCardinality(batch);
+				executor.ExecuteExpression(local, instants);
+				instants.Flatten(batch);
+				auto values = FlatVector::GetData<timestamp_t>(instants);
+				for (idx_t r = 0; r < batch; r++) {
+					auto instant = hugeint_t(values[r].value) + hugeint_t(step.micros) * hugeint_t(k + int64_t(r));
+					if (past(instant)) {
+						done = true;
+						break;
+					}
+					append(timestamp_t(Hugeint::Cast<int64_t>(instant)));
+				}
+				done = done || batch < size;
+				k += int64_t(batch);
+			}
+		}
+		entries[i].length = total - entries[i].offset;
+	}
+	ListVector::SetListSize(result, total);
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 //! sequence(start, stop[, step]): inclusive; integers, dates or timestamps
 ExprP BindSequence(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "sequence", 2, 3);
@@ -39989,6 +40222,7 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 	}
 	auto type = Normalize(start->GetReturnType());
 	if (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP) {
+		bool ntz = IsNtzType(start->GetReturnType());
 		auto start_ts = b.Cast(start->Copy(), LogicalType::TIMESTAMP);
 		auto stop_ts = b.Cast(SparkCast(b, stop->Copy(), type), LogicalType::TIMESTAMP);
 		// the step's kind, before the step argument is taken
@@ -40002,6 +40236,31 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 			step = b.Case(std::move(ascending), b.Constant(Value::INTERVAL(0, 1, 0)), b.Constant(Value::INTERVAL(0, -1, 0)));
 		}
 		bool date = type.id() == LogicalTypeId::DATE;
+		auto zone = NonUtcSessionZone(b.context);
+		if (!date && !ntz && !zone.empty()) {
+			shared_ptr<Expression> to_instant =
+			    WallToInstantJava(b, b.Constant(Value(zone)), make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0));
+			ScalarFunction zoned(Identifier("spark_zoned_sequence@@" + zone + to_string(int(kind))),
+			                     {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP_TZ, LogicalType::TIMESTAMP_TZ,
+			                      LogicalType::INTERVAL},
+			                     LogicalType::LIST(LogicalType::TIMESTAMP_TZ),
+			                     [to_instant, kind](DataChunk &args, ExpressionState &state, Vector &result) {
+				                     if (kind == SequenceStepKind::YEAR_MONTH) {
+					                     ZonedSequence<SequenceStepKind::YEAR_MONTH>(args, state, result, *to_instant);
+				                     } else if (kind == SequenceStepKind::DAY_TIME) {
+					                     ZonedSequence<SequenceStepKind::DAY_TIME>(args, state, result, *to_instant);
+				                     } else {
+					                     ZonedSequence<SequenceStepKind::CALENDAR>(args, state, result, *to_instant);
+				                     }
+			                     });
+			zoned.SetFallible();
+			vector<ExprP> args;
+			args.push_back(start_ts->Copy());
+			args.push_back(WallToInstant(b, std::move(start_ts)));
+			args.push_back(WallToInstant(b, std::move(stop_ts)));
+			args.push_back(std::move(step));
+			return b.Cast(b.Kernel(zoned, std::move(args)), LogicalType::LIST(LogicalType::TIMESTAMP));
+		}
 		scalar_function_t kernel;
 		if (kind == SequenceStepKind::YEAR_MONTH) {
 			kernel = date ? TemporalSequenceKernel<true, SequenceStepKind::YEAR_MONTH>
@@ -40021,7 +40280,7 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 		args.push_back(std::move(start_ts));
 		args.push_back(std::move(stop_ts));
 		args.push_back(std::move(step));
-		return b.Cast(b.Kernel(sequence, std::move(args)), LogicalType::LIST(type));
+		return b.Cast(b.Kernel(sequence, std::move(args)), LogicalType::LIST(ntz ? NtzType() : type));
 	}
 	// the common type of start and stop (a NULL takes the other's type: sequence(NULL, 5) is ARRAY<INT>)
 	auto stop_type = Normalize(stop->GetReturnType());
@@ -43207,6 +43466,12 @@ ExprP BindTimestampDiff(FunctionBindExpressionInput &input) {
 	}
 	auto start = AsTimestampArgument(b, Arg(input, 1), "timestampdiff", 2);
 	auto end = AsTimestampArgument(b, Arg(input, 2), "timestampdiff", 3);
+	for (auto arg : {&start, &end}) {
+		if (IsNtzType((*arg)->GetReturnType())) {
+			// TimestampDiff takes TIMESTAMPs: a TIMESTAMP_NTZ in a DST gap of the session zone moves forward
+			*arg = b.OperandCast(std::move(*arg), LogicalType::TIMESTAMP);
+		}
+	}
 	return b.Kernel(TimestampDiffFunction(unit), std::move(start), std::move(end));
 }
 

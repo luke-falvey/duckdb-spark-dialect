@@ -35,6 +35,7 @@
 #include "utf8proc_wrapper.hpp"
 #include "spark_fdlibm_math.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/function/function_binder.hpp"
 
 namespace duckdb {
 
@@ -5410,6 +5411,27 @@ bool ContainsMapType(const LogicalType &type) {
 	}
 }
 
+//! The type with every TIMESTAMP in it a TIMESTAMPTZ (a TIMESTAMP_NTZ stays)
+LogicalType InstantType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::TIMESTAMP:
+		return type.HasAlias() ? type : LogicalType::TIMESTAMP_TZ;
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(InstantType(ListType::GetChildType(type)));
+	case LogicalTypeId::MAP:
+		return LogicalType::MAP(InstantType(MapType::KeyType(type)), InstantType(MapType::ValueType(type)));
+	case LogicalTypeId::STRUCT: {
+		child_list_t<LogicalType> fields;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			fields.emplace_back(field.first, InstantType(field.second));
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	default:
+		return type;
+	}
+}
+
 //! Spark's HashExpression rejects a map argument (DATATYPE_MISMATCH.HASH_MAP_TYPE) unless
 //! spark.sql.legacy.allowHashOnMapType is true: in spark_strict (the lenient dialect hashes it)
 template <bool XX>
@@ -5420,6 +5442,30 @@ unique_ptr<FunctionData> HashBind(BindScalarFunctionInput &input) {
 	for (auto &argument : input.GetArguments()) {
 		if (auto bytes = SparkBinaryOfCastString(context, argument)) {
 			argument = std::move(bytes);
+		}
+	}
+	// Spark hashes a TIMESTAMP's instant: the wall clock the dialect holds goes back to it outside UTC
+	Value zone;
+	bool utc = !context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull();
+	if (!utc) {
+		auto name = zone.ToString();
+		utc = name == "UTC" || name == "Etc/UTC" || name == "GMT";
+	}
+	for (auto &argument : input.GetArguments()) {
+		if (utc) {
+			break;
+		}
+		auto &type = argument->GetReturnType();
+		if (type == LogicalType::TIMESTAMP) {
+			vector<unique_ptr<Expression>> args;
+			args.push_back(std::move(argument));
+			FunctionBinder binder(context);
+			argument = binder.BindScalarFunction(Identifier("spark"), Identifier("session_wall_instant"), std::move(args));
+		} else if (type.IsNested()) {
+			auto instants = InstantType(type);
+			if (instants != type) {
+				argument = BoundCastExpression::AddCastToType(context, std::move(argument), instants);
+			}
 		}
 	}
 	auto &dialect = ClientConfig::GetConfig(context).current_dialect;
