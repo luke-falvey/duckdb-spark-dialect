@@ -269,7 +269,8 @@ SELECT * FROM w54;
 
 CREATE TEMPORARY VIEW w55 USING json OPTIONS (path '@FILES@/text/options/ts.json', inferTimestamp 'true');
 
-SELECT * FROM w55;
+-- (a time alone is read as that time today)
+SELECT a, date_format(b, 'HH:mm'), c, d FROM w55;
 
 CREATE TEMPORARY VIEW w56 USING json OPTIONS (path '@FILES@/text/options/ts.json', prefersDecimal 'true');
 

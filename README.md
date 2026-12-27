@@ -427,8 +427,10 @@ error is enough; D8).
 
 **Keywords as names.** Spark reserves no word unless `spark.sql.ansi.enforceReservedKeywords` is on, and the dialects read
 an unquoted keyword as a name wherever the statement parses no other way (`SELECT order, to FROM table`). In `spark`,
-`array[0]` is an element of the column `array`, as in Spark; DuckDB's list literal keeps `ARRAY[1, 2]` and `ARRAY[]`. The word
-`minus` is accepted as a table alias, which Spark refuses. Closed by: not planned.
+`array[0]` is an element of the column `array`, as in Spark; DuckDB's list literal keeps `ARRAY[1, 2]` and `ARRAY[]`.
+Where `t` has no alias, Spark reads `FROM t WHERE (flag)`, a list of plain column names in parentheses at the end of the clause, as the table alias
+`where` with column names, and does not filter. `spark_strict` does the same; `spark` filters by `flag`. Spark refuses an
+alias before `TABLESAMPLE (...)` and after `PIVOT (...)`; `spark` accepts both. Closed by: not planned.
 
 **Spark 3.5.10 bugs.** Where Spark 3.5.10 fails deterministically with an unclassified exception or `INTERNAL_ERROR`,
 `spark_strict` reproduces the failure (owner decision D7) and the lenient dialect gives the result or error Spark
