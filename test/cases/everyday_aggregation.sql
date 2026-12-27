@@ -32,7 +32,7 @@ SELECT g, id FROM lz_h1 GROUP BY g;
 
 SELECT g, sum(v) FROM lz_h1 GROUP BY g HAVING sum(w) > 0 ORDER BY sum(w);
 
-SELECT year(d) y, month(d) m, count(*) FROM lz_h1 GROUP BY year(d), month(d) WITH ROLLUP ORDER BY 1, 2;
+SELECT year(d) y, month(d) m, count(*) FROM lz_h1 GROUP BY year(d), month(d) WITH ROLLUP ORDER BY 1, 2, 3;
 
 SELECT g, v, grouping(g), count(*) FROM lz_h1 GROUP BY g, v WITH CUBE ORDER BY 1, 2, 3, 4;
 

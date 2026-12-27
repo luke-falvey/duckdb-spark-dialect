@@ -622,7 +622,7 @@ CHECKS = [
     ("names_delete_exists", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
      "(2, 5); DELETE FROM nd WHERE EXISTS (SELECT A) AND a = 2", [[1]], ["spark"]),
     ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
-     [[1], [2]]),
+     [[1], [2]], ["spark"]),  # Spark has no correlated subquery in ORDER BY (order_by_correlated.sql)
     ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]], ["spark"]),
     # rewritten aggregates (mode -> mode_pick(histogram(x)), WITHIN GROUP -> list) are still aggregates for HAVING
     ("having_mode_rewritten", None, "SELECT k FROM VALUES (1, 2), (1, 3) AS t(k, x) GROUP BY k HAVING mode(x) > 0",

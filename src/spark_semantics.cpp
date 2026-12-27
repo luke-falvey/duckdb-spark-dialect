@@ -3028,6 +3028,19 @@ private:
 		return relation && BindsNextTo(subquery, std::move(relation));
 	}
 
+	//! A subquery that reads the aliases of a select list: ORDER BY (SELECT max(z) FROM u WHERE z = alias)
+	bool ReadsSelectList(const SubqueryExpression &subquery, const SelectNode &select) {
+		if (!BindsOnlyCorrelated(subquery)) {
+			return false;
+		}
+		auto query = select.Copy();
+		query->modifiers.clear();
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = std::move(query);
+		auto relation = ProbeRelation(*make_uniq<SubqueryRef>(std::move(statement)));
+		return relation && BindsNextTo(subquery, std::move(relation));
+	}
+
 	//! A table function argument reads a column (outside its own subqueries)
 	static bool ReadsColumns(TableFunctionRef &ref) {
 		bool found = false;
@@ -7522,7 +7535,8 @@ private:
 						return;
 					}
 				}
-				if (scalar && !(subquery.Subquery() && select.from_table && ReadsRelation(subquery, *select.from_table))) {
+				if (scalar && !(subquery.Subquery() && select.from_table &&
+				                (ReadsRelation(subquery, *select.from_table) || ReadsSelectList(subquery, select)))) {
 					return;
 				}
 				if (scalar) {

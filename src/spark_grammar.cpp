@@ -8513,11 +8513,12 @@ void LiftNestedWindows(SelectNode &node) {
 	ExcludeHelperColumns(node, names);
 }
 
-//! The list of rows of a select item that is a generator (GeneratorUnnest), or null
+//! The list of rows of a select item that is a generator (GeneratorUnnest), or null. DuckDB's own unnest(list) has no
+//! options and keeps its pairing: the relation API's describe() selects one per column
 ExprPtr *GeneratorRows(ParsedExpression &item) {
 	if (item.GetExpressionClass() != ExpressionClass::FUNCTION ||
 	    !StringUtil::CIEquals(item.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "unnest") ||
-	    item.Cast<FunctionExpression>().GetArguments().empty()) {
+	    item.Cast<FunctionExpression>().GetArguments().size() < 2) {
 		return nullptr;
 	}
 	auto &rows = item.Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable();

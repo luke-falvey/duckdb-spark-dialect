@@ -2114,6 +2114,8 @@ private:
 					QuoteName(ts, k + 1);
 				} else if (WordAt(ts, k, "FOR") && (OpAt(ts, k + 1, ")") || OpAt(ts, k + 1, ","))) {
 					QuoteName(ts, k); // (max(for))
+				} else if (WordAt(ts, k, "FOR") && WordAt(ts, k + 1, "FOR") && !WordAt(ts, k + 2, "IN")) {
+					QuoteName(ts, k); // (max(c) AS for FOR k IN ...)
 				}
 			}
 			bool unpivot = WordAt(ts, i, "UNPIVOT");
@@ -10235,7 +10237,8 @@ idx_t RewritePivotValues(Tokens &ts, idx_t for_idx, idx_t end) {
 				break;
 			}
 		}
-		if (expr_end == vend && vend - vbegin == 2 && IsWord(ts[vend - 1]) &&
+		if (expr_end == vend && vend - vbegin == 2 &&
+		    (IsWord(ts[vend - 1]) || StringUtil::StartsWith(ts[vend - 1].text, "`")) &&
 		    (ts[vbegin].type == TokenType::NUMBER_LITERAL || ts[vbegin].type == TokenType::STRING_LITERAL)) {
 			expr_end = vend - 1;
 		}
