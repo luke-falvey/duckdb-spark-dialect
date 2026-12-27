@@ -1930,8 +1930,15 @@ private:
 		}
 		// SELECT limit BETWEEN 1 AND 2, SELECT from FROM t: where an operand is expected
 		static const case_insensitive_set_t BEFORE_ITEM = {"SELECT", "DISTINCT", "ALL", "WHERE", "HAVING", "BY",
-		                                                   "ON",     "AND",      "OR",  "NOT",   "BETWEEN"};
-		bool operand = In(i - 1, BEFORE_ITEM) || (i > 0 && ts[i - 1].type == TokenType::OPERATOR && !OpAt(ts, i - 1, "*") &&
+		                                                   "ON",     "AND",      "OR",  "NOT",   "BETWEEN", "DIV"};
+		auto distinct_from = [&](idx_t k) { // IS [NOT] DISTINCT FROM, one operator
+			return k > 2 && WordAt(ts, k, "FROM") && WordAt(ts, k - 1, "DISTINCT") &&
+			       (WordAt(ts, k - 2, "IS") || (WordAt(ts, k - 2, "NOT") && WordAt(ts, k - 3, "IS")));
+		};
+		if (distinct_from(i)) {
+			return;
+		}
+		bool operand = In(i - 1, BEFORE_ITEM) || (i > 0 && distinct_from(i - 1)) || (i > 0 && ts[i - 1].type == TokenType::OPERATOR && !OpAt(ts, i - 1, "*") &&
 		                                          !OpAt(ts, i - 1, ")") && !OpAt(ts, i - 1, "]"));
 		bool item = level.select && (WordAt(ts, i + 1, "FROM") || OpAt(ts, i + 1, ","));
 		bool column = IsWord(t, "FROM") ? item || (level.select && Infix(i + 1)) ||
@@ -2027,10 +2034,14 @@ private:
 			}
 		} else if (IsWord(t, "FROM") && level.select) {
 			static const case_insensitive_set_t ALIASES = {"BY", "SET", "USING", "INTO", "TO", "ON", "VIEW", "EXISTS", "VALUES"};
+			// (a AS from FROM t, a AND from: this FROM is the name)
+			static const case_insensitive_set_t INFIX = {"DISTINCT", "AS",     "AND",     "OR",  "NOT",    "IN",      "IS",
+			                                             "LIKE",     "ILIKE",  "RLIKE",   "REGEXP", "BETWEEN", "DIV", "ESCAPE",
+			                                             "COLLATE",  "OVER",   "WHEN",    "THEN", "ELSE"};
 			bool item = i > 1 && IsWord(ts[i - 1]) &&
 			            (IsWord(ts[i - 2], "SELECT") || IsWord(ts[i - 2], "AS") || IsOp(ts[i - 2], ",") || IsOp(ts[i - 2], ".") ||
 			             (IsOp(ts[i - 2], ")") && In(i - 1, ALIASES)) || // (SELECT regexp FROM)
-			             (EndsOperand(ts, i - 2) && !WordAt(ts, i - 1, "DISTINCT"))); // (SELECT a where FROM)
+			             (EndsOperand(ts, i - 2) && !In(i - 1, INFIX))); // (SELECT a where FROM)
 			bool starts = i == 0 || item || EndsOperand(ts, i - 1) || OpAt(ts, i - 1, "*") || OpAt(ts, i - 1, "(");
 			bool relation = IsName(i + 1) || OpAt(ts, i + 1, "(");
 			if (FromIsAlias(i)) {
