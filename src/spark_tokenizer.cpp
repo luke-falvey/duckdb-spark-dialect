@@ -1518,7 +1518,24 @@ private:
 	}
 	bool SetOperation(idx_t i) const {
 		static const case_insensitive_set_t QUERY = {"SELECT", "ALL", "DISTINCT", "VALUES", "FROM", "TABLE", "WITH", "MAP", "REDUCE"};
-		return In(i, SetOperations()) && (In(i + 1, QUERY) || OpAt(ts, i + 1, "("));
+		if (!In(i, SetOperations()) || !(In(i + 1, QUERY) || OpAt(ts, i + 1, "("))) {
+			return false;
+		}
+		if (!WordAt(ts, i + 1, "FROM")) {
+			return true;
+		}
+		// (x minus FROM t: the alias of x, unless a query FROM t SELECT ... follows)
+		int64_t depth = 0;
+		for (idx_t k = i + 1; k < ts.size() && depth >= 0; k++) {
+			depth += IsOp(ts[k], "(") ? 1 : IsOp(ts[k], ")") ? -1 : 0;
+			if (depth == 0 && WordAt(ts, k, "SELECT")) {
+				return true;
+			}
+			if (k > i + 1 && depth == 0 && In(k, SetOperations())) {
+				return false; // (SELECT a minus FROM t MINUS SELECT 2)
+			}
+		}
+		return false;
 	}
 	//! What follows a relation or its alias starts at ts[i]: the word before it is none of these itself
 	bool Follows(idx_t i) const {
@@ -1930,6 +1947,10 @@ private:
 		if (IsWord(t, "FROM") && operand && WordAt(ts, i + 1, "AS") && i > 1 &&
 		    (WordAt(ts, i - 2, "CAST") || WordAt(ts, i - 2, "TRY_CAST"))) {
 			QuoteName(ts, i); // (CAST(from AS INT))
+			return;
+		}
+		if (level.select && i > 0 && (operand || EndsOperand(ts, i - 1)) && In(i, SetOperations()) && WordAt(ts, i + 1, "FROM") && !SetOperation(i)) {
+			QuoteName(ts, i); // (SELECT a minus FROM t)
 			return;
 		}
 		// (ORDER BY or DESC: `or` is the column)
@@ -3776,6 +3797,10 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				depth += IsOp(ts[k], "(") ? 1 : IsOp(ts[k], ")") ? -1 : 0;
 				if (depth == 0 && WordAt(ts, k, "SELECT")) {
 					return EndsOperand(ts, from - 2);
+				}
+				if (depth == 0 && (WordAt(ts, k, "UNION") || WordAt(ts, k, "EXCEPT") || WordAt(ts, k, "INTERSECT") ||
+				                   WordAt(ts, k, "MINUS"))) {
+					return false; // (SELECT a minus FROM t MINUS SELECT 2)
 				}
 			}
 			return false;
