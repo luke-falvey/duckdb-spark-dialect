@@ -19,6 +19,7 @@
 #include "spark_catalog.hpp"
 #include "spark_hive.hpp"
 #include "duckdb/parser/peg/compiled_grammar.hpp"
+#include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "spark_function_names.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
@@ -392,6 +393,12 @@ arena_ptr<TransformProcess> ExprProcess(PEGTransformer &t, ParseResult &pr) {
 //! The alias of the end bound `0 FOLLOWING` that stands for CURRENT ROW (ROWS / RANGE n FOLLOWING, see
 //! SingleFrameExtentPost): the generated column name spells it CURRENT ROW like Spark
 static constexpr const char *SPARK_CURRENT_ROW_BOUND = "__spark_current_row";
+//! The alias of a frame offset written negative: -1 PRECEDING is kept as 1 FOLLOWING (NormalizeFrame)
+static constexpr const char *SPARK_NEGATED_BOUND = "__spark_negated_bound";
+//! ... and one written with a minus operator: -(x) PRECEDING is kept as x FOLLOWING
+static constexpr const char *SPARK_MINUS_BOUND = "__spark_minus_bound";
+//! spark_strict: the alias of a window whose frame is DuckDB's default one written out, until its call is built
+static constexpr const char *SPARK_WRITTEN_FRAME = "__spark_written_frame";
 
 ParseResult &Unwrap(ParseResult &pr) {
 	if (pr.type == ParseResultType::CHOICE) {
@@ -727,6 +734,17 @@ arena_ptr<TransformResultValue> FinalizeAlterAddColumns(PEGTransformer &t, Parse
 				statements.push_back(std::move(sub));
 			}
 		} else {
+			statements.push_back(std::move(statement));
+		}
+	}
+	if (list.GetChildren().size() > 6) {
+		// COMMENT 'text' of an added column: DuckDB's ALTER has none
+		for (auto &item : RepeatItems(list.GetChild(6))) {
+			auto &comment = AsList(item.get());
+			auto statement = make_uniq<AlterStatement>();
+			statement->info =
+			    make_uniq<SetColumnCommentInfo>(table->GetQualifiedName(), Identifier(ConfText(comment.GetChild(1))),
+			                                    Value(ConfText(comment.GetChild(2))), OnEntryNotFound::THROW_EXCEPTION);
 			statements.push_back(std::move(statement));
 		}
 	}
@@ -1767,6 +1785,10 @@ ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 	for (auto &item : ListItems(list.GetChild(2))) {
 		args.push_back(Expr(t, item.get()));
 	}
+	if (args.size() == 2 && args[1]->GetExpressionClass() != ExpressionClass::LAMBDA) {
+		// exists(a, expr): an expression without a lambda is a function of no parameter
+		args[1] = make_uniq<LambdaExpression>(vector<string> {"__spark_x"}, std::move(args[1]));
+	}
 	// the argument checks of any call (this rule bypasses the function-call hooks): checked when the call binds
 	auto call = make_uniq<FunctionExpression>(Identifier("exists"), std::move(args));
 	WrapArgTypeChecks(*call, STRICT, nullptr);
@@ -2490,12 +2512,14 @@ void Substitute(ExprPtr &expr, const string &name, const ParsedExpression &repla
 //! The lambda argument at `index` with its parameters replaced by the given expressions
 ExprPtr InlineLambda(vector<ExprPtr> &args, idx_t index, const char *function, vector<ExprPtr> replacements) {
 	if (index >= args.size()) {
-		throw BinderException("%s expects a lambda function argument", function);
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s expects a lambda function argument", function);
 	}
 	vector<string> params;
 	ExprPtr body;
 	if (!LambdaParts(*args[index], params, body)) {
-		throw BinderException("%s expects a lambda function argument", function);
+		// an expression without a lambda is a function of no parameter (LambdaFunction.identity's kind: the analyzer
+		// gives it hidden ones): map_filter(m, true)
+		body = std::move(args[index]);
 	}
 	if (params.size() > replacements.size()) {
 		throw BinderException("%s: the lambda function takes too many arguments", function);
@@ -2991,7 +3015,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			if (name == "stack" && count < 2) {
 				throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] stack requires at least 2 arguments");
 			}
-			throw BinderException("[WRONG_NUM_ARGS] The `%s` requires %llu parameters but the actual number is %llu.",
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires %llu parameters but the actual "
+			                      "number is %llu.",
 			                      name, (unsigned long long)entry->second.first, (unsigned long long)count);
 		}
 	}
@@ -3368,6 +3393,13 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		return SparkCall("regexp_like_value", std::move(call));
 	}
 	// ---- higher-order functions ----
+	if ((name == "exists" || name == "forall") && func.GetArguments().size() == 2) {
+		// exists(a, expr): an expression without a lambda, as in transform(a, expr) below
+		auto &function = func.GetArgumentsMutable()[1].GetExpressionMutable();
+		if (function->GetExpressionClass() != ExpressionClass::LAMBDA) {
+			function = MakeLambda({"__spark_x"}, std::move(function));
+		}
+	}
 	if (name == "transform" || name == "filter") {
 		auto args = TakeArguments(func);
 		if (args.size() != 2) {
@@ -3376,10 +3408,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		vector<string> params;
 		ExprPtr body;
 		if (!LambdaParts(*args[1], params, body)) {
-			if (name != "transform") {
-				throw BinderException("%s expects a lambda function argument", name);
-			}
-			// transform(a, expr): Spark takes an expression without a lambda as a function of no argument
+			// transform(a, expr), filter(a, expr): Spark takes an expression without a lambda as a function of no argument
 			params = {"__spark_x"};
 			body = std::move(args[1]);
 		}
@@ -5198,8 +5227,32 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 		                                 : "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
 	} else {
 		bool rows = false, range = false;
-		auto bound = [&](WindowBoundary boundary, const unique_ptr<ParsedExpression> &value, string &text) {
+		std::function<bool(WindowBoundary, const unique_ptr<ParsedExpression> &, string &)> bound =
+		    [&](WindowBoundary boundary, const unique_ptr<ParsedExpression> &value, string &text) {
 			string part;
+			if (value && (value->GetAlias() == SPARK_NEGATED_BOUND || value->GetAlias() == SPARK_MINUS_BOUND)) {
+				// named as written: the offset negated again, on the other side
+				bool minus = value->GetAlias() == SPARK_MINUS_BOUND;
+				auto written = value->Copy();
+				written->SetAlias(Identifier());
+				if (minus) {
+					written = SparkCall("negative", std::move(written));
+				} else if (written->GetExpressionClass() == ExpressionClass::CONSTANT) {
+					written = ConstantExpression::Number("-" + written->ToString());
+				} else {
+					written = written->Cast<FunctionExpression>().GetArguments()[0].GetExpression().Copy();
+				}
+				switch (boundary) {
+				case WindowBoundary::EXPR_PRECEDING_ROWS:
+					return bound(WindowBoundary::EXPR_FOLLOWING_ROWS, written, text);
+				case WindowBoundary::EXPR_FOLLOWING_ROWS:
+					return bound(WindowBoundary::EXPR_PRECEDING_ROWS, written, text);
+				case WindowBoundary::EXPR_PRECEDING_RANGE:
+					return bound(WindowBoundary::EXPR_FOLLOWING_RANGE, written, text);
+				default:
+					return bound(WindowBoundary::EXPR_PRECEDING_RANGE, written, text);
+				}
+			}
 			switch (boundary) {
 			case WindowBoundary::UNBOUNDED_PRECEDING:
 				text = "UNBOUNDED PRECEDING";
@@ -8377,6 +8430,100 @@ void LiftNestedWindows(SelectNode &node) {
 	ExcludeHelperColumns(node, names);
 }
 
+//! The list of rows of a select item that is a generator (GeneratorUnnest), or null
+ExprPtr *GeneratorRows(ParsedExpression &item) {
+	if (item.GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    !StringUtil::CIEquals(item.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "unnest") ||
+	    item.Cast<FunctionExpression>().GetArguments().empty()) {
+		return nullptr;
+	}
+	auto &rows = item.Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable();
+	if (rows->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return nullptr;
+	}
+	auto name = StringUtil::Lower(rows->Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+	return StringUtil::EndsWith(name, "_rows") || name == "list_value" || name == "generator_cross" ? &rows : nullptr;
+}
+
+//! The generators of a select list. Spark's ExtractGenerator makes one Generate of each, one over the other, below the
+//! rest of the select list:
+//! - SELECT explode(a), explode(b): every row of a with every row of b (DuckDB pairs them): the lists become
+//!   generator_cross(i, a, b), the i-th list repeated to the rows of the product
+//! - SELECT explode(a), rank() OVER (...): the window function sees the generated rows (DuckDB computes it first):
+//!   the generators move into a LATERAL subquery
+void CombineGenerators(SelectNode &node) {
+	vector<ExprPtr *> generators;
+	bool window = false, aggregate = node.having || !node.groups.group_expressions.empty() ||
+	                                 !node.groups.grouping_sets.empty() ||
+	                                 node.aggregate_handling != AggregateHandling::STANDARD_HANDLING;
+	for (auto &item : node.select_list) {
+		if (auto rows = GeneratorRows(*item)) {
+			generators.push_back(rows);
+		} else {
+			window = window || ContainsWindow(*item);
+		}
+		aggregate = aggregate || ContainsAggregateCall(*item);
+	}
+	if (generators.size() > 1) {
+		vector<ExprPtr> crossed;
+		for (idx_t i = 0; i < generators.size(); i++) {
+			vector<ExprPtr> args;
+			args.push_back(ConstantExpression::Integer(NumericCast<int32_t>(i)));
+			for (auto rows : generators) {
+				args.push_back((*rows)->Copy());
+			}
+			crossed.push_back(SparkCall("generator_cross", std::move(args)));
+		}
+		for (idx_t i = 0; i < generators.size(); i++) {
+			*generators[i] = std::move(crossed[i]);
+		}
+	}
+	if (generators.empty() || !window || aggregate) {
+		return;
+	}
+	idx_t local = NextHelperRange();
+	vector<Identifier> names;
+	auto below = make_uniq<SelectNode>();
+	for (auto &item : node.select_list) {
+		auto rows = GeneratorRows(*item);
+		if (!rows) {
+			if (!(item->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			      StringUtil::CIEquals(item->Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "unnest") &&
+			      std::find(generators.begin(), generators.end(),
+			                &item->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable()) !=
+			          generators.end())) {
+				continue;
+			}
+			rows = &item->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable();
+		}
+		names.emplace_back("__spark_generated" + to_string(local + names.size()));
+		// (a row as one struct column)
+		vector<ExprPtr> list;
+		list.push_back(std::move(*rows));
+		below->select_list.push_back(make_uniq<FunctionExpression>(Identifier("unnest"), std::move(list)));
+		below->select_list.back()->SetAlias(names.back());
+		vector<ExprPtr> row;
+		row.push_back(make_uniq<ColumnRefExpression>(names.back()));
+		auto alias = item->GetAlias();
+		item = make_uniq<FunctionExpression>(Identifier("unnest"), std::move(row));
+		item->SetAlias(alias);
+	}
+	auto statement = make_uniq<SelectStatement>();
+	below->from_table = make_uniq<EmptyTableRef>();
+	statement->node = std::move(below);
+	unique_ptr<TableRef> generated = make_uniq<SubqueryRef>(std::move(statement), Identifier("__spark_generated"));
+	SparkMarkWrittenLateral(*generated);
+	ExcludeHelperColumns(node, names);
+	if (!node.from_table || node.from_table->type == TableReferenceType::EMPTY_FROM) {
+		node.from_table = std::move(generated);
+		return;
+	}
+	auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+	join->left = std::move(node.from_table);
+	join->right = std::move(generated);
+	node.from_table = std::move(join);
+}
+
 //! ORDER BY of a query block whose grouping moved below its nested windows (GroupBelowWindows)
 void LiftGroupedOrderBy(SelectNode &node) {
 	if (node.modifiers.empty()) {
@@ -8518,6 +8665,203 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
+//! The offset with the opposite sign; its alias tells how it was written (SPARK_NEGATED_BOUND, SPARK_MINUS_BOUND)
+static void NegateOffset(ExprPtr &offset) {
+	if (offset->GetExpressionClass() == ExpressionClass::CONSTANT) {
+		auto text = offset->ToString();
+		offset = ConstantExpression::Number(StringUtil::StartsWith(text, "-") ? text.substr(1) : "-" + text);
+	} else if (NamedCall(*offset, "negative", 1)) {
+		offset = offset->Cast<FunctionExpression>().GetArguments()[0].GetExpression().Copy();
+		offset->SetAlias(SPARK_MINUS_BOUND);
+		return;
+	} else {
+		offset = SparkCall("negative", std::move(offset));
+	}
+	offset->SetAlias(SPARK_NEGATED_BOUND);
+}
+
+//! An interval offset written negative: INTERVAL '-1' DAY, -INTERVAL '1' DAY (the literal's text is the first constant
+//! of its rewritten form)
+static bool NegativeInterval(const ParsedExpression &offset) {
+	if (auto minus = NamedCall(offset, "negative", 1)) {
+		auto &inner = minus->GetArguments()[0].GetExpression();
+		return NamedCall(inner, "interval_typed", 2) && !NegativeInterval(inner);
+	}
+	if (!NamedCall(offset, "interval_typed", 2)) {
+		return false;
+	}
+	string text;
+	std::function<void(const ParsedExpression &)> find = [&](const ParsedExpression &expr) {
+		if (!text.empty()) {
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+			text = expr.Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, find);
+	};
+	find(offset);
+	StringUtil::Trim(text);
+	return StringUtil::StartsWith(text, "-");
+}
+
+//! The value of a frame offset that is a number (a literal, or integer arithmetic on literals)
+static bool FrameOffsetValue(const ParsedExpression &offset, double &out) {
+	if (offset.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		auto value = offset.Cast<ConstantExpression>().GetLiteral().ToValue();
+		string error;
+		if (value.IsNull() || !value.type().IsNumeric()) {
+			return false;
+		}
+		auto number = value.DefaultTryCastAs(LogicalType::DOUBLE, &error);
+		if (!number || number->IsNull()) {
+			return false;
+		}
+		out = number->GetValue<double>();
+		return true;
+	}
+	string text;
+	int64_t folded;
+	if (offset.GetExpressionClass() != ExpressionClass::FUNCTION || !SparkNameText(offset, text) ||
+	    !FoldIntegerText(text, folded)) {
+		return false;
+	}
+	out = double(folded);
+	return true;
+}
+
+//! The two bounds of a frame, as DuckDB takes them. Spark's bounds are signed offsets (n PRECEDING is -n) compared only
+//! when both are numbers: -1 PRECEDING is 1 FOLLOWING, and a frame such as 1 FOLLOWING AND CURRENT ROW or CURRENT ROW
+//! AND 1 PRECEDING is empty. DuckDB refuses a negative offset and those frames.
+static void NormalizeFrame(vector<WindowBoundaryExpression> &bounds) {
+	bool known[2] = {false, false};
+	double value[2] = {0, 0};
+	for (idx_t i = 0; i < 2; i++) {
+		auto &bound = bounds[i];
+		bool preceding = bound.boundary == WindowBoundary::EXPR_PRECEDING_RANGE;
+		if ((!preceding && bound.boundary != WindowBoundary::EXPR_FOLLOWING_RANGE) || !bound.expr) {
+			continue;
+		}
+		known[i] = FrameOffsetValue(*bound.expr, value[i]);
+		if (known[i] ? value[i] < 0 : NegativeInterval(*bound.expr)) {
+			NegateOffset(bound.expr);
+			bound.boundary = preceding ? WindowBoundary::EXPR_FOLLOWING_RANGE : WindowBoundary::EXPR_PRECEDING_RANGE;
+		}
+		if (preceding) {
+			value[i] = -value[i]; // (the signed offset: a negative one written PRECEDING lies ahead)
+		}
+	}
+	if (known[0] && known[1]) {
+		// (fractions are compared once they have the ORDER BY key's type: range_frame_bounds)
+		if (value[0] > value[1] && std::trunc(value[0]) == value[0] && std::trunc(value[1]) == value[1]) {
+			throw BinderException("[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON] Cannot resolve the "
+			                      "window frame due to data type mismatch: The lower bound of a window frame must be "
+			                      "less than or equal to the upper bound.");
+		}
+		if (value[0] == 0 && value[1] == 0) {
+			bounds[0].boundary = WindowBoundary::EXPR_PRECEDING_RANGE;
+			bounds[1].boundary = WindowBoundary::EXPR_FOLLOWING_RANGE;
+		}
+		return;
+	}
+	auto current_row = [](const WindowBoundaryExpression &bound) {
+		return bound.boundary == WindowBoundary::CURRENT_ROW_RANGE || bound.boundary == WindowBoundary::INVALID;
+	};
+	for (idx_t i = 0; i < 2; i++) {
+		// a bound past the current row on the wrong side: the current row as an offset of 0 on that side
+		auto &bound = bounds[i];
+		auto side = i == 0 ? WindowBoundary::EXPR_FOLLOWING_RANGE : WindowBoundary::EXPR_PRECEDING_RANGE;
+		if (bound.boundary == side && bound.expr && current_row(bounds[1 - i])) {
+			bounds[1 - i].boundary = side;
+			bounds[1 - i].expr = DuckCall("*", bound.expr->Copy(), make_uniq<ConstantExpression>(Literal::Integer(0)));
+			bounds[1 - i].expr->SetAlias(SPARK_CURRENT_ROW_BOUND);
+		}
+	}
+}
+
+vector<WindowBoundaryExpression> BetweenFramePost(PEGTransformer &, ParseResult &pr,
+                                                  vector<WindowBoundaryExpression> bounds, idx_t) {
+	if (bounds.size() == 2) {
+		try {
+			NormalizeFrame(bounds);
+		} catch (BinderException &e) {
+			throw BinderException(pr.GetLocation(), "%s", ErrorData(e).RawMessage());
+		}
+	}
+	return bounds;
+}
+
+//! OVER w, OVER (w): the window w as it is, its frame included (DuckDB refuses to copy a window that has a frame)
+class NamedWindowProcess final : public TransformProcess {
+public:
+	NamedWindowProcess(PEGTransformer &t_p, ParseResult &pr_p) : t(t_p), pr(pr_p) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue>) override {
+		// Parens(Identifier) / Identifier
+		auto &child = AsList(pr).GetChild(0);
+		auto &name = (pr.Name() == "ParensIdentifier" ? Unwrap(AsList(child).GetChild(1)) : Unwrap(child))
+		                 .Cast<IdentifierParseResult>()
+		                 .identifier;
+		unique_ptr<WindowExpression> window;
+		try {
+			window = t.GetWindowClause(name);
+		} catch (ParserException &) {
+			throw ParserException(pr.GetLocation(),
+			                      "[_LEGACY_ERROR_TEMP_1004] Window specification %s is not defined in the WINDOW clause.",
+			                      name.GetIdentifierName());
+		}
+		return TransformStep::Complete(t.MakeResult<unique_ptr<WindowExpression>>(std::move(window)));
+	}
+
+private:
+	PEGTransformer &t;
+	ParseResult &pr;
+};
+
+//! spark_strict: a written frame that is the one DuckDB gives a window without one is marked (StrictWindowFrame)
+unique_ptr<WindowExpression> StrictWindowContentsPost(PEGTransformer &, ParseResult &pr,
+                                                      unique_ptr<WindowExpression> window, idx_t) {
+	if (HasOptional(AsList(pr).GetChild(2)) && window->WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING &&
+	    window->WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE) {
+		window->SetAlias(SPARK_WRITTEN_FRAME);
+	}
+	return window;
+}
+
+//! spark_strict: ResolveWindowFrame's check of a ranking function's frame, which must be the function's own when the
+//! query writes one (_LEGACY_ERROR_TEMP_1036), and lag / lead with DuckDB's default frame written out (1035, the other
+//! frames: OffsetWindowFrame). Without ORDER BY the error is another one.
+void StrictWindowFrame(WindowExpression &window) {
+	bool written = window.GetAlias() == SPARK_WRITTEN_FRAME;
+	if (written) {
+		window.SetAlias(Identifier());
+	}
+	if (!window.GetQualifiedName().Schema().empty() || window.OrderBy().empty()) {
+		return;
+	}
+	auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	if (written && (name == "lag" || name == "lead")) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1035] Cannot specify window frame for %s function.", name);
+	}
+	bool cumulative = name == "cume_dist";
+	if (!cumulative && name != "row_number" && name != "rank" && name != "dense_rank" && name != "percent_rank" &&
+	    name != "ntile") {
+		return;
+	}
+	bool starts = window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING;
+	if (starts && window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE && (!written || cumulative)) {
+		return;
+	}
+	if (starts && window.WindowEnd() == WindowBoundary::CURRENT_ROW_ROWS && !cumulative) {
+		return;
+	}
+	throw BinderException("[_LEGACY_ERROR_TEMP_1036] Window Frame of the function %s must match the required frame "
+	                      "%s BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.",
+	                      name, cumulative ? "RANGE" : "ROWS");
+}
+
 //! SingleFrameExtent <- FrameBound: Spark's ROWS / RANGE n FOLLOWING is BETWEEN n FOLLOWING AND CURRENT ROW, empty for
 //! n > 0 (count 0, NULL values); DuckDB's TransformSingleFrameExtent rejects it. The end bound becomes `n * 0
 //! FOLLOWING` (0, or a zero INTERVAL for an interval offset): empty for n > 0, the current row (or its peers) for
@@ -8542,14 +8886,10 @@ public:
 		}
 		WindowBoundaryExpression end;
 		end.boundary = WindowBoundary::INVALID; // CURRENT ROW once TransformFrameClause knows the framing
-		if (bound->boundary == WindowBoundary::EXPR_FOLLOWING_RANGE && bound->expr) {
-			end.boundary = WindowBoundary::EXPR_FOLLOWING_RANGE;
-			end.expr = DuckCall("*", bound->expr->Copy(), make_uniq<ConstantExpression>(Literal::Integer(0)));
-			end.expr->SetAlias(SPARK_CURRENT_ROW_BOUND);
-		}
 		vector<WindowBoundaryExpression> result;
 		result.push_back(std::move(*bound));
 		result.push_back(std::move(end));
+		NormalizeFrame(result);
 		return TransformStep::Complete(t.MakeResult<vector<WindowBoundaryExpression>>(std::move(result)));
 	}
 
@@ -11029,6 +11369,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
 		PlaceWindowHaving(select, grouping_sets_syntax);
 		LiftNestedWindows(select);
+		CombineGenerators(select);
 	}
 	return statement;
 }
@@ -11649,6 +11990,157 @@ void StrictCheckHavingOrderBy(SelectNode &node) {
 	}
 }
 
+//! spark_strict: the sort keys of a query (ORDER BY, SORT BY, DISTRIBUTE BY's distribute_key) that Spark refuses and
+//! DuckDB computes:
+//! - a window function stays in the Sort (ExtractWindowExpressions looks at projections and aggregates only), even when
+//!   the select list has the same one; its alias is fine
+//! - an aggregate function over a query without aggregates, over DISTINCT, or in DISTRIBUTE BY
+//!   (ResolveAggregateFunctions looks at a Sort or Filter right above an Aggregate)
+//! - a generator
+//! - over SELECT DISTINCT or a set operation, a column the select list does not output (the missing attributes of a
+//!   Sort are not looked up below a Distinct)
+void StrictCheckSortKeys(QueryNode &node) {
+	bool ordered = false, distinct = false;
+	for (auto &modifier : node.modifiers) {
+		ordered = ordered || modifier->type == ResultModifierType::ORDER_MODIFIER;
+		distinct = distinct || (modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
+		                        modifier->Cast<DistinctModifier>().distinct_on_targets.empty());
+	}
+	if (!ordered) {
+		return;
+	}
+	auto unsupported = [](const string &text) {
+		throw BinderException("[UNSUPPORTED_EXPR_FOR_OPERATOR] A query operator contains one or more unsupported "
+		                      "expressions. Consider to rewrite it to avoid window functions, aggregate functions, and "
+		                      "generator functions in the WHERE clause. Invalid expressions: [%s]", text);
+	};
+	auto unresolved = [](const string &column) {
+		throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` cannot "
+		                      "be resolved",
+		                      column);
+	};
+	auto select = node.type == QueryNodeType::SELECT_NODE ? &node.Cast<SelectNode>() : nullptr;
+	bool aggregates = select && (select->having || !select->groups.group_expressions.empty() ||
+	                             !select->groups.grouping_sets.empty());
+	// (a grouping that LiftNestedWindows moved into a derived table)
+	for (auto source = select ? select->from_table.get() : nullptr;
+	     source && source->type == TableReferenceType::SUBQUERY && source->Cast<SubqueryRef>().subquery;) {
+		aggregates = aggregates || source->alias == Identifier("__spark_grouped");
+		auto below = source->Cast<SubqueryRef>().subquery->node.get();
+		source = below && below->type == QueryNodeType::SELECT_NODE ? below->Cast<SelectNode>().from_table.get() : nullptr;
+	}
+	bool windows = false, known = true;
+	unordered_set<string> outputs, columns;
+	// (a set operation has the names of its first query)
+	auto first_query = &node;
+	while (first_query->type == QueryNodeType::SET_OPERATION_NODE &&
+	       !first_query->Cast<SetOperationNode>().children.empty() && first_query->Cast<SetOperationNode>().children[0]) {
+		first_query = first_query->Cast<SetOperationNode>().children[0].get();
+	}
+	auto named = first_query->type == QueryNodeType::SELECT_NODE ? &first_query->Cast<SelectNode>() : nullptr;
+	known = named != nullptr;
+	distinct = distinct || !select;
+	if (named) {
+		std::function<void(const ParsedExpression &)> find_window = [&](const ParsedExpression &expr) {
+			windows = windows || expr.GetExpressionClass() == ExpressionClass::WINDOW;
+			ParsedExpressionIterator::EnumerateChildren(expr, find_window);
+		};
+		for (auto &item : named->select_list) {
+			vector<string> ignored;
+			aggregates = select && (aggregates || FindAggregateCall(*item, ignored));
+			if (select && item->GetExpressionClass() == ExpressionClass::WINDOW) {
+				ParsedExpressionIterator::EnumerateChildren(*item, [&](ParsedExpression &child) {
+					aggregates = aggregates || FindAggregateCall(child, ignored);
+				});
+			}
+			find_window(*item);
+			auto name = KnownOutputName(*item);
+			known = known && item->GetExpressionClass() != ExpressionClass::STAR &&
+			        item->GetExpressionType() != ExpressionType::OPERATOR_UNPACK;
+			outputs.insert(StringUtil::Lower(name));
+			if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			    StringUtil::CIEquals(name, item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName())) {
+				columns.insert(StringUtil::Lower(name)); // (keeps its table's name)
+			}
+		}
+	}
+	std::function<void(ParsedExpression &, bool)> check = [&](ParsedExpression &expr, bool distribute) {
+		vector<string> names;
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::SUBQUERY:
+		case ExpressionClass::LAMBDA:
+			return;
+		case ExpressionClass::WINDOW: {
+			bool found = false;
+			ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+				found = found || FindAggregateCall(child, names);
+			});
+			if (found && windows && !names.empty()) {
+				unresolved(names[0]);
+			}
+			unsupported(expr.ToString());
+			return;
+		}
+		case ExpressionClass::COLUMN_REF: {
+			if (!distinct || !known) {
+				return;
+			}
+			auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+			auto first = StringUtil::Lower(parts[0].GetIdentifierName());
+			auto last = StringUtil::Lower(parts.back().GetIdentifierName());
+			// (x.y: the field y of an output x, or an output column y of the table x)
+			if (outputs.count(first) || (parts.size() > 1 && columns.count(last))) {
+				return;
+			}
+			for (idx_t i = 1; i < parts.size(); i++) {
+				if (columns.count(StringUtil::Lower(parts[i].GetIdentifierName()))) {
+					return;
+				}
+			}
+			unresolved(StringUtil::Join(vector<string> {parts.back().GetIdentifierName()}, "."));
+			return;
+		}
+		case ExpressionClass::FUNCTION: {
+			auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+			distribute = distribute || name == "distribute_key";
+			static const unordered_set<string> GENERATORS = {"explode",  "explode_outer", "posexplode", "posexplode_outer",
+			                                                 "inline",   "inline_outer",  "stack",      "json_tuple",
+			                                                 "unnest"};
+			if (GENERATORS.count(name)) {
+				throw BinderException("[UNSUPPORTED_GENERATOR.OUTSIDE_SELECT] The generator is not supported: outside "
+				                      "the SELECT clause, found: %s.",
+				                      name);
+			}
+			if (IsSparkAggregateName(name) && (!aggregates || distinct || distribute)) {
+				FindAggregateCall(expr, names);
+				if (aggregates && (distribute || distinct)) {
+					for (auto &column : names) {
+						if (!outputs.count(StringUtil::Lower(column))) {
+							unresolved(column);
+						}
+					}
+				}
+				unsupported(expr.ToString());
+			}
+			break;
+		}
+		default:
+			break;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { check(child, distribute); });
+	};
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			if (order.expression) {
+				check(*order.expression, false);
+			}
+		}
+	}
+}
+
 //! spark_strict: Spark resolves an ORDER BY name against the select list, then against the FROM clause. When the
 //! select list has two columns q1.x and q2.x of different FROM tables, x is ambiguous in the FROM clause, and unless
 //! exactly one select-list column is named x, ORDER BY x is UNRESOLVED_COLUMN (DuckDB picks one of them)
@@ -12040,14 +12532,91 @@ void StrictJoinConditions(TableRef &ref) {
 	}
 }
 
+//! spark_strict: a generator inside an expression, and more than one generator over an aggregation
+void StrictCheckGenerators(SelectNode &node) {
+	std::function<void(ParsedExpression &)> nested = [&](ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			if (GeneratorRows(child)) {
+				throw BinderException("[UNSUPPORTED_GENERATOR.NESTED_IN_EXPRESSIONS] The generator is not supported: nested "
+				                      "in expressions \"%s\".",
+				                      expr.ToString());
+			}
+			nested(child);
+		});
+	};
+	// window_time(window) over GROUP BY window(...): not the grouping expression (window.start is its field)
+	auto &groups = node.groups.group_expressions;
+	bool time_window = groups.size() == 1 && groups[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+	                   groups[0]->Cast<ColumnRefExpression>().GetColumnName() == Identifier("window") &&
+	                   node.from_table && node.from_table->type == TableReferenceType::JOIN &&
+	                   StringUtil::StartsWith(node.from_table->Cast<JoinRef>().right->alias.GetIdentifierName(), "__spark_w");
+	for (auto &item : node.select_list) {
+		if (time_window && item->GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    StringUtil::CIEquals(item->Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "window_time")) {
+			throw BinderException("[MISSING_AGGREGATION] The non-aggregating expression \"window\" is based on columns which "
+			                      "are not participating in the GROUP BY clause.");
+		}
+	}
+	idx_t generators = 0;
+	bool aggregate = !node.groups.group_expressions.empty() || !node.groups.grouping_sets.empty() || node.having;
+	for (auto &item : node.select_list) {
+		nested(*item);
+		aggregate = aggregate || ContainsAggregateCall(*item);
+		generators += GeneratorRows(*item) ? 1 : 0;
+	}
+	if (aggregate && generators > 1) {
+		throw BinderException("[UNSUPPORTED_GENERATOR.MULTI_GENERATOR] The generator is not supported: only one generator "
+		                      "allowed per aggregate clause but found %llu.",
+		                      (unsigned long long)generators);
+	}
+}
+
+//! spark_strict: LIMIT / OFFSET of a column. Spark resolves it, then refuses it: IS_UNFOLDABLE; an unknown one is
+//! UNRESOLVED_COLUMN (here: known when the select list has it)
+void StrictCheckLimitColumns(QueryNode &node) {
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type != ResultModifierType::LIMIT_MODIFIER || node.type != QueryNodeType::SELECT_NODE) {
+			continue;
+		}
+		vector<string> names;
+		auto &limit = modifier->Cast<LimitModifier>();
+		for (auto expr : {limit.limit.get(), limit.offset.get()}) {
+			if (expr) {
+				CollectColumnNames(*expr, names);
+			}
+		}
+		for (auto &name : names) {
+			for (auto &item : node.Cast<SelectNode>().select_list) {
+				if (StringUtil::CIEquals(KnownOutputName(*item), name)) {
+					throw BinderException("[INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE] The limit like expression \"%s\" is "
+					                      "invalid. The limit expression must evaluate to a constant value.",
+					                      name);
+				}
+			}
+			throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` cannot "
+			                      "be resolved.",
+			                      name);
+		}
+	}
+}
+
 unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
-		OrderByAllAlias(*statement->node);
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
-		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
+		auto &select = statement->node->Cast<SelectNode>();
+		StrictCheckHavingOrderBy(select);
+		StrictCheckGenerators(select);
+	}
+	if (statement->node) {
+		StrictCheckSortKeys(*statement->node);
+		StrictCheckLimitColumns(*statement->node);
+		OrderByAllAlias(*statement->node); // (its copy of a select item is none the query wrote)
 	}
 	return SelectStatementInternalPost(t, pr, std::move(statement), state);
 }
@@ -13964,6 +14533,63 @@ ExprPtr TrimCallArguments(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_
 	return POST(t, pr, std::move(expr), state);
 }
 
+//! spark_strict: a call of a built-in function with a number of arguments its FunctionRegistry entry does not take, which
+//! Spark reports before it looks at the arguments' types
+static void CheckSparkArgumentCount(const string &name, ParseResult &pr) {
+	static const unordered_map<string, pair<int, int>> ARITY = {
+#include "spark_function_arity.inc"
+	};
+	auto entry = ARITY.find(StringUtil::Lower(name));
+	if (entry == ARITY.end()) {
+		return;
+	}
+	idx_t count = 0;
+	// FunctionExpressionArguments -> Parens(FunctionExpressionArgumentList) -> FunctionArgumentList? -> List
+	auto &parens = AsList(AsList(pr).GetChild(1)).GetChild(0);
+	auto &arguments = AsList(AsList(parens).GetChild(1)).GetChild(1);
+	if (arguments.type == ParseResultType::OPTIONAL && arguments.Cast<OptionalParseResult>().HasResult()) {
+		count = FunctionArgumentSources(pr).size();
+	}
+	auto least = idx_t(entry->second.first);
+	auto most = entry->second.second < 0 ? NumericLimits<idx_t>::Maximum() : idx_t(entry->second.second);
+	if (count >= least && count <= most) {
+		return;
+	}
+	if (HasOptional(AsList(pr).GetChild(2))) {
+		return; // f(...) WITHIN GROUP (...): percentile_cont's and percentile_disc's syntax only (StrictFunctionCallPost)
+	}
+	static const unordered_set<string> UNIT_FORMS = {"dateadd", "date_add", "datediff", "date_diff"};
+	if (count == 3 && UNIT_FORMS.count(entry->first)) {
+		return; // DATEADD(DAY, 1, d): the grammar's datetime unit forms
+	}
+	if (count > 0) {
+		for (auto &item : FunctionArgumentSources(pr)) {
+			vector<string> tokens;
+			CollectTokens(item.get(), tokens, nullptr, true);
+			// f(*) and f(t.*) have one argument per column; named arguments are PositionalArguments' to check
+			if (tokens.empty() || tokens.back() == "*" ||
+			    (tokens.size() > 2 && (tokens[1] == "=>" || tokens[1] == ":="))) {
+				return;
+			}
+		}
+	}
+	string expected;
+	if (entry->second.second < 0) {
+		expected = "> " + to_string(least - 1);
+	} else if (least >= most) {
+		expected = to_string(most);
+	} else {
+		for (idx_t i = least; i <= most; i++) {
+			expected += (i == least ? "[" : ", ") + to_string(i);
+		}
+		expected += "]";
+	}
+	throw BinderException(pr.GetLocation(),
+	                      "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires %s parameters but the actual number is "
+	                      "%llu. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix.",
+	                      entry->first, expected, (unsigned long long)count);
+}
+
 idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 	// FunctionExpression <- FunctionIdentifier ...
 	vector<string> tokens;
@@ -13982,6 +14608,7 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 		if (deferred.depth > 0) {
 			// (inside an expression subquery: reported when the subquery is bound, see RoutineDeferral)
 			try {
+				CheckSparkArgumentCount(tokens[0], pr);
 				CheckSparkFunctionName(tokens[0], location);
 			} catch (BinderException &e) {
 				if (deferred.pending[deferred.depth].empty()) {
@@ -13990,6 +14617,7 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 				}
 			}
 		} else {
+			CheckSparkArgumentCount(tokens[0], pr);
 			CheckSparkFunctionName(tokens[0], location);
 		}
 	}
@@ -14021,6 +14649,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		// DuckDB evaluates both; Spark's analyzer rejects them (the lenient dialect keeps DuckDB's behaviour)
 		auto &window = expr->Cast<WindowExpression>();
+		StrictWindowFrame(window);
 		ApplyPostfixNullTreatment(t, pr, window, true);
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
 		if ((name == "median" || name == "percentile_cont") && window.GetQualifiedName().Schema().empty() &&
@@ -14627,6 +15256,45 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': Spark SQL does not support "
 			                      "recursive CTEs (WITH RECURSIVE)",
 			                      tokens.empty() ? string("RECURSIVE") : tokens[0]);
+		}
+	});
+	// windowSpec: a name, (name), or partition, order and ROWS / RANGE frame; no window built on a named one, no
+	// EXCLUDE, no GROUPS
+	HookRule<unique_ptr<WindowExpression>, StrictWindowContentsPost>(g, "WindowFrameContents");
+	GuardRule(g, "WindowFrameNameContents <- BaseWindowName? WindowFrameContents", [](ParseResult &pr) {
+		if (HasOptional(AsList(pr).GetChild(0))) {
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error in a window specification: a named window takes no "
+			                      "further clauses");
+		}
+	});
+	RejectRule(g, "WindowExcludeClause <- 'EXCLUDE' WindowExcludeElement", "Spark SQL has no EXCLUDE in a window frame");
+	RejectRule(g, "GroupsFraming <- 'GROUPS'", "Spark SQL window frames are ROWS or RANGE");
+	RejectRule(g, "FetchClause <- FetchClauseWithoutValue / FetchClauseWithValue", "Spark SQL has no FETCH clause");
+	GuardRule(g, "FromSelectClause <- FromClause SelectClause?", [](ParseResult &pr) {
+		if (!HasOptional(AsList(pr).GetChild(1))) {
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near end of input: Spark SQL needs a SELECT after "
+			                      "FROM");
+		}
+	});
+	GuardRule(g, "OffsetLimitClause <- OffsetClause LimitClause?", [](ParseResult &pr) {
+		if (HasOptional(AsList(pr).GetChild(1))) {
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near 'LIMIT': OFFSET comes after LIMIT");
+		}
+	});
+	GuardRule(g, "UnpivotTargetList <- Parens(TargetList)", [](ParseResult &pr) {
+		vector<string> tokens;
+		CollectTokens(pr, tokens, nullptr, true);
+		for (idx_t i = 1; i < tokens.size(); i++) {
+			if (StringUtil::CIEquals(tokens[i - 1], "AS") && !tokens[i].empty() && tokens[i][0] == '\'') {
+				throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", tokens[i]);
+			}
+		}
+	});
+	GuardRule(g, "DistinctOn <- 'DISTINCT' DistinctOnTargets?", [](ParseResult &pr) {
+		if (HasOptional(AsList(pr).GetChild(1))) {
+			// (a call of a function `on`)
+			throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `on` on search path [`system`.`builtin`, "
+			                      "`system`.`session`, `spark_catalog`.`default`].");
 		}
 	});
 	// UNION / INTERSECT / EXCEPT ... BY NAME is not Spark 3.5 syntax
@@ -15497,6 +16165,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSetTimeZoneLocal <- 'SET' 'TIME' 'ZONE' 'LOCAL'", SetTimeZoneLocalProcess},
 	    {"SpAlterAddColumns <- 'ALTER' 'TABLE' IfExists? BaseTableName AddColumn SpMoreAddColumn+",
 	     AlterAddColumnsProcess},
+	    {"SpAlterAddCommented <- 'ALTER' 'TABLE' IfExists? BaseTableName AddColumn SpMoreAddColumn* SpAddedComment+",
+	     AlterAddColumnsProcess},
+	    {"SpAddedComment <- '~~SPARK_ADDED_COMMENT~~' StringLiteral StringLiteral", nullptr},
 	    {"SpMoreAddColumn <- ',' AddColumn", nullptr},
 	    {"SpMultiInsert <- (SpMultiInsertInsert / SpMultiInsertDelete)+", MultiInsertProcess},
 	    {"SpMultiInsertInsert <- '~~SPARK_MULTI_INSERT~~' InsertStatement", nullptr},
@@ -15545,6 +16216,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("Statement", "SpResetConf");
 	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
 	g.PrependChoice("Statement", "SpAlterAddColumns");
+	g.PrependChoice("Statement", "SpAlterAddCommented");
 	g.PrependChoice("Statement", "SpMultiInsert");
 	g.PrependChoice("CreateStatementVariation", "SpMetaCreate");
 	g.PrependChoice("Statement", "SpCommand");
@@ -15593,6 +16265,15 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<WindowBoundaryExpression, FrameExpressionPost>(g, "FrameExpression");
+	HookRule<vector<WindowBoundaryExpression>, BetweenFramePost>(g, "BetweenFrameExtent");
+	for (auto name : {"ParensIdentifier", "IdentifierWindowFrame"}) {
+		g.SetTransformProcess(
+		    name,
+		    [](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+			    return t.MakeProcess<NamedWindowProcess>(t, pr);
+		    },
+		    false);
+	}
 	{
 		auto rule = g.GetRule("FrameClause");
 		if (!rule || !rule->transform_process) {

@@ -27,6 +27,15 @@
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_drop.hpp"
+#include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/qualified_name.hpp"
@@ -477,6 +486,11 @@ string SparkDatabaseName(const string &schema);
 
 static void CheckLocationCreate(Binder &binder, ClientContext &context, LogicalCreateTable &create) {
 	auto &info = create.info->Base();
+	auto all_partitions = info.tags.find("spark.partition_columns");
+	if (all_partitions != info.tags.end() &&
+	    SparkMetaList(all_partitions->second).size() == info.Cast<CreateTableInfo>().columns.LogicalColumnCount()) {
+		throw BinderException("[ALL_PARTITION_COLUMNS_NOT_ALLOWED] Cannot use all columns for partition columns.");
+	}
 	auto provider = info.tags.find("spark.provider");
 	if (provider != info.tags.end()) {
 		auto format = SparkTableFormat(info.tags);
@@ -604,6 +618,250 @@ static void ReplaceLocationScan(Binder &binder, ClientContext &context, unique_p
 	plan = std::move(projection);
 }
 
+//===----------------------------------------------------------------------===//
+// ALTER TABLE t ADD COLUMNS of a partitioned table
+//===----------------------------------------------------------------------===//
+
+//! Spark adds the columns before the partition columns, which stay the last ones (AlterTableAddColumnsCommand); DuckDB
+//! appends them. After DuckDB's own ALTER each partition column is moved behind the new column: added under another
+//! name, filled from the old one (ALTER ... TYPE ... USING), the old one dropped and its name, default, NOT NULL and
+//! comment given to the new one. One statement, so all of it or nothing.
+static void AddColumnBeforePartitions(ClientContext &context, AlterInfo &info) {
+	auto &name = info.GetQualifiedName();
+	auto &catalog = Catalog::GetCatalog(context, name.Catalog());
+	catalog.Alter(context, info);
+	auto lookup = [&]() {
+		return Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+	};
+	auto entry = lookup();
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+		return;
+	}
+	auto partitions = SparkMetaList(SparkTag(*entry, "spark.partition_columns"));
+	auto &table = entry->Cast<TableCatalogEntry>();
+	auto &columns = table.GetColumns();
+	auto count = columns.LogicalColumnCount();
+	if (partitions.empty() || count <= partitions.size() ||
+	    !StringUtil::CIEquals(columns.GetColumn(LogicalIndex(count - 1 - partitions.size())).Name().GetIdentifierName(),
+	                          partitions[0])) {
+		return; // (no column was added: IF NOT EXISTS)
+	}
+	for (auto &constraint : table.GetConstraints()) {
+		if (constraint->type != ConstraintType::NOT_NULL) {
+			return; // a constraint DuckDB's own syntax made: its columns cannot be dropped
+		}
+	}
+	struct Partition {
+		ColumnDefinition column;
+		bool not_null;
+	};
+	vector<Partition> moved;
+	for (auto &partition : partitions) {
+		auto &column = columns.GetColumn(Identifier(partition));
+		bool not_null = false;
+		for (auto &constraint : table.GetConstraints()) {
+			not_null = not_null || constraint->Cast<NotNullConstraint>().index == column.Logical();
+		}
+		moved.push_back(Partition {column.Copy(), not_null});
+	}
+	AlterEntryData data(name, OnEntryNotFound::THROW_EXCEPTION);
+	auto alter = [&](AlterInfo &step) {
+		catalog.Alter(context, step);
+	};
+	for (auto &partition : moved) {
+		auto column = partition.column.Name();
+		Identifier fresh("__spark_partition_" + column.GetIdentifierName());
+		AddColumnInfo add(data, ColumnDefinition(fresh, partition.column.Type()), false, AddColumnConstraints());
+		alter(add);
+		ChangeColumnTypeInfo fill(data, {fresh}, partition.column.Type(), make_uniq<ColumnRefExpression>(column));
+		alter(fill);
+		RemoveColumnInfo remove(data, column.GetIdentifierName(), false, false);
+		alter(remove);
+		RenameColumnInfo rename(data, fresh, column);
+		alter(rename);
+		if (partition.column.HasDefaultValue()) {
+			SetDefaultInfo set_default(data, {column}, partition.column.DefaultValue().Copy());
+			alter(set_default);
+		}
+		if (partition.not_null) {
+			SetNotNullInfo not_null(data, {column});
+			alter(not_null);
+		}
+		if (!partition.column.Comment().IsNull()) {
+			SetColumnCommentInfo comment(name, column, partition.column.Comment(), OnEntryNotFound::THROW_EXCEPTION);
+			comment.catalog_entry_type = CatalogType::TABLE_ENTRY;
+			alter(comment);
+		}
+	}
+}
+
+class PhysicalSparkAddColumn : public PhysicalOperator {
+public:
+	PhysicalSparkAddColumn(PhysicalPlan &plan, unique_ptr<AlterInfo> info)
+	    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 1), info(std::move(info)) {
+	}
+
+	unique_ptr<AlterInfo> info;
+
+	string GetName() const override {
+		return "SPARK_ADD_COLUMN";
+	}
+	bool IsSource() const override {
+		return true;
+	}
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &, OperatorSourceInput &) const override {
+		AddColumnBeforePartitions(context.client, *info);
+		return SourceResultType::FINISHED;
+	}
+};
+
+class LogicalSparkAddColumn : public LogicalExtensionOperator {
+public:
+	explicit LogicalSparkAddColumn(unique_ptr<AlterInfo> info) : info(std::move(info)) {
+	}
+
+	unique_ptr<AlterInfo> info;
+
+	string GetExtensionName() const override {
+		return "spark_dialect";
+	}
+	string GetName() const override {
+		return "SPARK_ADD_COLUMN";
+	}
+	idx_t EstimateCardinality(ClientContext &) override {
+		return 1;
+	}
+	PhysicalOperator &CreatePlan(ClientContext &, PhysicalPlanGenerator &planner) override {
+		return planner.Make<PhysicalSparkAddColumn>(info->Copy());
+	}
+
+protected:
+	void ResolveTypes() override {
+		types = {LogicalType::BOOLEAN};
+	}
+};
+
+static bool AddsToPartitionedTable(ClientContext &context, AlterInfo &info) {
+	if (info.type != AlterType::ALTER_TABLE ||
+	    info.Cast<AlterTableInfo>().alter_table_type != AlterTableType::ADD_COLUMN) {
+		return false;
+	}
+	auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, info.GetQualifiedName()),
+	                               OnEntryNotFound::RETURN_NULL);
+	return entry && entry->type == CatalogType::TABLE_ENTRY && SparkHasTag(*entry, "spark.partition_columns");
+}
+
+//! CREATE / DROP / ALTER ... ADD COLUMN that DuckDB refuses when it runs the statement: Spark's error of the same case
+static void CheckExistingEntries(ClientContext &context, LogicalOperator &plan) {
+	auto create = [&](SchemaCatalogEntry &schema, CreateInfo &info) {
+		if (info.on_conflict != OnCreateConflict::ERROR_ON_CONFLICT) {
+			return;
+		}
+		auto &name = info.GetQualifiedName().Name();
+		auto entry = schema.GetEntry(schema.ParentCatalog().GetCatalogTransaction(context), CatalogType::TABLE_ENTRY, name);
+		if (entry) {
+			if (!info.temporary && info.type == CatalogType::VIEW_ENTRY && entry->type == CatalogType::TABLE_ENTRY) {
+				throw CatalogException("[_LEGACY_ERROR_TEMP_1278] `%s` is not a view.", name.GetIdentifierName());
+			}
+			throw CatalogException("[%s] Cannot create table or view `%s` because it already exists. Choose a different "
+			                       "name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate "
+			                       "pre-existing objects.",
+			                       info.temporary && info.type == CatalogType::VIEW_ENTRY
+			                           ? "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS"
+			                           : "TABLE_OR_VIEW_ALREADY_EXISTS",
+			                       name.GetIdentifierName());
+		}
+	};
+	//! (a schema of the current catalog)
+	auto find_schema = [&](const QualifiedName &name) -> optional_ptr<SchemaCatalogEntry> {
+		if (!name.Catalog().empty() && name.Catalog() != DatabaseManager::GetDefaultDatabase(context)) {
+			return nullptr;
+		}
+		CatalogEntryRetriever retriever(context);
+		return Catalog::GetSchema(retriever, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(name.Schema())),
+		                          OnEntryNotFound::RETURN_NULL);
+	};
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+		create(plan.Cast<LogicalCreateTable>().schema, plan.Cast<LogicalCreateTable>().info->Base());
+		break;
+	case LogicalOperatorType::LOGICAL_CREATE_VIEW:
+		if (plan.Cast<LogicalCreate>().schema) {
+			create(*plan.Cast<LogicalCreate>().schema, *plan.Cast<LogicalCreate>().info);
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_CREATE_SCHEMA: {
+		auto &info = *plan.Cast<LogicalCreate>().info;
+		if (info.on_conflict == OnCreateConflict::ERROR_ON_CONFLICT && find_schema(info.GetQualifiedName())) {
+			throw CatalogException("[SCHEMA_ALREADY_EXISTS] Cannot create schema `%s` because it already exists. Choose a "
+			                       "different name, drop the existing schema, or add the IF NOT EXISTS clause to tolerate "
+			                       "pre-existing schema.",
+			                       info.GetQualifiedName().Schema().GetIdentifierName());
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_DROP: {
+		auto parse_info = plan.Cast<LogicalDrop>().info.get();
+		if (!parse_info || parse_info->info_type != ParseInfoType::DROP_INFO) {
+			break;
+		}
+		auto &info = parse_info->Cast<DropInfo>();
+		auto &name = info.GetQualifiedName();
+		if (info.type == CatalogType::TABLE_ENTRY || info.type == CatalogType::VIEW_ENTRY) {
+			auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name),
+			                               OnEntryNotFound::RETURN_NULL);
+			if (entry && entry->type != info.type &&
+			    (entry->type == CatalogType::TABLE_ENTRY || entry->type == CatalogType::VIEW_ENTRY)) {
+				bool view = entry->type == CatalogType::VIEW_ENTRY;
+				throw CatalogException("[WRONG_COMMAND_FOR_OBJECT_TYPE] The operation DROP %s requires a %s. But %s is a %s. "
+				                       "Use DROP %s instead.",
+				                       view ? "TABLE" : "VIEW", view ? "TABLE" : "VIEW", name.Name().GetIdentifierName(),
+				                       view ? "VIEW" : "TABLE", view ? "VIEW" : "TABLE");
+			}
+		} else if (info.type == CatalogType::SCHEMA_ENTRY && !info.cascade) {
+			// (the schema is the last part of DROP's name)
+			auto &schema = name.Name().empty() ? name.Schema() : name.Name();
+			auto entry = find_schema(QualifiedName(Identifier(), schema, Identifier()));
+			bool current = name.Catalog().empty() || name.Catalog() == DatabaseManager::GetDefaultDatabase(context);
+			if (!entry && current && info.if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+				throw CatalogException("[SCHEMA_NOT_FOUND] The schema `%s` cannot be found. Verify the spelling and "
+				                       "correctness of the schema and catalog.",
+				                       schema.GetIdentifierName());
+			}
+			bool found = false;
+			if (entry) {
+				entry->Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &) { found = true; });
+			}
+			if (found) {
+				throw CatalogException("[SCHEMA_NOT_EMPTY] Cannot drop a schema `%s` because it contains objects. Use DROP "
+				                       "SCHEMA ... CASCADE to drop the schema and all its objects.",
+				                       entry->name.GetIdentifierName());
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_ALTER: {
+		auto &info = *plan.Cast<LogicalAlter>().info;
+		if (info.type != AlterType::ALTER_TABLE ||
+		    info.Cast<AlterTableInfo>().alter_table_type != AlterTableType::ADD_COLUMN ||
+		    info.Cast<AddColumnInfo>().if_column_not_exists) {
+			break;
+		}
+		auto &column = info.Cast<AddColumnInfo>().new_column.Name();
+		auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, info.GetQualifiedName()),
+		                               OnEntryNotFound::RETURN_NULL);
+		if (entry && entry->type == CatalogType::TABLE_ENTRY && entry->Cast<TableCatalogEntry>().ColumnExists(column)) {
+			throw CatalogException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another name "
+			                       "or rename the existing column.",
+			                       column.GetIdentifierName());
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
 static constexpr const char *DROPPED_PARTITION = "__spark_dropped_partition";
 
 static bool ReadsTable(LogicalOperator &plan, TableCatalogEntry &table) {
@@ -669,6 +927,7 @@ void SparkCreateFromFiles(ClientContext &context, CreateTableInfo &table) {
 }
 
 void SparkCheckLocationPlan(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> &plan) {
+	CheckExistingEntries(context, *plan);
 	switch (plan->type) {
 	case LogicalOperatorType::LOGICAL_GET:
 		ReplaceLocationScan(binder, context, plan);
@@ -743,6 +1002,11 @@ void SparkCheckLocationPlan(Binder &binder, ClientContext &context, unique_ptr<L
 	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
 		CheckLocationCreate(binder, context, plan->Cast<LogicalCreateTable>());
 		break;
+	case LogicalOperatorType::LOGICAL_ALTER:
+		if (AddsToPartitionedTable(context, *plan->Cast<LogicalAlter>().info)) {
+			plan = make_uniq<LogicalSparkAddColumn>(std::move(plan->Cast<LogicalAlter>().info));
+		}
+		return;
 	default:
 		break;
 	}

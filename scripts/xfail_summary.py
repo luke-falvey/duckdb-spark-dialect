@@ -208,6 +208,15 @@ def main():
               "giving whatever memory holds (a NULL in args_sweep seed 9160) or a JVM crash (SIGSEGV, live 3.5.10). "
               "Undefined (D7): the dialect keeps its deterministic out-of-range answer (spark_strict: the unclassified "
               "ArrayIndexOutOfBoundsException). Fuzzer known differences, lenient and strict entries.",
+              "- The comment of a struct field inside a column type (`STRUCT<a: INT COMMENT 'x'>`) is not kept: a DuckDB "
+              "struct type has no place for it. Only SHOW CREATE TABLE shows it in Spark.",
+              "- A constant date pattern that is invalid, over a table without rows: Spark raises when whole-stage code "
+              "generation builds the formatter, and does not without it (codegen-dependent, D7); the dialect gives no rows.",
+              "- `date_part(NULL, x)` with `x` no date, timestamp or interval: Spark answers NULL without a look at `x`; "
+              "spark_strict rejects its type.",
+              "- Under ANSI, `s = 12 AND id = 1` where the first condition can raise and the second is one Spark pushes to "
+              "Parquet: Spark raises for a row the second would drop, unless the file's statistics skip it first; the "
+              "dialect drops the row first, as a file whose row groups hold few values would.",
               "- `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a "
               "NullPointerException (over `range()` or a table), its interpreted path (VALUES) and a folded literal give "
               "NULL; codegen-dependent (D7), the dialect answers NULL. Fuzzer known difference.",

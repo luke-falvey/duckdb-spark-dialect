@@ -1926,6 +1926,7 @@ private:
 			QuoteName(ts, i); // (CAST(from AS INT))
 			return;
 		}
+		// (ORDER BY or DESC: `or` is the column)
 		// a subscript of a column named like a word an operand follows (by[0]): Spark has no array literal. The lenient
 		// dialect keeps DuckDB's, written apart (SELECT DISTINCT [1])
 		static const case_insensitive_set_t SUBSCRIPTED = {"RETURN", "QUALIFY", "OVER", "WINDOW"};
@@ -1934,7 +1935,9 @@ private:
 		               (strict || t.offset + t.length == ts[i + 1].offset);
 		bool subscript = operand && (bracket || (IsWord(t, "AS") && (OpAt(ts, i + 1, "[") || OpAt(ts, i + 1, "."))));
 		bool summarize = (IsWord(t, "SUMMARIZE") || IsWord(t, "DESCRIBE") || (IsWord(t, "SHOW") && operand) ||
-		                  (IsWord(t, "DESC") && operand && !WordAt(ts, i - 1, "ALL") && !WordAt(ts, i - 1, "BY"))) &&
+		                  (IsWord(t, "DESC") && operand && !WordAt(ts, i - 1, "ALL") && !WordAt(ts, i - 1, "BY") &&
+		                   !(i > 1 && (WordAt(ts, i - 2, "BY") || OpAt(ts, i - 2, ",")) &&
+		                     (WordAt(ts, i - 1, "OR") || WordAt(ts, i - 1, "AND"))))) &&
 		                 i > 0 && !IsName(i + 1) &&
 		                 !(i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL);
 		if (level.place != Place::RELATION && (subscript || summarize)) {
@@ -2336,7 +2339,7 @@ string SpecialDatetimeValue(const string &literal, char kind) {
 	}
 }
 
-void RewriteLiterals(Tokens &ts) {
+void RewriteLiterals(Tokens &ts, bool strict) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		auto &t = ts[i];
 		// X'hex' (one token): an odd number of digits gets a leading 0, as Spark's parser pads it (DuckDB rejects it)
@@ -2610,6 +2613,12 @@ void RewriteLiterals(Tokens &ts) {
 		}
 		if (a.type == TokenType::STRING_LITERAL && b.type == TokenType::STRING_LITERAL && !a.text.empty() &&
 		    !b.text.empty() && a.text[0] == '\'' && b.text[0] == '\'') {
+			if (strict && i > 1 && WordAt(ts, i - 1, "COMMENT") &&
+			    (WordAt(ts, 0, "CREATE") || WordAt(ts, 0, "REPLACE") || WordAt(ts, 0, "ALTER"))) {
+				// (commentSpec: one string)
+				throw ParserException(QueryLocation(b.offset, b.length), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'",
+				                      b.text);
+			}
 			auto merged = a.text.substr(0, a.text.size() - 1) + b.text.substr(1);
 			auto offset = a.offset;
 			auto length = b.offset + b.length - a.offset;
@@ -3127,33 +3136,118 @@ bool IsGenerator(const string &name) {
 }
 
 //! A window specification's Hive clauses (OVER (DISTRIBUTE BY a SORT BY b), OVER (CLUSTER BY a), also in a named
-//! WINDOW): PARTITION BY / ORDER BY (CLUSTER BY: PARTITION BY). Done before the query-level SORT / CLUSTER / DISTRIBUTE BY rewrites, which mean
-//! something else outside a window.
-void RewriteWindowSpecs(Tokens &ts) {
-	for (idx_t i = 0; i + 1 < ts.size(); i++) {
-		bool over = WordAt(ts, i, "OVER") && OpAt(ts, i + 1, "(");
-		bool named = WordAt(ts, i, "AS") && OpAt(ts, i + 1, "(") && i >= 2 && WordAt(ts, i - 2, "WINDOW");
-		if (!over && !named) {
+//! WINDOW): PARTITION BY / ORDER BY (CLUSTER BY: PARTITION BY). `open`: its parenthesis.
+static void RewriteWindowSpec(Tokens &ts, idx_t open) {
+	auto close = SkipParens(ts, open);
+	for (idx_t k = open + 1; k + 1 < close; k++) {
+		if (IsOp(ts[k], "(")) {
+			k = SkipParens(ts, k) - 1;
 			continue;
 		}
-		auto close = SkipParens(ts, i + 1);
-		for (idx_t k = i + 2; k + 1 < close; k++) {
-			if (IsOp(ts[k], "(")) {
-				k = SkipParens(ts, k) - 1;
-				continue;
-			}
-			if (WordAt(ts, k, "DISTRIBUTE") && WordAt(ts, k + 1, "BY")) {
-				ts[k] = MatcherToken("PARTITION", ts[k].offset, TokenType::KEYWORD);
-			} else if (WordAt(ts, k, "SORT") && WordAt(ts, k + 1, "BY")) {
-				ts[k] = MatcherToken("ORDER", ts[k].offset, TokenType::KEYWORD);
-			} else if (WordAt(ts, k, "CLUSTER") && WordAt(ts, k + 1, "BY")) {
-				// CLUSTER BY x: PARTITION BY x only (AstBuilder.visitWindowDef: no order, so a ranking or offset
-				// function over it is not ordered)
-				ts[k] = MatcherToken("PARTITION", ts[k].offset, TokenType::KEYWORD);
-			}
+		if (WordAt(ts, k, "DISTRIBUTE") && WordAt(ts, k + 1, "BY")) {
+			ts[k] = MatcherToken("PARTITION", ts[k].offset, TokenType::KEYWORD);
+		} else if (WordAt(ts, k, "SORT") && WordAt(ts, k + 1, "BY")) {
+			ts[k] = MatcherToken("ORDER", ts[k].offset, TokenType::KEYWORD);
+		} else if (WordAt(ts, k, "CLUSTER") && WordAt(ts, k + 1, "BY")) {
+			// CLUSTER BY x: PARTITION BY x only (AstBuilder.visitWindowDef: no order, so a ranking or offset
+			// function over it is not ordered)
+			ts[k] = MatcherToken("PARTITION", ts[k].offset, TokenType::KEYWORD);
 		}
 	}
 }
+
+static bool IsNameToken(const MatcherToken &t);
+
+//! The WINDOW clause at ts[w]. A definition that names another window (w2 AS w, w2 AS (w)), defined before or after it,
+//! becomes that one's specification: AstBuilder.withWindowClause, which looks a name up as written (the lenient dialect
+//! also in another case) and refuses one that is itself such a reference (the lenient dialect follows it).
+static void RewriteWindowDefinitions(Tokens &ts, idx_t w, bool strict) {
+	struct Definition {
+		string name;
+		idx_t start, end; // the tokens after AS
+		optional_idx reference;
+	};
+	vector<Definition> definitions;
+	bool references = false;
+	idx_t k = w + 1;
+	while (k + 2 < ts.size() && IsNameToken(ts[k]) && WordAt(ts, k + 1, "AS")) {
+		Definition definition;
+		definition.name = LiteralText(ts[k]);
+		definition.start = k + 2;
+		if (OpAt(ts, k + 2, "(")) {
+			RewriteWindowSpec(ts, k + 2);
+			definition.end = SkipParens(ts, k + 2);
+			if (definition.end == k + 5 && IsNameToken(ts[k + 3])) {
+				definition.reference = k + 3;
+			}
+		} else if (IsNameToken(ts[k + 2])) {
+			definition.end = k + 3;
+			definition.reference = k + 2;
+		} else {
+			return;
+		}
+		references = references || definition.reference.IsValid();
+		k = definition.end;
+		definitions.push_back(std::move(definition));
+		if (!OpAt(ts, k, ",")) {
+			break;
+		}
+		k++;
+	}
+	if (!references) {
+		return;
+	}
+	auto find = [&](const string &name) -> optional_idx {
+		for (idx_t pass = 0; pass < (strict ? 1 : 2); pass++) {
+			for (idx_t d = 0; d < definitions.size(); d++) {
+				if (pass == 0 ? definitions[d].name == name : StringUtil::CIEquals(definitions[d].name, name)) {
+					return d;
+				}
+			}
+		}
+		return optional_idx();
+	};
+	vector<Tokens> specs;
+	for (auto &definition : definitions) {
+		auto target = &definition;
+		for (idx_t steps = 0; target->reference.IsValid(); steps++) {
+			auto &token = ts[target->reference.GetIndex()];
+			auto found = find(LiteralText(token));
+			if (!found.IsValid()) {
+				throw ParserException(QueryLocation(token.offset, token.text.size()),
+				                      "[INVALID_SQL_SYNTAX.UNRESOLVED_WINDOW_REFERENCE] Invalid SQL syntax: Cannot "
+				                      "resolve window reference `%s`.",
+				                      LiteralText(token));
+			}
+			target = &definitions[found.GetIndex()];
+			if (target->reference.IsValid() && (strict || steps > definitions.size())) {
+				throw ParserException(QueryLocation(token.offset, token.text.size()),
+				                      "[INVALID_SQL_SYNTAX.INVALID_WINDOW_REFERENCE] Invalid SQL syntax: Window "
+				                      "reference `%s` is not a window specification.",
+				                      LiteralText(token));
+			}
+		}
+		specs.emplace_back(ts.begin() + NumericCast<int64_t>(target->start), ts.begin() + NumericCast<int64_t>(target->end));
+	}
+	for (idx_t d = definitions.size(); d-- > 0;) {
+		if (definitions[d].reference.IsValid()) {
+			Replace(ts, definitions[d].start, definitions[d].end, std::move(specs[d]));
+		}
+	}
+}
+
+//! Window specifications, before the query-level SORT / CLUSTER / DISTRIBUTE BY rewrites, which mean something else
+//! outside a window
+void RewriteWindowSpecs(Tokens &ts, bool strict) {
+	for (idx_t i = 0; i + 1 < ts.size(); i++) {
+		if (WordAt(ts, i, "OVER") && OpAt(ts, i + 1, "(")) {
+			RewriteWindowSpec(ts, i + 1);
+		} else if (WordAt(ts, i, "WINDOW") && !OpAt(ts, i + 1, "(")) {
+			RewriteWindowDefinitions(ts, i, strict);
+		}
+	}
+}
+
 //! ts[i] (a comma) separates the items of a FROM clause: going back at its parenthesis depth, a FROM comes before
 //! any other clause keyword
 static bool InFromList(const Tokens &ts, idx_t i) {
@@ -3206,7 +3300,7 @@ Tokens RangeFunctionName(const Tokens &ts, idx_t i) {
 void RewriteRangeCalls(Tokens &ts);
 
 void RewriteQueryClauses(Tokens &ts, bool strict) {
-	RewriteWindowSpecs(ts);
+	RewriteWindowSpecs(ts, strict);
 	RewriteRangeCalls(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// the INTERVAL rewrites below leave ts[i] unchanged unless they replace it and continue
@@ -3671,15 +3765,59 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			ts[i] = MatcherToken("EXCEPT", ts[i].offset, TokenType::KEYWORD);
 			continue;
 		}
-		// SORT BY / CLUSTER BY -> ORDER BY ; DISTRIBUTE BY x -> (nothing)
+		// SORT BY / CLUSTER BY -> ORDER BY ; DISTRIBUTE BY x -> ORDER BY distribute_key(x), which only resolves x
+		if ((WordAt(ts, i, "ORDER") || (strict && WordAt(ts, i, "CLUSTER"))) && WordAt(ts, i + 1, "BY")) {
+			auto end = ClauseEnd(ts, i + 2, QUERY_CLAUSES);
+			if (!strict && WordAt(ts, end, "DISTRIBUTE") && WordAt(ts, end + 1, "BY")) {
+				Erase(ts, end, ClauseEnd(ts, end + 2, QUERY_CLAUSES)); // (Spark refuses it)
+			}
+			for (auto word : {"CLUSTER", "DISTRIBUTE", "SORT"}) {
+				if (strict && WordAt(ts, end, word) && WordAt(ts, end + 1, "BY")) {
+					throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+					                      "[UNSUPPORTED_FEATURE.COMBINATION_QUERY_RESULT_CLAUSES] The feature is not "
+					                      "supported: Combination of ORDER BY/SORT BY/DISTRIBUTE BY/CLUSTER BY.");
+				}
+			}
+		}
+		if (strict && WordAt(ts, i, "CLUSTER") && WordAt(ts, i + 1, "BY")) {
+			// a list of expressions, no sort items
+			auto end = ClauseEnd(ts, i + 2, QUERY_CLAUSES);
+			for (auto word : {"ASC", "DESC"}) {
+				if (end > i + 3 && WordAt(ts, end - 1, word)) {
+					throw ParserException(QueryLocation(ts[end - 1].offset, ts[end - 1].text.size()),
+					                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '" + ts[end - 1].text + "'.");
+				}
+			}
+		}
+		if (strict && WordAt(ts, i, "CLUSTER") && WordAt(ts, i + 1, "BY") &&
+		    ClauseEnd(ts, i + 2, QUERY_CLAUSES) > i + 2) {
+			// DISTRIBUTE BY x SORT BY x: x is resolved for both (an aggregate function only in SORT BY)
+			auto end = ClauseEnd(ts, i + 2, QUERY_CLAUSES);
+			auto offset = ts[i].offset;
+			Tokens keys(ts.begin() + NumericCast<int64_t>(i + 2), ts.begin() + NumericCast<int64_t>(end));
+			auto clause = Lex("ORDER BY system . spark . distribute_key (", offset);
+			clause.insert(clause.end(), keys.begin(), keys.end());
+			auto comma = Lex(") ,", offset);
+			clause.insert(clause.end(), comma.begin(), comma.end());
+			Replace(ts, i, i + 2, std::move(clause));
+			i++;
+			continue;
+		}
 		if ((WordAt(ts, i, "SORT") || WordAt(ts, i, "CLUSTER")) && WordAt(ts, i + 1, "BY")) {
 			ts[i] = MatcherToken("ORDER", ts[i].offset, TokenType::KEYWORD);
 			continue;
 		}
 		if (WordAt(ts, i, "DISTRIBUTE") && WordAt(ts, i + 1, "BY")) {
 			auto end = ClauseEnd(ts, i + 2, QUERY_CLAUSES);
-			Erase(ts, i, end);
-			i--;
+			auto offset = ts[i].offset;
+			if (end == i + 2) {
+				continue;
+			}
+			// (a SORT BY that follows goes on with the list)
+			bool sorted = WordAt(ts, end, "SORT") && WordAt(ts, end + 1, "BY");
+			Replace(ts, end, sorted ? end + 2 : end, Lex(sorted ? ") ," : ")", offset));
+			Replace(ts, i, i + 2, Lex("ORDER BY system . spark . distribute_key (", offset));
+			i++;
 			continue;
 		}
 		// GROUP BY a, b WITH ROLLUP|CUBE  ->  GROUP BY ROLLUP (a, b)
@@ -3770,6 +3908,10 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				QuoteName(ts, k);
 				table_alias.push_back(ts[k]);
 				k++;
+			} else if (strict && !WordAt(ts, k, "AS")) {
+				// (the table's name is not optional; AS alone is read as one)
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error: LATERAL VIEW needs a table name");
 			}
 			Tokens columns;
 			bool has_as = WordAt(ts, k, "AS");
@@ -6817,6 +6959,9 @@ static void StrictWindowAndLateral(const Tokens &ts, idx_t i, bool window_word, 
 			auto open = enclosing(i - 1);
 			after_call = open != DConstants::INVALID_INDEX && open > 0 && IsNameToken(ts[open - 1]);
 		}
+		if (OpAt(ts, i + 1, "(") && OpAt(ts, i + 3, ")")) {
+			i++; // OVER (w)
+		}
 		if (!after_call || i + 1 >= ts.size() || !IsNameToken(ts[i + 1]) || OpAt(ts, i + 2, "(")) {
 			return;
 		}
@@ -8970,7 +9115,21 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 		}
 		if (WordAt(ts, name_end, "ADD") && (WordAt(ts, name_end + 1, "COLUMNS") || WordAt(ts, name_end + 1, "COLUMN")) &&
+		    !OpAt(ts, name_end + 2, "(") && !WordAt(ts, name_end + 2, "IF") && ts.size() > name_end + 2) {
+			// ADD COLUMN a INT COMMENT 'x', b INT: as in parentheses
+			bool list = false;
+			for (idx_t k = name_end + 3; k + 1 < ts.size(); k++) {
+				list = list || OpAt(ts, k, ",") ||
+				       (WordAt(ts, k, "COMMENT") && ts[k + 1].type == TokenType::STRING_LITERAL);
+			}
+			if (list) {
+				ts.insert(ts.begin() + NumericCast<int64_t>(name_end + 2), MatcherToken("(", offset, TokenType::OPERATOR));
+				ts.emplace_back(")", offset, TokenType::OPERATOR);
+			}
+		}
+		if (WordAt(ts, name_end, "ADD") && (WordAt(ts, name_end + 1, "COLUMNS") || WordAt(ts, name_end + 1, "COLUMN")) &&
 		    OpAt(ts, name_end + 2, "(")) {
+			Tokens comments;
 			idx_t end = SkipParens(ts, name_end + 2);
 			Tokens result;
 			idx_t col_start = name_end + 3;
@@ -9003,6 +9162,20 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					auto add = Lex("ADD COLUMN", offset);
 					result.insert(result.end(), add.begin(), add.end());
 					Tokens column(ts.begin() + NumericCast<int64_t>(col_start), ts.begin() + NumericCast<int64_t>(k));
+					int64_t type_depth = 0;
+					for (idx_t c = 1; c + 1 < column.size(); c++) {
+						type_depth += IsOp(column[c], "<") || IsOp(column[c], "(")   ? 1
+						              : IsOp(column[c], ">") || IsOp(column[c], ")") ? -1
+						              : IsOp(column[c], ">>")                        ? -2
+						                                                             : 0;
+						if (type_depth <= 0 && WordAt(column, c, "COMMENT") && column[c + 1].type == TokenType::STRING_LITERAL) {
+							comments.emplace_back("~~SPARK_ADDED_COMMENT~~", offset, TokenType::KEYWORD);
+							auto text = Lex(DuckStringLiteral(LiteralText(column[0])) + " " +
+							                    DuckStringLiteral(LiteralText(column[c + 1])),
+							                offset);
+							comments.insert(comments.end(), text.begin(), text.end());
+						}
+					}
 					StripTableOptions(column, 0);
 					// a position (FIRST / AFTER c): a v1 table appends the column whatever it says
 					if (!column.empty() && WordAt(column, column.size() - 1, "FIRST")) {
@@ -9014,6 +9187,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					col_start = k + 1;
 				}
 			}
+			result.insert(result.end(), comments.begin(), comments.end());
 			ts = result;
 			return true;
 		}
@@ -9897,7 +10071,7 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 				// once per statement, on the tokens as written (before literals and grammar forms are rewritten)
 				StrictSparkSyntax(statement);
 			}
-			RewriteLiterals(statement);
+			RewriteLiterals(statement, strict);
 			if (!RewriteStatement(statement, strict)) {
 				RewriteQueryClauses(statement, strict);
 				RewritePivotClauses(statement, strict);

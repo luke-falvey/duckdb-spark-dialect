@@ -1784,6 +1784,8 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	RegisterFallible(loader, count_min_sketch_impl);
 	ScalarFunction to_char_impl(Identifier("to_char_impl"), {varchar, varchar}, varchar, ToCharKernel);
 	to_char_impl.SetBindCallback(ToCharBind);
+	// (a NULL value does not keep Spark from checking the format)
+	to_char_impl.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, to_char_impl);
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("to_number_impl"), {varchar, varchar}, varchar, ToNumberKernel<false>));

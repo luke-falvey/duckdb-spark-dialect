@@ -54,7 +54,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"nvl2", "(a, b, c) AS " S "if_value(" S "null_test_operand(a) IS NOT NULL, b, c)"},
     {"isnull", "(a) AS " S "null_test_operand(a) IS NULL"},
     // 0 (not NULL) when no row is true
-    {"count_if", "(x) AS count(CASE WHEN x THEN true END)"},
+    {"count_if", "(x) AS count(CASE WHEN " S "condition_input(x) THEN true END)"},
     {"isnan", "(a) AS CASE WHEN isnan(" S "as_double(a)) THEN true ELSE false END"},
     {"flatten", "(a) AS " S "spark_call_mark(CASE WHEN list_bool_or(list_transform(" S "flatten_input(a), lambda __l_x: __l_x IS NULL)) THEN NULL ELSE flatten(a) END)"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
@@ -155,7 +155,8 @@ const SparkMacro SPARK_MACROS[] = {
     // conditions; seed 9158)
     {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN rtrim(regexp_replace(to_base64(" S "as_binary(b)), '(.{76})', '\\1' || chr(13) || chr(10), 'g'), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
     {"unhex", "(s) AS TRY(unhex(s))"},
-    {"parse_url", "(u, p) AS " S "parse_url_impl(u, p), (u, p, k) AS " S "parse_url_impl(u, p, k)"},
+    {"parse_url", "(u, p) AS CASE WHEN " S "ansi_flag() THEN " S "parse_url_impl_ansi(u, p) ELSE " S "parse_url_impl(u, p) END, "
+                  "(u, p, k) AS CASE WHEN " S "ansi_flag() THEN " S "parse_url_impl_ansi(u, p, k) ELSE " S "parse_url_impl(u, p, k) END"},
     {"crc32", "(b) AS " S "crc32_impl(" S "as_binary(b))"},
     {"sha", "(b) AS sha1(" S "as_binary(b))"},
     {"sha1", "(b) AS sha1(" S "as_binary(b))"},
@@ -296,7 +297,7 @@ const SparkMacro SPARK_MACROS[] = {
     // make_timestamp under spark.sql.timestampType=TIMESTAMP_NTZ: MakeTimestamp with TIMESTAMP_NTZ ignores the zone
     {"ntz_make_timestamp", "(y, mo, d, h, mi, s) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6)))), "
                            "(y, mo, d, h, mi, s, tz) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6))))"},
-    {"make_date", "(y, m, d) AS " S "make_date_checked(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT))"},
+    {"make_date", "(y, m, d) AS " S "ansi_not_null(" S "make_date_checked(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT)), y, m, d)"},
     // make_dt_interval / make_ym_interval are Spark's INTERVAL DAY TO SECOND / INTERVAL YEAR TO MONTH
     {"make_dt_interval", "() AS " S "interval_typed(INTERVAL 0 SECOND, 'DAY TO SECOND'), (d) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER))), 'DAY TO SECOND'), (d, h) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT))), 'DAY TO SECOND'), "
                          "(d, h, m) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT))), 'DAY TO SECOND'), "
@@ -429,8 +430,8 @@ const SparkMacro SPARK_MACROS[] = {
                         "(i, k, m, p) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), ''::BLOB)), "
                         "(i, k, m, p, a) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), " S "as_binary(a)))"},
     {"count_min_sketch", "(x, e, c, s) AS " S "count_min_sketch_impl(list(x), CAST(e AS DOUBLE), CAST(c AS DOUBLE), CAST(s AS INTEGER))"},
-    {"to_char", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
-    {"to_varchar", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
+    {"to_char", "(x, f) AS " S "to_char_impl(CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE CAST(x AS VARCHAR) END, f)"},
+    {"to_varchar", "(x, f) AS " S "to_char_impl(CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE CAST(x AS VARCHAR) END, f)"},
     {"to_number", "(s, f) AS " S "to_number_value(s, f)"},
     {"try_to_number", "(s, f) AS " S "try_to_number_value(s, f)"},
     {"xpath_double", "(x, p) AS " S "xpath_number_impl(x, p)"},

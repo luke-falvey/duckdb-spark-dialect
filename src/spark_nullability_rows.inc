@@ -21,6 +21,9 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of an integral (Math.multiplyExact raises)"},
     {"kernel:spark_decimal64_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of a decimal (longValueExact raises)"},
     {"kernel:spark_decimal_seconds_to_instant@@", SparkNullRule::CHILDREN, "SecondsToTimestamp of a decimal (longValueExact raises)"},
+    {"generate_series", SparkNullRule::CHILDREN, "Sequence (integers)"},
+    {"kernel:spark_sequence_step", SparkNullRule::CHILDREN, "Sequence's step, checked (raises, never NULL)"},
+    {"kernel:spark_temporal_sequence@@", SparkNullRule::CHILDREN, "Sequence (dates, timestamps)"},
     {"list_concat", SparkNullRule::ANY, "DuckDB's list_concat skips a NULL list"},
     {"array_insert_at", SparkNullRule::NEVER, "ArrayInsert over a non-NULL array and position (its macro's CASE tests both)"},
     // string
@@ -73,7 +76,6 @@ static const SparkNullabilityRow SPARK_NULLABILITY_ROWS[] = {
     {"kernel:spark_atan2", SparkNullRule::CHILDREN, "Atan2"},
     {"kernel:spark_cast_error@@", SparkNullRule::CUSTOM, "Cast (ANSI overflow check: raises)"},
     {"kernel:spark_cast_result", SparkNullRule::CHILDREN, "Cast of a foldable value (an identity)"},
-    {"make_date_checked", SparkNullRule::CHILDREN, "MakeDate (ANSI: raises)"},
     {"kernel:spark_comparator_sort", SparkNullRule::CHILDREN, "ArraySort"},
     {"kernel:spark_date_to_timestamp", SparkNullRule::CUSTOM, "Cast(date, timestamp / timestamp_ntz)"},
     {"kernel:spark_instant_value", SparkNullRule::CHILDREN, "SecondsToTimestamp / MillisToTimestamp / MicrosToTimestamp"},

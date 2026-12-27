@@ -2170,58 +2170,340 @@ void Sha2Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 struct ParsedUrl {
 	bool valid = false;
 	string protocol, authority, userinfo, host, path, query, ref;
-	bool has_query = false, has_ref = false, has_authority = false, has_userinfo = false;
+	bool has_protocol = false, has_path = false, has_query = false, has_ref = false, has_authority = false,
+	     has_userinfo = false, has_host = false;
 };
 
-ParsedUrl ParseUrl(const string &url) {
-	ParsedUrl result;
-	auto scheme_end = url.find(':');
-	if (scheme_end == string::npos || scheme_end == 0) {
+//! A URI reference as java.net.URI(String) reads it: RFC 2396 with its documented deviations (non-ASCII characters are
+//! allowed where an escape is, an authority may be empty before a path, an IPv6 host). `valid` is false where the
+//! constructor raises a URISyntaxException.
+class UriReader {
+public:
+	explicit UriReader(const string &text) : text(text), size(text.size()) {
+	}
+
+	ParsedUrl Read() {
+		ParsedUrl result;
+		result.valid = Reference(result);
 		return result;
 	}
-	for (idx_t i = 0; i < scheme_end; i++) {
-		char c = url[i];
-		if (!(StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '-' || c == '.')) {
-			return result;
+
+private:
+	const string &text;
+	const idx_t size;
+
+	static bool Alnum(char c) {
+		return StringUtil::CharacterIsAlphaNumeric(c);
+	}
+	static bool Among(char c, const char *set) {
+		return c != '\0' && strchr(set, c) != nullptr;
+	}
+	bool At(idx_t p, char c) const {
+		return p < size && text[p] == c;
+	}
+	//! The first of `stop` from p on, or `end`
+	idx_t Until(idx_t p, idx_t end, const char *stop) const {
+		while (p < end && !Among(text[p], stop)) {
+			p++;
 		}
+		return p;
 	}
-	for (auto c : url) {
-		if (c == ' ') {
-			return result;
+	//! The end of the run from p of letters, digits, -_.!~*'() and `more`, escapes and non-ASCII characters. `broken`:
+	//! an escape without two hexadecimal digits
+	idx_t Run(idx_t p, idx_t end, const char *more, bool &broken) const {
+		while (p < end) {
+			char c = text[p];
+			if (Alnum(c) || Among(c, "-_.!~*'()") || Among(c, more)) {
+				p++;
+			} else if (c == '%') {
+				if (p + 3 > end || !StringUtil::CharacterIsHex(text[p + 1]) || !StringUtil::CharacterIsHex(text[p + 2])) {
+					broken = true;
+					return p;
+				}
+				p += 3;
+			} else if (static_cast<unsigned char>(c) >= 0x80) {
+				int length = 0;
+				auto code = Utf8Proc::UTF8ToCodepoint(text.data() + p, length, end - p);
+				bool space = code == 0xA0 || code == 0x1680 || (code >= 0x2000 && code <= 0x200A) || code == 0x2028 ||
+				             code == 0x2029 || code == 0x202F || code == 0x205F || code == 0x3000;
+				if (length <= 0 || code <= 0x9F || space) {
+					return p;
+				}
+				p += idx_t(length);
+			} else {
+				return p;
+			}
 		}
+		return p;
 	}
-	result.protocol = url.substr(0, scheme_end);
-	string rest = url.substr(scheme_end + 1);
-	auto hash = rest.find('#');
-	if (hash != string::npos) {
-		result.ref = rest.substr(hash + 1);
-		result.has_ref = true;
-		rest = rest.substr(0, hash);
+	bool All(idx_t p, idx_t end, const char *more) const {
+		bool broken = false;
+		return Run(p, end, more, broken) == end && !broken;
 	}
-	if (StringUtil::StartsWith(rest, "//")) {
-		rest = rest.substr(2);
-		auto end = rest.find_first_of("/?");
-		result.authority = rest.substr(0, end);
-		result.has_authority = true;
-		rest = end == string::npos ? "" : rest.substr(end);
-		auto at = result.authority.find('@');
-		string hostport = result.authority;
-		if (at != string::npos) {
-			result.userinfo = result.authority.substr(0, at);
-			result.has_userinfo = true;
-			hostport = result.authority.substr(at + 1);
+
+	bool Reference(ParsedUrl &uri) const {
+		static const char *URIC = ";/?:@&=+$,[]";
+		idx_t p = Until(0, size, "/?#:");
+		if (At(p, ':')) {
+			if (p == 0 || !StringUtil::CharacterIsAlpha(text[0])) {
+				return false;
+			}
+			for (idx_t i = 1; i < p; i++) {
+				if (!Alnum(text[i]) && !Among(text[i], "+-.")) {
+					return false;
+				}
+			}
+			uri.protocol = text.substr(0, p);
+			uri.has_protocol = true;
+			p++;
+			if (At(p, '/')) {
+				if (!Hierarchical(uri, p)) {
+					return false;
+				}
+			} else {
+				// opaque (mailto:a@b): no authority, path or query
+				auto end = Until(p, size, "#");
+				if (end == p || !All(p, end, URIC)) {
+					return false;
+				}
+				p = end;
+			}
+		} else {
+			p = 0;
+			if (!Hierarchical(uri, p)) {
+				return false;
+			}
 		}
-		auto colon = hostport.rfind(':');
-		result.host = colon == string::npos ? hostport : hostport.substr(0, colon);
+		if (At(p, '#')) {
+			if (!All(p + 1, size, URIC)) {
+				return false;
+			}
+			uri.ref = text.substr(p + 1);
+			uri.has_ref = true;
+			p = size;
+		}
+		return p == size;
 	}
-	auto q = rest.find('?');
-	if (q != string::npos) {
-		result.query = rest.substr(q + 1);
-		result.has_query = true;
-		rest = rest.substr(0, q);
+
+	bool Hierarchical(ParsedUrl &uri, idx_t &p) const {
+		if (At(p, '/') && At(p + 1, '/')) {
+			p += 2;
+			auto end = Until(p, size, "/?#");
+			if (end > p) {
+				if (!Authority(uri, p, end)) {
+					return false;
+				}
+				p = end;
+			} else if (end == size) {
+				return false;
+			}
+		}
+		auto end = Until(p, size, "?#");
+		if (!All(p, end, ":@&=+$,;/")) {
+			return false;
+		}
+		uri.path = text.substr(p, end - p);
+		uri.has_path = true;
+		p = end;
+		if (At(p, '?')) {
+			end = Until(++p, size, "#");
+			if (!All(p, end, ";/?:@&=+$,[]")) {
+				return false;
+			}
+			uri.query = text.substr(p, end - p);
+			uri.has_query = true;
+			p = end;
+		}
+		return true;
 	}
-	result.path = rest;
-	result.valid = true;
+
+	bool Authority(ParsedUrl &uri, idx_t p, idx_t end) const {
+		// a server ([user@]host[:port]), or else a registry name, which has no host
+		bool broken = false;
+		bool server;
+		if (Until(p, end, "]") < end) {
+			// (an IPv6 address: a scope id follows a '%')
+			idx_t i = p;
+			while (i < end && !broken) {
+				i = Run(i, end, ";:&=+$,@[]", broken);
+				if (broken && text[i] == '%') {
+					broken = false;
+					i++;
+				} else if (i < end) {
+					break;
+				}
+			}
+			server = i == end;
+		} else {
+			server = Run(p, end, ";:&=+$,@[]", broken) == end;
+		}
+		bool name_broken = false;
+		bool registry = Run(p, end, "$,;:@&=+", name_broken) == end;
+		if (broken || name_broken) {
+			if (!server) {
+				return false;
+			}
+			registry = false;
+		}
+		ParsedUrl parts;
+		if (server && Server(parts, p, end)) {
+			uri.userinfo = parts.userinfo;
+			uri.has_userinfo = parts.has_userinfo;
+			uri.host = parts.host;
+			uri.has_host = true;
+		} else if (!registry) {
+			return false;
+		}
+		uri.authority = text.substr(p, end - p);
+		uri.has_authority = true;
+		return true;
+	}
+
+	bool Server(ParsedUrl &uri, idx_t p, idx_t end) const {
+		auto at = Until(p, end, "@");
+		if (at < end) {
+			if (!All(p, at, ";:&=+$,")) {
+				return false;
+			}
+			uri.userinfo = text.substr(p, at - p);
+			uri.has_userinfo = true;
+			p = at + 1;
+		}
+		idx_t host_end;
+		if (p < end && text[p] == '[') {
+			auto close = Until(p + 1, end, "]");
+			if (close == end || close == p + 1) {
+				return false;
+			}
+			auto scope = Until(p + 1, close, "%");
+			if (scope < close) {
+				if (scope + 1 == close) {
+					return false;
+				}
+				for (idx_t i = scope + 1; i < close; i++) {
+					if (!Alnum(text[i]) && !Among(text[i], "_.")) {
+						return false;
+					}
+				}
+			}
+			if (!Ipv6(text.substr(p + 1, scope - p - 1))) {
+				return false;
+			}
+			host_end = close + 1;
+		} else {
+			host_end = Until(p, end, ":");
+			auto host = text.substr(p, host_end - p);
+			if (!Ipv4(host) && !HostName(host)) {
+				return false;
+			}
+		}
+		uri.host = text.substr(p, host_end - p);
+		if (host_end < end) {
+			if (text[host_end] != ':') {
+				return false;
+			}
+			int64_t port = 0;
+			for (idx_t i = host_end + 1; i < end; i++) {
+				if (!StringUtil::CharacterIsDigit(text[i]) || (port = port * 10 + (text[i] - '0')) > 2147483647) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	static bool Ipv4(const string &host) {
+		auto bytes = StringUtil::Split(host, '.');
+		if (bytes.size() != 4 || host.back() == '.') {
+			return false;
+		}
+		for (auto &byte : bytes) {
+			if (byte.empty() || byte.find_first_not_of("0123456789") != string::npos) {
+				return false;
+			}
+			auto digits = byte.find_first_not_of('0');
+			auto value = digits == string::npos ? string("0") : byte.substr(digits);
+			if (value.size() > 3 || std::stoi(value) > 255) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	//! Labels of letters, digits and inner '-', a last '.' allowed; the last of several labels starts with a letter
+	static bool HostName(const string &host) {
+		idx_t last = 0, start = 0;
+		for (idx_t i = 0; i <= host.size(); i++) {
+			if (i < host.size() && host[i] != '.') {
+				if (!Alnum(host[i]) && host[i] != '-') {
+					return false;
+				}
+				continue;
+			}
+			if (i == start) {
+				if (i == host.size() && i > 0) {
+					break; // (the last '.')
+				}
+				return false;
+			}
+			if (host[start] == '-' || host[i - 1] == '-') {
+				return false;
+			}
+			last = start;
+			start = i + 1;
+		}
+		return last == 0 || StringUtil::CharacterIsAlpha(host[last]);
+	}
+
+	//! Eight groups of one to four hexadecimal digits, an IPv4 address for the last two, one '::' for some
+	static bool Ipv6(const string &address) {
+		auto gap = address.find("::");
+		if (gap != string::npos && address.find("::", gap + 1) != string::npos) {
+			return false;
+		}
+		idx_t groups = 0;
+		auto count = [&](const string &part, bool last) {
+			if (part.empty()) {
+				return true;
+			}
+			idx_t start = 0;
+			while (true) {
+				auto colon = part.find(':', start);
+				auto group = part.substr(start, colon == string::npos ? string::npos : colon - start);
+				if (colon == string::npos && last && group.find('.') != string::npos) {
+					groups += 2;
+					return Ipv4(group);
+				}
+				if (group.empty() || group.size() > 4) {
+					return false;
+				}
+				for (auto c : group) {
+					if (!StringUtil::CharacterIsHex(c)) {
+						return false;
+					}
+				}
+				groups++;
+				if (colon == string::npos) {
+					return true;
+				}
+				start = colon + 1;
+			}
+		};
+		if (gap == string::npos) {
+			return count(address, true) && groups == 8;
+		}
+		return count(address.substr(0, gap), false) && count(address.substr(gap + 2), true) && groups < 8;
+	}
+};
+
+//! `ansi`: an invalid URL raises
+ParsedUrl ParseUrl(const string &url, bool ansi) {
+	auto result = UriReader(url).Read();
+	if (!result.valid && ansi) {
+		throw InvalidInputException("[INVALID_URL] The url is invalid: %s. If necessary set \"spark.sql.ansi.enabled\" to "
+		                            "\"false\" to bypass this error.",
+		                            url);
+	}
 	return result;
 }
 
@@ -2255,13 +2537,16 @@ bool UrlQueryValue(const string &query, const string &key, string &out) {
 	return true;
 }
 
-bool UrlPart(const string &url, const string &part, const string *key, string &out) {
-	auto parsed = ParseUrl(url);
+bool UrlPart(const string &url, const string &part, const string *key, string &out, bool ansi) {
+	if (key && part != "QUERY") {
+		return false; // (ParseUrl.parseUrlWithKey)
+	}
+	auto parsed = ParseUrl(url, ansi);
 	if (!parsed.valid) {
 		return false;
 	}
 	if (part == "HOST") {
-		if (!parsed.has_authority || parsed.host.empty()) {
+		if (!parsed.has_host) {
 			return false;
 		}
 		out = parsed.host;
@@ -2269,7 +2554,7 @@ bool UrlPart(const string &url, const string &part, const string *key, string &o
 	}
 	if (part == "PATH") {
 		out = parsed.path;
-		return true;
+		return parsed.has_path;
 	}
 	if (part == "QUERY") {
 		if (!parsed.has_query) {
@@ -2290,11 +2575,11 @@ bool UrlPart(const string &url, const string &part, const string *key, string &o
 	}
 	if (part == "PROTOCOL") {
 		out = parsed.protocol;
-		return true;
+		return parsed.has_protocol;
 	}
 	if (part == "FILE") {
 		out = parsed.path + (parsed.has_query ? "?" + parsed.query : "");
-		return true;
+		return parsed.has_path;
 	}
 	if (part == "AUTHORITY") {
 		if (!parsed.has_authority) {
@@ -2313,24 +2598,26 @@ bool UrlPart(const string &url, const string &part, const string *key, string &o
 	return false;
 }
 
+template <bool ANSI>
 void ParseUrlKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t url, string_t part) -> optional<string_t> {
 		    string out;
-		    if (!UrlPart(url.GetString(), part.GetString(), nullptr, out)) {
+		    if (!UrlPart(url.GetString(), part.GetString(), nullptr, out, ANSI)) {
 			    return optional<string_t>();
 		    }
 		    return StringVector::AddString(result, out);
 	    });
 }
 
+template <bool ANSI>
 void ParseUrlKeyKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, string_t, string_t, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
 	    [&](string_t url, string_t part, string_t key) -> optional<string_t> {
 		    string out;
 		    auto k = key.GetString();
-		    if (!UrlPart(url.GetString(), part.GetString(), &k, out)) {
+		    if (!UrlPart(url.GetString(), part.GetString(), &k, out, ANSI)) {
 			    return optional<string_t>();
 		    }
 		    return StringVector::AddString(result, out);
@@ -3892,17 +4179,22 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		// SPECIAL_HANDLING (the executors still make a NULL input NULL): DuckDB's binder would fold a call with a NULL
 		// constant argument to NULL and drop the others, which Spark's ConstantFolding folds (ParseUrl is not
 		// NullIntolerant: parse_url(CAST(NULL AS STRING), regexp_extract('0', '', 3)) over no rows raises, live 3.5.10)
-		ScalarFunction parse_url(Identifier("parse_url_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
-		                         LogicalType::VARCHAR, ParseUrlKernel);
-		parse_url.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-		reg(parse_url);
 		// the key is a Java regex: an invalid one raises PatternSyntaxException when the row is read
-		ScalarFunction parse_url_key(Identifier("parse_url_impl"),
-		                             {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-		                             LogicalType::VARCHAR, ParseUrlKeyKernel);
-		parse_url_key.SetFallible();
-		parse_url_key.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-		reg(parse_url_key);
+		auto varchar = LogicalType::VARCHAR;
+		for (bool ansi : {false, true}) {
+			Identifier name(ansi ? "parse_url_impl_ansi" : "parse_url_impl");
+			ScalarFunction parse_url(name, {varchar, varchar}, varchar, ansi ? ParseUrlKernel<true> : ParseUrlKernel<false>);
+			ScalarFunction parse_url_key(name, {varchar, varchar, varchar}, varchar,
+			                             ansi ? ParseUrlKeyKernel<true> : ParseUrlKeyKernel<false>);
+			parse_url.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			parse_url_key.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			if (ansi) {
+				parse_url.SetFallible();
+			}
+			parse_url_key.SetFallible();
+			reg(parse_url);
+			reg(parse_url_key);
+		}
 	}
 	// (value as exact decimal text, digits or pattern, whether the value is a FLOAT / DOUBLE)
 	reg_fallible(ScalarFunction(Identifier("format_number_double"), {LogicalType::DOUBLE, LogicalType::INTEGER},
