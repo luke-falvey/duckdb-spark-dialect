@@ -600,6 +600,7 @@
 {"regexp_extract_all", 3, 2, "int", ARG_IMPLICIT, 0, 0, 0, 0, "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", ""},
 {"regexp_instr", 0, 0, "string", ARG_IMPLICIT, 0, 0, 0, 0, "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", ""},
 {"regexp_instr", 0, 1, "string", ARG_IMPLICIT, 0, 0, 0, 0, "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", ""},
+{"regexp_instr", 0, 2, "int", ARG_IMPLICIT, 0, 0, 0, 0, "", ""},
 {"regexp_instr", 2, 0, "string", ARG_IMPLICIT, 0, 0, 0, 0, "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", ""},
 {"regexp_instr", 2, 1, "string", ARG_IMPLICIT, 0, 0, 0, 0, "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", ""},
 {"regexp_like", 0, 0, "string", ARG_IMPLICIT, 0, 0, 0, 0, "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", ""},

@@ -3354,13 +3354,19 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		vector<ExprPtr> choice;
 		idx_t i = 1;
 		for (; i + 1 < args.size(); i += 2) {
-			auto equal = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOT_DISTINCT_FROM, args[0]->Copy(),
-			                                             std::move(args[i]));
+			// (EqualNullSafe with Spark's coercion: a string column next to a number is read as one)
+			auto equal = SparkCall("cmp_nsafe", args[0]->Copy(), std::move(args[i]));
 			equal->SetAlias(DECODE_CONDITION);
 			choice.push_back(std::move(equal));
 			choice.push_back(std::move(args[i + 1]));
 		}
-		choice.push_back(i < args.size() ? std::move(args[i]) : ConstantExpression::Null());
+		if (i < args.size()) {
+			choice.push_back(std::move(args[i]));
+		} else {
+			// Decode.createExpr: a missing default is a NULL of type STRING, so decode(i, 1, 2) is a string
+			choice.push_back(make_uniq<CastExpression>(LogicalType::VARCHAR, ConstantExpression::Null()));
+			choice.back()->SetAlias(DECODE_CONDITION);
+		}
 		return SparkCall("case_when", std::move(choice));
 	}
 	if (name == "concat_ws") {
@@ -3976,21 +3982,19 @@ bool DecodeName(const vector<FunctionArgument> &args, string &out) {
 	string value, text;
 	for (idx_t i = 0; i + 1 < args.size(); i += 2) {
 		auto &when = args[i].GetExpression();
-		if (when.GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM || when.GetAlias() != DECODE_CONDITION) {
+		if (when.GetExpressionClass() != ExpressionClass::FUNCTION || when.GetAlias() != DECODE_CONDITION) {
 			return false;
 		}
-		auto &comparison = when.Cast<ComparisonExpression>();
+		auto &comparison = when.Cast<FunctionExpression>().GetArguments();
 		string key, result;
-		if (!SparkNameText(comparison.Left(), value) || !SparkNameText(comparison.Right(), key) ||
+		if (!SparkNameText(comparison[0].GetExpression(), value) || !SparkNameText(comparison[1].GetExpression(), key) ||
 		    !SparkNameText(args[i + 1].GetExpression(), result)) {
 			return false;
 		}
 		text += ", " + key + ", " + result;
 	}
-	// (the NULL of a missing default has no location)
 	auto &otherwise = args.back().GetExpression();
-	if (otherwise.HasQueryLocation() || otherwise.GetExpressionClass() != ExpressionClass::CONSTANT ||
-	    !otherwise.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+	if (otherwise.GetAlias() != DECODE_CONDITION) { // (a default that was written)
 		string part;
 		if (!SparkNameText(otherwise, part)) {
 			return false;
@@ -14369,7 +14373,9 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 		}
 	}
 	// ElementAt checks the pair of bound types and emits the specific array/map error.
-	if (name == "element_at" || name == "try_element_at" || !HasArgTypeRows(name)) {
+	// (decode of more than two arguments compares values of any type)
+	if (name == "element_at" || name == "try_element_at" || !HasArgTypeRows(name) ||
+	    (name == "decode" && arguments->size() > 2)) {
 		return;
 	}
 	auto &args = *arguments;

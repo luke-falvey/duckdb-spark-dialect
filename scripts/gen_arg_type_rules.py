@@ -327,9 +327,10 @@ def coerced(t, spec, implicit, ansi):
     return accepts(spec, t) or t == "void"
 
 
-# STRING arguments (ImplicitCastInputTypes) of forms the functions' documentation shows only in part, so that the
+# arguments (ImplicitCastInputTypes) of forms the functions' documentation shows only in part, so that the
 # extractor has no call of them (live 3.5.10: sentences('Hi', 1, 2) is sentences('Hi', '1', '2'))
-UNDOCUMENTED_STRINGS = [("ltrim", 1), ("rtrim", 1), ("trim", 1), ("sentences", 1), ("sentences", 2)]
+UNDOCUMENTED = [("ltrim", 1, "string"), ("rtrim", 1, "string"), ("trim", 1, "string"), ("sentences", 1, "string"),
+                ("sentences", 2, "string"), ("regexp_instr", 2, "int")]
 
 
 def spec_rows():
@@ -355,8 +356,8 @@ def spec_rows():
             for pos, specs in by_pos.items():
                 if len(specs) == 1 and next(iter(specs))[0] != "any":
                     rows[(fn, 0, pos)] = next(iter(specs))
-    for fn, pos in UNDOCUMENTED_STRINGS:
-        rows[(fn, 0, pos)] = ("string", True)
+    for fn, pos, spec in UNDOCUMENTED:
+        rows[(fn, 0, pos)] = (spec, True)
     return rows
 
 
