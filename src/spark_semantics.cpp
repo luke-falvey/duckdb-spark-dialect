@@ -10482,6 +10482,29 @@ void StrictInsertTarget(PlannerExtensionInput &input, SQLStatement &statement) {
 	if (statement.type == StatementType::DROP_STATEMENT) {
 		// DROP TABLE / VIEW of a relation no catalog has
 		auto &info = *statement.Cast<DropStatement>().info;
+		if (info.type == CatalogType::MACRO_ENTRY && info.if_not_found != OnEntryNotFound::RETURN_NULL) {
+			// DROP FUNCTION of a function no catalog has, or of a built-in one
+			auto &name = info.GetQualifiedName();
+			auto function = name.Name().GetIdentifierName();
+			try {
+				auto entry = Catalog::GetEntry(input.context, EntryLookupInfo(CatalogType::MACRO_ENTRY, name),
+				                               OnEntryNotFound::RETURN_NULL);
+				if (entry && !entry->internal) {
+					return;
+				}
+			} catch (std::exception &ex) {
+				RethrowFatalProbeError(ex);
+			}
+			if (name.Schema().empty() && IsSparkFunction(StringUtil::Lower(function))) {
+				throw CatalogException("[_LEGACY_ERROR_TEMP_1017] %s is a built-in/temporary function. 'DROP FUNCTION' expects "
+				                       "a persistent function. Please use fully qualified identifier to drop the persistent "
+				                       "function.",
+				                       function);
+			}
+			throw CatalogException("[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
+			                       "`system`.`session`, `spark_catalog`.`default`].",
+			                       function);
+		}
 		if ((info.type != CatalogType::TABLE_ENTRY && info.type != CatalogType::VIEW_ENTRY) ||
 		    info.if_not_found == OnEntryNotFound::RETURN_NULL) {
 			return;

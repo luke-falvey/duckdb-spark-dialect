@@ -2148,8 +2148,8 @@ static unique_ptr<TableRef> DescribeFunctionBind(ClientContext &, TableFunctionB
 		}
 		return rows.Build();
 	}
-	throw BinderException("[ROUTINE_NOT_FOUND] The function `%s` cannot be found. Verify the spelling and "
-	                      "correctness of the schema and catalog.",
+	throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
+	                      "`system`.`session`, `spark_catalog`.`default`].",
 	                      name);
 }
 

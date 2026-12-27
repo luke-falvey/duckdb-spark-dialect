@@ -8457,6 +8457,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			return true;
 		}
 		if (ts.size() == 4) {
+			if (IsSparkFunction(StringUtil::Lower(LiteralText(ts[3])))) {
+				throw BinderException("[_LEGACY_ERROR_TEMP_1255] Cannot drop built-in function '%s'.", LiteralText(ts[3]));
+			}
 			throw BinderException("[ROUTINE_NOT_FOUND] The function `%s` cannot be found. Verify the spelling and "
 			                      "correctness of the schema and catalog.",
 			                      LiteralText(ts[3]));

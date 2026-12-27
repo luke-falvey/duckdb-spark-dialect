@@ -237,6 +237,10 @@ def main():
               "- A table's TIMESTAMP values written under one `spark.sql.session.timeZone` and read under another: the "
               "dialect stores the session's wall clock (docs/perf-log.md), so the wall clock stays and the instant "
               "moves, where Spark keeps the instant.",
+              "- Under ANSI, `sequence('a', NULL, 1)`, a bound that is no number next to a literal NULL: Spark raises "
+              "CAST_INVALID_INPUT, the dialect answers NULL. And `corr(n, s), regr_count(n, s)` in one query, where `s` is "
+              "no number in a row whose `n` is NULL: Spark's generated code shares the cast between the two and raises, "
+              "while either call alone skips the row, as the dialect does for both (D7).",
               "- EXISTS / IN correlated over a GROUP BY: Spark 3.5.10 raises an IllegalStateException while optimizing "
               "some of them; the dialect returns the rows the query asks for.",
               "- `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a "

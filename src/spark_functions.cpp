@@ -14423,6 +14423,40 @@ static void CollectNonNullColumns(LogicalOperator &op, NonNullColumns &nonnull,
 
 static bool PushOverLocalData(LogicalOperator &op);
 
+//! Spark's two-argument aggregates skip a row whose tested argument is NULL without evaluating the other one, which may
+//! raise (an ANSI cast): the tested one is the second of regr_slope / regr_intercept (y, x) and max_by / min_by (value,
+//! ordering), else the first. Not as window functions, whose arguments a Project below the Window evaluates
+static void GuardAggregateOperand(ExprP &expr) {
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+		return;
+	}
+	auto &aggregate = expr->Cast<BoundAggregateExpression>();
+	auto &children = aggregate.GetChildrenMutable();
+	if (children.size() != 2 || aggregate.IsDistinct()) {
+		return;
+	}
+	auto name = aggregate.Function().GetName().GetIdentifierName();
+	static const unordered_set<string> SECOND = {"regr_slope", "regr_intercept", "max_by", "min_by"};
+	static const unordered_set<string> FIRST = {"corr",      "covar_pop", "covar_samp", "regr_r2",
+	                                            "regr_sxx",  "regr_syy",  "regr_sxy",   "regr_avgx",
+	                                            "regr_avgy", "regr_count"};
+	bool second = SECOND.count(name) > 0;
+	if (!second && !FIRST.count(name)) {
+		return;
+	}
+	auto &tested = children[second ? 1 : 0];
+	auto &other = children[second ? 0 : 1];
+	if (!other->CanThrow() || other->IsFoldable() || tested->IsVolatile() || tested->HasSubquery() ||
+	    other->HasSubquery()) {
+		return;
+	}
+	auto type = other->GetReturnType();
+	auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+	is_null->GetChildrenMutable().push_back(tested->Copy());
+	other = make_uniq<BoundCaseExpression>(std::move(is_null), make_uniq<BoundConstantExpression>(Value(type)),
+	                                       std::move(other));
+}
+
 static void CountOfConstructorPlanImpl(ClientContext &context, LogicalOperator &op, const NonNullColumns &nonnull) {
 	for (auto &child : op.children) {
 		CountOfConstructorPlanImpl(context, *child, nonnull);
@@ -14432,6 +14466,11 @@ static void CountOfConstructorPlanImpl(ClientContext &context, LogicalOperator &
 	                    PushOverLocalData(*op.children[0]);
 	LogicalOperatorVisitor::EnumerateExpressions(
 	    op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr, one_row, &nonnull, window_local); });
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		for (auto &expr : op.expressions) {
+			GuardAggregateOperand(expr);
+		}
+	}
 }
 
 //! The VALUES columns Spark declares not nullable, read before NullPropagation and SimplifyConditionals rewrite the
@@ -17036,8 +17075,9 @@ bool HasInsert(LogicalOperator &op) {
 	return false;
 }
 
-//! The projection whose expressions are the statement's result columns (below ORDER BY / LIMIT / DISTINCT), or null
-optional_ptr<LogicalProjection> ResultProjection(LogicalOperator &plan, idx_t columns) {
+//! The projection whose expressions are the statement's result columns (below ORDER BY / LIMIT / DISTINCT, with
+//! `set_operations` the first branch of a UNION / EXCEPT / INTERSECT), or null
+optional_ptr<LogicalProjection> ResultProjection(LogicalOperator &plan, idx_t columns, bool set_operations = false) {
 	auto *op = &plan;
 	while (true) {
 		if ((op->type == LogicalOperatorType::LOGICAL_ORDER_BY || op->type == LogicalOperatorType::LOGICAL_LIMIT ||
@@ -17046,6 +17086,11 @@ optional_ptr<LogicalProjection> ResultProjection(LogicalOperator &plan, idx_t co
 			op = op->children[0].get();
 		} else if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op->children.size() == 2) {
 			op = op->children[1].get(); // the query that reads the CTE
+		} else if (set_operations &&
+		           (op->type == LogicalOperatorType::LOGICAL_UNION || op->type == LogicalOperatorType::LOGICAL_EXCEPT ||
+		            op->type == LogicalOperatorType::LOGICAL_INTERSECT) &&
+		           !op->children.empty()) {
+			op = op->children[0].get(); // its first branch names the result
 		} else {
 			break;
 		}
@@ -17504,6 +17549,45 @@ static string DateSumNames(const Expression &expr, string name) {
 //! Generated column names that depend on what binding finds (the parser names the statement before any types are
 //! known): a RANGE frame's offset against the ORDER BY key's type; a bare CURRENT_DATE / CURRENT_TIMESTAMP /
 //! CURRENT_USER / USER that resolved to the function, not a column. Only the result's names change, not the plan.
+//! The projection and the position in it of the expression that computes a result column: followed through the projections
+//! that only pass it on (the one that drops ORDER BY's columns, a subquery's outer select list) and into the first
+//! branch of a set operation, whose names Spark gives the result
+std::pair<LogicalProjection *, idx_t> SourceExpression(LogicalOperator &plan, LogicalProjection &result, idx_t column) {
+	std::pair<LogicalProjection *, idx_t> source {&result, column};
+	for (idx_t depth = 0; depth < 64; depth++) {
+		auto &expr = WithoutCasts(*source.first->expressions[source.second]);
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			break;
+		}
+		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		LogicalOperator *found = nullptr;
+		std::function<void(LogicalOperator &)> find = [&](LogicalOperator &op) {
+			for (auto &index : op.GetTableIndex()) {
+				if (!found && index == binding.table_index) {
+					found = &op;
+				}
+			}
+			for (idx_t c = 0; !found && c < op.children.size(); c++) {
+				find(*op.children[c]);
+			}
+		};
+		find(plan);
+		if (!found) {
+			break;
+		}
+		auto *next = found->type == LogicalOperatorType::LOGICAL_PROJECTION ? &found->Cast<LogicalProjection>() : nullptr;
+		if (found->type == LogicalOperatorType::LOGICAL_UNION || found->type == LogicalOperatorType::LOGICAL_EXCEPT ||
+		    found->type == LogicalOperatorType::LOGICAL_INTERSECT) {
+			next = ResultProjection(*found, binding.column_index + 1, true).get();
+		}
+		if (!next || next == source.first || idx_t(binding.column_index) >= next->expressions.size()) {
+			break;
+		}
+		source = {next, binding.column_index};
+	}
+	return source;
+}
+
 void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	if (!statement.plan || statement.names.empty()) {
 		return;
@@ -17530,9 +17614,9 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		}
 	}
 
-	auto projection = ResultProjection(*statement.plan, statement.names.size());
-	UndoDuplicateNameSuffixes(context, statement, projection.get());
-	if (!projection) {
+	UndoDuplicateNameSuffixes(context, statement, ResultProjection(*statement.plan, statement.names.size()).get());
+	auto result = ResultProjection(*statement.plan, statement.names.size(), true);
+	if (!result) {
 		return;
 	}
 	static const unordered_map<string, string> BARE = {{"current_date", "current_date()"},
@@ -17540,7 +17624,10 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	                                                    {"current_user", "current_user()"},
 	                                                    {"user", "current_user()"}};
 	for (idx_t i = 0; i < statement.names.size(); i++) {
-		auto &expr = WithoutCasts(*projection->expressions[i]);
+		auto source = SourceExpression(*statement.plan, *result, i);
+		auto projection = source.first;
+		auto &item = *projection->expressions[source.second];
+		auto &expr = WithoutCasts(item);
 		auto name = statement.names[i].GetIdentifierName();
 		if (name.find("__regexcols_") != string::npos) {
 			continue; // resolved above
@@ -17599,9 +17686,9 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		// field and key access the parser cannot type: Spark prints a map's key m.k as m[k] (GetMapValue) and a
 		// struct's field s['f'] as s.f (GetStructField), also inside the item (CAST(m.k AS STRING))
 		{
-			auto fixed = FieldAccessNames(context, *projection->expressions[i], name);
+			auto fixed = FieldAccessNames(context, item, name);
 			if (name.find(" + ") != string::npos || name.find(" - ") != string::npos) {
-				fixed = DateSumNames(*projection->expressions[i], fixed);
+				fixed = DateSumNames(item, fixed);
 			}
 			if (fixed != name) {
 				statement.names[i] = Identifier(fixed);
@@ -17627,7 +17714,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 				}
 				ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
 			};
-			find(*projection->expressions[i]);
+			find(item);
 			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 			    expr.GetReturnType().id() == LogicalTypeId::BOOLEAN && name.size() > 2 && name.front() == '(' &&
 			    name.back() == ')') {
@@ -17673,7 +17760,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 				name = resolved;
 			}
 		}
-		if (computed && projection->expressions[i]->GetReturnType().id() == LogicalTypeId::DATE) {
+		if (computed && item.GetReturnType().id() == LogicalTypeId::DATE) {
 			auto plus = name.rfind(" + INTERVAL '"), minus = name.rfind(" - INTERVAL '");
 			auto at = plus == string::npos ? minus : minus == string::npos ? plus : MaxValue(plus, minus);
 			if (at != string::npos && at > 0 && StringUtil::EndsWith(name, "' DAY")) {
@@ -17693,7 +17780,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 			// lpad / rpad of a BINARY column without a pad: the default pad is X'00' (the parser, not knowing the
 			// column's type, named the string pad ' '); the columns' types come from every item (typeof(...) folds)
 			unordered_set<string> binary_columns;
-			for (auto &item : projection->expressions) {
+			for (auto &selected : projection->expressions) {
 				// a binary pad of a BLOB column (an explicit string pad makes Spark's lpad a string one)
 				std::function<void(const Expression &)> find = [&](const Expression &node) {
 					if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
@@ -17722,7 +17809,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					}
 					ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
 				};
-				find(*item);
+				find(*selected);
 			}
 			for (auto &key : binary_columns) {
 				{
@@ -17799,7 +17886,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 				}
 				ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
 			};
-			find(*projection->expressions[i]);
+			find(item);
 			// (a negated interval: ts + (- i))
 			for (auto names : {&interval_columns, &intervals}) {
 				auto plain = *names;
@@ -17879,7 +17966,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 				name = renamed;
 			}
 		}
-		auto result_type = projection->expressions[i]->GetReturnType().id();
+		auto result_type = item.GetReturnType().id();
 		// (SparkDateAddInterval: a DATE and a calendar interval column is a CASE on the interval's time part)
 		auto &sum = result_type == LogicalTypeId::DATE && expr.GetExpressionClass() == ExpressionClass::BOUND_CASE
 		                ? expr.Cast<BoundCaseExpression>().Else()

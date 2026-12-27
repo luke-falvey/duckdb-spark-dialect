@@ -3331,6 +3331,14 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			                    : std::move(is_null);
 			row_fields.push_back(std::move(arg));
 		}
+		if (func.Distinct()) {
+			// (count(DISTINCT a, b): the Expand / the grouping keys evaluate every argument, which may raise)
+			vector<ExprPtr> all;
+			for (auto &field : row_fields) {
+				all.push_back(field->Copy());
+			}
+			any_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, SparkCall("all_not_null", std::move(all)));
+		}
 		auto row = make_uniq<FunctionExpression>(Identifier("row"), std::move(row_fields));
 		auto guarded = make_uniq<CaseExpression>();
 		CaseCheck check;
@@ -3826,6 +3834,12 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 				                    : std::move(is_null);
 				row_fields.push_back(arg.GetExpression().Copy());
 			}
+			// (the Project below the Window evaluates every argument, which may raise)
+			vector<ExprPtr> all;
+			for (auto &field : row_fields) {
+				all.push_back(field->Copy());
+			}
+			any_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, SparkCall("all_not_null", std::move(all)));
 			auto guarded = make_uniq<CaseExpression>();
 			CaseCheck check;
 			check.when_expr = std::move(any_null);

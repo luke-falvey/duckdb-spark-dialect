@@ -1261,6 +1261,23 @@ AggregateFunction MakeDoubleAvg() {
 //! aggregate (OVER, DISTINCT and FILTER work): the arguments are cast and DuckDB's own function over DOUBLE is used.
 unique_ptr<Expression> StringAsDouble(ClientContext &context, unique_ptr<Expression> arg);
 
+//! regr_avgx / regr_avgy / regr_sxx / regr_syy with a constant NULL argument: Spark folds If(y IS NULL OR x IS NULL, ..)
+void FoldNullOperand(ClientContext &context, const string &name, vector<unique_ptr<Expression>> &arguments) {
+	if (arguments.size() != 2 ||
+	    !(name == "regr_avgx" || name == "regr_avgy" || name == "regr_sxx" || name == "regr_syy")) {
+		return;
+	}
+	for (idx_t i = 0; i < 2; i++) {
+		auto &argument = *arguments[i];
+		Value value;
+		if (argument.GetReturnType().id() == LogicalTypeId::SQLNULL ||
+		    (argument.IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, argument, value) && value.IsNull())) {
+			arguments[1 - i] = make_uniq<BoundConstantExpression>(Value(LogicalType::DOUBLE));
+			return;
+		}
+	}
+}
+
 unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 	auto &function = input.GetBoundFunction();
 	auto &context = input.GetClientContext();
@@ -1276,6 +1293,7 @@ unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 	}
 	auto function_name = function.GetName().GetIdentifierName();
 	auto &arguments = input.GetArguments();
+	FoldNullOperand(context, function_name, arguments);
 	if ((function_name == "regr_avgx" || function_name == "regr_avgy") && arguments.size() == 2) {
 		// Spark's RegrAvgX / RegrAvgY: Average(If(y IS NULL OR x IS NULL, NULL, x)), so a DECIMAL keeps Average's
 		// decimal(p + 4, s + 4)
@@ -2148,10 +2166,14 @@ unique_ptr<FunctionData> BindStatAggregate(BindAggregateFunctionInput &input) {
 			                      "has the type \"%s\".",
 			                      name);
 		}
+	}
+	auto name = function.GetName();
+	FoldNullOperand(context, name.GetIdentifierName(), input.GetArguments());
+	for (auto &arg : input.GetArguments()) {
+		bool is_string = arg->GetReturnType().id() == LogicalTypeId::VARCHAR;
 		arg = is_string ? StringAsDouble(context, std::move(arg))
 		                : BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE);
 	}
-	auto name = function.GetName();
 	function.ReplaceImplementation(MAKE());
 	function.SetName(name);
 	for (auto &type : function.GetArguments()) {
