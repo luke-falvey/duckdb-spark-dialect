@@ -15233,6 +15233,145 @@ void CheckSubqueryCorrelationsPlan(LogicalOperator &plan) {
 	CheckSubqueryCorrelations(plan, CorrelationPass::PATH);
 }
 
+bool ReadsTables(const Expression &expr, const unordered_set<TableIndex> &tables) {
+	bool found = false;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+	    expr, [&](const BoundColumnRefExpression &ref) { found = found || tables.count(ref.Binding().table_index); });
+	return found;
+}
+
+//! The correlated scalar subqueries planned next to `op` (its first input), down to the operator they read from
+LogicalOperator *CorrelatedScalarJoins(LogicalOperator *op, vector<reference<LogicalDependentJoin>> &joins,
+                                       bool through_filter = false) {
+	while (!op->children.empty() &&
+	       (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || op->type == LogicalOperatorType::LOGICAL_WINDOW ||
+	        (through_filter && op->type == LogicalOperatorType::LOGICAL_FILTER))) {
+		if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN && !through_filter &&
+		    op->Cast<LogicalDependentJoin>().join_type == JoinType::SINGLE && op->children.size() == 2) {
+			auto &join = op->Cast<LogicalDependentJoin>();
+			unordered_set<TableIndex> outer;
+			CollectProducedTables(*op->children[0], outer);
+			for (auto &column : join.correlated_columns) {
+				if (outer.count(column.binding.table_index)) {
+					joins.push_back(join);
+					break;
+				}
+			}
+		}
+		op = op->children[0].get();
+	}
+	return op;
+}
+
+//! CheckAnalysis.checkSubqueryExpression and checkValidAggregateExpression: a correlated scalar subquery of an
+//! aggregation's output is one of its grouping expressions (and one of those is in the output).
+void CheckScalarSubqueryHosts(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CheckScalarSubqueryHosts(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.children.empty()) {
+		return;
+	}
+	vector<reference<LogicalDependentJoin>> joins, ignored;
+	auto *source = CorrelatedScalarJoins(op.children[0].get(), joins);
+	source = CorrelatedScalarJoins(source, ignored, true);
+	if (source->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	auto &aggregate = source->Cast<LogicalAggregate>();
+	for (auto &join : joins) {
+		for (auto &column : join.get().correlated_columns) {
+			if (column.binding.table_index == aggregate.aggregate_index) {
+				throw BinderException("[INVALID_WHERE_CONDITION] The WHERE condition \"%s\" contains invalid expressions. "
+				                      "Rewrite the query to avoid window functions, aggregate functions, and generator "
+				                      "functions in the WHERE clause.",
+				                      column.name.GetIdentifierName());
+			}
+		}
+		throw BinderException("[SCALAR_SUBQUERY_IS_IN_GROUP_BY_OR_AGGREGATE_FUNCTION] The correlated scalar subquery is "
+		                      "neither present in GROUP BY, nor in an aggregate function. Add it to GROUP BY using ordinal "
+		                      "position or wrap it in \"first()\" (or \"first_value\") if you do not care which value you "
+		                      "get.");
+	}
+	vector<reference<LogicalDependentJoin>> grouping;
+	CorrelatedScalarJoins(aggregate.children[0].get(), grouping);
+	unordered_set<TableIndex> subqueries;
+	for (auto &join : grouping) {
+		CollectProducedTables(*join.get().children[1], subqueries);
+	}
+	for (idx_t i = 0; i < aggregate.groups.size() && !subqueries.empty(); i++) {
+		if (!ReadsTables(*aggregate.groups[i], subqueries)) {
+			continue;
+		}
+		bool returned = false;
+		for (auto &expr : op.expressions) {
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(*expr, [&](const BoundColumnRefExpression &ref) {
+				returned = returned || (ref.Binding().table_index == aggregate.group_index && ref.Binding().column_index == i);
+			});
+		}
+		if (!returned) {
+			throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.MUST_AGGREGATE_CORRELATED_SCALAR_SUBQUERY] "
+			                      "Unsupported subquery expression: Correlated scalar subqueries in the group by clause must "
+			                      "also be in the aggregate expressions.");
+		}
+	}
+}
+
+//! The global aggregates of a correlated subquery whose input reads the outer row: DecorrelateInnerQuery groups them by
+//! the outer row's values, so an outer row without input rows has no group (instead of one with count 0). Only the
+//! topmost aggregate of a scalar subquery keeps its value over no rows (RewriteCorrelatedScalarSubquery's
+//! evalSubqueryOnZeroTups), and LATERAL (which handles the count bug everywhere).
+void GroupCorrelatedAggregates(LogicalOperator &op, const CorrelationScope &scope, bool top) {
+	bool below = top && op.children.size() == 1 &&
+	             (op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER ||
+	              op.type == LogicalOperatorType::LOGICAL_ORDER_BY || op.type == LogicalOperatorType::LOGICAL_LIMIT);
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && !top) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		std::function<bool(LogicalOperator &)> reads_outer = [&](LogicalOperator &input) {
+			if (OperatorHasOuter(input, scope)) {
+				return true;
+			}
+			for (auto &child : input.children) {
+				if (reads_outer(*child)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		if (aggregate.groups.empty() && aggregate.grouping_sets.size() <= 1 && reads_outer(*aggregate.children[0])) {
+			aggregate.groups.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+			aggregate.grouping_sets.clear();
+			GroupingSet set;
+			set.insert(ProjectionIndex(0));
+			aggregate.grouping_sets.push_back(std::move(set));
+		}
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+		// (the right side is another subquery, visited on its own)
+		GroupCorrelatedAggregates(*op.children[0], scope, below);
+		return;
+	}
+	for (auto &child : op.children) {
+		GroupCorrelatedAggregates(*child, scope, below);
+	}
+}
+
+void CorrelatedCountBug(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CorrelatedCountBug(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || op.children.size() != 2) {
+		return;
+	}
+	auto type = op.Cast<LogicalDependentJoin>().join_type;
+	if (type != JoinType::SINGLE && type != JoinType::MARK) {
+		return;
+	}
+	CorrelationScope scope;
+	CollectProducedTables(*op.children[1], scope.produced);
+	GroupCorrelatedAggregates(*op.children[1], scope, type == JoinType::SINGLE);
+}
+
 //! Check simple correlated SELECTs before decorrelation removes their dependent join.
 //! Do not infer a maximum cardinality from an estimated row count.
 void CheckScalarSubquery(LogicalOperator &op) {
@@ -16503,6 +16642,31 @@ void StrictMapOrderability(LogicalOperator &op) {
 			auto &type = OrderInputType(*order.expression);
 			if (SparkHasMapType(type)) {
 				RaiseNotOrderable("sortorder", UpperSparkTypeName(type));
+			}
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		// JOIN USING / NATURAL JOIN compare the columns with `=`
+		for (auto &condition : op.Cast<LogicalComparisonJoin>().conditions) {
+			if (!condition.IsComparison()) {
+				continue;
+			}
+			if (SparkHasMapType(condition.GetLHS().GetReturnType()) && SparkHasMapType(condition.GetRHS().GetReturnType())) {
+				RaiseNotOrderable("=", UpperSparkTypeName(condition.GetLHS().GetReturnType()));
+			}
+			for (auto *side : {&condition.GetLHS(), &condition.GetRHS()}) {
+				if (!BoundCastExpression::IsCast(*side)) {
+					continue;
+				}
+				// (DuckDB casts the other side to the nested type)
+				auto &from = BoundCastExpression::Child(side->Cast<BoundFunctionExpression>()).GetReturnType();
+				auto &to = side->GetReturnType();
+				if (to.IsNested() && !from.IsNested() && !IsNull(from)) {
+					throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve the join condition due to "
+					                      "data type mismatch: the left and right operands of the binary operator have "
+					                      "incompatible types (\"%s\" and \"%s\").",
+					                      UpperSparkTypeName(from), UpperSparkTypeName(to));
+				}
 			}
 		}
 		break;
@@ -17805,6 +17969,10 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		    statement.plan->type != LogicalOperatorType::LOGICAL_DELETE) {
 			// (UPDATE and DELETE are DuckDB statements here: Spark 3.5 has none for session-catalog tables)
 			CheckSubqueryCorrelationsPlan(*statement.plan);
+			if (*dialect == "spark_strict") {
+				CheckScalarSubqueryHosts(*statement.plan);
+			}
+			CorrelatedCountBug(*statement.plan);
 		}
 		CheckPostBindPlan(b, *statement.plan, *dialect == "spark_strict", AnsiEnabled(input.context));
 		if (!HasInsert(*statement.plan)) {
@@ -33444,10 +33612,10 @@ ExprP BindRangeFrameEmpty(FunctionBindExpressionInput &input) {
 	return b.Constant(Value::BOOLEAN(false));
 }
 
-//! range_frame_bounds(lower, upper, key, lower sign, upper sign): Spark's checks of a RANGE frame between two offsets
+//! range_frame_bounds(lower, upper, key, lower sign, upper sign, lower PRECEDING, upper PRECEDING): Spark's checks of a RANGE frame between two offsets
 //! (spark_strict); false
 ExprP BindRangeFrameBounds(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "range_frame_bounds", 5, 5);
+	CheckArgs(input, "range_frame_bounds", 7, 7);
 	Builder b(input.context);
 	auto lower = Arg(input, 0), upper = Arg(input, 1);
 	int start[2], end[2];
@@ -33460,16 +33628,47 @@ ExprP BindRangeFrameBounds(FunctionBindExpressionInput &input) {
 		                      StringUtil::Upper(SparkTypeName(upper->GetReturnType())));
 	}
 	auto key_type = Normalize(input.children[2]->GetReturnType());
-	if (!lower->IsFoldable() || !upper->IsFoldable() || (!intervals && !IsNumeric(key_type))) {
+	bool ansi = AnsiEnabled(input.context);
+	if (key_type.id() == LogicalTypeId::DATE || key_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+		// (the offsets over these keys are not cast to the key's type, CheckRangeOffsetType)
+		string types[2];
+		for (idx_t i = 0; i < 2; i++) {
+			auto &bound = i == 0 ? lower : upper;
+			auto type = Normalize(bound->GetReturnType());
+			bool minus = input.children[5 + i]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>() == 1;
+			int range_start, range_end;
+			if (SparkIntervalRange(bound->GetReturnType(), range_start, range_end)) {
+				types[i] = SparkTypeName(bound->GetReturnType());
+			} else if (minus && (IsNull(type) || IsString(type))) {
+				types[i] = SparkTypeName(LogicalType::DOUBLE);
+			} else if (IsNumeric(type) || type.id() == LogicalTypeId::INTERVAL) {
+				types[i] = SparkTypeName(type);
+			}
+		}
+		if (!types[0].empty() && !types[1].empty() && types[0] != types[1]) {
+			throw BinderException("[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_DIFF_TYPES] Cannot resolve the window frame "
+			                      "due to data type mismatch: Window frame bounds \"%s\" and \"%s\" do not have the same "
+			                      "type.",
+			                      StringUtil::Upper(types[0]), StringUtil::Upper(types[1]));
+		}
+	}
+	bool mixed = SparkIntervalRange(lower->GetReturnType(), start[0], end[0]) !=
+	             SparkIntervalRange(upper->GetReturnType(), start[1], end[1]);
+	if (mixed || !lower->IsFoldable() || !upper->IsFoldable() || (!intervals && !IsNumeric(key_type))) {
 		return b.Constant(Value::BOOLEAN(false));
 	}
 	double bounds[2];
 	for (idx_t i = 0; i < 2; i++) {
 		auto &bound = i == 0 ? lower : upper;
 		Value value;
-		if (!ExpressionExecutor::TryEvaluateScalar(
-		        input.context, intervals ? *bound : *SparkCast(b, bound->Copy(), key_type), value) ||
-		    value.IsNull()) {
+		if (ansi && !intervals && IsString(Normalize(bound->GetReturnType()))) {
+			// (the comparison evaluates both bounds: a string that does not convert raises at analysis)
+			value = ExpressionExecutor::EvaluateScalar(input.context, *AnsiCastValue(b, bound->Copy(), key_type));
+		} else if (!ExpressionExecutor::TryEvaluateScalar(
+		               input.context, intervals ? *bound : *SparkCast(b, bound->Copy(), key_type), value)) {
+			return b.Constant(Value::BOOLEAN(false));
+		}
+		if (value.IsNull()) {
 			return b.Constant(Value::BOOLEAN(false));
 		}
 		bounds[i] = intervals ? double(Interval::GetMicro(value.GetValue<interval_t>()))

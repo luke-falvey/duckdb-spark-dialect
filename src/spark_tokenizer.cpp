@@ -7129,20 +7129,82 @@ void PendingVariables(Tokens &ts) {
 		return;
 	}
 	auto &sql = *current_sql;
-	for (idx_t i = 0; i + 2 < ts.size(); i++) {
-		if (!OpAt(ts, i, "$") || ts[i].offset + 1 >= sql.size() || sql[ts[i].offset] != '$' ||
-		    sql[ts[i].offset + 1] != '{' || !OpAt(ts, i + 1, "{")) {
+	for (auto &token : ts) {
+		// `a${name}`: the name as written, until the text is parsed again
+		if (token.offset + token.length > sql.size() || token.length < 2 || sql[token.offset] != '`') {
 			continue;
 		}
-		idx_t close = i + 2;
+		auto end = token.offset + token.length;
+		auto open = sql.find("${", token.offset);
+		auto close = open < end ? sql.find('}', open) : string::npos;
+		if (close < end && close > open + 2) {
+			pending_variables.emplace_back(open, close + 1 - open);
+		}
+	}
+	// the word that a reference is a part of (a${name}, ${name}b)
+	auto part = [&](idx_t k) {
+		return k < ts.size() && ts[k].offset < sql.size() && ts[k].length > 0 &&
+		       (StringUtil::CharacterIsAlphaNumeric(sql[ts[k].offset]) || sql[ts[k].offset] == '_');
+	};
+	auto word_end = [&](idx_t k) {
+		auto end = ts[k].offset;
+		while (end < sql.size() && (StringUtil::CharacterIsAlphaNumeric(sql[end]) || sql[end] == '_')) {
+			end++;
+		}
+		return end;
+	};
+	for (idx_t i = 0; i + 2 < ts.size(); i++) {
+		// (`$` is a character of DuckDB's identifiers: a$ {)
+		auto dollar = ts[i].offset;
+		if (OpAt(ts, i, "$")) {
+			if (i > 0 && part(i - 1) && word_end(i - 1) == dollar) {
+				i--;
+			}
+		} else if (part(i) && word_end(i) < sql.size() && sql[word_end(i)] == '$') {
+			dollar = word_end(i);
+		} else {
+			continue;
+		}
+		idx_t open = OpAt(ts, i + 1, "$") ? i + 2 : i + 1;
+		if (dollar + 1 >= sql.size() || sql[dollar] != '$' || sql[dollar + 1] != '{' || !OpAt(ts, open, "{")) {
+			i = open - 1;
+			continue;
+		}
+		idx_t close = open + 1;
 		while (close < ts.size() && !OpAt(ts, close, "}") && !OpAt(ts, close, "{") && !OpAt(ts, close, ";")) {
 			close++;
 		}
-		if (close >= ts.size() || !OpAt(ts, close, "}") || close == i + 2) {
+		if (close >= ts.size() || !OpAt(ts, close, "}") || close == open + 1) {
+			i = open - 1;
 			continue;
 		}
-		auto length = ts[close].offset + 1 - ts[i].offset;
-		pending_variables.emplace_back(ts[i].offset, length);
+		pending_variables.emplace_back(dollar, ts[close].offset + 1 - dollar);
+		// the rest of the word, with the references in it
+		auto end = ts[close].offset + 1;
+		while (end < sql.size()) {
+			auto next = end;
+			if (sql[next] == '.' && next + 1 < sql.size() && StringUtil::CharacterIsDigit(sql[next + 1])) {
+				next++; // ${name}.5
+			}
+			while (next < sql.size() && (StringUtil::CharacterIsAlphaNumeric(sql[next]) || sql[next] == '_')) {
+				next++;
+			}
+			if (next + 1 < sql.size() && sql[next] == '$' && sql[next + 1] == '{') {
+				auto brace = sql.find('}', next);
+				if (brace != string::npos && brace > next + 2) {
+					pending_variables.emplace_back(next, brace + 1 - next);
+					next = brace + 1;
+				}
+			}
+			if (next == end) {
+				break;
+			}
+			end = next;
+		}
+		while (close + 1 < ts.size() && ts[close + 1].offset < end) {
+			close++;
+		}
+		auto length = end - ts[i].offset;
 		// in IDENTIFIER(...), which takes a constant string expression, a string; elsewhere a name
 		bool in_identifier = false;
 		for (idx_t depth = 0, k = i; k-- > 0;) {
@@ -7162,6 +7224,7 @@ void PendingVariables(Tokens &ts) {
 		Tokens replacement {placeholder};
 		Replace(ts, i, close + 1, std::move(replacement));
 	}
+	std::sort(pending_variables.begin(), pending_variables.end());
 }
 
 //! "t"."a", t."a", "t".*: a double-quoted text in a qualified name is part of it to Spark's grammar only under

@@ -4735,7 +4735,9 @@ void FromQualifiers(const TableRef &ref, unordered_set<string> &names) {
 	}
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE:
-		names.insert(StringUtil::Lower(ref.Cast<BaseTableRef>().Table().GetIdentifierName()));
+		if (ref.alias.empty()) { // (an alias hides the table's name)
+			names.insert(StringUtil::Lower(ref.Cast<BaseTableRef>().Table().GetIdentifierName()));
+		}
 		break;
 	case TableReferenceType::JOIN: {
 		auto &join = ref.Cast<JoinRef>();
@@ -9086,6 +9088,7 @@ public:
 			// checks (SpecifiedWindowFrame.checkInputDataTypes)
 			static const vector<pair<const char *, const char *>> CLASSES = {
 			    {"CUBE or ROLLUP column list cannot be empty", "[PARSE_SYNTAX_ERROR] "},
+			    {"SELECT clause without selection list", "[PARSE_SYNTAX_ERROR] "},
 			    {"Frame start cannot be UNBOUNDED FOLLOWING",
 			     "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] "},
 			    {"Frame end cannot be UNBOUNDED PRECEDING", "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] "},
@@ -11394,8 +11397,14 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 				SetGeneratedColumnName(*item);
 			}
 			if (item->GetAlias().empty() && t.options.context && IsSubstituteLiteral(*item, text)) {
-				// Spark names the column by the substituted text
-				item->SetAlias(Identifier(SparkSubstituteVariables(*t.options.context, text)));
+				// Spark names the column by the substituted text (an empty one as SELECT '' is: no alias can be empty)
+				auto value = SparkSubstituteVariables(*t.options.context, text);
+				if (value.empty()) {
+					item = ConstantExpression::String(value);
+					SetGeneratedColumnName(*item);
+				} else {
+					item->SetAlias(Identifier(value));
+				}
 			} else if (item->GetAlias().empty() && t.options.context && ContainsSubstituteLiteral(*item)) {
 				item->SetAlias(Identifier(SubstitutedItemName(*t.options.context, *item)));
 			}
@@ -16466,7 +16475,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		ApplyStrictGrammar(g);
 	}
 	// last, over any transform set above: DuckDB's own messages of these rules carry Spark's class (CatchProcess)
-	for (auto name : {"WithClause", "GroupByList", "FrameClause", "SingleFrameExtent", "SampleCount", "ValuesClause"}) {
+	for (auto name : {"SelectClause", "WithClause", "GroupByList", "FrameClause", "SingleFrameExtent", "SampleCount", "ValuesClause"}) {
 		if (g.GetRule(name) && g.GetRule(name)->transform_process) {
 			CatchRule(g, name);
 		}

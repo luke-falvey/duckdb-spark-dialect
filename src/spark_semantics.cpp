@@ -2309,6 +2309,13 @@ private:
 			JoinKeysFirst(select);
 		}
 		IdentifierFieldsAsColumns(select);
+		if (settings.strict) {
+			OrderBySubqueryPredicates(select);
+		}
+		InlineSubqueryAliases(select);
+		if (settings.strict) {
+			ColumnBeforeOuterRelation(select);
+		}
 		if (settings.cross_join_disabled) {
 			// after TableRefs: a NATURAL JOIN without common columns is then a join without condition
 			CartesianCheck(select);
@@ -2972,9 +2979,7 @@ private:
 		};
 		visit(*join.condition);
 		for (auto *subquery : scalars) {
-			auto alone = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery->Subquery()->Copy()));
-			auto error = ProbeFromError(std::move(alone));
-			if (error.empty() || !StringUtil::Contains(error, "not found")) {
+			if (!BindsOnlyCorrelated(*subquery)) {
 				continue;
 			}
 			auto left = ProbeRelation(*join.left);
@@ -2985,16 +2990,39 @@ private:
 			auto sides = make_uniq<JoinRef>(JoinRefType::CROSS);
 			sides->left = std::move(left);
 			sides->right = std::move(right);
-			auto lateral = make_uniq<JoinRef>(JoinRefType::CROSS);
-			lateral->left = std::move(sides);
-			lateral->right =
-			    make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery->Subquery()->Copy()));
-			if (ProbeFromError(std::move(lateral)).empty()) {
-				throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY] "
-				                      "Unsupported subquery expression: Correlated scalar subqueries can only be used in "
-				                      "filters, aggregations, projections, and UPDATE/MERGE/DELETE commands.");
+			if (BindsNextTo(*subquery, std::move(sides))) {
+				ThrowCorrelatedScalarSubquery();
 			}
 		}
+	}
+
+	[[noreturn]] static void ThrowCorrelatedScalarSubquery() {
+		throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY] "
+		                      "Unsupported subquery expression: Correlated scalar subqueries can only be used in "
+		                      "filters, aggregations, projections, and UPDATE/MERGE/DELETE commands.");
+	}
+
+	//! The subquery does not bind on its own: a name in it is not found
+	bool BindsOnlyCorrelated(const SubqueryExpression &subquery) {
+		auto error = ProbeFromError(
+		    make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery.Subquery()->Copy())));
+		return !error.empty() && StringUtil::Contains(error, "not found");
+	}
+
+	bool BindsNextTo(const SubqueryExpression &subquery, unique_ptr<TableRef> relation) {
+		auto lateral = make_uniq<JoinRef>(JoinRefType::CROSS);
+		lateral->left = std::move(relation);
+		lateral->right = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery.Subquery()->Copy()));
+		return ProbeFromError(std::move(lateral)).empty();
+	}
+
+	//! A subquery that reads the relations of `from` (it binds next to them and not on its own)
+	bool ReadsRelation(const SubqueryExpression &subquery, TableRef &from) {
+		if (!BindsOnlyCorrelated(subquery)) {
+			return false;
+		}
+		auto relation = ProbeRelation(from);
+		return relation && BindsNextTo(subquery, std::move(relation));
 	}
 
 	//! A table function argument reads a column (outside its own subqueries)
@@ -5055,6 +5083,8 @@ private:
 		// range_frame_empty(offset, key, sign) per rewritten bound: Spark's bound Add(key, offset) wraps past the key
 		// type's range without ANSI, and an offset that casts to NULL is a NULL bound; both are empty frames
 		vector<unique_ptr<ParsedExpression>> empty_checks;
+		// Spark checks the frame before the frame next to its key: the first branch
+		unique_ptr<ParsedExpression> frame_check;
 		// (interval offsets: a typed literal, a range cast, make_*_interval)
 		static const unordered_set<string> INTERVALS = {"interval_typed", "interval_range_cast", "make_dt_interval",
 		                                                "make_ym_interval"};
@@ -5075,6 +5105,11 @@ private:
 		};
 		// (1L, CAST(1 AS TINYINT), 1 + 1)
 		auto constant_offset = [](const ParsedExpression &offset) {
+			if (offset.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			    StringUtil::CIEquals(offset.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+			                         "range_offset")) {
+				return false; // rewritten already (its key may be a constant too)
+			}
 			std::function<bool(const ParsedExpression &)> constant = [&](const ParsedExpression &e) {
 				switch (e.GetExpressionClass()) {
 				case ExpressionClass::CONSTANT:
@@ -5104,8 +5139,8 @@ private:
 		};
 		if (strict && value_bound(window.WindowStart()) && value_bound(window.WindowEnd()) && window.StartExpr() &&
 		    window.EndExpr() &&
-		    ((is_interval(*window.StartExpr()) && is_interval(*window.EndExpr())) ||
-		     (is_literal(*window.StartExpr()) && is_literal(*window.EndExpr())))) {
+		    (is_interval(*window.StartExpr()) || is_literal(*window.StartExpr())) &&
+		    (is_interval(*window.EndExpr()) || is_literal(*window.EndExpr()))) {
 			// SpecifiedWindowFrame.checkInputDataTypes: two offsets have one type, the lower one is not the greater
 			vector<unique_ptr<ParsedExpression>> bounds;
 			bounds.push_back(window.StartExpr()->Copy());
@@ -5113,9 +5148,12 @@ private:
 			bounds.push_back(window.OrderBy()[0].expression->Copy());
 			bounds.push_back(ConstantExpression::Integer(window.WindowStart() == WindowBoundary::EXPR_PRECEDING_RANGE ? -1 : 1));
 			bounds.push_back(ConstantExpression::Integer(window.WindowEnd() == WindowBoundary::EXPR_PRECEDING_RANGE ? -1 : 1));
-			empty_checks.push_back(make_uniq<FunctionExpression>(
+			for (auto side : {window.WindowStart(), window.WindowEnd()}) {
+				bounds.push_back(ConstantExpression::Integer(side == WindowBoundary::EXPR_PRECEDING_RANGE ? 1 : 0));
+			}
+			frame_check = make_uniq<FunctionExpression>(
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_frame_bounds")),
-			    std::move(bounds)));
+			    std::move(bounds));
 		}
 		// the lower / upper bound's range_offset_null(offset, key) when the literal may be a NULL bound
 		unique_ptr<ParsedExpression> null_bound[2];
@@ -5186,6 +5224,12 @@ private:
 		}
 		auto alias = expr_ptr->GetAlias();
 		auto result = make_uniq<CaseExpression>();
+		if (frame_check) {
+			CaseCheck bounds_check;
+			bounds_check.when_expr = std::move(frame_check);
+			bounds_check.then_expr = empty->Copy();
+			result->CaseChecksMutable().push_back(std::move(bounds_check));
+		}
 		for (idx_t side = 0; side < 2; side++) {
 			if (null_bound[side]) {
 				CaseCheck null_check;
@@ -6780,7 +6824,9 @@ private:
 		}
 		switch (ref.type) {
 		case TableReferenceType::BASE_TABLE:
-			names.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+			if (ref.alias.GetIdentifierName().empty()) { // (an alias hides the table's name)
+				names.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+			}
 			return true;
 		case TableReferenceType::JOIN: {
 			auto &join = ref.Cast<JoinRef>();
@@ -7250,6 +7296,186 @@ private:
 				vector<string> lambda_parameters;
 				CheckLateralReferences(select, *select.select_list[i], others, lambda_parameters);
 			}
+		}
+	}
+
+	static bool HasSubquery(const ParsedExpression &expr) {
+		bool found = expr.GetExpressionClass() == ExpressionClass::SUBQUERY;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || HasSubquery(child); });
+		return found;
+	}
+
+	//! The items of the select list with a subquery, where a later item or an ORDER BY expression reads their alias:
+	//! DuckDB copies an alias' expression there only without a subquery
+	void InlineSubqueryAliases(SelectNode &select) {
+		case_insensitive_map_t<const ParsedExpression *> aliases;
+		case_insensitive_set_t repeated, seen;
+		for (auto &item : select.select_list) {
+			auto alias = item->GetAlias().GetIdentifierName();
+			if (!alias.empty() && !seen.insert(alias).second) {
+				repeated.insert(alias);
+			}
+		}
+		vector<string> parameters;
+		std::function<bool(ExprPtr &, bool)> replace = [&](ExprPtr &expr, bool lateral) {
+			if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return false;
+			}
+			if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto name = BareName(*expr);
+				auto entry = name.empty() ? aliases.end() : aliases.find(name);
+				if (!lateral && settings.strict && entry != aliases.end() && repeated.count(name) &&
+				    !Contains(parameters, name) && !IsFromColumn(select, name)) {
+					throw BinderException(UnresolvedColumn(select, name));
+				}
+				if (entry == aliases.end() || repeated.count(name) || Contains(parameters, name) ||
+				    (lateral && IsFromColumn(select, name))) {
+					return false;
+				}
+				auto alias = expr->GetAlias();
+				expr = entry->second->Copy();
+				expr->SetAlias(alias);
+				return true;
+			}
+			auto size = parameters.size();
+			if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+				ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+				    expr->Cast<LambdaExpression>().Left(), [&](const ColumnRefExpression &parameter) {
+					    parameters.push_back(parameter.GetColumnName().GetIdentifierName());
+				    });
+			}
+			bool replaced = false;
+			ParsedExpressionIterator::EnumerateChildren(
+			    *expr, [&](ExprPtr &child) { replaced = replace(child, lateral) || replaced; });
+			parameters.resize(size);
+			return replaced;
+		};
+		for (auto &item : select.select_list) {
+			if (!aliases.empty()) {
+				auto name = item->GetAlias().GetIdentifierName().empty() ? item->ToString() : string();
+				if (replace(item, true) && !name.empty()) {
+					item->SetAlias(Identifier(name));
+				}
+			}
+			auto alias = item->GetAlias().GetIdentifierName();
+			if (!alias.empty() && HasSubquery(*item) && !IsNondeterministic(*item)) {
+				aliases[alias] = item.get();
+			}
+		}
+		bool order_by = false;
+		for (auto &modifier : select.modifiers) {
+			order_by = order_by || modifier->type == ResultModifierType::ORDER_MODIFIER;
+		}
+		if (aliases.empty() || !order_by) {
+			return;
+		}
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+				continue;
+			}
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				if (order.expression->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+					replace(order.expression, false);
+				}
+			}
+		}
+	}
+
+	//! CheckAnalysis: IN, EXISTS and correlated scalar subqueries belong in filters, projections and joins, not in
+	//! ORDER BY (an alias of the select list is fine: InlineSubqueryAliases' copies are those of the select list)
+	void OrderBySubqueryPredicates(SelectNode &select) {
+		vector<const ParsedExpression *> selected;
+		std::function<void(const ParsedExpression &, bool)> visit = [&](const ParsedExpression &expr, bool order) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				if (!order) {
+					selected.push_back(&expr);
+					return;
+				}
+				auto &subquery = expr.Cast<SubqueryExpression>();
+				bool scalar = subquery.GetSubqueryType() == SubqueryType::SCALAR;
+				for (auto *item : selected) {
+					if (item->Equals(expr)) {
+						return;
+					}
+				}
+				if (scalar && !(subquery.Subquery() && select.from_table && ReadsRelation(subquery, *select.from_table))) {
+					return;
+				}
+				if (scalar) {
+					ThrowCorrelatedScalarSubquery();
+				}
+				throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_IN_EXISTS_SUBQUERY] "
+				                      "Unsupported subquery expression: IN/EXISTS predicate subqueries can only be used in "
+				                      "filters, joins, aggregations, window functions, projections, and UPDATE/MERGE/DELETE "
+				                      "commands.");
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr,
+			                                            [&](const ParsedExpression &child) { visit(child, order); });
+		};
+		bool collected = false;
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+				continue;
+			}
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				if (!HasSubquery(*order.expression)) {
+					continue;
+				}
+				for (idx_t i = 0; i < select.select_list.size() && !collected; i++) {
+					visit(*select.select_list[i], false);
+				}
+				collected = true;
+				visit(*order.expression, true);
+			}
+		}
+	}
+
+	//! x.a in a subquery whose FROM clause has a column `x` and no relation of that name: Spark takes the column (and
+	//! its field a) before a relation `x` of the outer query
+	void ColumnBeforeOuterRelation(SelectNode &select) {
+		if (enclosing_froms.size() < 2 || !select.from_table) {
+			return;
+		}
+		case_insensitive_set_t names;
+		if (!FromNames(*select.from_table, names)) {
+			return;
+		}
+		bool resolved = false, known = false;
+		case_insensitive_map_t<LogicalType> columns;
+		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+				if (parts.size() != 2 || names.count(parts[0].GetIdentifierName())) {
+					return;
+				}
+				if (!resolved) {
+					resolved = true;
+					known = FromColumnTypes(context, *select.from_table, columns);
+				}
+				auto column = known ? columns.find(parts[0].GetIdentifierName()) : columns.end();
+				if (column == columns.end() || column->second.IsNested()) {
+					return;
+				}
+				throw BinderException("[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"%s\". Need a complex "
+				                      "type [STRUCT, ARRAY, MAP] but got \"%s\".",
+				                      parts[0].GetIdentifierName(), StringUtil::Upper(SparkTypeNameOf(column->second)));
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		for (auto &item : select.select_list) {
+			visit(*item);
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				visit(**clause);
+			}
+		}
+		for (auto &group : select.groups.group_expressions) {
+			visit(*group);
 		}
 	}
 
@@ -9712,8 +9938,17 @@ void SubqueryOuterReferenceNamesOf(PlannerExtensionInput &input, SelectNode &sel
 				result->insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
 			} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 				result->insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+			} else if (item->GetExpressionClass() == ExpressionClass::STAR &&
+			           item->Cast<StarExpression>().RelationName().GetIdentifierName().empty() &&
+			           !item->Cast<StarExpression>().IsColumns() && item->Cast<StarExpression>().ExcludeList().empty() &&
+			           node->Cast<SelectNode>().from_table) {
+				auto expanded = columns(*node->Cast<SelectNode>().from_table);
+				if (!expanded) {
+					return nullptr;
+				}
+				result->insert(expanded->begin(), expanded->end());
 			} else {
-				return nullptr; // a star or an unnamed expression: its name is not known here
+				return nullptr; // a star of one relation or an unnamed expression: its name is not known here
 			}
 		}
 		return result;
