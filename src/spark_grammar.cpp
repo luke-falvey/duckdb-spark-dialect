@@ -2014,6 +2014,13 @@ ExprPtr TransformKeywordFunction(PEGTransformer &t, ParseResult &pr) {
 	for (auto &item : ListItems(list.GetChild(2))) {
 		args.push_back(Expr(t, item.get()));
 	}
+	if ((name == "any" || name == "some") && args.size() != 1) {
+		throw BinderException(pr.GetLocation(),
+		                      "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires 1 parameters but the actual number "
+		                      "is %llu. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' "
+		                      "for a fix.",
+		                      name, (unsigned long long)args.size());
+	}
 	// these are Spark names already (any, some, every, char, left, right)
 	return RewriteFunction(make_uniq<FunctionExpression>(Identifier(name), std::move(args)));
 }
@@ -12579,7 +12586,7 @@ void StrictCheckGenerators(SelectNode &node) {
 }
 
 //! spark_strict: LIMIT / OFFSET of a column. Spark resolves it, then refuses it: IS_UNFOLDABLE; an unknown one is
-//! UNRESOLVED_COLUMN (here: known when the select list has it)
+//! UNRESOLVED_COLUMN, which the binder reports after the tables (here: known when the select list has it)
 void StrictCheckLimitColumns(QueryNode &node) {
 	for (auto &modifier : node.modifiers) {
 		if (modifier->type != ResultModifierType::LIMIT_MODIFIER || node.type != QueryNodeType::SELECT_NODE) {
@@ -12600,9 +12607,6 @@ void StrictCheckLimitColumns(QueryNode &node) {
 					                      name);
 				}
 			}
-			throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` cannot "
-			                      "be resolved.",
-			                      name);
 		}
 	}
 }
@@ -13354,7 +13358,9 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 	}
 	auto args = TakeArguments(func);
 	if (args.size() % 2 != 0) {
-		throw BinderException("named_struct expects an even number of arguments");
+		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `named_struct` requires 2n (n > 0) parameters "
+		                      "but the actual number is %llu.",
+		                      (unsigned long long)args.size());
 	}
 	vector<pair<string, ExprPtr>> fields;
 	if (args.empty()) {
@@ -13901,6 +13907,14 @@ void CheckFormatOptions(const ParsedExpression &expr) {
 		return;
 	}
 	auto &options = args[index].GetExpression();
+	// (the schema is evaluated before the options)
+	if (index == 2 && args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+		auto type = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().type().id();
+		if (type != LogicalTypeId::VARCHAR && type != LogicalTypeId::STRING_LITERAL) {
+			throw BinderException("[INVALID_SCHEMA.NON_STRING_LITERAL] The input schema \"%s\" must be a string literal.",
+			                      args[1].GetExpression().ToString());
+		}
+	}
 	auto constructor = options.GetExpressionClass() == ExpressionClass::FUNCTION
 	                       ? StringUtil::Lower(options.Cast<FunctionExpression>().FunctionName().GetIdentifierName())
 	                       : string();
@@ -14384,6 +14398,28 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 			return;
 		}
 	}
+	// NullIntolerant functions whose arguments can fail to convert under ANSI: with a NULL literal the call is NULL and
+	// the other arguments are never evaluated (round('x', NULL)); so is trunc(d, 'no format') (TruncInstant)
+	static const unordered_set<string> NULL_INTOLERANT = {
+	    "atan2",     "round",         "bround",  "date_format", "from_unixtime", "from_utc_timestamp", "to_utc_timestamp",
+	    "log",       "to_char",       "to_varchar", "trunc"};
+	idx_t null_argument = args.size();
+	if (args.size() == 2 && NULL_INTOLERANT.count(name)) {
+		for (idx_t i = 0; i < args.size(); i++) {
+			if (args[i].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+				continue;
+			}
+			auto value = args[i].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+			static const unordered_set<string> TRUNC_FORMATS = {"year", "yyyy", "yy", "quarter", "month", "mm", "mon", "week"};
+			if (i == 0 && (name == "to_char" || name == "to_varchar" || name == "round" || name == "bround")) {
+				continue; // (the format or the scale is evaluated at analysis, with a NULL number too)
+			}
+			if (value.IsNull() ||
+			    (name == "trunc" && i == 1 && !TRUNC_FORMATS.count(StringUtil::Lower(value.ToString())))) {
+				null_argument = i;
+			}
+		}
+	}
 	for (idx_t i = 0; i < args.size(); i++) {
 		auto &argument = args[i].GetExpressionMutable();
 		if (argument->GetExpressionClass() == ExpressionClass::LAMBDA || &WithoutArgumentCheck(*argument) != argument.get()) {
@@ -14417,7 +14453,9 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 		vector<ExprPtr> check;
 		check.reserve(2);
 		check.push_back(std::move(argument));
-		check.push_back(ConstantExpression::String(name + ":" + to_string(i) + ":" + to_string(args.size())));
+		bool unevaluated = null_argument < args.size() && i != null_argument;
+		check.push_back(ConstantExpression::String(name + ":" + to_string(i) + ":" + to_string(args.size()) +
+		                                           (unevaluated ? "!" : "")));
 		argument = SparkCall("check_arg", std::move(check));
 	}
 }

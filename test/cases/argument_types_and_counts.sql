@@ -117,3 +117,22 @@ SELECT array_union(array(1), 2);
 SELECT array_contains(array(3, 1), DATE'2024-01-01');
 
 SELECT array_contains(1, 1);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT count_if('true'), count_if('no') FROM atc;
+
+-- @set spark.sql.ansi.enabled=true
+SELECT count_if('maybe') FROM atc;
+
+-- @set spark.sql.ansi.enabled=true
+SELECT count_if(s) FROM atc;
+
+SELECT any(true, false);
+
+SELECT some(id = 1, 2) FROM atc;
+
+SELECT named_struct('a', 1, 'b');
+
+SELECT from_json('{"a": 1}', 5, 6);
+
+SELECT from_csv('1', 1.5, map('a', 1));

@@ -25,6 +25,7 @@
 #include "spark_files.hpp"
 #include "spark_hive.hpp"
 
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -9684,13 +9685,29 @@ void StrictInsertTarget(PlannerExtensionInput &input, SQLStatement &statement) {
 			return;
 		}
 		auto &name = info.GetQualifiedName();
+		optional_ptr<CatalogEntry> found;
 		try {
-			if (Catalog::GetEntry(input.context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name),
-			                      OnEntryNotFound::RETURN_NULL)) {
-				return;
-			}
+			found = Catalog::GetEntry(input.context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name),
+			                          OnEntryNotFound::RETURN_NULL);
 		} catch (std::exception &ex) {
 			RethrowFatalProbeError(ex);
+			return;
+		}
+		if (found) {
+			bool rename = info.type == AlterType::ALTER_TABLE &&
+			              info.Cast<AlterTableInfo>().alter_table_type == AlterTableType::RENAME_TABLE;
+			if (info.type == AlterType::ALTER_TABLE && found->type == CatalogType::VIEW_ENTRY) {
+				if (rename) {
+					throw CatalogException("[_LEGACY_ERROR_TEMP_1252] Cannot alter a view with ALTER TABLE. Please use ALTER "
+					                       "VIEW instead.");
+				}
+				throw CatalogException("[_LEGACY_ERROR_TEMP_1013] %s is a view. 'ALTER TABLE ...' expects a table.",
+				                       name.Name().GetIdentifierName());
+			}
+			if (info.type == AlterType::ALTER_VIEW && found->type == CatalogType::TABLE_ENTRY) {
+				throw CatalogException("[_LEGACY_ERROR_TEMP_1253] Cannot alter a table with ALTER VIEW. Please use ALTER "
+				                       "TABLE instead.");
+			}
 			return;
 		}
 		throw CatalogException("[TABLE_OR_VIEW_NOT_FOUND] The table or view `%s` cannot be found. Verify the spelling and "
@@ -9719,6 +9736,35 @@ void StrictInsertTarget(PlannerExtensionInput &input, SQLStatement &statement) {
 		                       "correctness of the schema and catalog.",
 		                       name.Name().GetIdentifierName());
 	}
+	if (statement.type == StatementType::SET_STATEMENT) {
+		// USE db of a database that does not exist
+		auto &set = statement.Cast<SetStatement>();
+		if (set.set_type != SetType::SET || !StringUtil::CIEquals(set.name.GetIdentifierName(), "schema")) {
+			return;
+		}
+		auto &value = *statement.Cast<SetVariableStatement>().value;
+		if (value.GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return;
+		}
+		auto schema = value.Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+		if (schema.find_first_of(".\"") != string::npos) {
+			return;
+		}
+		try {
+			if (DatabaseManager::Get(input.context).GetDatabase(input.context, Identifier(schema)) ||
+			    Catalog::GetSchema(input.binder.EntryRetriever(),
+			                       EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(schema))),
+			                       OnEntryNotFound::RETURN_NULL)) {
+				return;
+			}
+		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
+			return;
+		}
+		throw CatalogException("[SCHEMA_NOT_FOUND] The schema `%s` cannot be found. Verify the spelling and correctness of "
+		                       "the schema and catalog.",
+		                       schema);
+	}
 	if (statement.type != StatementType::INSERT_STATEMENT || !statement.Cast<InsertStatement>().node) {
 		return;
 	}
@@ -9736,6 +9782,10 @@ void StrictInsertTarget(PlannerExtensionInput &input, SQLStatement &statement) {
 		throw CatalogException("[TABLE_OR_VIEW_NOT_FOUND] The table or view `%s` cannot be found. Verify the spelling "
 		                       "and correctness of the schema and catalog.",
 		                       name.Name().GetIdentifierName());
+	}
+	if (entry->type == CatalogType::VIEW_ENTRY) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1010] Inserting into a view is not allowed. View: `%s`.",
+		                      name.Name().GetIdentifierName());
 	}
 	if (entry->type != CatalogType::TABLE_ENTRY) {
 		return;

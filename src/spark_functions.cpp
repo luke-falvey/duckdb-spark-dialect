@@ -1206,7 +1206,8 @@ bool WrongArgumentCount(ClientContext &context, const string &message);
 
 //! The error class of an operator Spark's analyzer has no types for (BinaryOperator.checkInputDataTypes; + and - with a
 //! date or an interval are DateAdd, SubtractTimestamps, TimeAdd, ..., which check each input); "" for any other call
-static string OperatorMismatchClass(const string &call, const vector<LogicalType> &types) {
+static string OperatorMismatchClass(const string &call, vector<LogicalType> types, const vector<bool> &literal_string,
+                                    bool ansi) {
 	static const unordered_map<string, string> TRY_OPERATORS = {
 	    {"try_add", "add"}, {"try_subtract", "subtract"}, {"try_multiply", "multiply"}, {"try_divide_impl", "divide"}};
 	auto try_operator = TRY_OPERATORS.find(call);
@@ -1225,6 +1226,18 @@ static string OperatorMismatchClass(const string &call, const vector<LogicalType
 	}
 	if (types.size() != 2 || !OPERATORS.count(name)) {
 		return string();
+	}
+	// AnsiTypeCoercion.PromoteStringLiterals: under ANSI a foldable STRING takes the type of the other operand
+	bool promoted = false;
+	for (idx_t i = 0; i < 2; i++) {
+		// (AnsiTypeCoercion.DateTimeOperations: any STRING added to a timestamp is one)
+		bool timestamp_add = ansi && name == "add" && IsString(Normalize(types[i])) &&
+		                     Normalize(types[1 - i]).id() == LogicalTypeId::TIMESTAMP;
+		if ((literal_string[i] || timestamp_add) && !IsString(Normalize(types[1 - i])) &&
+		    Normalize(types[1 - i]).id() != LogicalTypeId::INTERVAL) { // (no string becomes an interval)
+			types[i] = types[1 - i];
+			promoted = true;
+		}
 	}
 	auto left = Normalize(types[0]), right = Normalize(types[1]);
 	int start, end;
@@ -1248,14 +1261,12 @@ static string OperatorMismatchClass(const string &call, const vector<LogicalType
 	if (each_input) {
 		return "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] ";
 	}
-	// (a DOUBLE next to a decimal or a string, and a decimal next to a string, are both read as DOUBLE)
-	auto fraction = [](const LogicalType &t) {
-		return t.id() == LogicalTypeId::DOUBLE || t.id() == LogicalTypeId::FLOAT;
-	};
+	// (a DOUBLE next to a decimal or a string, and a decimal next to a string, are both read as DOUBLE; a FLOAT stays
+	// one)
 	auto as_double = [&](const LogicalType &a, const LogicalType &b) {
-		return (fraction(a) && (IsDecimal(b) || IsString(b))) || (IsDecimal(a) && IsString(b));
+		return (a.id() == LogicalTypeId::DOUBLE && (IsDecimal(b) || IsString(b))) || (IsDecimal(a) && IsString(b));
 	};
-	bool same = types[0] == types[1] || (IsString(left) && IsString(right)) || as_double(left, right) ||
+	bool same = promoted || types[0] == types[1] || (IsString(left) && IsString(right)) || as_double(left, right) ||
 	            as_double(right, left);
 	return same ? "[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] " : "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] ";
 }
@@ -1267,8 +1278,11 @@ ExprP ClassifiedBind(FunctionBindExpressionInput &input) {
 		throw InternalException("spark dispatcher without a bind: %s", input.bound_function.GetName().GetIdentifierName());
 	}
 	vector<LogicalType> types;
+	vector<bool> literal_string;
 	for (auto &child : input.children) {
 		types.push_back(child->GetReturnType());
+		literal_string.push_back(IsString(Normalize(types.back())) && child->IsFoldable() &&
+		                         SparkAnsiEnabled(input.context));
 	}
 	try {
 		return BindSharingSubqueriesImpl(input, entry->second);
@@ -1276,7 +1290,7 @@ ExprP ClassifiedBind(FunctionBindExpressionInput &input) {
 		ErrorData error(ex);
 		auto &message = error.RawMessage();
 		static const string UNSPECIFIC = "[DATATYPE_MISMATCH] ";
-		auto operator_class = OperatorMismatchClass(entry->first, types);
+		auto operator_class = OperatorMismatchClass(entry->first, types, literal_string, SparkAnsiEnabled(input.context));
 		if (!operator_class.empty() && error.Type() == ExceptionType::BINDER &&
 		    (StringUtil::StartsWith(message, UNSPECIFIC) || StringUtil::StartsWith(message, "Bitwise operators require"))) {
 			auto text = message[0] == '[' ? message.substr(UNSPECIFIC.size()) : message;
@@ -8512,7 +8526,21 @@ bool D11RejectedKindShape(uint32_t rejected, uint32_t kind) {
 	return date_only && kind != STRING && kind != NULL_ && kind != DATE && kind != TIMESTAMP;
 }
 
+//! check_arg(value, 'function:position:arity!'): the argument is checked as any other, but Spark never evaluates it
+//! (NullPropagation: a NullIntolerant call with a NULL literal next to it), so it is a NULL of its type
 ExprP BindCheckArg(FunctionBindExpressionInput &input) {
+	if (input.children.size() == 2 && input.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		auto &key_value = input.children[1]->Cast<BoundConstantExpression>().GetValue();
+		auto key = key_value.IsNull() ? string() : key_value.ToString();
+		if (!key.empty() && key.back() == '!') {
+			input.children[1] = make_uniq<BoundConstantExpression>(Value(key.substr(0, key.size() - 1)));
+			auto checked = BindCheckArg(input);
+			auto alias = checked->GetAlias();
+			ExprP null_value = make_uniq<BoundConstantExpression>(Value(checked->GetReturnType()));
+			null_value->SetAlias(alias);
+			return null_value;
+		}
+	}
 	CheckArgs(input, "check_arg", 2, 4);
 	for (idx_t i = 1; i < input.children.size(); i++) {
 		auto &child = *input.children[i];
@@ -8613,12 +8641,6 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 			}
 			throw BinderException("[_LEGACY_ERROR_TEMP_1035] Cannot specify window frame for %s function.",
 			                      window_function);
-		}
-		if (InStrictDialect(input.context) && !input.children[0]->IsFoldable()) {
-			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"%s\" due to data type "
-			                      "mismatch: the input `offset` should be a foldable \"INT\" expression; however, got "
-			                      "\"%s\".",
-			                      window_function, input.children[0]->ToString());
 		}
 		return std::move(input.children[0]);
 	}
@@ -9741,8 +9763,12 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 	auto target = input.children[1]->GetReturnType();
 	auto e = Arg(input, 0);
 	auto source = Normalize(e->GetReturnType());
-	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
+	// (Cast.canCast has no BOOLEAN <-> TIMESTAMP_NTZ in either mode, so no setting is suggested)
 	CheckNtzTargetCast(input.context, source, input.children.size() > 2, AnsiEnabled(input.context));
+	if (target.id() == LogicalTypeId::BOOLEAN) {
+		RejectNtzCast(*e, target);
+	}
+	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
 	RejectNtzCast(*e, target);
 	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3 &&
 	    KnownInstant(*e)) {
@@ -30993,6 +31019,8 @@ ExprP BindMultiply(FunctionBindExpressionInput &input) {
 }
 ExprP NullableValue(Builder &b, ExprP value);
 
+ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false);
+
 ExprP BindTryAdd(FunctionBindExpressionInput &input) {
 	// TryAdd / TrySubtract / TryMultiply: Add(.., TRY) or TryEval(..), nullable for every type
 	Builder b(input.context);
@@ -31001,6 +31029,21 @@ ExprP BindTryAdd(FunctionBindExpressionInput &input) {
 ExprP BindTrySubtract(FunctionBindExpressionInput &input) {
 	// TryAdd / TrySubtract / TryMultiply: Add(.., TRY) or TryEval(..), nullable for every type
 	Builder b(input.context);
+	if (input.children.size() == 2 && AnsiEnabled(input.context)) {
+		// TryEval(Subtract(..)) with AnsiTypeCoercion.DateTimeOperations inside it: a string next to a date or a
+		// timestamp takes its type, and a malformed one makes the result NULL
+		for (idx_t i = 0; i < 2; i++) {
+			auto other = input.children[1 - i]->GetReturnType();
+			auto kind = Normalize(other).id();
+			if (IsString(ArgType(input, i)) && (kind == LogicalTypeId::DATE || kind == LogicalTypeId::TIMESTAMP)) {
+				bool ntz = IsKnownNtz(*input.children[1 - i]);
+				auto value = SparkTryCast(b, Arg(input, i), Normalize(other), ntz);
+				input.children[i] = ntz ? MarkNtz(b, std::move(value), true) : std::move(value);
+				auto left = Arg(input, 0), right = Arg(input, 1);
+				return b.Spark("try_subtract", std::move(left), std::move(right));
+			}
+		}
+	}
 	return NullableValue(b, BindNtzAddSub<SubOp, CheckedSubOp, true>(input, "-"));
 }
 ExprP BindTryMultiply(FunctionBindExpressionInput &input) {
@@ -32508,6 +32551,13 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 				                      GREATEST ? "greatest" : "least");
 			}
 			common = wider;
+		}
+	}
+	if (InStrictDialect(input.context)) {
+		for (auto &arg : args) {
+			if (TypeVisitor::Contains(arg->GetReturnType(), LogicalTypeId::MAP)) {
+				RaiseNotOrderable(GREATEST ? "greatest" : "least", StringUtil::Upper(SparkTypeName(arg->GetReturnType())));
+			}
 		}
 	}
 	if (AnsiEnabled(input.context)) {
@@ -36511,6 +36561,10 @@ ExprP BindConditionInput(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "count_if", 1, 1);
 	auto value = Arg(input, 0);
 	auto type = Normalize(value->GetReturnType());
+	if (IsString(type) && SparkAnsiEnabled(input.context)) {
+		Builder b(input.context); // AnsiTypeCoercion.implicitCast: a STRING becomes any atomic type
+		return AnsiCastValue(b, std::move(value), LogicalType::BOOLEAN);
+	}
 	if (InStrictDialect(input.context) && type.id() != LogicalTypeId::BOOLEAN && !IsNull(type)) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"count_if\" due to data type "
 		                      "mismatch: Parameter 1 requires the \"BOOLEAN\" type, however the argument has the type "
@@ -41824,7 +41878,7 @@ ExprP BindElemIntervalCheck(FunctionBindExpressionInput &input) {
 
 //! try_cast: like cast, but numeric conversions that overflow are NULL (Spark's ANSI cast semantics)
 //! TRY_CAST of one value: overflow and malformed input are NULL; nested values leaf by leaf
-ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
+ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz) {
 	auto source = Normalize(e->GetReturnType());
 	if ((StructType::IsStruct(source.id()) && StructType::IsStruct(target.id()) &&
 	     StructType::GetChildCount(source) == StructType::GetChildCount(target)) ||
@@ -43073,6 +43127,12 @@ static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input)
 				args[2] = CastScalarOffsetDefault(b, std::move(args[2]), target, ansi);
 			}
 		}
+	}
+	if (!POSTFIX && args.size() >= 2 && InStrictDialect(context) && !args[1]->IsFoldable() && !args[1]->HasParameter()) {
+		// (after the type of the default, which ImplicitCastInputTypes checks first)
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"%s\" due to data type "
+		                      "mismatch: the input `offset` should be a foldable \"INT\" expression; however, got \"%s\".",
+		                      CORE::Name, args[1]->ToString());
 	}
 	if (POSTFIX && args.size() >= 2) {
 		if (!args[1]->IsFoldable()) {
