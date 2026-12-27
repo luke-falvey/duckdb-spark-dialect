@@ -17596,7 +17596,9 @@ void CollectSetDistinctPlan(LogicalOperator &op) {
 				continue;
 			}
 			auto &type = aggr.GetChildren()[0]->GetReturnType();
+			// (nor a floating point number: no NaN equals another in Spark's set)
 			bool distinct = ungrouped && !TypeVisitor::Contains(type, LogicalTypeId::INTERVAL) &&
+			                type.id() != LogicalTypeId::DOUBLE && type.id() != LogicalTypeId::FLOAT &&
 			                !TypeVisitor::Contains(type, LogicalTypeId::MAP);
 			aggr.GetAggregateTypeMutable() = distinct ? AggregateType::DISTINCT : AggregateType::NON_DISTINCT;
 			if (distinct && !aggr.GetFilter()) {
@@ -28675,6 +28677,206 @@ static void SharedRowIdPlan(Binder &binder, LogicalOperator &op) {
 	child = std::move(below);
 }
 
+//===----------------------------------------------------------------------===//
+// NormalizeFloatingNumbers: the grouping keys of an aggregate (GROUP BY, DISTINCT, UNION / INTERSECT / EXCEPT, a
+// DISTINCT aggregate's argument) are output with 0.0 for -0.0, inside arrays and structs too
+//===----------------------------------------------------------------------===//
+static bool HasFloatingPoint(const LogicalType &type) {
+	return TypeVisitor::Contains(type, LogicalTypeId::DOUBLE) || TypeVisitor::Contains(type, LogicalTypeId::FLOAT);
+}
+
+template <class T>
+static void UnsignedZeros(Vector &values, idx_t count) {
+	auto data = FlatVector::GetDataMutable<T>(values);
+	for (idx_t i = 0; i < count; i++) {
+		data[i] += T(0);
+	}
+}
+
+static void UnsignedZerosIn(Vector &values, idx_t count) {
+	if (!HasFloatingPoint(values.GetType())) {
+		return;
+	}
+	values.Flatten(count);
+	switch (values.GetType().InternalType()) {
+	case PhysicalType::FLOAT:
+		UnsignedZeros<float>(values, count);
+		break;
+	case PhysicalType::DOUBLE:
+		UnsignedZeros<double>(values, count);
+		break;
+	case PhysicalType::LIST:
+		UnsignedZerosIn(ListVector::GetChildMutable(values), ListVector::GetListSize(values));
+		break;
+	case PhysicalType::STRUCT:
+		for (auto &entry : StructVector::GetEntries(values)) {
+			UnsignedZerosIn(entry, count);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static void NormalizeZeroKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &input = args.data[0];
+	switch (input.GetType().InternalType()) {
+	case PhysicalType::FLOAT:
+		UnaryExecutor::Execute<float, float>(input, result, args.size(), [](float x) { return x + 0.0f; });
+		return;
+	case PhysicalType::DOUBLE:
+		UnaryExecutor::Execute<double, double>(input, result, args.size(), [](double x) { return x + 0.0; });
+		return;
+	default:
+		break;
+	}
+	// (a copy: the input may be read by others)
+	VectorOperations::Copy(input, result, args.size(), 0, 0);
+	UnsignedZerosIn(result, args.size());
+}
+
+class NormalizeGroupingZeros {
+public:
+	NormalizeGroupingZeros(ClientContext &context, Binder &binder) : builder(context), binder(binder) {
+	}
+
+	void Run(LogicalOperator &op) {
+		switch (op.type) {
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+			Aggregate(op.Cast<LogicalAggregate>());
+			break;
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			// (OptimizeOneRowPlan drops the aggregate over at most one row)
+			if (op.Cast<LogicalDistinct>().distinct_type == DistinctType::DISTINCT && !OneRow(*op.children[0])) {
+				Output(op.children[0]);
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_UNION:
+			if (!op.Cast<LogicalSetOperation>().setop_all) {
+				Branches(op);
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_INTERSECT:
+		case LogicalOperatorType::LOGICAL_EXCEPT:
+			// the rows of the left side
+			if (op.Cast<LogicalSetOperation>().setop_all || !OneRow(*op.children[0])) {
+				Branch(op.children[0]);
+			}
+			break;
+		default:
+			break;
+		}
+		for (auto &child : op.children) {
+			Run(*child);
+		}
+	}
+
+private:
+	void Normalize(unique_ptr<Expression> &expr) {
+		auto type = expr->GetReturnType();
+		if (!HasFloatingPoint(type) || TypeVisitor::Contains(type, LogicalTypeId::MAP)) {
+			return;
+		}
+		auto alias = expr->GetAlias();
+		ScalarFunction function(Identifier("spark_normalize_zero"), {type}, type, NormalizeZeroKernel);
+		expr = builder.Kernel(function, std::move(expr));
+		expr->SetAlias(alias);
+	}
+
+	static bool OneRow(LogicalOperator &op) {
+		switch (op.type) {
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			auto &limit = op.Cast<LogicalLimit>().limit_val;
+			return (limit.Type() == LimitNodeType::CONSTANT_VALUE && limit.GetConstantValue() <= 1) ||
+			       OneRow(*op.children[0]);
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_ORDER_BY:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+		case LogicalOperatorType::LOGICAL_INTERSECT:
+		case LogicalOperatorType::LOGICAL_EXCEPT:
+			return OneRow(*op.children[0]);
+		default:
+			return AtMostOneRow(op);
+		}
+	}
+
+	void Aggregate(LogicalAggregate &aggregate) {
+		bool one_row = OneRow(*aggregate.children[0]);
+		if (!one_row || !aggregate.expressions.empty() || aggregate.grouping_sets.size() > 1) {
+			for (auto &group : aggregate.groups) {
+				// (a literal is no grouping key: RemoveLiteralFromGroupExpressions)
+				if (!group->IsFoldable()) {
+					Normalize(group);
+				}
+			}
+		}
+		if (one_row) {
+			return;
+		}
+		// EliminateDistinct: DISTINCT means nothing to these, which keep the value as it is (and a count shows none)
+		static const unordered_set<string> DUPLICATE_AGNOSTIC = {"count", "max",   "min",  "collect_set", "bit_and",
+		                                                         "bit_or", "first", "last",       "any_value"};
+		for (auto &expr : aggregate.expressions) {
+			if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+				continue;
+			}
+			auto &call = expr->Cast<BoundAggregateExpression>();
+			if (!call.IsDistinct() || DUPLICATE_AGNOSTIC.count(call.Function().GetName().GetIdentifierName())) {
+				continue;
+			}
+			for (auto &argument : call.GetChildrenMutable()) {
+				if (!argument->IsFoldable()) {
+					Normalize(argument);
+				}
+			}
+		}
+	}
+
+	//! The rows of a DISTINCT's input
+	void Output(unique_ptr<LogicalOperator> &op) {
+		if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			for (auto &expr : op->expressions) {
+				if (!expr->IsFoldable()) {
+					Normalize(expr);
+				}
+			}
+		} else if (op->type == LogicalOperatorType::LOGICAL_UNION) {
+			Branches(*op);
+		} else if (op->type == LogicalOperatorType::LOGICAL_INTERSECT || op->type == LogicalOperatorType::LOGICAL_EXCEPT) {
+			Branch(op->children[0]);
+		}
+	}
+
+	void Branches(LogicalOperator &op) {
+		for (auto &child : op.children) {
+			Branch(child);
+		}
+	}
+
+	//! A set operation reads its branches by position: a projection over one leaves the plan's columns alone
+	void Branch(unique_ptr<LogicalOperator> &op) {
+		op->ResolveOperatorTypes();
+		if (std::none_of(op->types.begin(), op->types.end(), HasFloatingPoint)) {
+			return;
+		}
+		auto bindings = op->GetColumnBindings();
+		vector<unique_ptr<Expression>> columns;
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			columns.push_back(make_uniq<BoundColumnRefExpression>(op->types[i], bindings[i]));
+			Normalize(columns.back());
+		}
+		auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(columns));
+		projection->children.push_back(std::move(op));
+		projection->ResolveOperatorTypes();
+		op = std::move(projection);
+	}
+
+	Builder builder;
+	Binder &binder;
+};
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -28925,6 +29127,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	StripNullTestOperandMarkers(*plan);
 	StripConditionalMarks(*plan);
 	StripFoldOnlyPlan(*plan);
+	NormalizeGroupingZeros(input.context, input.optimizer.binder).Run(*plan);
 }
 
 //===----------------------------------------------------------------------===//
@@ -32279,6 +32482,109 @@ ExprP BindZeroKey(FunctionBindExpressionInput &input) {
 	              b.Constant(Value::DOUBLE(0))));
 	return b.Case(std::move(is_negative_zero), b.Constant(Value::DOUBLE(-4.9406564584124654e-324)),
 	              std::move(as_double));
+}
+
+//! -0.0 as the value zero_key gives it, everything else as it is
+template <class T>
+static T MarkedZero(T x) {
+	return x == 0 && std::signbit(x) ? -std::numeric_limits<T>::denorm_min() : x;
+}
+
+template <class T>
+static void ZeroMarkKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<T, T>(args.data[0], result, args.size(), MarkedZero<T>);
+}
+
+template <class T>
+static void ZeroMarksKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	VectorOperations::Copy(args.data[0], result, args.size(), 0, 0);
+	result.Flatten(args.size());
+	auto count = ListVector::GetListSize(result);
+	auto &child = ListVector::GetChildMutable(result);
+	child.Flatten(count);
+	auto data = FlatVector::GetDataMutable<T>(child);
+	for (idx_t i = 0; i < count; i++) {
+		data[i] = MarkedZero(data[i]);
+	}
+}
+
+static LogicalTypeId FloatingElement(const LogicalType &type) {
+	auto list = Normalize(type);
+	auto element = list.id() == LogicalTypeId::LIST ? Normalize(ListType::GetChildType(list)).id() : LogicalTypeId::INVALID;
+	return element == LogicalTypeId::FLOAT || element == LogicalTypeId::DOUBLE ? element : LogicalTypeId::INVALID;
+}
+
+//! zero_mark(x) / zero_marks(array): the values with -0.0 told from 0.0 (Java's Double.equals: Mode's and
+//! ArraysOverlap's hash tables); other types unchanged
+template <bool LIST>
+ExprP BindZeroMark(FunctionBindExpressionInput &input) {
+	CheckArgs(input, LIST ? "zero_marks" : "zero_mark", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = value->GetReturnType();
+	auto id = LIST ? FloatingElement(type) : Normalize(type).id();
+	if (id != LogicalTypeId::FLOAT && id != LogicalTypeId::DOUBLE) {
+		return value;
+	}
+	bool single = id == LogicalTypeId::FLOAT;
+	auto kernel = LIST ? (single ? ZeroMarksKernel<float> : ZeroMarksKernel<double>)
+	                   : (single ? ZeroMarkKernel<float> : ZeroMarkKernel<double>);
+	return b.Kernel(ScalarFunction(Identifier(LIST ? "spark_zero_marks" : "spark_zero_mark"), {type}, type, kernel),
+	                std::move(value));
+}
+
+//! float_array(a): the elements are floating point numbers
+ExprP BindFloatArray(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "float_array", 1, 1);
+	Builder b(input.context);
+	return b.Constant(Value::BOOLEAN(FloatingElement(input.children[0]->GetReturnType()) != LogicalTypeId::INVALID));
+}
+
+template <class T, bool MAX>
+static void FloatArrayExtremeKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat elements;
+	auto &child = ListVector::GetChildMutable(args.data[0]);
+	child.ToUnifiedFormat(ListVector::GetListSize(args.data[0]), elements);
+	auto data = UnifiedVectorFormat::GetData<T>(elements);
+	UnaryExecutor::Execute<list_entry_t, T>(
+	    args.data[0], result, args.size(), [&](list_entry_t list) -> optional<T> {
+		    bool found = false;
+		    T best = 0;
+		    for (idx_t i = list.offset; i < list.offset + list.length; i++) {
+			    auto index = elements.sel->get_index(i);
+			    if (!elements.validity.RowIsValid(index)) {
+				    continue;
+			    }
+			    auto x = data[index];
+			    if (!found || (MAX ? (std::isnan(x) ? !std::isnan(best) : x > best)
+			                       : (std::isnan(best) ? !std::isnan(x) : x < best))) {
+				    best = x;
+				    found = true;
+			    }
+		    }
+		    if (!found) {
+			    return {};
+		    }
+		    return best;
+	    });
+}
+
+//! float_array_max(a) / float_array_min(a): the greatest / least element, the first of equal ones (-0.0 and 0.0 are)
+template <bool MAX>
+ExprP BindFloatArrayExtreme(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "float_array_extreme", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = Normalize(value->GetReturnType());
+	auto id = FloatingElement(type);
+	if (id == LogicalTypeId::INVALID) {
+		return b.NullOf(type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : LogicalType::SQLNULL);
+	}
+	auto element = id == LogicalTypeId::FLOAT ? LogicalType::FLOAT : LogicalType::DOUBLE;
+	return b.Kernel(ScalarFunction(Identifier(MAX ? "spark_float_array_max" : "spark_float_array_min"), {type}, element,
+	                               id == LogicalTypeId::FLOAT ? FloatArrayExtremeKernel<float, MAX>
+	                                                          : FloatArrayExtremeKernel<double, MAX>),
+	                std::move(value));
 }
 
 //! millis_exact(n): the instant (TIMESTAMP WITH TIME ZONE) of timestamp_millis. Spark's MillisToTimestamp takes the
@@ -42585,6 +42891,11 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"negative", BindNegative},
 	    {"positive", BindPositive},
 	    {"zero_key", BindZeroKey},
+	    {"zero_mark", BindZeroMark<false>},
+	    {"zero_marks", BindZeroMark<true>},
+	    {"float_array", BindFloatArray},
+	    {"float_array_max", BindFloatArrayExtreme<true>},
+	    {"float_array_min", BindFloatArrayExtreme<false>},
 	    {"binary_collated", BindBinaryCollated},
 	    {"like_op", BindLikeOperator<false, false>},
 	    {"not_like_op", BindLikeOperator<true, false>},

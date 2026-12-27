@@ -2920,7 +2920,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		// to the first value in its OpenHashMap's slot order); DuckDB's mode breaks ties otherwise
 		auto args = TakeArguments(func);
 		vector<ExprPtr> counted;
-		counted.push_back(std::move(args[0]));
+		counted.push_back(SparkCall("zero_mark", std::move(args[0])));
 		auto result =
 		    SparkCall("mode_pick", make_uniq<FunctionExpression>(Identifier("histogram"), std::move(counted)));
 		result->SetAlias(expr->GetAlias());
@@ -6203,10 +6203,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		    StringUtil::CIEquals(args[0].GetExpression().Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
 		                         "histogram") &&
 		    args[0].GetExpression().Cast<FunctionExpression>().GetArguments().size() == 1) {
-			// mode(x) as the grammar rewrites it: mode_pick(histogram(x))
+			// mode(x) as the grammar rewrites it: mode_pick(histogram(zero_mark(x)))
 			string value;
-			if (!SparkNameText(args[0].GetExpression().Cast<FunctionExpression>().GetArguments()[0].GetExpression(),
-			                   value)) {
+			auto &counted = args[0].GetExpression().Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+			auto marked = NamedCall(counted, "zero_mark", 1);
+			if (!SparkNameText(marked ? marked->GetArguments()[0].GetExpression() : counted, value)) {
 				return false;
 			}
 			out = "mode(" + value + ")";

@@ -2884,13 +2884,23 @@ template <class T>
 inline bool CollectSetLess(const T &a, const T &b) {
 	return a < b;
 }
+// (NaN is the greatest; no NaN equals another, so the set keeps every one, as Spark's mutable.HashSet does; -0.0 is
+// 0.0, and the first of the two is kept as it is)
+inline bool CollectSetLess(const double &a, const double &b) {
+	return std::isnan(b) ? !std::isnan(a) : a < b;
+}
+inline bool CollectSetLess(const float &a, const float &b) {
+	return std::isnan(b) ? !std::isnan(a) : a < b;
+}
 
 inline void SortCollectSet(vector<string_t>::iterator begin, vector<string_t>::iterator end) {
 	SortByteStrings(begin, end);
 }
 template <class IT>
 inline void SortCollectSet(IT begin, IT end) {
-	duckdb_pdqsort::pdqsort(begin, end);
+	duckdb_pdqsort::pdqsort(begin, end, [](const typename IT::value_type &a, const typename IT::value_type &b) {
+		return CollectSetLess(a, b);
+	});
 }
 
 //! Sorts the appended entries into the sorted run and drops duplicates
@@ -3159,8 +3169,8 @@ void CollectSetValueUpdate(Vector inputs[], AggregateInputData &aggr_input, idx_
 	}
 }
 
-//! collect_set over the values themselves: a fixed-width type whose equality is bitwise (integers, dates, times,
-//! timestamps, booleans), or VARCHAR / BLOB (Spark compares strings and binaries by their bytes)
+//! collect_set over the values themselves: a fixed-width type (integers, dates, times, timestamps, booleans, floating
+//! point numbers), or VARCHAR / BLOB (Spark compares strings and binaries by their bytes)
 template <class T, bool DEDUP = true>
 AggregateFunction CollectSetOfValues(const LogicalType &type) {
 	using STATE = CollectSetEntries<T>;
@@ -3208,6 +3218,12 @@ unique_ptr<FunctionData> BindCollectSet(BindAggregateFunctionInput &input) {
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
 		function.ReplaceImplementation(CollectSetOfValues<int64_t>(type));
+		break;
+	case LogicalTypeId::FLOAT:
+		function.ReplaceImplementation(CollectSetOfValues<float>(type));
+		break;
+	case LogicalTypeId::DOUBLE:
+		function.ReplaceImplementation(CollectSetOfValues<double>(type));
 		break;
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:

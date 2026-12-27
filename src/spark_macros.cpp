@@ -331,7 +331,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_union_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE " S "array_distinct(list_concat(a, b)) END"},
     {"array_intersect_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda __l_x: list_position(" S "binary_collated(list_transform(b, lambda __l_y: " S "zero_key(__l_y))), " S "binary_collated(" S "zero_key(__l_x))) IS NOT NULL) END"},
     {"array_except_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda __l_x: list_position(" S "binary_collated(list_transform(b, lambda __l_y: " S "zero_key(__l_y))), " S "binary_collated(" S "zero_key(__l_x))) IS NULL) END"},
-    {"arrays_overlap_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
+    {"arrays_overlap_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(" S "zero_marks(a)), " S "binary_collated(" S "zero_marks(b))) THEN true "
                        "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
     {"array_union", "(a, b) AS " S "array_union_typed(" S "array_widen(a, b, 'array_union'), " S "array_widen(b, a, 'array_union', true))"},
     {"array_intersect", "(a, b) AS " S "array_intersect_typed(" S "array_widen(a, b, 'array_intersect'), " S "array_widen(b, a, 'array_intersect', true))"},
@@ -343,8 +343,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_join", "(a, d) AS " S "spark_call_mark(CASE WHEN NOT (a IS NOT NULL) THEN NULL ELSE " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d) END), "
                    "(a, d, r) AS " S "spark_call_mark(CASE WHEN NOT (a IS NOT NULL) THEN NULL ELSE " S "array_join_impl(list_transform(a, lambda __l_x: " S "as_string(__l_x)), d, r) END)"},
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
-    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
-    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
+    {"array_max", "(a) AS CASE WHEN " S "float_array(a) THEN " S "float_array_max(a) WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
+    {"array_min", "(a) AS CASE WHEN " S "float_array(a) THEN " S "float_array_min(a) WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" NESTED_SORT_ASC ", lambda __l_e: __l_e IS NOT NULL)) END"},
     // (the value behind spark_push_barrier, which has no statistics: DuckDB's list_position prunes a call whose
     // statistics never match to NULL without evaluating the value, where ArrayPosition evaluates it and raises:
     // if(i > 0, array_position(ai, length(regexp_extract('0', '', 3))), 0), live 3.5.10)

@@ -4800,6 +4800,19 @@ void ModePickKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			result.SetValue(row, Value(result.GetType()));
 			continue;
 		}
+		// (zero_mark's -0.0 back)
+		auto key_of = [](const Value &entry) {
+			auto &key = StructValue::GetChildren(entry)[0];
+			if (!key.IsNull() && key.type().id() == LogicalTypeId::DOUBLE &&
+			    key.GetValue<double>() == -std::numeric_limits<double>::denorm_min()) {
+				return Value::DOUBLE(-0.0);
+			}
+			if (!key.IsNull() && key.type().id() == LogicalTypeId::FLOAT &&
+			    key.GetValue<float>() == -std::numeric_limits<float>::denorm_min()) {
+				return Value::FLOAT(-0.0f);
+			}
+			return key;
+		};
 		auto &entries = MapValue::GetChildren(map);
 		uint64_t best_count = 0;
 		for (auto &entry : entries) {
@@ -4819,11 +4832,12 @@ void ModePickKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			}
 			int32_t hash;
 			uint32_t slot = 0;
-			if (JavaHashCode(kv[0], hash)) {
+			auto key = key_of(entry);
+			if (JavaHashCode(key, hash)) {
 				slot = Murmur3::HashInt(hash, 0) & uint32_t(capacity - 1);
 			}
 			if (!found || slot < best_slot) {
-				best = kv[0];
+				best = std::move(key);
 				best_slot = slot;
 				found = true;
 			}
