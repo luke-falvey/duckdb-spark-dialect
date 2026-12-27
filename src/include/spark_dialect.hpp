@@ -348,6 +348,8 @@ ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical);
 bool SparkIsRegionZoneId(const string &id, bool include_validation_only = false);
 //! A zone id ZoneId.of rejects because of its case (utc, america/los_angeles, gmt+5) that ICU accepts
 bool SparkZoneIdCaseMismatch(const string &id);
+//! ZoneId.of (with Spark's short ids) accepts the id
+bool SparkZoneIdKnown(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
 class TableRef;
 //! A FROM subquery written with LATERAL (the grammar marks it; DuckDB's transformer drops the keyword)

@@ -39754,6 +39754,74 @@ ExprP BindFormatArg(FunctionBindExpressionInput &input) {
 	return e;
 }
 
+//! A constant zone ZoneId.of accepts (or a NULL one)
+static bool ConstantKnownZone(ClientContext &context, const Expression &zone) {
+	Value value;
+	return zone.IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, zone, value) &&
+	       (value.IsNull() || SparkZoneIdKnown(value.ToString()));
+}
+
+//! zone_id_for(zone, t): the zone of a conversion of t, looked at only where t is not NULL (an id ZoneId.of rejects is
+//! no error next to a NULL timestamp)
+ExprP BindZoneIdFor(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "zone_id_for", 2, 2);
+	Builder b(input.context);
+	auto guard = Arg(input, 1);
+	auto zone = Arg(input, 0);
+	bool plain = ConstantKnownZone(input.context, *zone) || guard->IsVolatile() || guard->HasSubquery();
+	auto id = b.Spark("zone_id", std::move(zone));
+	if (plain) {
+		return id;
+	}
+	return b.Case(b.IsNotNull(std::move(guard)), std::move(id), b.NullOf(LogicalType::VARCHAR));
+}
+
+//! make_timestamp_zone(zone, y, mo, d, h, mi, s): the zone of make_timestamp. Its generated code catches the exception
+//! of an id ZoneId.of rejects: NULL without ANSI; a call of constants or over VALUES data is interpreted, and fails
+ExprP BindMakeTimestampZone(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "make_timestamp_zone", 7, 7);
+	Builder b(input.context);
+	bool constant = true;
+	for (auto &child : input.children) {
+		constant = constant && child->IsFoldable();
+	}
+	auto zone = Arg(input, 0);
+	if (ConstantKnownZone(input.context, *zone) || zone->IsVolatile() || zone->HasSubquery()) {
+		return b.Spark("zone_id", std::move(zone));
+	}
+	auto checked = [&](ExprP id) {
+		// the zone is looked at only where no other argument is NULL
+		for (idx_t i = 1; i < 7; i++) {
+			auto &child = *input.children[i];
+			if (!child.IsVolatile() && !child.HasSubquery()) {
+				id = b.Case(b.IsNotNull(child.Copy()), std::move(id), b.NullOf(LogicalType::VARCHAR));
+			}
+		}
+		return id;
+	};
+	auto interpreted = checked(b.Spark("zone_id", zone->Copy()));
+	if (constant || AnsiEnabled(input.context)) {
+		return interpreted;
+	}
+	auto known = b.Spark("zone_id_known", zone->Copy());
+	auto generated = b.Case(std::move(known), b.Spark("zone_id", std::move(zone)), b.NullOf(LogicalType::VARCHAR));
+	return SparkLocalDataChoice(b, std::move(generated), std::move(interpreted));
+}
+
+//! after_zone(value, zone): the value, once a constant zone is accepted: make_timestamp of constants reads the zone
+//! before the fields (month 13 with an unknown zone fails for the zone)
+ExprP BindAfterZone(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "after_zone", 2, 2);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto zone = Arg(input, 1);
+	if (!zone->IsFoldable() || ConstantKnownZone(input.context, *zone)) {
+		return value;
+	}
+	auto type = value->GetReturnType();
+	return b.Case(b.IsNotNull(std::move(zone)), std::move(value), b.NullOf(type));
+}
+
 //! instant_zone_wall(instant, zone): the wall clock TIMESTAMP of an instant in a zone (the zone argument is a zone id)
 ExprP BindInstantZoneWall(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "instant_zone_wall", 2, 2);
@@ -44784,6 +44852,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"instant_wall", BindInstantWall},
 	    {"session_wall_instant", BindSessionWallInstant},
 	    {"instant_zone_wall", BindInstantZoneWall},
+	    {"zone_id_for", BindZoneIdFor},
+	    {"after_zone", BindAfterZone},
+	    {"make_timestamp_zone", BindMakeTimestampZone},
 	    {"session_utc_or", BindSessionUtcOr<false>},
 	    {"session_exact_utc_or", BindSessionUtcOr<true>},
 	    {"as_double", BindAsType<LogicalTypeId::DOUBLE>},
