@@ -15063,8 +15063,9 @@ private:
 	//! operation that starts with FROM and has no SELECT (SELECT 1 union FROM t), and in spark_strict a list that ends with
 	//! a comma (SELECT a, FROM t). `at` is that word's token
 	bool MissingListItem(const TokenIterator &tokens, idx_t start, idx_t end, idx_t &at) const {
-		static const case_insensitive_set_t AFTER_LIST = {"FROM",  "WHERE", "GROUP",  "HAVING", "ORDER",  "LIMIT",  "OFFSET",
-		                                                  "UNION", "MINUS", "EXCEPT", "WINDOW", "QUALIFY", "INTERSECT"};
+		// (the tokenizer has made the operator MINUS an EXCEPT: a MINUS is a name)
+		static const case_insensitive_set_t AFTER_LIST = {"FROM",  "WHERE",  "GROUP",  "HAVING",  "ORDER",    "LIMIT",
+		                                                  "OFFSET", "UNION", "EXCEPT", "WINDOW", "QUALIFY", "INTERSECT"};
 		static const case_insensitive_set_t SET_OPERATIONS = {"UNION", "MINUS", "EXCEPT", "INTERSECT"};
 		auto is = [&](idx_t i, const char *word) { return StringUtil::CIEquals(tokens.GetToken(i).text, word); };
 		for (idx_t i = start; i < end; i++) {
@@ -15614,6 +15615,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<OrderByNode, OrderByPost>(g, "OrderByExpression");
 	HookRule<vector<OrderByNode>, OrderByAllPost>(g, "OrderByAll");
 	HookRule<ExprPtr, CastPost>(g, "CastExpression");
+
+	// FROM (t), FROM (t x) y: parentheses around one relation (DuckDB: around a join)
+	g.AddChoice("JoinedTableRef", "InnerTableRef");
 
 	// VALUES rows without parentheses (VALUES 1, 2; x IN (VALUES 1, 2)); the parenthesized row is tried first, so
 	// VALUES (1, 2) stays one row of two columns

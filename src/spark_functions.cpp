@@ -2395,7 +2395,7 @@ public:
 	}
 	//! The query of `statement` whose errors are classified: the statement itself, or the query of CREATE VIEW,
 	//! CREATE TABLE AS and INSERT ... SELECT (`query_only`: only the errors of that query are classified, an inline table
-	//! Spark rejects and a relation no catalog has; `target`: the table INSERT writes to, whose absence is not the
+	//! Spark rejects, a relation no catalog has and a column no relation has; `target`: the table INSERT writes to, whose absence is not the
 	//! query's)
 	static optional_ptr<SelectStatement> ClassifiedQuery(SQLStatement &statement, bool &query_only, string &target) {
 		query_only = statement.type != StatementType::SELECT_STATEMENT;
@@ -2446,9 +2446,15 @@ public:
 		bool missing_relation = error.Type() == ExceptionType::CATALOG &&
 		                        StringUtil::StartsWith(error.RawMessage(), "Table with name ") &&
 		                        StringUtil::Contains(error.RawMessage(), " does not exist");
+		bool missing_column = error.Type() == ExceptionType::BINDER &&
+		                      ((StringUtil::StartsWith(error.RawMessage(), "Referenced column") &&
+		                        StringUtil::Contains(error.RawMessage(), "not found")) ||
+		                       StringUtil::Contains(error.RawMessage(), "cannot be referenced before it is defined") ||
+		                       (StringUtil::StartsWith(error.RawMessage(), "Table \"") &&
+		                        StringUtil::Contains(error.RawMessage(), "\" does not have a column named \"")));
 		if (!inline_table.empty()) {
 			// the rebind raises it as is
-		} else if (query_only && !missing_relation) {
+		} else if (query_only && !missing_relation && !missing_column) {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		} else if (!StringUtil::StartsWith(error.RawMessage(), "[") &&
 		           !(prefix = CorrelationClass(context, error, *statement.Cast<SelectStatement>().node,

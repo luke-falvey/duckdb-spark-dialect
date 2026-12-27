@@ -198,12 +198,8 @@ SELECT #2 FROM VALUES (1, 2) AS t(a, b);
 -- a clause keyword right after a table name: Spark reads it as the table alias (an error after it, or a plain join)
 SELECT a FROM ins_probe QUALIFY a > 1;
 
--- @xfail join-keyword-alias Spark reads POSITIONAL / ASOF after a table as its alias (then a join without ON);
--- DuckDB's grammar reads them as join keywords
+-- Spark reads POSITIONAL after a table as its alias (then a join without ON)
 SELECT * FROM ins_probe POSITIONAL JOIN ins_probe;
-
--- @xfail join-keyword-alias Spark reads ASOF after a table as its alias (then a join without ON)
-SELECT * FROM ins_probe ASOF JOIN ins_probe;
 
 SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS a;
 

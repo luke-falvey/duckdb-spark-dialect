@@ -891,6 +891,197 @@ public:
 	SemanticRewriter(ClientContext &context, const SemanticSettings &settings) : context(context), settings(settings) {
 	}
 
+	//! A column `default` that FROM does not have is the default value of the target column where it is an item of the
+	//! SELECT an INSERT writes (Spark's ResolveDefaultColumns), and an error inside another expression
+	void InsertDefaults(SQLStatement &statement) {
+		if (statement.type == StatementType::INSERT_STATEMENT) {
+			auto &insert = statement.Cast<InsertStatement>();
+			if (insert.node && insert.node->select_statement) {
+				InsertDefaults(*insert.node->select_statement, insert.node->qualified_name, insert.node->columns, false);
+			}
+			return;
+		}
+		if (statement.type != StatementType::DELETE_STATEMENT) {
+			return;
+		}
+		// (the DELETE of an INSERT OVERWRITE has the query again)
+		auto &node = *statement.Cast<DeleteStatement>().node;
+		if (!node.condition || !node.table || node.table->type != TableReferenceType::BASE_TABLE) {
+			return;
+		}
+		std::function<void(ExprPtr &)> visit = [&](ExprPtr &expr) {
+			if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &func = expr->Cast<FunctionExpression>();
+				if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "overwrite_scope") &&
+				    !func.GetArguments().empty() &&
+				    func.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::SUBQUERY) {
+					auto &query = func.GetArgumentsMutable()[0].GetExpressionMutable()->Cast<SubqueryExpression>();
+					InsertDefaults(*query.SubqueryMutable(), node.table->Cast<BaseTableRef>().GetQualifiedName(), {}, false);
+					return;
+				}
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child); });
+		};
+		visit(node.condition);
+	}
+
+	static bool IsDefaultColumn(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			return false;
+		}
+		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		return names.size() == 1 && StringUtil::CIEquals(names[0].GetIdentifierName(), "default");
+	}
+
+	static bool HasDefaultColumn(const ParsedExpression &expr) {
+		bool found = IsDefaultColumn(expr);
+		if (!found && expr.GetExpressionClass() != ExpressionClass::LAMBDA) {
+			ParsedExpressionIterator::EnumerateChildren(
+			    expr, [&](const ParsedExpression &child) { found = found || HasDefaultColumn(child); });
+		}
+		return found;
+	}
+
+	void InsertDefaults(SelectStatement &query, const QualifiedName &target, const vector<Identifier> &listed,
+	                    bool nested, const case_insensitive_set_t &placed = case_insensitive_set_t()) {
+		if (!query.node || query.node->type != QueryNodeType::SELECT_NODE ||
+		    !SparkConfBool(context, "spark.sql.defaultColumn.enabled")) {
+			return;
+		}
+		static const char *NESTED_DEFAULT =
+		    "[_LEGACY_ERROR_TEMP_1339] Failed to execute INSERT INTO command because the VALUES list contains a DEFAULT "
+		    "column reference as part of another expression; this is not allowed.";
+		auto &select = query.node->Cast<SelectNode>();
+		if (select.from_table && select.from_table->type == TableReferenceType::TABLE_FUNCTION) {
+			// INSERT ... PARTITION (p = 1) query: the columns without the static ones
+			auto &function = select.from_table->Cast<TableFunctionRef>().function;
+			if (function && function->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &call = function->Cast<FunctionExpression>();
+				auto &args = call.GetArgumentsMutable();
+				if (StringUtil::CIEquals(call.FunctionName().GetIdentifierName(), "spark_static_partition") &&
+				    args.size() == 3 && args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    args[2].GetExpression().GetExpressionClass() == ExpressionClass::SUBQUERY) {
+					case_insensitive_set_t names;
+					for (auto &item :
+					     SparkMetaPairs(args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString())) {
+						if (item.second != string("\x01dynamic", 8)) {
+							names.insert(item.first);
+						}
+					}
+					InsertDefaults(*args[2].GetExpressionMutable()->Cast<SubqueryExpression>().SubqueryMutable(), target, listed,
+					               true, names);
+					return;
+				}
+			}
+		}
+		bool star = select.select_list.size() == 1 && select.select_list[0]->GetExpressionClass() == ExpressionClass::STAR;
+		if (star && select.from_table && select.from_table->type == TableReferenceType::SUBQUERY) {
+			// the query of an INSERT OVERWRITE that is bound first, or VALUES with an alias
+			auto &inner = *select.from_table->Cast<SubqueryRef>().subquery;
+			bool probe = select.where_clause && select.where_clause->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			             StringUtil::CIEquals(
+			                 select.where_clause->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+			                 "spark_overwrite_probe");
+			bool values = inner.node && inner.node->type == QueryNodeType::SELECT_NODE &&
+			              inner.node->Cast<SelectNode>().from_table &&
+			              inner.node->Cast<SelectNode>().from_table->type == TableReferenceType::EXPRESSION_LIST;
+			if (probe || values) {
+				InsertDefaults(inner, target, listed, true, placed);
+			}
+			return;
+		}
+		bool rows = star && select.from_table && select.from_table->type == TableReferenceType::EXPRESSION_LIST;
+		auto is_default = [&](const ParsedExpression &expr) {
+			return IsDefaultColumn(expr) || expr.GetExpressionClass() == ExpressionClass::DEFAULT;
+		};
+		bool any = false;
+		if (rows) {
+			auto &list = select.from_table->Cast<ExpressionListRef>();
+			// (INSERT INTO t VALUES (1, DEFAULT) alone is DuckDB's own)
+			any = nested || list.alias != Identifier();
+			for (auto &row : list.values) {
+				for (auto &value : row) {
+					any = any || HasDefaultColumn(*value);
+				}
+			}
+		} else {
+			for (auto &item : select.select_list) {
+				any = any || HasDefaultColumn(*item);
+			}
+		}
+		if (!any) {
+			return;
+		}
+		optional_ptr<CatalogEntry> entry;
+		try {
+			entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, target), OnEntryNotFound::RETURN_NULL);
+		} catch (std::exception &) {
+			return;
+		}
+		if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+			return;
+		}
+		vector<ExprPtr> defaults;
+		auto &columns = entry->Cast<TableCatalogEntry>().GetColumns();
+		auto add = [&](const ColumnDefinition &column) {
+			if (!placed.count(column.Name().GetIdentifierName())) {
+				defaults.push_back(column.HasDefaultValue() ? column.DefaultValue().Copy() : ConstantExpression::Null());
+			}
+		};
+		if (listed.empty()) {
+			for (auto &column : columns.Physical()) {
+				add(column);
+			}
+		} else {
+			for (auto &name : listed) {
+				if (!columns.ColumnExists(name)) {
+					return; // (the INSERT's own error)
+				}
+				add(columns.GetColumn(name));
+			}
+		}
+		if (rows) {
+			for (auto &row : select.from_table->Cast<ExpressionListRef>().values) {
+				for (idx_t i = 0; i < row.size() && i < defaults.size(); i++) {
+					if (is_default(*row[i])) {
+						row[i] = defaults[i]->Copy();
+					} else if (HasDefaultColumn(*row[i])) {
+						throw BinderException(NESTED_DEFAULT);
+					}
+				}
+			}
+			return;
+		}
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+				return;
+			}
+		}
+		if (!select.groups.group_expressions.empty() || select.select_list.size() != defaults.size()) {
+			return;
+		}
+		if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+			vector<string> names;
+			if (RefColumns(*select.from_table, names)) {
+				for (auto &name : names) {
+					if (StringUtil::CIEquals(name, "default")) {
+						return;
+					}
+				}
+			}
+		}
+		for (idx_t i = 0; i < defaults.size(); i++) {
+			auto &item = select.select_list[i];
+			// (the parser names an item after its text)
+			bool named = item->HasAlias() && !StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), "default");
+			if (IsDefaultColumn(*item) && !named) {
+				item = std::move(defaults[i]);
+			} else if (HasDefaultColumn(*item)) {
+				throw BinderException(NESTED_DEFAULT);
+			}
+		}
+	}
+
 	void Statement(SQLStatement &statement) {
 		switch (statement.type) {
 		case StatementType::SELECT_STATEMENT: {
@@ -9881,6 +10072,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	settings.one_row_subquery = SparkConfBool(context, "spark.sql.optimizer.optimizeOneRowRelationSubquery");
 	settings.one_row_always_inline =
 	    SparkConfBool(context, "spark.sql.optimizer.optimizeOneRowRelationSubquery.alwaysInline");
+	SemanticRewriter(context, settings).InsertDefaults(statement);
 	if (statement.type == StatementType::DELETE_STATEMENT) {
 		OverwriteScope(context, statement.Cast<DeleteStatement>());
 	}

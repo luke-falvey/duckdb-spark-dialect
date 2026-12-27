@@ -423,3 +423,10 @@ reason = "DuckDB's statistics propagation proves a subtree empty and prunes a fa
 file = "never_evaluated.sql"
 config = "ansi.enabled=true"
 sql = 'FROM c a LEFT JOIN c b ON a\.id = b\.id \+ 100 WHERE a\.id > 0 AND \(b\.id IS NULL OR b\.x = .\{x=1\}.\)'
+
+[[xfail]]
+id = "join-keyword-alias"
+reason = "Spark reads POSITIONAL after a table as its alias (then a join without ON); in the lenient dialect it stays DuckDB's join keyword"
+file = "non_spark.sql"
+dialects = ["spark"]
+cases = [98]

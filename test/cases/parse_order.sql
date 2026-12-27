@@ -36,7 +36,6 @@ SELECT * FROM (VALUES 1, 2);
 
 SELECT x FROM VALUES (1), (2) AS t(x) WHERE x IN (VALUES 2);
 
--- @xfail parser-values-row-prefix a row that starts with a parenthesized expression is read as a parenthesized row (VALUES (1) + 1)
 SELECT * FROM VALUES (1) + 1, 2;
 
 SELECT 2 IN (WITH t AS (SELECT 2 AS x) SELECT x FROM t);
