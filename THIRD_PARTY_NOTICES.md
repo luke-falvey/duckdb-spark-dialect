@@ -12,3 +12,7 @@ Java 17 bit for bit. Each file keeps its origin's notice.
 
 The test data in `test/fdlibm/fdlibm_reference.txt` is output of Java 17's `java.lang.Math` / `StrictMath`
 (`test/fdlibm/GenFdlibmReference.java`).
+
+`src/include/spark_java_regex_tables.inc` is output of Java 17's `java.lang.Character` (`scripts/GenJavaRegexTables.java`).
+The regular expression matcher `src/spark_java_regex.cpp` is written for this extension from the documented behaviour of
+`java.util.regex`; it is not derived from OpenJDK's source.

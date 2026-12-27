@@ -353,7 +353,7 @@ kinds:
 
 - **a Spark-side issue**: a Spark defect, or a result that depends on Spark's partitioning or plan;
 - **a DuckDB limit**, with an upstream draft;
-- **an owner decision**: the scope, interval storage, a regex engine;
+- **an owner decision**: the scope, interval storage;
 - **planned dialect work**.
 
 The user-facing summary is [Limitations](#limitations-where-the-dialects-differ-from-spark-3510) below. Run
@@ -436,8 +436,9 @@ alias before `TABLESAMPLE (...)` and after `PIVOT (...)`; `spark` accepts both. 
 such a name is `AMBIGUOUS_REFERENCE` in Spark and `spark_strict`; `spark` reads the first. Closed by: not planned.
 
 **Repeated `PIVOT` values.** Spark casts each value to the pivot column's type, so `IN ('2', '02')` over an `INT` column
-names one value twice; its result then has `NULL` in place of the aggregates. Both dialects refuse the statement
-(`specified multiple times`) instead. Closed by: not planned.
+names one value twice. When every aggregate is a number or `BOOLEAN`, Spark 3.5 then fills the wrong column, or none; the
+dialects give the same result. With several aggregates it writes past its aggregation buffer, and the numbers it returns
+are other data's bytes: the dialects refuse that statement. Closed by: not planned.
 
 **Spark 3.5.10 bugs.** Where Spark 3.5.10 fails deterministically with an unclassified exception or `INTERNAL_ERROR`,
 `spark_strict` reproduces the failure (owner decision D7) and the lenient dialect gives the result or error Spark
@@ -449,9 +450,7 @@ intends:
   with `nvl`, `ifnull`, `nvl2`, `nullif` or a scalar subquery as a bound (`INTERNAL_ERROR`);
 - an `IN` / `EXISTS` subquery over grouping columns in an aggregate's select list (SPARK-47070, fixed in 4.0).
 - `format_number` with a malformed literal pattern: Spark swallows the first such error in a query while it builds the
-  plan description and formats with what the failed pattern left behind; the dialect does the same, except for a
-  pattern that sets exponent notation before failing (`'#,E0'`): it raises `Malformed pattern` where Spark prints
-  `1234567.891E0` (accepted residual).
+  plan description and formats with what the failed pattern left behind; both dialects do the same.
 
 Not reproduced, because Spark's failure depends on its plan (closed by: none): a correlated `EXISTS` / `IN` in a
 join's `ON` clause, which the dialect runs with standard semantics.
@@ -514,8 +513,10 @@ Spark truncates it, the dialect rounds it through a double (9.99999999999999999 
   `TABLE`, because DuckDB's Python client generates such statements (upstream U18, a duckdb-python change).
 - `NOT NULL` of a `USING` table is kept for its partition columns only: Spark stores the other columns as nullable and
   accepts a `NULL`.
-- Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2. The owner decided
-  against a second regex engine (D4), so these are accepted.
+- `\N{NAME}` (a Unicode character by its name) in a regular expression is a syntax error: it needs the table of all
+  33,000 names. Everything else of `java.util.regex` is supported: a pattern RE2 runs with Java's meaning runs in RE2,
+  any other (lookaround, back references, possessive quantifiers, `\G`, character class intersections, ...) in the
+  extension's own matcher (`src/spark_java_regex.cpp`).
 - Every semantic setting the dialect does not emulate is rejected by `SET` with `SPARK_DIALECT_UNSUPPORTED_CONF`
   (SQLSTATE `0A000`). After the phase 4 work, only `legacy.allowNegativeScaleOfDecimal` is left (see types above).
 

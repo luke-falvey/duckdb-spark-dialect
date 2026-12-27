@@ -27,8 +27,8 @@
 
 #include <cmath>
 #include <map>
-#include <regex>
 #include "re2/re2.h"
+#include "spark_java_regex.hpp"
 
 #include "utf8proc.hpp"
 #include "utf8proc_wrapper.hpp"
@@ -37,7 +37,10 @@
 
 namespace duckdb {
 
-const duckdb_re2::RE2 &CompiledSparkPattern(string_t pattern, const string &name);
+//! String.matches: the whole text (`pattern` compiles by itself)
+static string SparkWholeRegex(const string &pattern, bool insensitive) {
+	return string(insensitive ? "(?i)" : "") + "^(?:" + pattern + ")\\z";
+}
 
 namespace {
 
@@ -917,202 +920,295 @@ void MaskKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
-//! A compiled pattern, cached per thread for the last pattern seen (split's pattern is almost always constant).
-//! RE2 (bundled with DuckDB: linear time, no stack recursion) where it accepts the pattern; std::regex for the
-//! Java syntax RE2 lacks (backreferences, lookaround).
-struct CachedRegex {
-	string pattern;
+//! A java.util.regex pattern (spark_java_regex.hpp), and RE2 for the subjects it matches as Java does
+struct JavaPattern {
+	string text;
+	string error; //! PatternSyntaxException's description; "" when the pattern compiles
+	shared_ptr<const JavaRegex> java;
 	unique_ptr<duckdb_re2::RE2> re2;
-	unique_ptr<std::regex> fallback;
-};
 
-//! libstdc++'s std::regex compiles and matches by recursion, one stack frame per pattern element, so a long pattern
-//! overflows the thread's stack (a 200 KB lookahead pattern in split() or parse_url's key was a SIGSEGV). RE2 takes
-//! every pattern it can; the std::regex fallback (lookaround, backreferences) is limited to patterns this short.
-constexpr idx_t MAX_FALLBACK_REGEX_LENGTH = 4096;
-
-unique_ptr<std::regex> MakeFallbackRegex(const string &pattern) {
-	if (pattern.size() > MAX_FALLBACK_REGEX_LENGTH) {
-		throw InvalidInputException("java.util.regex.PatternSyntaxException: a pattern with lookaround or a "
-		                            "backreference is limited to %llu characters by the dialect's regex engine (%llu "
-		                            "given)",
-		                            (unsigned long long)MAX_FALLBACK_REGEX_LENGTH, (unsigned long long)pattern.size());
-	}
-	try {
-		return make_uniq<std::regex>(pattern);
-	} catch (std::regex_error &e) {
-		throw InvalidInputException("java.util.regex.PatternSyntaxException: %s in the regular expression '%s'",
-		                            e.what(), pattern);
-	}
-}
-
-//! Java regex syntax RE2 lacks (lookaround, atomic groups, backreferences): such a pattern goes to std::regex
-bool JavaOnlyRegex(const string &pattern) {
-	bool java_only = pattern.find("(?=") != string::npos || pattern.find("(?!") != string::npos ||
-	                 pattern.find("(?<=") != string::npos || pattern.find("(?<!") != string::npos ||
-	                 pattern.find("(?>") != string::npos;
-	for (size_t i = 0; i + 1 < pattern.size() && !java_only; i++) {
-		if (pattern[i] == '\\') {
-			java_only = pattern[i + 1] >= '1' && pattern[i + 1] <= '9';
-			i++;
-		}
-	}
-	return java_only;
-}
-
-} // namespace
-
-//! The std::regex fallback recurses for every subject character one match attempt consumes (about 0.3-2 KB per
-//! character, more for nested groups; a 100 KB subject crashed an 8 MB stack). A short subject is matched in place,
-//! a longer one on a thread whose stack (mapped lazily: only the depth reached is committed) allows 4 KB per
-//! character of the subject, at least 64 MB and at most 4 GB.
-constexpr idx_t INLINE_FALLBACK_SUBJECT_LENGTH = 256;
-
-void SparkRunRegexFallback(idx_t subject_size, const std::function<void()> &fn) {
-	if (subject_size <= INLINE_FALLBACK_SUBJECT_LENGTH) {
-		fn();
-		return;
-	}
-	constexpr idx_t MIN_STACK = idx_t(64) << 20, MAX_STACK = idx_t(4) << 30;
-	auto stack = MinValue(MaxValue(subject_size * 4096, MIN_STACK), MAX_STACK);
-	if (!SparkRunOnLargeStack(fn, stack)) {
-		throw InvalidInputException("the Spark dialect's backtracking regex engine (std::regex: a pattern with "
-		                            "lookaround or a backreference, a SHOW ... LIKE pattern) could not get a stack "
-		                            "for a match over %llu characters",
-		                            (unsigned long long)subject_size);
-	}
-}
-
-namespace {
-
-CachedRegex &CompileRegex(const string &pattern) {
-	static thread_local CachedRegex cached;
-	if (cached.pattern != pattern || (!cached.re2 && !cached.fallback)) {
-		cached.pattern = pattern;
-		duckdb_re2::RE2::Options options;
-		options.set_log_errors(false);
-		cached.re2 = make_uniq<duckdb_re2::RE2>(pattern, options);
-		cached.fallback.reset();
-		if (!cached.re2->ok()) {
-			// std::regex only for the Java syntax RE2 lacks (lookaround, backreferences); a pattern RE2 rejects
-			// for any other reason is invalid in Java too, and Spark raises
-			bool java_only = JavaOnlyRegex(pattern);
-			auto message = cached.re2->error();
-			auto failed = cached.re2->error_arg();
-			cached.pattern.clear();
-			cached.re2.reset();
-			if (!java_only) {
-				// StringSplit compiles the pattern without Spark's error class: the bare PatternSyntaxException
-				throw InvalidInputException("java.util.regex.PatternSyntaxException: %s near `%s` in the regular "
-				                            "expression '%s'",
-				                            message, failed, pattern);
-			}
-			cached.pattern = pattern;
-			cached.fallback = MakeFallbackRegex(pattern);
-		}
-		// Java rejects a '{' that does not start a quantifier ("Illegal repetition"); RE2 takes it literally
-		if (cached.re2) {
-			bool in_class = false;
-			for (size_t i = 0; i < pattern.size(); i++) {
-				char c = pattern[i];
-				if (c == '\\') {
-					i++;
-				} else if (in_class) {
-					in_class = c != ']';
-				} else if (c == '[') {
-					in_class = true;
-				} else if (c == '{') {
-					size_t j = i + 1;
-					while (j < pattern.size() && isdigit(static_cast<unsigned char>(pattern[j]))) {
-						j++;
-					}
-					bool ok = j > i + 1;
-					if (ok && j < pattern.size() && pattern[j] == ',') {
-						j++;
-						while (j < pattern.size() && isdigit(static_cast<unsigned char>(pattern[j]))) {
-							j++;
-						}
-					}
-					if (!ok || j >= pattern.size() || pattern[j] != '}') {
-						cached.pattern.clear();
-						cached.re2.reset();
-						throw InvalidInputException("Illegal repetition near index %llu in the regular expression '%s'",
-						                            (unsigned long long)i, pattern);
-					}
-				}
-			}
-		}
-	}
-	return cached;
-}
-
-//! Calls on_match(position, length) for successive matches, like java.util.regex.Matcher.find(): after an empty
-//! match the search resumes one code point later. Stops when on_match returns false.
-template <class ON_MATCH>
-void FindRegexMatches(const string &pattern, const char *data, size_t size, ON_MATCH on_match) {
-	// a pattern without regex metacharacters (split(s, ','), the common case) is a plain substring search
-	if (!pattern.empty() && pattern.find_first_of("\\^$.|?*+()[]{}") == string::npos) {
-		const size_t plen = pattern.size();
-		size_t pos = 0;
-		if (plen == 1) {
-			const char c = pattern[0];
-			while (pos < size) {
-				auto hit = static_cast<const char *>(memchr(data + pos, c, size - pos));
-				if (!hit) {
-					return;
-				}
-				pos = size_t(hit - data);
-				if (!on_match(idx_t(pos), idx_t(1))) {
-					return;
-				}
-				pos++;
-			}
+	explicit JavaPattern(string text_p) : text(std::move(text_p)) {
+		try {
+			auto compiled = JavaRegex::Compile(text);
+			java = shared_ptr<const JavaRegex>(compiled);
+		} catch (JavaRegexSyntaxError &e) {
+			error = e.message;
 			return;
 		}
-		while (pos + plen <= size) {
-			auto hit = static_cast<const char *>(memmem(data + pos, size - pos, pattern.data(), plen));
+		if (java->has_re2) {
+			duckdb_re2::RE2::Options options;
+			options.set_log_errors(false);
+			re2 = make_uniq<duckdb_re2::RE2>(java->re2, options);
+			if (!re2->ok()) {
+				re2.reset(); // (too large for RE2)
+			}
+		}
+	}
+};
+
+//! The patterns a kernel meets: compiled once per thread while they stay among the last few
+class JavaPatterns {
+public:
+	//! The pattern whether it compiles or not
+	const JavaPattern &Find(string_t text) {
+		if (!current || current->text.size() != text.GetSize() ||
+		    memcmp(current->text.data(), text.GetData(), text.GetSize()) != 0) {
+			current = Lookup(text.GetString());
+		}
+		return *current;
+	}
+	//! Raises java.util.regex.PatternSyntaxException, which has no error class (StringSplit, ParseUrl)
+	const JavaPattern &Get(string_t text) {
+		auto &pattern = Find(text);
+		if (!pattern.error.empty()) {
+			throw InvalidInputException("java.util.regex.PatternSyntaxException: %s in the regular expression '%s'",
+			                            pattern.error, pattern.text);
+		}
+		return pattern;
+	}
+	//! Raises Spark's INVALID_PARAMETER_VALUE.PATTERN for the function `name`; the bare exception when name is empty
+	//! (Spark evaluates the pattern interpreted)
+	const JavaPattern &Get(string_t text, const string &name) {
+		auto &pattern = Find(text);
+		if (!pattern.error.empty() && !name.empty()) {
+			throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in `%s` "
+			                            "is invalid: '%s'.",
+			                            name, pattern.text);
+		}
+		return Get(text);
+	}
+
+private:
+	shared_ptr<JavaPattern> current;
+
+	static shared_ptr<JavaPattern> Lookup(string text) {
+		static constexpr idx_t KEPT = 16;
+		static thread_local vector<shared_ptr<JavaPattern>> compiled;
+		static thread_local idx_t next = 0;
+		for (auto &entry : compiled) {
+			if (entry->text == text) {
+				return entry;
+			}
+		}
+		auto pattern = make_shared_ptr<JavaPattern>(std::move(text));
+		if (compiled.size() < KEPT) {
+			compiled.push_back(pattern);
+		} else {
+			compiled[next++ % KEPT] = pattern;
+		}
+		return pattern;
+	}
+};
+
+//! java.util.regex.Matcher over a subject: RE2 where it finds the same matches, Java's own rules elsewhere. Positions
+//! are bytes with RE2 and UTF-16 units otherwise (a match can end inside a surrogate pair): Append writes the text
+//! between two of them.
+class JavaMatcher {
+public:
+	JavaMatcher(const JavaMatcher &) = delete;
+	JavaMatcher &operator=(const JavaMatcher &) = delete;
+	//! groups: the last group asked for; all: Next is called for more than the first match
+	JavaMatcher(const JavaPattern &pattern_p, string_t subject_p, int groups, bool all, ExpressionState *state)
+	    : pattern(pattern_p), subject(subject_p), data(subject.GetData()), bytes(subject.GetSize()),
+	      context(state && state->HasContext() ? &state->GetContext() : nullptr) {
+		auto &java = *pattern.java;
+		use_re2 = pattern.re2 && (groups == 0 || java.re2_groups) && !(java.end_anchor && EndsWithTerminator()) &&
+		          !(java.word_boundary && !Ascii()) && !(all && java.nullable && BeyondBmp());
+		if (use_re2) {
+			match.resize(idx_t(groups) + 1);
+			size = int64_t(bytes);
+		} else {
+			units = Utf16(data, bytes);
+			size = int64_t(units.size());
+		}
+	}
+
+	//! Matcher.find
+	bool Next() {
+		if (from > size) {
+			return false;
+		}
+		if (use_re2) {
+			duckdb_re2::StringPiece input(data, bytes);
+			if (!pattern.re2->Match(input, size_t(from), bytes, duckdb_re2::RE2::UNANCHORED, match.data(),
+			                        int(match.size()))) {
+				from = size + 1;
+				return false;
+			}
+			from = End(0);
+			if (from == Start(0)) { // one character on after an empty match
+				from++;
+				while (from < size && (static_cast<unsigned char>(data[from]) & 0xC0) == 0x80) {
+					from++;
+				}
+			}
+			return true;
+		}
+		try {
+			if (!pattern.java->Find(units.data(), int32_t(size), int32_t(from), last_end, bounds, [&]() {
+				    if (context && context->IsInterrupted()) {
+					    throw InterruptException();
+				    }
+			    })) {
+				from = size + 1;
+				return false;
+			}
+		} catch (JavaRegexSyntaxError &e) {
+			throw InvalidInputException("%s: the regular expression '%s'", e.message, pattern.text);
+		} catch (JavaRegexTooDeep &) {
+			throw InvalidInputException("java.lang.StackOverflowError: the regular expression '%s' backtracks too "
+			                            "deeply over a subject of %llu characters",
+			                            pattern.text, (unsigned long long)size);
+		}
+		last_end = bounds[1];
+		from = bounds[1] == bounds[0] ? bounds[1] + 1 : bounds[1];
+		return true;
+	}
+
+	//! -1 for a group without a match
+	int64_t Start(int64_t group) const {
+		if (use_re2) {
+			auto &piece = match[size_t(group)];
+			return piece.data() ? piece.data() - data : -1;
+		}
+		return bounds[size_t(group) * 2];
+	}
+	int64_t End(int64_t group) const {
+		if (use_re2) {
+			auto &piece = match[size_t(group)];
+			return piece.data() ? piece.data() - data + int64_t(piece.size()) : -1;
+		}
+		return bounds[size_t(group) * 2 + 1];
+	}
+	int64_t Size() const {
+		return size;
+	}
+	void Append(string &out, int64_t begin, int64_t end) const {
+		if (use_re2) {
+			out.append(data + begin, size_t(end - begin));
+			return;
+		}
+		for (auto i = begin; i < end; i++) {
+			uint32_t c = units[size_t(i)];
+			if (c >= 0xD800 && c < 0xDC00 && i + 1 < end && units[size_t(i) + 1] >= 0xDC00 &&
+			    units[size_t(i) + 1] < 0xE000) {
+				c = 0x10000 + ((c - 0xD800) << 10) + (uint32_t(units[size_t(++i)]) - 0xDC00);
+			} else if (c >= 0xD800 && c < 0xE000) {
+				c = '?'; // half of a surrogate pair, as Java encodes it
+			}
+			AppendUtf8(out, c);
+		}
+	}
+	//! The UTF-16 units before a position, what String.length and Matcher.start count
+	int64_t UnitsBefore(int64_t position) const {
+		return use_re2 ? int64_t(Utf16(data, size_t(position)).size()) : position;
+	}
+
+private:
+	const JavaPattern &pattern;
+	const string_t subject; // (a short string is stored in it: data can point here)
+	const char *data;
+	size_t bytes;
+	optional_ptr<ClientContext> context;
+	bool use_re2;
+	int64_t size;
+	int64_t from = 0;
+	int32_t last_end = -1;
+	std::u16string units;
+	std::vector<int32_t> bounds;
+	vector<duckdb_re2::StringPiece> match;
+
+	bool EndsWithTerminator() const {
+		if (bytes == 0) {
+			return false;
+		}
+		auto at = [&](size_t back) {
+			return static_cast<unsigned char>(data[bytes - back]);
+		};
+		return at(1) == '\n' || at(1) == '\r' || (bytes > 1 && at(1) == 0x85 && at(2) == 0xC2) ||
+		       (bytes > 2 && (at(1) | 1) == 0xA9 && at(2) == 0x80 && at(3) == 0xE2);
+	}
+	bool Ascii() const {
+		return std::none_of(data, data + bytes, [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
+	}
+	bool BeyondBmp() const {
+		return std::any_of(data, data + bytes, [](char c) { return static_cast<unsigned char>(c) >= 0xF0; });
+	}
+	static void AppendUtf8(string &out, uint32_t c) {
+		if (c < 0x80) {
+			out += char(c);
+		} else if (c < 0x800) {
+			out += char(0xC0 | c >> 6);
+			out += char(0x80 | (c & 0x3F));
+		} else if (c < 0x10000) {
+			out += char(0xE0 | c >> 12);
+			out += char(0x80 | (c >> 6 & 0x3F));
+			out += char(0x80 | (c & 0x3F));
+		} else {
+			out += char(0xF0 | c >> 18);
+			out += char(0x80 | (c >> 12 & 0x3F));
+			out += char(0x80 | (c >> 6 & 0x3F));
+			out += char(0x80 | (c & 0x3F));
+		}
+	}
+	static std::u16string Utf16(const char *text, size_t length) {
+		std::u16string result;
+		result.reserve(length);
+		for (size_t i = 0; i < length;) {
+			auto lead = static_cast<unsigned char>(text[i]);
+			size_t width = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+			uint32_t c = width == 1 ? lead : lead & (0x7Fu >> width);
+			for (size_t k = 1; k < width && i + k < length; k++) {
+				c = c << 6 | (static_cast<unsigned char>(text[i + k]) & 0x3F);
+			}
+			if (c > 0xFFFF) {
+				result += char16_t(0xD800 + ((c - 0x10000) >> 10));
+				result += char16_t(0xDC00 + ((c - 0x10000) & 0x3FF));
+			} else {
+				result += char16_t(c);
+			}
+			i += width;
+		}
+		return result;
+	}
+};
+
+//! A pattern without regex metacharacters (split(s, ','), the common case) is a plain substring search
+bool IsPlainPattern(const string &pattern) {
+	return !pattern.empty() && pattern.find_first_of("\\^$.|?*+()[]{}") == string::npos;
+}
+
+//! Calls on_match(position, length) for the successive occurrences of a plain pattern until it returns false
+template <class ON_MATCH>
+void FindPlainMatches(const string &pattern, const char *data, size_t size, ON_MATCH on_match) {
+	const size_t plen = pattern.size();
+	size_t pos = 0;
+	if (plen == 1) {
+		const char c = pattern[0];
+		while (pos < size) {
+			auto hit = static_cast<const char *>(memchr(data + pos, c, size - pos));
 			if (!hit) {
 				return;
 			}
 			pos = size_t(hit - data);
-			if (!on_match(idx_t(pos), idx_t(plen))) {
+			if (!on_match(idx_t(pos), idx_t(1))) {
 				return;
 			}
-			pos += plen;
+			pos++;
 		}
 		return;
 	}
-	auto &regex = CompileRegex(pattern);
-	if (regex.re2) {
-		duckdb_re2::StringPiece input(data, size);
-		duckdb_re2::StringPiece match;
-		size_t pos = 0;
-		while (pos <= size) {
-			if (!regex.re2->Match(input, pos, size, duckdb_re2::RE2::UNANCHORED, &match, 1)) {
-				return;
-			}
-			auto start = size_t(match.data() - data);
-			if (!on_match(idx_t(start), idx_t(match.size()))) {
-				return;
-			}
-			if (match.empty()) {
-				pos = start + 1;
-				while (pos < size && (static_cast<unsigned char>(data[pos]) & 0xC0) == 0x80) {
-					pos++;
-				}
-			} else {
-				pos = start + match.size();
-			}
+	while (pos + plen <= size) {
+		auto hit = static_cast<const char *>(memmem(data + pos, size - pos, pattern.data(), plen));
+		if (!hit) {
+			return;
 		}
-		return;
+		pos = size_t(hit - data);
+		if (!on_match(idx_t(pos), idx_t(plen))) {
+			return;
+		}
+		pos += plen;
 	}
-	SparkRunRegexFallback(size, [&]() {
-		for (auto it = std::cregex_iterator(data, data + size, *regex.fallback); it != std::cregex_iterator(); ++it) {
-			if (!on_match(idx_t(it->position()), idx_t(it->length()))) {
-				return;
-			}
-		}
-	});
 }
 
 //! A java.util.regex replacement string read once for a pattern with `groups` groups (Matcher.appendReplacement):
@@ -1220,138 +1316,57 @@ struct JavaReplacement {
 //! regexp_replace(str, regexp, rep) like Spark's RegExpReplace: Matcher.find() (after an empty match the search
 //! resumes one character later, so '.*' also matches the empty end: 'numnum') with Java's replacement syntax
 //! ($n, ${name}, \x). DuckDB's regexp_replace skips the empty match after a match and reads RE2's \n syntax.
-void JavaRegexpReplaceKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	struct State {
-		string pattern;
-		string replacement;
-		JavaReplacement parsed;
-		int submatches = 1; // group 0 and the groups the replacement refers to
-		bool ready = false;
-	};
-	static thread_local State state;
+void JavaRegexpReplaceKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	JavaPatterns patterns;
+	const JavaPattern *parsed_for = nullptr;
+	string replacement;
+	JavaReplacement parsed;
+	int groups = 0; // the last group the replacement refers to
 	string out;
-	// the compiled pattern: CompileRegex's thread-local cache, looked up again for each chunk (another kernel on this
-	// thread may have replaced it in between) and when the pattern changes
-	CachedRegex *regex = nullptr;
-	auto same = [](const string &a, string_t b) {
-		return a.size() == b.GetSize() && memcmp(a.data(), b.GetData(), a.size()) == 0;
-	};
 	TernaryExecutor::Execute<string_t, string_t, string_t, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(), [&](string_t s, string_t p, string_t r) {
-		    if (!regex || !state.ready || !same(state.pattern, p)) {
-			    state.ready = false;
-			    state.pattern = p.GetString();
-			    if (!JavaOnlyRegex(state.pattern)) {
-				    // Spark's message for a pattern that does not compile (raised for a row with a subject only)
-				    CompiledSparkPattern(p, "regexp_replace");
+		    // Spark's message for a pattern that does not compile (raised for a row with a subject only)
+		    auto &pattern = patterns.Get(p, "regexp_replace");
+		    if (parsed_for != &pattern || replacement.size() != r.GetSize() ||
+		        memcmp(replacement.data(), r.GetData(), r.GetSize()) != 0) {
+			    replacement = r.GetString();
+			    parsed.Parse(replacement, pattern.java->groups, pattern.java->names);
+			    groups = 0;
+			    for (auto &part : parsed.parts) {
+				    groups = MaxValue<int>(groups, int(part.group));
 			    }
-			    regex = &CompileRegex(state.pattern);
+			    parsed_for = &pattern;
 		    }
-		    int groups = regex->re2 ? regex->re2->NumberOfCapturingGroups() : int(regex->fallback->mark_count());
-		    if (!state.ready || !same(state.replacement, r)) {
-			    state.replacement = r.GetString();
-			    std::map<string, int> names;
-			    if (regex->re2) {
-				    names = regex->re2->NamedCapturingGroups();
-			    }
-			    state.parsed.Parse(state.replacement, groups, names);
-			    state.submatches = 1;
-			    for (auto &part : state.parsed.parts) {
-				    state.submatches = MaxValue<int>(state.submatches, int(part.group) + 1);
-			    }
-			    state.ready = true;
+		    JavaMatcher matcher(pattern, s, groups, true, &state);
+		    if (!matcher.Next()) {
+			    return StringVector::AddString(result, s);
 		    }
-		    auto &parsed = state.parsed;
-		    auto data = s.GetData();
-		    auto size = s.GetSize();
+		    if (!parsed.error.empty()) {
+			    throw InvalidInputException(parsed.error);
+		    }
 		    out.clear();
-		    size_t last = 0;
-		    bool matched = false;
-		    // appends the replacement of one match; group(g, from, length) is false for a group without a match
-		    auto append = [&](auto &&group) {
-			    if (!parsed.error.empty()) {
-				    throw InvalidInputException(parsed.error);
-			    }
+		    int64_t last = 0;
+		    do {
+			    matcher.Append(out, last, matcher.Start(0));
 			    for (auto &part : parsed.parts) {
 				    if (part.group < 0) {
 					    out += part.text;
-					    continue;
-				    }
-				    size_t from, length;
-				    if (group(part.group, from, length)) {
-					    out.append(data + from, length);
+				    } else if (matcher.Start(part.group) >= 0) {
+					    // (a group that took no part in the match appends nothing)
+					    matcher.Append(out, matcher.Start(part.group), matcher.End(part.group));
 				    }
 			    }
-		    };
-		    // Matcher.find: after an empty match the next search starts one character later
-		    auto next_start = [&](size_t start, size_t end) {
-			    if (end > start) {
-				    return end;
-			    }
-			    size_t pos = start + 1;
-			    while (pos < size && (static_cast<unsigned char>(data[pos]) & 0xC0) == 0x80) {
-				    pos++;
-			    }
-			    return pos;
-		    };
-		    if (regex->re2) {
-			    auto submatches = state.submatches;
-			    vector<duckdb_re2::StringPiece> match(static_cast<size_t>(submatches));
-			    duckdb_re2::StringPiece input(data, size);
-			    size_t pos = 0;
-			    while (pos <= size) {
-				    if (!regex->re2->Match(input, pos, size, duckdb_re2::RE2::UNANCHORED, match.data(), submatches)) {
-					    break;
-				    }
-				    matched = true;
-				    auto start = size_t(match[0].data() - data);
-				    out.append(data + last, start - last);
-				    append([&](int64_t g, size_t &from, size_t &length) {
-					    if (!match[size_t(g)].data()) {
-						    return false; // a group that took no part in the match appends nothing
-					    }
-					    from = size_t(match[size_t(g)].data() - data);
-					    length = match[size_t(g)].size();
-					    return true;
-				    });
-				    last = start + match[0].size();
-				    pos = next_start(start, last);
-			    }
-		    } else {
-			    // std::regex from an explicit position, so that a search resumes on a character boundary
-			    std::cmatch m;
-			    size_t pos = 0;
-			    while (pos <= size) {
-				    auto flags = pos > 0 ? std::regex_constants::match_prev_avail : std::regex_constants::match_default;
-				    if (!std::regex_search(data + pos, data + size, m, *regex->fallback, flags)) {
-					    break;
-				    }
-				    matched = true;
-				    auto start = pos + size_t(m.position(0));
-				    out.append(data + last, start - last);
-				    append([&](int64_t g, size_t &from, size_t &length) {
-					    if (!m[size_t(g)].matched) {
-						    return false;
-					    }
-					    from = pos + size_t(m.position(size_t(g)));
-					    length = size_t(m.length(size_t(g)));
-					    return true;
-				    });
-				    last = start + size_t(m.length(0));
-				    pos = next_start(start, last);
-			    }
-		    }
-		    if (!matched) {
-			    return StringVector::AddString(result, s);
-		    }
-		    out.append(data + last, size - last);
+			    last = matcher.End(0);
+		    } while (matcher.Next());
+		    matcher.Append(out, last, matcher.Size());
 		    return StringVector::AddString(result, out);
 	    });
 }
 
 //! split(str, regex, limit) with java.lang.String.split semantics (limit <= 0: no limit, trailing empty kept).
 //! Parts are written straight into the list child (no per-row allocations); the list child grows geometrically.
-void SplitKernel(DataChunk &args, ExpressionState &, Vector &result) {
+void SplitKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	JavaPatterns patterns;
 	auto count = args.size();
 	UnifiedVectorFormat f0, f1, f2;
 	args.data[0].ToUnifiedFormat(f0);
@@ -1401,19 +1416,33 @@ void SplitKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			if (size == 0) {
 				push("", 0);
 			}
-		} else {
+		} else if (IsPlainPattern(pattern)) {
 			idx_t last = 0;
-			FindRegexMatches(pattern, str, size, [&](idx_t pos, idx_t len) {
+			FindPlainMatches(pattern, str, size, [&](idx_t pos, idx_t len) {
 				if (limit > 0 && offset - start_offset + 1 == idx_t(limit)) {
 					return false;
 				}
-				if (!(len == 0 && pos == 0)) {
-					push(str + last, pos - last);
-					last = pos + len;
-				}
+				push(str + last, pos - last);
+				last = pos + len;
 				return true;
 			});
 			push(str + last, size - last);
+		} else {
+			JavaMatcher matcher(patterns.Get(UnifiedVectorFormat::GetData<string_t>(f1)[i1]), sv, 0, true, &state);
+			int64_t last = 0;
+			string part;
+			auto push_part = [&](int64_t end) {
+				part.clear();
+				matcher.Append(part, last, end);
+				push(part.data(), part.size());
+			};
+			while (matcher.Next() && !(limit > 0 && offset - start_offset + 1 == idx_t(limit))) {
+				if (matcher.End(0) > 0) { // (an empty match at the start gives no part)
+					push_part(matcher.Start(0));
+					last = matcher.End(0);
+				}
+			}
+			push_part(matcher.Size());
 		}
 		entries[i] = list_entry_t(start_offset, offset - start_offset);
 	}
@@ -1852,29 +1881,6 @@ double Rint(double d) {
 	return std::nearbyint(d);
 }
 
-//! empty_for_null_elements(list): a NULL element is '' (regexp_extract_all: a group that did not take part in a match
-//! is
-//! '' in Spark, NULL in RE2)
-void EmptyForNullElementsKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	auto count = args.size();
-	auto &input = args.data[0];
-	for (idx_t row = 0; row < count; row++) {
-		auto list = input.GetValue(row);
-		if (list.IsNull()) {
-			result.SetValue(row, Value(result.GetType()));
-			continue;
-		}
-		vector<Value> items;
-		for (auto &item : ListValue::GetChildren(list)) {
-			items.push_back(item.IsNull() ? Value("") : item);
-		}
-		result.SetValue(row, Value::LIST(LogicalType::VARCHAR, std::move(items)));
-	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
-}
-
 //! pow / power: Spark's Pow is java.lang.StrictMath.pow (fdlibm; also where |base| is 1, a NaN or infinite exponent
 //! gives NaN where C gives 1)
 void JavaPowKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -2222,8 +2228,7 @@ ParsedUrl ParseUrl(const string &url) {
 //! parse_url(url, 'QUERY', key): Spark compiles "(&|^)" + key + "=([^&]*)" as a Java regex, the key unescaped
 //! (urlExpressions.scala getPattern), and returns group 2 of the first match (NULL when that group did not take
 //! part, as with a key 'a|q' that matches through its first alternative). A key without regex metacharacters is a
-//! plain search (no regex: a huge key must not exhaust std::regex's recursion or RE2's memory); otherwise the
-//! pattern goes through CompileRegex (RE2, std::regex only for lookaround and backreferences), which raises Java's
+//! plain search; an invalid key raises Java's
 //! unclassified PatternSyntaxException for an invalid key like Spark.
 bool UrlQueryValue(const string &query, const string &key, string &out) {
 	if (key.find_first_of("\\^$.|?*+()[]{}") == string::npos) {
@@ -2239,24 +2244,15 @@ bool UrlQueryValue(const string &query, const string &key, string &out) {
 		return false;
 	}
 	auto pattern = "(&|^)" + key + "=([^&]*)";
-	auto &regex = CompileRegex(pattern);
-	if (regex.re2) {
-		duckdb_re2::StringPiece groups[3];
-		if (!regex.re2->Match(query, 0, query.size(), duckdb_re2::RE2::UNANCHORED, groups, 3) || !groups[2].data()) {
-			return false;
-		}
-		out = string(groups[2].data(), groups[2].size());
-		return true;
+	JavaPatterns patterns;
+	JavaMatcher matcher(patterns.Get(string_t(pattern.data(), uint32_t(pattern.size()))),
+	                    string_t(query.data(), uint32_t(query.size())), 2, false, nullptr);
+	if (!matcher.Next() || matcher.Start(2) < 0) {
+		return false;
 	}
-	bool found = false;
-	SparkRunRegexFallback(query.size(), [&]() {
-		std::smatch match;
-		found = std::regex_search(query, match, *regex.fallback) && match[2].matched;
-		if (found) {
-			out = match[2];
-		}
-	});
-	return found;
+	out.clear();
+	matcher.Append(out, matcher.Start(2), matcher.End(2));
+	return true;
 }
 
 bool UrlPart(const string &url, const string &part, const string *key, string &out) {
@@ -2709,350 +2705,12 @@ void XorShiftRandomKernel(DataChunk &args, ExpressionState &state, Vector &resul
 //===----------------------------------------------------------------------===//
 // spark.sql.parser.quotedRegexColumnNames: Java regex full match on column names
 //===----------------------------------------------------------------------===//
-bool AsciiAlpha(char c) {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
-char OtherCase(char c) {
-	return c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : char(c - 'A' + 'a');
-}
-
-//! A Java regex (java.util.regex) as an RE2 pattern for String.matches on a column name: `.` excludes Java's line
-//! terminators, an insensitive match folds ASCII letters only (Spark prepends `(?i)` without UNICODE_CASE). The Java
-//! constructs RE2 lacks (backreferences, lookaround, atomic groups, possessive quantifiers other than a leading one,
-//! class unions and intersections, \G, Java-only property classes) are reported in `error`.
-//! A Java escape at pattern[i] (a backslash) as RE2 text; advances i to its last character. \uXXXX and \0oct become
-//! \x{...}, \e is ESC, \Z only at the end of the pattern (where String.matches makes it \z); the escapes RE2 has no
-//! equivalent for are reported in `error`.
-bool TranslateJavaEscape(const string &pattern, idx_t &i, bool in_class, bool insensitive, string &out,
-                         string &error) {
-	if (i + 1 >= pattern.size()) {
-		error = "a trailing backslash";
-		return false;
-	}
-	char n = pattern[i + 1];
-	if (n >= '1' && n <= '9') {
-		error = "backreferences";
-		return false;
-	}
-	if (n == 'G' || n == 'k' || n == 'R' || n == 'X' || n == 'h' || n == 'H' || n == 'v' || n == 'V' || n == 'c' ||
-	    ((n == 'p' || n == 'P') && pattern.compare(i + 2, 5, "{java") == 0)) {
-		error = string("the escape \\") + n;
-		return false;
-	}
-	auto code_point = [&](uint32_t value) {
-		auto letter = value < 0x80 && AsciiAlpha(char(value));
-		if (insensitive && letter) {
-			// both cases, as the insensitive match folds a written letter
-			auto other = uint32_t(static_cast<unsigned char>(OtherCase(char(value))));
-			out += StringUtil::Format(in_class ? "\\x{%X}\\x{%X}" : "[\\x{%X}\\x{%X}]", value, other);
-			return;
-		}
-		out += StringUtil::Format("\\x{%X}", value);
-	};
-	if (n == 'u') {
-		if (i + 6 > pattern.size()) {
-			error = "an incomplete \\u escape";
-			return false;
-		}
-		uint32_t value = 0;
-		for (idx_t k = i + 2; k < i + 6; k++) {
-			char h = pattern[k];
-			int digit = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
-			if (digit < 0) {
-				error = "an invalid \\u escape";
-				return false;
-			}
-			value = value * 16 + uint32_t(digit);
-		}
-		code_point(value);
-		i += 5;
-		return true;
-	}
-	if (n == 'e') {
-		code_point(0x1B);
-		i += 1;
-		return true;
-	}
-	if (n == '0') {
-		// \0n, \0nn, \0mnn (m <= 3): an octal value
-		uint32_t value = 0;
-		idx_t k = i + 2, digits = 0;
-		while (k < pattern.size() && digits < 3 && pattern[k] >= '0' && pattern[k] <= '7' &&
-		       (digits < 2 || pattern[i + 2] <= '3')) {
-			value = value * 8 + uint32_t(pattern[k] - '0');
-			k++;
-			digits++;
-		}
-		if (digits == 0) {
-			error = "an invalid octal escape";
-			return false;
-		}
-		code_point(value);
-		i = k - 1;
-		return true;
-	}
-	if (n == 'Z') {
-		if (in_class || i + 2 != pattern.size()) {
-			error = "\\Z before the end of the pattern";
-			return false;
-		}
-		out += "\\z";
-		i += 1;
-		return true;
-	}
-	out += '\\';
-	out += n;
-	i += 1;
-	return true;
-}
-
-string JavaRegexToRE2(const string &pattern, bool insensitive_p, string &error) {
-	string out;
-	bool insensitive = insensitive_p;
-	auto fold = [&](char c) -> string {
-		if (insensitive && AsciiAlpha(c)) {
-			return string("[") + c + OtherCase(c) + "]";
-		}
-		return string(1, c);
-	};
-	for (idx_t i = 0; i < pattern.size(); i++) {
-		char c = pattern[i];
-		if (c == '\\') {
-			if (pattern.compare(i, 2, "\\Q") == 0) {
-				// \Q...\E: a quoted literal
-				auto end = pattern.find("\\E", i + 2);
-				auto literal = pattern.substr(i + 2, end == string::npos ? string::npos : end - i - 2);
-				for (auto ch : literal) {
-					if (AsciiAlpha(ch)) {
-						out += fold(ch);
-					} else if ((ch >= '0' && ch <= '9') || ch == '_' || static_cast<unsigned char>(ch) >= 0x80) {
-						out += ch;
-					} else {
-						out += '\\';
-						out += ch;
-					}
-				}
-				i = end == string::npos ? pattern.size() : end + 1;
-				continue;
-			}
-			if (!TranslateJavaEscape(pattern, i, false, insensitive, out, error)) {
-				return string();
-			}
-			continue;
-		}
-		if (c == '[') {
-			// a character class: copied, with the other case of ASCII letters and letter ranges when insensitive
-			string cls = "[";
-			idx_t j = i + 1;
-			if (j < pattern.size() && pattern[j] == '^') {
-				cls += '^';
-				j++;
-			}
-			string extra;
-			bool first = true;
-			for (; j < pattern.size(); j++) {
-				char d = pattern[j];
-				if (d == ']' && !first) {
-					break;
-				}
-				first = false;
-				if (d == '[' || (d == '&' && j + 1 < pattern.size() && pattern[j + 1] == '&')) {
-					error = "character class unions or intersections";
-					return string();
-				}
-				if (d == '\\') {
-					if (!TranslateJavaEscape(pattern, j, true, insensitive, cls, error)) {
-						return string();
-					}
-					continue;
-				}
-				if (insensitive && AsciiAlpha(d)) {
-					if (j + 2 < pattern.size() && pattern[j + 1] == '-' && AsciiAlpha(pattern[j + 2])) {
-						char e = pattern[j + 2];
-						cls += d;
-						cls += '-';
-						cls += e;
-						bool lower = d >= 'a' && e >= 'a';
-						bool upper = d <= 'Z' && e <= 'Z';
-						if (lower || upper) {
-							extra += OtherCase(d);
-							extra += '-';
-							extra += OtherCase(e);
-						}
-						j += 2;
-						continue;
-					}
-					cls += d;
-					extra += OtherCase(d);
-					continue;
-				}
-				cls += d;
-			}
-			if (j >= pattern.size()) {
-				error = "an unclosed character class";
-				return string();
-			}
-			out += cls + extra + "]";
-			i = j;
-			continue;
-		}
-		if (c == '(' && i + 1 < pattern.size() && pattern[i + 1] == '?') {
-			auto rest = pattern.substr(i + 2, 2);
-			if (StringUtil::StartsWith(rest, "=") || StringUtil::StartsWith(rest, "!") ||
-			    StringUtil::StartsWith(rest, "<=") || StringUtil::StartsWith(rest, "<!") ||
-			    StringUtil::StartsWith(rest, ">")) {
-				error = "lookaround or atomic groups";
-				return string();
-			}
-			if (StringUtil::StartsWith(rest, "<")) {
-				// a named group (?<name>...) is (?P<name>...) in RE2
-				out += "(?P";
-				i += 1;
-				continue;
-			}
-			if (!rest.empty() && rest[0] != ':') {
-				// inline flags: a leading (?i) is the ASCII-only fold the setting applies itself; RE2's (?i), (?s),
-				// (?m), (?x) and (?u) differ from Java's (Unicode folding, line terminators), so others are rejected
-				if (i == 0 && pattern.compare(0, 4, "(?i)") == 0) {
-					insensitive = true;
-					i += 3;
-					continue;
-				}
-				error = "inline flags other than a leading (?i)";
-				return string();
-			}
-			out += c;
-			continue;
-		}
-		if ((c == '?' || c == '*' || c == '+' || c == '}') && i + 1 < pattern.size() && pattern[i + 1] == '+') {
-			error = "a possessive quantifier after the first atom";
-			return string();
-		}
-		if (c == '.') {
-			out += "[^\\n\\r\\x{85}\\x{2028}\\x{2029}]";
-			continue;
-		}
-		out += fold(c);
-	}
-	return out;
-}
-
-//! The end of the first atom of a Java regex (a group, a class, an escape or one character) at `start`, or npos
-idx_t JavaRegexAtomEnd(const string &pattern, idx_t start) {
-	if (start >= pattern.size()) {
-		return string::npos;
-	}
-	char c = pattern[start];
-	if (c == '\\') {
-		return start + 2 <= pattern.size() ? start + 2 : string::npos;
-	}
-	if (c == '[') {
-		for (idx_t j = start + 1; j < pattern.size(); j++) {
-			if (pattern[j] == '\\') {
-				j++;
-			} else if (pattern[j] == ']' && j > start + 1) {
-				return j + 1;
-			}
-		}
-		return string::npos;
-	}
-	if (c == '(') {
-		idx_t depth = 0;
-		for (idx_t j = start; j < pattern.size(); j++) {
-			if (pattern[j] == '\\') {
-				j++;
-			} else if (pattern[j] == '[') {
-				auto end = JavaRegexAtomEnd(pattern, j);
-				if (end == string::npos) {
-					return string::npos;
-				}
-				j = end - 1;
-			} else if (pattern[j] == '(') {
-				depth++;
-			} else if (pattern[j] == ')' && --depth == 0) {
-				return j + 1;
-			}
-		}
-		return string::npos;
-	}
-	if (c == ')' || c == '|' || c == '?' || c == '*' || c == '+') {
-		return string::npos;
-	}
-	// one UTF-8 code point
-	idx_t end = start + 1;
-	while (end < pattern.size() && (static_cast<unsigned char>(pattern[end]) & 0xC0) == 0x80) {
-		end++;
-	}
-	return end;
-}
-
-//! A compiled column-name regex: String.matches(pattern), with a leading possessive quantifier (`(a)?+.+`) matched as
-//! Java does: the prefix takes its first match in backtracking order (RE2's leftmost-first match anchored at the
-//! start), is never given back, and the rest must match the remainder
-struct SparkColumnRegex {
-	unique_ptr<duckdb_re2::RE2> prefix;
-	unique_ptr<duckdb_re2::RE2> rest;
-	string error;
-
-	SparkColumnRegex(const string &pattern_p, bool insensitive) {
-		duckdb_re2::RE2::Options options;
-		options.set_log_errors(false);
-		// a written leading (?i): the same ASCII-only fold (the translator rejects other inline flags)
-		auto pattern = pattern_p;
-		if (StringUtil::StartsWith(pattern, "(?i)")) {
-			insensitive = true;
-			pattern = pattern.substr(4);
-		}
-		auto atom_end = JavaRegexAtomEnd(pattern, 0);
-		if (atom_end != string::npos && atom_end + 1 < pattern.size() &&
-		    (pattern[atom_end] == '?' || pattern[atom_end] == '*' || pattern[atom_end] == '+') &&
-		    pattern[atom_end + 1] == '+') {
-			auto head = JavaRegexToRE2(pattern.substr(0, atom_end), insensitive, error);
-			if (!error.empty()) {
-				return;
-			}
-			auto tail = JavaRegexToRE2(pattern.substr(atom_end + 2), insensitive, error);
-			if (!error.empty()) {
-				return;
-			}
-			prefix = make_uniq<duckdb_re2::RE2>("(?:" + head + ")" + pattern[atom_end], options);
-			rest = make_uniq<duckdb_re2::RE2>("(?:" + tail + ")", options);
-		} else {
-			auto translated = JavaRegexToRE2(pattern, insensitive, error);
-			if (!error.empty()) {
-				return;
-			}
-			rest = make_uniq<duckdb_re2::RE2>("(?:" + translated + ")", options);
-		}
-		if (prefix && !prefix->ok()) {
-			error = prefix->error();
-		} else if (!rest->ok()) {
-			error = rest->error();
-		}
-	}
-
-	bool Matches(const string &name) const {
-		duckdb_re2::StringPiece text(name);
-		idx_t taken = 0;
-		if (prefix) {
-			duckdb_re2::StringPiece match;
-			if (!prefix->Match(text, 0, text.size(), duckdb_re2::RE2::ANCHOR_START, &match, 1)) {
-				return false;
-			}
-			taken = match.size();
-		}
-		// the rest is matched in the whole name from where the prefix stopped: a `^` or `\b` there sees what precedes
-		return rest->Match(text, taken, text.size(), duckdb_re2::RE2::ANCHOR_BOTH, nullptr, 0);
-	}
-};
-
 //! regex_column_match(name, key, index): whether a column name (the index-th of the FROM clause's columns, 1-based)
 //! matches a quoted regex column name (spark.sql.parser.quotedRegexColumnNames, Spark's UnresolvedRegex.expand);
 //! folded when the select list is bound. `key` is the parser's SparkRegexColumnKey: the case flag, the pattern and
 //! where the name was written; the matches are noted under it for the name of a call over the expansion.
-void RegexColumnMatchKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	unordered_map<string, unique_ptr<SparkColumnRegex>> cache;
+void RegexColumnMatchKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	JavaPatterns patterns;
 	TernaryExecutor::Execute<string_t, string_t, int64_t, bool>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(), [&](string_t name, string_t key_p, int64_t index) {
 		    auto key = key_p.GetString();
@@ -3061,19 +2719,17 @@ void RegexColumnMatchKernel(DataChunk &args, ExpressionState &, Vector &result) 
 		    if (!SparkParseRegexColumnKey(key, insensitive, pattern)) {
 			    throw InternalException("regex_column_match: malformed key");
 		    }
-		    auto entry = cache.find(key);
-		    if (entry == cache.end()) {
-			    entry = cache.emplace(key, make_uniq<SparkColumnRegex>(pattern, insensitive)).first;
-		    }
-		    auto &regex = *entry->second;
-		    if (!regex.error.empty()) {
+		    // String.matches
+		    auto &written = patterns.Find(string_t(pattern.data(), uint32_t(pattern.size())));
+		    if (!written.error.empty()) {
 			    throw BinderException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in quoted "
-			                          "regex column name is invalid: '%s' (the dialect's regex engine does not support "
-			                          "%s).",
-			                          pattern, regex.error);
+			                          "regex column name is invalid: '%s' (%s).",
+			                          pattern, written.error);
 		    }
+		    auto whole = SparkWholeRegex(pattern, insensitive);
+		    JavaMatcher matcher(patterns.Get(string_t(whole.data(), uint32_t(whole.size()))), name, 0, false, &state);
 		    auto text = name.GetString();
-		    auto matches = regex.Matches(text);
+		    auto matches = matcher.Next();
 		    SparkNoteRegexColumnMatch(key, index, matches ? &text : nullptr);
 		    return matches;
 	    });
@@ -3089,9 +2745,13 @@ struct JavaDecimalPattern {
 	bool failed_negative = false; //! thrown in the negative pass: the positive state below is committed
 	bool use_exponent = false;    //! useExponentialNotation was committed (an 'E' in the number part)
 	int64_t min_int = 0, min_frac = 0, max_frac = 0;
+	int64_t max_int = 0;         //! of an exponential pattern: more than min_int makes the exponent a multiple of it
+	int64_t exponent_digits = 0; //! minExponentDigits
 	idx_t grouping = 0; //! groupingSize when groupingUsed, else 0
 	int multiplier = 1;
 	bool decimal_always = false;
+	//! the text before and after a number, quotes and currency signs resolved
+	string prefix, suffix, negative_prefix = "-", negative_suffix;
 };
 
 JavaDecimalPattern ParseJavaDecimalPattern(const string &p) {
@@ -3103,7 +2763,16 @@ JavaDecimalPattern ParseJavaDecimalPattern(const string &p) {
 	static const string CURRENCY = "\xC2\xA4", PER_MILLE = "\xE2\x80\xB0";
 	auto at = [&](idx_t pos, const string &s) { return p.compare(pos, s.size(), s) == 0; };
 	idx_t start = 0, len = p.size();
+	// [pass][prefix, suffix]: the text, and the text with its special characters marked, which Java compares. A pattern
+	// without ';' is read twice, and the second pass skips every E of the number part
+	string affix[2][2], marked[2][2];
+	bool negative_read = false;
 	for (int j = 1; j >= 0 && start < len; --j) {
+		negative_read = j == 0;
+		auto append = [&](int phase, const string &text, bool special = false) {
+			affix[j][phase / 2] += text;
+			marked[j][phase / 2] += special ? "'" + text : text;
+		};
 		out.failed_negative = j == 0;
 		bool in_quote = false;
 		int phase = 0, multiplier = 1;
@@ -3116,10 +2785,13 @@ JavaDecimalPattern ParseJavaDecimalPattern(const string &p) {
 					if (ch == '\'') {
 						if (pos + 1 < len && p[pos + 1] == '\'') {
 							pos++;
+							append(phase, "'", true);
 						} else {
 							in_quote = false;
 						}
+						continue;
 					}
+					append(phase, string(1, ch));
 					continue;
 				}
 				if (ch == '#' || ch == '0' || ch == ',' || ch == '.') {
@@ -3129,14 +2801,17 @@ JavaDecimalPattern ParseJavaDecimalPattern(const string &p) {
 				}
 				if (at(pos, CURRENCY)) {
 					pos += CURRENCY.size() - 1;
-					if (at(pos + 1, CURRENCY)) {
+					bool code = at(pos + 1, CURRENCY);
+					if (code) {
 						pos += CURRENCY.size();
 					}
+					append(phase, code ? "USD" : "$", true);
 					continue;
 				}
 				if (ch == '\'') {
 					if (pos + 1 < len && p[pos + 1] == '\'') {
 						pos++;
+						append(phase, "'", true);
 					} else {
 						in_quote = true;
 					}
@@ -3160,6 +2835,7 @@ JavaDecimalPattern ParseJavaDecimalPattern(const string &p) {
 						pos += PER_MILLE.size() - 1;
 					}
 				}
+				append(phase, per_mille ? PER_MILLE : string(1, ch), ch == '%' || per_mille || ch == '-');
 				continue; // any other character is affix text
 			}
 			// phase 1: the number part
@@ -3197,13 +2873,12 @@ JavaDecimalPattern ParseJavaDecimalPattern(const string &p) {
 					return fail("Multiple exponential symbols in pattern");
 				}
 				out.use_exponent = true;
-				int64_t exponent_digits = 0;
 				pos++;
 				while (pos < len && p[pos] == '0') {
-					exponent_digits++;
+					out.exponent_digits++;
 					pos++;
 				}
-				if (left + zero < 1 || exponent_digits < 1) {
+				if (left + zero < 1 || out.exponent_digits < 1) {
 					return fail("Malformed exponential pattern");
 				}
 				phase = 2;
@@ -3227,12 +2902,23 @@ JavaDecimalPattern ParseJavaDecimalPattern(const string &p) {
 		if (j == 1) {
 			int64_t total = left + zero + right;
 			out.min_int = (dp >= 0 ? dp : total) - left;
+			out.max_int = left + out.min_int;
 			out.max_frac = dp >= 0 ? total - dp : 0;
 			out.min_frac = dp >= 0 ? left + zero - dp : 0;
 			out.grouping = grouping_count > 0 ? idx_t(grouping_count) : 0;
 			out.multiplier = multiplier;
 			out.decimal_always = dp == 0 || dp == total;
 		}
+	}
+	out.failed_negative = false;
+	out.prefix = affix[1][0];
+	out.suffix = affix[1][1];
+	if (negative_read && (marked[0][0] != marked[1][0] || marked[0][1] != marked[1][1])) {
+		out.negative_prefix = affix[0][0];
+		out.negative_suffix = affix[0][1];
+	} else {
+		out.negative_prefix = "-" + out.prefix;
+		out.negative_suffix = out.suffix;
 	}
 	return out;
 }
@@ -3284,6 +2970,16 @@ string JavaDoubleDigitsAsDecimal(double value) {
 	return (negative ? "-" : "") + out;
 }
 
+//! The decimal text DecimalFormat rounds a double by to max_frac digits: Double.toString's digits, and where they end in
+//! a 5 that is rounded away the exact value, which tells whether that is a tie
+string DoubleTextToRound(const string &exact, int64_t max_frac) {
+	auto shortest = JavaDoubleDigitsAsDecimal(std::strtod(exact.c_str(), nullptr));
+	auto point = shortest.find('.');
+	return point != string::npos && shortest.back() == '5' && int64_t(shortest.size() - point - 1) == max_frac + 1
+	           ? exact
+	           : shortest;
+}
+
 //! DecimalFormat.format with no affixes ("" / "-") and the given digit state
 string FormatDecimalState(const string &value_p, int64_t min_int, int64_t min_frac, int64_t max_frac, idx_t grouping,
                           int multiplier, bool decimal_always) {
@@ -3313,6 +3009,88 @@ string FormatDecimalState(const string &value_p, int64_t min_int, int64_t min_fr
 		out += '.';
 	}
 	return out;
+}
+
+//! DecimalFormat.format with useExponentialNotation (subformatNumber, JDK 17), without affixes. exact: the value's exact
+//! decimal text, which rounds (HALF_EVEN); shortest: the digits printed when none are rounded away (Double.toString's).
+//! max_int < 0: a fresh DecimalFormat's unlimited integer digits. ties_up: FloatingDecimal does not record that the
+//! digits of a double without a fraction (below 2^63) are exact, and DigitList then rounds a tie up
+string FormatExponential(const string &exact, const string &shortest, const JavaDecimalPattern &java, int64_t max_int,
+                         int64_t max_digits, bool ties_up) {
+	// the significant digits d1 d2 ... of 0.d1d2... * 10^decimal_at
+	auto digits_of = [&](const string &text_p, int64_t &decimal_at) {
+		auto text = java.multiplier == 1 ? text_p : ShiftDecimalPoint(text_p, java.multiplier == 100 ? 2 : 3);
+		if (!text.empty() && text[0] == '-') {
+			text = text.substr(1);
+		}
+		auto dot = text.find('.');
+		decimal_at = int64_t(dot == string::npos ? text.size() : dot);
+		auto digits = dot == string::npos ? text : text.substr(0, dot) + text.substr(dot + 1);
+		auto lead = digits.find_first_not_of('0');
+		if (lead == string::npos) {
+			decimal_at = 0;
+			return string();
+		}
+		digits = digits.substr(lead);
+		decimal_at -= int64_t(lead);
+		digits.erase(digits.find_last_not_of('0') + 1);
+		return digits;
+	};
+	int64_t decimal_at;
+	auto digits = digits_of(shortest, decimal_at);
+	if (max_digits > 0 && int64_t(digits.size()) > max_digits) {
+		digits = digits_of(exact, decimal_at);
+		auto keep = idx_t(max_digits);
+		if (digits.size() > keep) {
+			bool up = digits[keep] > '5' ||
+			          (digits[keep] == '5' &&
+			           (ties_up || digits.size() > keep + 1 || (digits[keep - 1] - '0') % 2 == 1));
+			digits.resize(keep);
+			while (up && !digits.empty() && digits.back() == '9') {
+				digits.pop_back();
+			}
+			if (up && digits.empty()) {
+				digits = "1";
+				decimal_at++;
+			} else if (up) {
+				digits.back()++;
+			}
+			while (!digits.empty() && digits.back() == '0') {
+				digits.pop_back();
+			}
+		}
+	}
+	int64_t exponent = decimal_at, whole = java.min_int;
+	if (max_int < 0) {
+		exponent = 0;
+		whole = 1;
+	} else if (max_int > 1 && max_int > java.min_int) {
+		exponent = exponent >= 1 ? (exponent - 1) / max_int * max_int : (exponent - max_int) / max_int * max_int;
+		whole = 1;
+	} else {
+		exponent -= whole;
+	}
+	auto integer_digits = digits.empty() ? whole : decimal_at - exponent;
+	auto total = MaxValue<int64_t>(MaxValue<int64_t>(java.min_int + java.min_frac, integer_digits), int64_t(digits.size()));
+	string out;
+	for (int64_t i = 0; i < total; i++) {
+		if (i == integer_digits) {
+			out += '.';
+		}
+		out += i < int64_t(digits.size()) ? digits[idx_t(i)] : '0';
+	}
+	if (java.decimal_always && total == integer_digits) {
+		out += '.';
+	}
+	if (digits.empty()) {
+		exponent = 0;
+	}
+	auto power = to_string(exponent < 0 ? -exponent : exponent);
+	out += exponent < 0 ? "E-" : "E";
+	if (int64_t(power.size()) < java.exponent_digits) {
+		out += string(idx_t(java.exponent_digits) - power.size(), '0');
+	}
+	return out + power;
 }
 
 struct FormatNumberPatternData : public FunctionData {
@@ -3364,6 +3142,19 @@ unique_ptr<FunctionData> FormatNumberPatternBind(BindScalarFunctionInput &input)
 	return make_uniq<FormatNumberPatternData>(state->calls.size() == 1);
 }
 
+//! the exact decimal text of a double (java.math.BigDecimal(double)); to 40 places, a number below 1e-20 to its last
+//! digit: an exponential pattern prints them
+string DoubleExactText(double d) {
+	char buffer[1200];
+	snprintf(buffer, sizeof(buffer), d != 0 && std::fabs(d) < 1e-20 ? "%.1100f" : "%.40f", d);
+	return buffer;
+}
+
+bool ExponentialTiesUp(const string &value) {
+	auto d = std::strtod(value.c_str(), nullptr);
+	return std::fabs(d) < 9223372036854775808.0 && std::trunc(d) == d;
+}
+
 void FormatNumberPatternKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &bind_info = state.expr.Cast<BoundFunctionExpression>().BindInfo();
 	bool rescued = bind_info && bind_info->Cast<FormatNumberPatternData>().rescued;
@@ -3383,17 +3174,34 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &state, Vector &
 			    // recorded pattern and formats with what the throw left in the DecimalFormat: the fresh
 			    // DecimalFormat("") state (no affixes, grouping 3, no minimum digits) after a failure in the
 			    // positive subpattern, the committed positive digit state after one in the negative subpattern.
-			    // Not emulated: a partly applied exponent ('#,E0'). See FormatNumberPatternBind for which calls
-			    if (!rescued || java.use_exponent) {
+			    // An exponent stays applied ('#,E0'). See FormatNumberPatternBind for which calls
+			    if (!rescued) {
 				    throw InvalidInputException("java.lang.IllegalArgumentException: %s", java.error);
 			    }
 			    auto value = value_p.GetString();
-			    if (is_double && value != "nan" && value != "-nan" && value != "inf" && value != "-inf") {
+			    bool finite = value != "nan" && value != "-nan" && value != "inf" && value != "-inf";
+			    auto exact = value;
+			    if (is_double && finite) {
 				    // DecimalFormat.format(double) takes the digits of Double.toString (a float widened to double)
 				    value = JavaDoubleDigitsAsDecimal(std::strtod(value.c_str(), nullptr));
 			    }
 			    string formatted;
-			    if (java.failed_negative) {
+			    if (java.use_exponent && finite) {
+				    if (!java.failed_negative) {
+					    java.min_int = java.min_frac = 0;
+					    java.multiplier = 1;
+					    java.decimal_always = false;
+				    }
+				    formatted = (exact[0] == '-' ? "-" : "") +
+				                FormatExponential(exact, value, java, java.failed_negative ? java.max_int : -1,
+				                                  java.failed_negative ? java.max_int + java.max_frac : 0,
+				                                  is_double && ExponentialTiesUp(exact));
+			    } else if (java.failed_negative) {
+				    if (is_double && finite) {
+					    exact = DoubleExactText(std::strtod(exact.c_str(), nullptr) * java.multiplier);
+					    java.multiplier = 1;
+					    value = exact == "inf" || exact == "-inf" ? exact : DoubleTextToRound(exact, java.max_frac);
+				    }
 				    formatted = FormatDecimalState(value, java.min_int, java.min_frac, java.max_frac, java.grouping,
 				                                   java.multiplier, java.decimal_always);
 			    } else {
@@ -3401,125 +3209,68 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &state, Vector &
 			    }
 			    return StringVector::AddString(result, formatted);
 		    }
-		    string prefix, number, suffix;
-		    bool quoted = false, percent = false;
-		    int part = 0; // 0 prefix, 1 number, 2 suffix
-		    for (idx_t i = 0; i < pattern.size(); i++) {
-			    char c = pattern[i];
-			    if (c == '\'') {
-				    if (i + 1 < pattern.size() && pattern[i + 1] == '\'') {
-					    (part == 0 ? prefix : suffix) += '\'';
-					    i++;
-				    } else {
-					    quoted = !quoted;
-				    }
-				    if (part == 1) {
-					    part = 2;
-				    }
-				    continue;
-			    }
-			    bool digit_char = !quoted && (c == '#' || c == '0' || c == ',' || c == '.');
-			    if (part != 1 && digit_char) {
-				    // DecimalFormat.applyPattern: an unquoted # 0 , . in the suffix goes back to the number part
-				    // (phase 2 -> 1), and later suffix text appends to the same suffix ('2024-01-01')
-				    part = 1;
-			    } else if (part == 1 && !digit_char) {
-				    part = 2;
-			    }
-			    if (!quoted && c == '%') {
-				    percent = true;
-			    }
-			    (part == 0 ? prefix : part == 1 ? number : suffix) += c;
-		    }
-		    auto point = number.find('.');
-		    string int_pattern = point == string::npos ? number : number.substr(0, point);
-		    string frac_pattern = point == string::npos ? "" : number.substr(point + 1);
-		    int32_t max_frac = 0, min_frac = 0;
-		    for (auto c : frac_pattern) {
-			    max_frac += c == '0' || c == '#';
-			    min_frac += c == '0';
-		    }
-		    idx_t min_int = 0, grouping = 0;
-		    for (auto c : int_pattern) {
-			    min_int += c == '0';
-		    }
-		    if (point != string::npos && number.find('0') == string::npos && number.find('#') != string::npos) {
-			    // DecimalFormat.applyPattern without a '0' ('#.#', '.#'): the digit just before the point is required,
-			    // or the first after it when the point comes first ('.#' formats like '.0')
-			    if (int_pattern.find('#') != string::npos) {
-				    min_int = 1;
-			    } else {
-				    min_frac = MinValue<int32_t>(1, max_frac);
-			    }
-		    }
-		    auto comma = int_pattern.rfind(',');
-		    if (comma != string::npos) {
-			    for (idx_t i = comma + 1; i < int_pattern.size(); i++) {
-				    grouping += int_pattern[i] == '0' || int_pattern[i] == '#';
-			    }
-		    }
 		    auto value = value_p.GetString();
-		    if (percent && value != "nan" && value != "inf" && value != "-inf") {
-			    // times 100: move the decimal point two places
-			    bool negative = !value.empty() && value[0] == '-';
-			    string v = negative ? value.substr(1) : value;
-			    auto dot = v.find('.');
-			    string digits = dot == string::npos ? v : v.substr(0, dot) + v.substr(dot + 1);
-			    idx_t int_len = (dot == string::npos ? v.size() : dot) + 2;
-			    while (digits.size() < int_len) {
-				    digits += '0';
-			    }
-			    value = (negative ? "-" : "") + digits.substr(0, int_len) +
-			            (int_len < digits.size() ? "." + digits.substr(int_len) : "");
+		    bool finite = value != "nan" && value != "-nan" && value != "inf" && value != "-inf";
+		    if (is_double && finite && java.multiplier != 1) {
+			    // Java multiplies the double, and prints the digits of the product
+			    value = DoubleExactText(std::strtod(value.c_str(), nullptr) * java.multiplier);
+			    finite = value != "inf" && value != "-inf";
+			    java.multiplier = 1;
 		    }
-		    auto out = FormatNumberString(value, max_frac, grouping, min_int);
+		    string out;
+		    if (java.use_exponent && finite) {
+			    auto shortest = is_double ? JavaDoubleDigitsAsDecimal(std::strtod(value.c_str(), nullptr)) : value;
+			    out = (value[0] == '-' ? "-" : "") + FormatExponential(value, shortest, java, java.max_int,
+			                                                           java.max_int + java.max_frac,
+			                                                           is_double && ExponentialTiesUp(value));
+		    } else {
+			    // (a double has at most 340 fraction digits)
+			    auto max_frac = is_double ? MinValue<int64_t>(java.max_frac, 340) : java.max_frac;
+			    out = FormatDecimalState(is_double && finite ? DoubleTextToRound(value, max_frac) : value, java.min_int,
+			                             MinValue<int64_t>(java.min_frac, max_frac), max_frac, java.grouping,
+			                             java.multiplier, java.decimal_always);
+		    }
 		    if (out == "NaN") {
 			    return StringVector::AddString(result, out);
 		    }
-		    if (max_frac > min_frac && out.find('.') != string::npos) {
-			    idx_t keep = out.find('.') + 1 + min_frac;
-			    while (out.size() > keep && out.back() == '0') {
-				    out.pop_back();
-			    }
-			    if (out.back() == '.') {
-				    out.pop_back();
-			    }
-		    }
-		    if (min_int == 0 && out.size() > 2 && (StringUtil::StartsWith(out, "0.") || StringUtil::StartsWith(out, "-0."))) {
-			    // no minimum integer digits: a zero integer part before printed fraction digits is not written ('.2')
-			    out.erase(out.find('0'), 1);
-		    }
-		    // DecimalFormat.applyPattern: a '.' with no digit before or after it in the pattern ('#.', '0.', '-1.5' whose
-		    // number part is '.') sets decimalSeparatorAlwaysShown: the separator is written without fraction digits
-		    auto has_digit = [](const string &part) { return part.find_first_of("#0") != string::npos; };
-		    if (point != string::npos && (!has_digit(int_pattern) || !has_digit(frac_pattern)) &&
-		        out.find('.') == string::npos && out != "Infinity" && out != "-Infinity" && out != "\xE2\x88\x9E" &&
-		        out != "-\xE2\x88\x9E") {
-			    out += '.';
-		    }
 		    bool negative = !out.empty() && out[0] == '-';
-		    if (negative) {
-			    out = out.substr(1);
-		    }
-		    return StringVector::AddString(result, (negative ? "-" : "") + prefix + out + suffix);
+		    return StringVector::AddString(result, negative ? java.negative_prefix + out.substr(1) + java.negative_suffix
+		                                                    : java.prefix + out + java.suffix);
 	    });
 }
 
-//! exact decimal text of a double (what java.math.BigDecimal(double) would produce, shortest form is enough for
-//! the HALF_EVEN rounding of format_number at typical precisions)
 void DoubleToDecimalStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, string_t>(args.data[0], result, args.size(), [&](double d) {
-		char buffer[512];
-		snprintf(buffer, sizeof(buffer), "%.40f", d);
-		return StringVector::AddString(result, buffer);
+		return StringVector::AddString(result, DoubleExactText(d));
 	});
 }
 
 } // namespace
 
-//! Whether a pattern uses Java regex syntax RE2 lacks (the dialect then uses std::regex)
-bool SparkJavaOnlyRegex(const string &pattern) {
-	return JavaOnlyRegex(pattern);
+bool SparkRegexCompiles(const string &pattern) {
+	return JavaPatterns().Find(string_t(pattern.data(), uint32_t(pattern.size()))).error.empty();
+}
+
+bool SparkRe2Pattern(const string &text, bool groups, bool all, string &re2) {
+	JavaPatterns patterns;
+	auto &pattern = patterns.Find(string_t(text.data(), uint32_t(text.size())));
+	if (!pattern.re2 || pattern.java->end_anchor || pattern.java->word_boundary || (groups && !pattern.java->re2_groups) ||
+	    (all && pattern.java->nullable)) {
+		return false;
+	}
+	re2 = pattern.java->re2;
+	return true;
+}
+
+bool SparkRegexMatches(const string &pattern, bool insensitive, const string &text) {
+	JavaPatterns patterns;
+	if (!patterns.Find(string_t(pattern.data(), uint32_t(pattern.size()))).error.empty()) {
+		return false;
+	}
+	auto whole = SparkWholeRegex(pattern, insensitive);
+	return JavaMatcher(patterns.Get(string_t(whole.data(), uint32_t(whole.size()))),
+	                   string_t(text.data(), uint32_t(text.size())), 0, false, nullptr)
+	    .Next();
 }
 
 void RegisterSparkStringKernels(ExtensionLoader &loader);
@@ -3644,33 +3395,6 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-//! The last pattern a thread compiled for rlike / regex_pattern_value. A pattern that does not compile raises Spark's
-//! PatternSyntaxException: INVALID_PARAMETER_VALUE.PATTERN, or the bare exception when name is empty (Spark evaluates
-//! the pattern interpreted). The message matches DuckDB's options for regexp_matches (defaults, no error log).
-const duckdb_re2::RE2 &CompiledSparkPattern(string_t pattern, const string &name) {
-	static thread_local string text;
-	static thread_local unique_ptr<duckdb_re2::RE2> re;
-	auto data = pattern.GetData();
-	auto size = pattern.GetSize();
-	if (!re || text.size() != size || memcmp(text.data(), data, size) != 0) {
-		re.reset();
-		duckdb_re2::RE2::Options options;
-		options.set_log_errors(false);
-		auto compiled = make_uniq<duckdb_re2::RE2>(duckdb_re2::StringPiece(data, size), options);
-		if (!compiled->ok()) {
-			if (name.empty()) {
-				throw InvalidInputException("java.util.regex.PatternSyntaxException: %s", pattern.GetString());
-			}
-			throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in `%s` "
-			                            "is invalid: '%s'.",
-			                            name, pattern.GetString());
-		}
-		text.assign(data, size);
-		re = std::move(compiled);
-	}
-	return *re;
-}
-
 //! regex_pattern_value(pattern, name): the pattern itself, once it compiles; a pattern that is not a constant is
 //! compiled per row by Spark's generated code, whose PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN (DuckDB's
 //! regexp functions raise RE2's message). name is a constant.
@@ -3680,139 +3404,120 @@ void RegexPatternValueKernel(DataChunk &args, ExpressionState &, Vector &result)
 	UnifiedVectorFormat format;
 	args.data[0].ToUnifiedFormat(args.size(), format);
 	auto patterns = UnifiedVectorFormat::GetData<string_t>(format);
+	JavaPatterns compiled;
 	for (idx_t i = 0; i < args.size(); i++) {
 		auto index = format.sel->get_index(i);
 		if (format.validity.RowIsValid(index)) {
-			CompiledSparkPattern(patterns[index], name);
+			compiled.Get(patterns[index], name);
 		}
 	}
 	result.Reference(args.data[0]);
 }
 
-//! regex_checked_pattern(subject, pattern, name): a constant pattern RE2 rejects, compiled when a row with a subject
+//! regex_checked_pattern(subject, pattern, name): a constant pattern that does not compile, compiled when a row with a subject
 //! reaches it (Spark compiles the pattern inside eval, after the NULL checks): INVALID_PARAMETER_VALUE.PATTERN for a
 //! non-NULL subject, the pattern for a NULL one (the regex function is NULL there). name is a constant.
 void RegexCheckedPatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto name_value = args.data[2].GetValue(0);
 	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	JavaPatterns patterns;
 	BinaryExecutor::Execute<string_t, string_t, string_t>(args.data[0], args.data[1], result, args.size(),
 	                                                      [&](string_t, string_t pattern) {
-		                                                      CompiledSparkPattern(pattern, name);
+		                                                      patterns.Get(pattern, name);
 		                                                      return StringVector::AddString(result, pattern);
 	                                                      });
 }
 
-//! rlike_value(subject, pattern, name): rlike with a pattern that is not a constant (a constant one is regexp_matches,
-//! checked at bind time). NULL when either is NULL; the pattern is compiled once per thread while it stays the same.
-//! name is a constant; empty means the bare PatternSyntaxException.
-void RlikeValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! rlike_value(subject, pattern, name): rlike with a pattern that is not a constant, or one DuckDB's regexp_matches does
+//! not match as Java does. name is a constant; empty means the bare PatternSyntaxException.
+void RlikeValueKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto name_value = args.data[2].GetValue(0);
 	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	JavaPatterns patterns;
 	BinaryExecutor::Execute<string_t, string_t, bool>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t subject, string_t pattern) {
-		    auto &re = CompiledSparkPattern(pattern, name);
-		    return duckdb_re2::RE2::PartialMatch(duckdb_re2::StringPiece(subject.GetData(), subject.GetSize()), re);
+		    return JavaMatcher(patterns.Get(pattern, name), subject, 0, false, &state).Next();
 	    });
 }
 
 //! regex_group_check(subject, pattern, index): Spark's RegExpExtractBase.checkGroupIndex, raised when the query runs
-//! and only for a subject the pattern matches. Always true otherwise (the macros only need it evaluated). The pattern
-//! is compiled once per thread while it stays the same; the subject is searched only when the index is out of range.
-//! A pattern that does not compile is left to the function itself.
-struct CachedGroupCount {
-	string pattern;
-	bool valid = false;
-	int groups = 0;
-	unique_ptr<duckdb_re2::RE2> re2;
-	unique_ptr<std::regex> fallback;
-};
-
+//! and only for a subject the pattern matches. Always true otherwise (the macros only need it evaluated). The subject
+//! is searched only when the index is out of range.
 template <bool ALL>
-void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+void RegexGroupCheckKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	const char *name = ALL ? "regexp_extract_all" : "regexp_extract";
+	JavaPatterns patterns;
 	TernaryExecutor::Execute<string_t, string_t, int64_t, bool>(
-	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t subject, string_t pattern, int64_t index) {
-		    static thread_local CachedGroupCount cached;
-		    if (!cached.valid || cached.pattern != pattern.GetString()) {
-			    cached.pattern = pattern.GetString();
-			    cached.valid = true;
-			    cached.re2.reset();
-			    cached.fallback.reset();
-			    duckdb_re2::RE2::Options options;
-			    options.set_log_errors(false);
-			    auto re = make_uniq<duckdb_re2::RE2>(cached.pattern, options);
-			    if (re->ok()) {
-				    cached.groups = re->NumberOfCapturingGroups();
-				    cached.re2 = std::move(re);
-			    } else {
-				    try {
-					    cached.fallback = MakeFallbackRegex(cached.pattern);
-					    cached.groups = int(cached.fallback->mark_count());
-				    } catch (std::exception &) {
-					    // compiles neither way: Spark's PatternSyntaxException, INVALID_PARAMETER_VALUE.PATTERN
-					    auto message = re->error();
-					    cached.valid = false;
-					    throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
-					                                "`%s` is invalid: %s",
-					                                ALL ? "regexp_extract_all" : "regexp_extract", message);
-				    }
-			    }
-		    }
-		    if (cached.groups < 0 || (index >= 0 && index <= cached.groups)) {
-			    return true;
-		    }
-		    auto text = subject.GetString();
-		    bool found = false;
-		    if (cached.re2) {
-			    found = duckdb_re2::RE2::PartialMatch(text, *cached.re2);
-		    } else {
-			    // not `cached` inside the lambda: the helper thread has its own thread_local instance
-			    auto &fallback = *cached.fallback;
-			    SparkRunRegexFallback(text.size(), [&]() { found = std::regex_search(text, fallback); });
-		    }
-		    if (found) {
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t subject, string_t text, int64_t index) {
+		    auto &pattern = patterns.Get(text, name);
+		    auto groups = pattern.java->groups;
+		    if ((index < 0 || index > groups) && JavaMatcher(pattern, subject, 0, false, &state).Next()) {
 			    throw InvalidInputException("[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` "
 			                                "in `%s` is invalid: Expects group index between 0 and %d, but got %lld.",
-			                                ALL ? "regexp_extract_all" : "regexp_extract", cached.groups, (long long)index);
+			                                name, groups, (long long)index);
 		    }
 		    return true;
 	    });
 }
 
-//! regexp_extract_row(subject, pattern, index): regexp_extract with a group index that is not a constant (DuckDB's
-//! regexp_extract needs one): the group of the first match, '' when the group did not take part or nothing matched
-//! (RegExpExtract). regex_group_check runs first and raises for an index out of range.
-void RegexpExtractRowKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! regexp_extract_row(subject, pattern, index): the group of the first match, '' when the group did not take part or
+//! nothing matched (RegExpExtract). regex_group_check runs first and raises for an index out of range.
+void RegexpExtractRowKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	JavaPatterns patterns;
+	string out;
 	TernaryExecutor::Execute<string_t, string_t, int64_t, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
-	    [&](string_t subject, string_t pattern, int64_t index) {
-		    static thread_local string cached_pattern;
-		    static thread_local unique_ptr<duckdb_re2::RE2> cached;
-		    if (!cached || cached_pattern != pattern.GetString()) {
-			    duckdb_re2::RE2::Options options;
-			    options.set_log_errors(false);
-			    cached = make_uniq<duckdb_re2::RE2>(pattern.GetString(), options);
-			    cached_pattern = pattern.GetString();
-			    if (!cached->ok()) {
-				    auto message = cached->error();
-				    cached.reset();
-				    throw InvalidInputException(
-				        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
-				        "`regexp_extract` is invalid: %s",
-				        message);
+	    [&](string_t subject, string_t text, int64_t index) {
+		    auto &pattern = patterns.Get(text, "regexp_extract");
+		    out.clear();
+		    if (index >= 0 && index <= pattern.java->groups) {
+			    JavaMatcher matcher(pattern, subject, int(index), false, &state);
+			    if (matcher.Next() && matcher.Start(index) >= 0) {
+				    matcher.Append(out, matcher.Start(index), matcher.End(index));
 			    }
 		    }
-		    auto groups = cached->NumberOfCapturingGroups();
-		    if (index < 0 || index > groups) {
-			    return StringVector::AddString(result, "");
+		    return StringVector::AddString(result, out);
+	    });
+}
+
+//! regexp_extract_all_row(subject, pattern, index): the group of every match, '' for one it took no part in
+//! (RegExpExtractAll)
+void RegexpExtractAllRowKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	JavaPatterns patterns;
+	string out;
+	idx_t total = 0;
+	TernaryExecutor::Execute<string_t, string_t, int64_t, list_entry_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t subject, string_t text, int64_t index) {
+		    auto &pattern = patterns.Get(text, "regexp_extract_all");
+		    auto begin = total;
+		    if (index >= 0 && index <= pattern.java->groups) {
+			    JavaMatcher matcher(pattern, subject, int(index), true, &state);
+			    while (matcher.Next()) {
+				    out.clear();
+				    if (matcher.Start(index) >= 0) {
+					    matcher.Append(out, matcher.Start(index), matcher.End(index));
+				    }
+				    if (total >= ListVector::GetListCapacity(result)) {
+					    ListVector::Reserve(result, total * 2 + 64);
+				    }
+				    auto &child = ListVector::GetChildMutable(result);
+				    FlatVector::GetDataMutable<string_t>(child)[total++] = StringVector::AddString(child, out);
+			    }
 		    }
-		    vector<duckdb_re2::StringPiece> matches(idx_t(groups) + 1);
-		    duckdb_re2::StringPiece text(subject.GetData(), subject.GetSize());
-		    if (!cached->Match(text, 0, text.size(), duckdb_re2::RE2::UNANCHORED, matches.data(), groups + 1)) {
-			    return StringVector::AddString(result, "");
-		    }
-		    auto &group = matches[idx_t(index)];
-		    return group.data() ? StringVector::AddString(result, group.data(), group.size())
-		                        : StringVector::AddString(result, "");
+		    return list_entry_t(begin, total - begin);
+	    });
+	ListVector::SetListSize(result, total);
+}
+
+//! regexp_instr_row(subject, pattern): the 1-based start of the first match in UTF-16 units, 0 without one (RegExpInStr)
+void RegexpInstrRowKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	JavaPatterns patterns;
+	BinaryExecutor::Execute<string_t, string_t, int32_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t subject, string_t text) {
+		    JavaMatcher matcher(patterns.Get(text, "regexp_instr"), subject, 0, false, &state);
+		    return matcher.Next() ? int32_t(matcher.UnitsBefore(matcher.Start(0))) + 1 : 0;
 	    });
 }
 
@@ -4072,6 +3777,11 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("regexp_extract_row"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::VARCHAR,
 	                            RegexpExtractRowKernel));
+	reg_fallible(ScalarFunction(Identifier("regexp_extract_all_row"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT},
+	                            LogicalType::LIST(LogicalType::VARCHAR), RegexpExtractAllRowKernel));
+	reg_fallible(ScalarFunction(Identifier("regexp_instr_row"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                            LogicalType::INTEGER, RegexpInstrRowKernel));
 	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<true>));
@@ -4168,8 +3878,6 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(std::move(nanvl));
 	reg(ScalarFunction(Identifier("hypot"), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
 	                   HypotKernel));
-	reg(ScalarFunction(Identifier("empty_for_null_elements"), {LogicalType::LIST(LogicalType::VARCHAR)},
-	                   LogicalType::LIST(LogicalType::VARCHAR), EmptyForNullElementsKernel));
 	for (auto name : {"pow", "power"}) {
 		reg(ScalarFunction(Identifier(name), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
 		                   JavaPowKernel));

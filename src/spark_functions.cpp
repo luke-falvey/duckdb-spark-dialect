@@ -1836,9 +1836,8 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 			}
 			return "[FIELD_NOT_FOUND] ";
 		}
-		if (StringUtil::StartsWith(message, "Cannot extract field '") &&
-		    StringUtil::Contains(message, "from expression \"__spark_lv_")) {
-			// ExtractValue of a value that is not complex (transform(array(1), v -> v.k))
+		if (StringUtil::StartsWith(message, "Cannot extract field '")) {
+			// ExtractValue of a value that is not complex (transform(array(1), v -> v.k), a column a.b)
 			return "[INVALID_EXTRACT_BASE_FIELD_TYPE] ";
 		}
 		if (StringUtil::StartsWith(message, "GROUP BY clause cannot contain window functions")) {
@@ -13205,7 +13204,9 @@ bool SparkModelForceNullable(const LogicalType &from, const LogicalType &to) {
 	if (t == SparkTypeKind::STRING) {
 		return false;
 	}
-	if (f == SparkTypeKind::FRACTIONAL && t == SparkTypeKind::TIMESTAMP) {
+	// (DecimalType is a FractionalType too: CAST(2.0 AS INT) is nullable, live 3.5.10)
+	bool fractional = f == SparkTypeKind::FRACTIONAL || f == SparkTypeKind::DECIMAL;
+	if (fractional && t == SparkTypeKind::TIMESTAMP) {
 		return true;
 	}
 	if (t == SparkTypeKind::DATE) {
@@ -13220,7 +13221,7 @@ bool SparkModelForceNullable(const LogicalType &from, const LogicalType &to) {
 	if (t == SparkTypeKind::DECIMAL && !CanNullSafeCastToDecimal(from, to)) {
 		return true;
 	}
-	return f == SparkTypeKind::FRACTIONAL && t == SparkTypeKind::INTEGRAL;
+	return fractional && t == SparkTypeKind::INTEGRAL;
 }
 
 //! DecimalType.isWiderThan (DecimalType.scala:72-74): at least as many integer digits and at least the same scale (an
@@ -15466,6 +15467,12 @@ ExprP *BinderCastInput(ExprP &expr) {
 	}
 	auto &cast = expr->Cast<BoundFunctionExpression>();
 	auto cast_location = cast.GetQueryLocation(), value_location = BoundCastExpression::Child(cast).GetQueryLocation();
+	// (a correlated scalar subquery is the column SUBQUERY of its join by now: it has no position)
+	if (!BoundCastExpression::IsTryCast(cast) && cast_location.IsValid() && !value_location.IsValid() &&
+	    BoundCastExpression::Child(cast).GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	    BoundCastExpression::Child(cast).GetAlias() == "SUBQUERY") {
+		return &BoundCastExpression::ChildMutable(cast);
+	}
 	if (BoundCastExpression::IsTryCast(cast) || cast_location.offset != value_location.offset ||
 	    cast_location.length != value_location.length) {
 		return nullptr;
@@ -16803,7 +16810,21 @@ string TracedTableColumnName(LogicalOperator &plan, const ColumnBinding &binding
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 	case LogicalOperatorType::LOGICAL_GET:
 		break;
-	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		auto &aggregate = found->Cast<LogicalAggregate>();
+		idx_t group = binding.column_index;
+		if (binding.table_index == aggregate.aggregate_index) {
+			return string(); // an aggregate's value
+		}
+		if (binding.table_index == aggregate.group_index && group < aggregate.groups.size()) {
+			auto &expr = WithoutCasts(*aggregate.groups[group]);
+			return expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF
+			           ? string()
+			           : TracedTableColumnName(plan, expr.Cast<BoundColumnRefExpression>().Binding(), unknown, depth + 1);
+		}
+		unknown = true;
+		return string();
+	}
 	case LogicalOperatorType::LOGICAL_UNION:
 	case LogicalOperatorType::LOGICAL_EXCEPT:
 	case LogicalOperatorType::LOGICAL_INTERSECT:
@@ -20149,6 +20170,40 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
                                       bool local = false, bool in_conditional = false);
 bool FoldFails(ClientContext &context, const Expression &expr);
 
+//! DuckDB captures every occurrence of a column in a lambda's body on its own, so equal expressions there read different
+//! parameters: each reads the first capture of its column (the body's parameters are the index, the element, then the
+//! function's arguments after the list, LambdaFunctions::GetColumnInfo; list_reduce has its own order and is left alone)
+static void MergeLambdaCaptures(const BoundFunctionExpression &func, ListLambdaBindData &lambda) {
+	if (lambda.has_initial || StringUtil::Contains(func.Function().GetName().GetIdentifierName(), "reduce")) {
+		return;
+	}
+	vector<const Expression *> captures;
+	for (idx_t i = 1; i < func.GetChildren().size(); i++) {
+		if (func.GetChildren()[i]->GetReturnType().id() != LogicalTypeId::LAMBDA) {
+			captures.push_back(func.GetChildren()[i].get());
+		}
+	}
+	idx_t first = lambda.has_index ? 2 : 1;
+	std::function<void(unique_ptr<Expression> &)> merge = [&](unique_ptr<Expression> &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			auto &ref = expr->Cast<BoundReferenceExpression>();
+			auto index = idx_t(ref.Index());
+			if (index < first || index - first >= captures.size()) {
+				return;
+			}
+			for (idx_t i = 0; i < index - first; i++) {
+				if (captures[i]->Equals(*captures[index - first])) {
+					expr = make_uniq<BoundReferenceExpression>(ref.GetAlias(), ref.GetReturnType(), first + i);
+					return;
+				}
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*expr, merge);
+	};
+	merge(lambda.lambda_expr);
+}
+
 //! SimplifyConditionals in a lambda's body: a conditional the user wrote whose values are all the same, as an argument
 //! that array_distinct / array_union read again inside their lambdas
 static void SimplifyLambdaConditionals(ClientContext &context, unique_ptr<Expression> &expr, bool in_values, bool local) {
@@ -20160,6 +20215,7 @@ static void SimplifyLambdaConditionals(ClientContext &context, unique_ptr<Expres
 		auto &func = expr->Cast<BoundFunctionExpression>();
 		auto lambda = func.BindInfo() ? dynamic_cast<ListLambdaBindData *>(func.BindInfoMutable().get()) : nullptr;
 		if (lambda && lambda->lambda_expr) {
+			MergeLambdaCaptures(func, *lambda);
 			SimplifyLambdaConditionals(context, lambda->lambda_expr, in_values, local);
 		}
 	}
@@ -20203,6 +20259,7 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		auto &func = expr->Cast<BoundFunctionExpression>();
 		auto lambda = func.BindInfo() ? dynamic_cast<ListLambdaBindData *>(func.BindInfoMutable().get()) : nullptr;
 		if (lambda && lambda->lambda_expr) {
+			MergeLambdaCaptures(func, *lambda);
 			SimplifyLambdaConditionals(context, lambda->lambda_expr, in_values, local);
 		}
 		if (in_conditional) {
@@ -20395,6 +20452,12 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		}
 		auto &else_expr = case_expr.ElseExpression();
 		bool same = checks.empty() || (else_expr && !SparkIsNondeterministic(*else_expr) && !ContainsSubquery(*else_expr));
+		if (local) {
+			// ConvertToLocalRelation runs before SimplifyConditionals: over VALUES the conditions are evaluated, and raise
+			for (auto &check : checks) {
+				same = same && !check.when_expr->CanThrow();
+			}
+		}
 		// (two values that fold to NULL are the same value: CAST(NULL AS ARRAY<INT>) and the ELSE NULL of a CASE
 		// without ELSE; Spark's CASE whose values are all NULL is NULL)
 		auto folds_to_null = [&](const Expression &value) {
@@ -24221,7 +24284,7 @@ static void PushFoldableIntoBranches(ClientContext &context, unique_ptr<Expressi
 //! The CTEs whose definition is local data (Spark's InlineCTE inlines them, also when referenced twice: each reference
 //! is then a Project over VALUES)
 static thread_local const unordered_set<idx_t> *push_local_ctes = nullptr;
-void ResolveMapLookupMarkersPlan(LogicalOperator &op);
+void ResolveMapLookupMarkersPlan(ClientContext &context, LogicalOperator &op);
 
 //! The operator is VALUES data, or reads only it through Projects / Filters / Limits and once-referenced CTEs (Spark's
 //! ConvertToLocalRelation shapes), or a SELECT without FROM: Spark evaluates these before PushFoldableIntoBranches
@@ -24298,7 +24361,34 @@ static unordered_set<idx_t> LocalOnceCtes(LogicalOperator &plan) {
 	return local;
 }
 
-static void NullPropagationOperator(ClientContext &context, LogicalOperator &op) {
+static void AddReferencedColumns(Expression &expr, std::set<std::pair<idx_t, idx_t>> &needed);
+
+//! The columns of the projection below an ORDER BY that nothing above the ORDER BY reads (`parent`: the operator there;
+//! with none, every column is the result's)
+static std::set<std::pair<idx_t, idx_t>> SortOnlyColumns(LogicalOperator &op, LogicalOperator *parent) {
+	std::set<std::pair<idx_t, idx_t>> child_sort_only;
+	bool order = (op.type == LogicalOperatorType::LOGICAL_ORDER_BY || op.type == LogicalOperatorType::LOGICAL_TOP_N) &&
+	             op.children.size() == 1 && op.children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION;
+	if (order) {
+		std::set<std::pair<idx_t, idx_t>> sorted, above;
+		LogicalOperatorVisitor::EnumerateExpressions(
+		    op, [&](unique_ptr<Expression> *expr) { AddReferencedColumns(**expr, sorted); });
+		if (parent) {
+			LogicalOperatorVisitor::EnumerateExpressions(
+			    *parent, [&](unique_ptr<Expression> *expr) { AddReferencedColumns(**expr, above); });
+		}
+		for (auto &column : sorted) {
+			// (with no operator above, every column is the result's)
+			if (parent && !above.count(column)) {
+				child_sort_only.insert(column);
+			}
+		}
+	}
+	return child_sort_only;
+}
+
+static void NullPropagationOperator(ClientContext &context, LogicalOperator &op,
+                                    const std::set<std::pair<idx_t, idx_t>> *sort_only) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
 			FalseForNullInPredicate(context, expr);
@@ -24366,6 +24456,30 @@ static void NullPropagationOperator(ClientContext &context, LogicalOperator &op)
 		for (auto &expr : aggregate.expressions) {
 			NullPropagationExpression(context, expr, in_values, false);
 		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1) {
+		// a key only an ORDER BY above reads stays in Spark's Sort; the items next to a window function are a Project
+		// below the Window (ExtractWindowExpressions)
+		auto &projection = op.Cast<LogicalProjection>();
+		LogicalWindow *window = nullptr;
+		if (!local && op.children[0]->type == LogicalOperatorType::LOGICAL_WINDOW &&
+		    PushOverLocalData(*op.children[0]->children[0])) {
+			window = &op.children[0]->Cast<LogicalWindow>();
+		}
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			bool item_local = local;
+			if (local && sort_only) {
+				item_local = !sort_only->count(std::make_pair(idx_t(projection.table_index.index), i));
+			} else if (window) {
+				item_local = true;
+				ExpressionIterator::VisitExpressionClass(
+				    *op.expressions[i], ExpressionClass::BOUND_COLUMN_REF, [&](const Expression &column) {
+					    if (column.Cast<BoundColumnRefExpression>().Binding().table_index == window->window_index) {
+						    item_local = false;
+					    }
+				    });
+			}
+			NullPropagationExpression(context, op.expressions[i], in_values, item_local);
+		}
 	} else {
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 			NullPropagationExpression(context, *expr, in_values, local);
@@ -24373,14 +24487,16 @@ static void NullPropagationOperator(ClientContext &context, LogicalOperator &op)
 	}
 }
 
-static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
+static void NullPropagationPlan(ClientContext &context, LogicalOperator &op, LogicalOperator *parent,
+                                const std::set<std::pair<idx_t, idx_t>> *sort_only) {
+	auto child_sort_only = SortOnlyColumns(op, parent);
 	if (PlainForNullPropagation(op)) {
-		SkippedPass("NullPropagation", op, [&] { NullPropagationOperator(context, op); });
+		SkippedPass("NullPropagation", op, [&] { NullPropagationOperator(context, op, sort_only); });
 	} else {
-		NullPropagationOperator(context, op);
+		NullPropagationOperator(context, op, sort_only);
 	}
 	for (auto &child : op.children) {
-		NullPropagationPlan(context, *child);
+		NullPropagationPlan(context, *child, &op, child_sort_only.empty() ? nullptr : &child_sort_only);
 	}
 }
 
@@ -27525,7 +27641,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 			auto local_ctes = LocalOnceCtes(*plan);
 			auto saved = push_local_ctes;
 			push_local_ctes = &local_ctes;
-			ResolveMapLookupMarkersPlan(*plan);
+			ResolveMapLookupMarkersPlan(input.context, *plan);
 			push_local_ctes = saved;
 		}
 		return;
@@ -27547,7 +27663,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		auto local_ctes = LocalOnceCtes(*plan);
 		auto saved = push_local_ctes;
 		push_local_ctes = &local_ctes;
-		ResolveMapLookupMarkersPlan(*plan);
+		ResolveMapLookupMarkersPlan(input.context, *plan);
 		push_local_ctes = saved;
 	}
 	if (input.context.registered_state->Get<SparkDecimalColumnState>("spark_decimal_column")) {
@@ -27608,7 +27724,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		auto nonnull = ValuesNonNullColumns(*plan);
 		auto saved_nonnull = null_propagation_nonnull;
 		null_propagation_nonnull = &nonnull;
-		NullPropagationPlan(input.context, *plan);
+		NullPropagationPlan(input.context, *plan, nullptr, nullptr);
 		null_propagation_nonnull = saved_nonnull;
 		push_local_ctes = saved;
 	}
@@ -32472,6 +32588,24 @@ static const BoundColumnRefExpression *StructFieldColumn(const Expression &expr)
 //! A Spark Cast as the dialect binds it (DuckDB's cast, the cast kernels): its input, or nullptr. `same_type_only`: only
 //! a cast that changes no more than the type's alias (CHAR(n) to STRING: no Cast in Spark)
 static const Expression *SparkCastInput(const Expression &expr, bool same_type_only) {
+	if (!same_type_only && expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// (a STRING to TIMESTAMP cast: by the kind of the zone in the text, CastTo)
+		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+		const Expression *input = nullptr;
+		if (!checks.empty()) {
+			ExpressionIterator::EnumerateChildren(*checks[0].when_expr, [&](const Expression &part) {
+				if (part.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+					return;
+				}
+				auto &call = part.Cast<BoundFunctionExpression>();
+				auto data = call.BindInfo() ? dynamic_cast<const SparkKernelData *>(call.BindInfo().get()) : nullptr;
+				if (data && StringUtil::StartsWith(data->key, "spark_string_zone_kind") && call.GetChildren().size() == 1) {
+					input = call.GetChildren()[0].get();
+				}
+			});
+		}
+		return input;
+	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return nullptr;
 	}
@@ -32498,7 +32632,8 @@ static const Expression *SparkCastInput(const Expression &expr, bool same_type_o
 		return nullptr;
 	}
 	static const char *const CASTS[] = {"spark_to_string@@", "spark_string_to_", "spark_cast_error@@",
-	                                    "spark_java_float_text(", "spark_java_decimal_text("};
+	                                    "spark_java_float_text(", "spark_java_decimal_text(",
+	                                    "spark_string_today_time@@", "spark_string_without_ntz_zone(", "spark_ntz_value("};
 	for (auto prefix : CASTS) {
 		if (StringUtil::StartsWith(kernel->key, prefix)) {
 			return func.GetChildren()[0].get();
@@ -32853,7 +32988,7 @@ static bool ContainsUnnest(const LogicalOperator &op) {
 //! VIEW explode(ai) e x and SELECT t.id, size(map(t.st.b, 0)) FROM t JOIN u ON ... are 1 over a NULL st.b; without x,
 //! with a filter on x between, over a plain scan or a filter, or reading every field of st, the map is built and
 //! raises NULL_MAP_KEY). The columns whose fields are aliased, empty where the rule does not apply
-static set<pair<idx_t, idx_t>> NestedAliasColumns(LogicalOperator &projection) {
+static set<pair<idx_t, idx_t>> NestedAliasColumns(ClientContext &context, LogicalOperator &projection) {
 	set<pair<idx_t, idx_t>> none;
 	if (projection.children.size() != 1) {
 		return none;
@@ -32903,8 +33038,19 @@ static set<pair<idx_t, idx_t>> NestedAliasColumns(LogicalOperator &projection) {
 		return none;
 	}
 	vector<const Expression *> read;
+	vector<unique_ptr<Expression>> simplified;
+	std::function<void(unique_ptr<Expression> &)> simplify = [&](unique_ptr<Expression> &item) {
+		while (auto branch = SparkStaticBranch(context, *item)) {
+			auto copy = branch->Copy();
+			item = std::move(copy);
+		}
+		ExpressionIterator::EnumerateChildren(*item, simplify);
+	};
 	for (auto &expr : projection.expressions) {
-		read.push_back(expr.get());
+		// (if(NULL, a.st.a, a.v) is a.v by then: SimplifyConditionals)
+		simplified.push_back(expr->Copy());
+		simplify(simplified.back());
+		read.push_back(simplified.back().get());
 	}
 	if (generate) {
 		// the projection reads the generator's output, and no filter between does
@@ -33194,7 +33340,7 @@ static void AddReferencedColumns(Expression &expr, std::set<std::pair<idx_t, idx
 //! `sort_only`: the columns of this projection that only an ORDER BY above it reads (DuckDB computes a sort key in the
 //! projection below the ORDER; Spark keeps it in the Sort, which ConvertToLocalRelation does not evaluate: SELECT y FROM
 //! VALUES ... ORDER BY map(CAST(NULL AS STRING), y)['b'] returns rows, live 3.5.10)
-static void ResolveMapLookupMarkersPlan(LogicalOperator &op, LogicalOperator *parent,
+static void ResolveMapLookupMarkersPlan(ClientContext &context, LogicalOperator &op, LogicalOperator *parent,
                                         const std::set<std::pair<idx_t, idx_t>> *sort_only) {
 	bool local = (op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER) &&
 	             PushOverLocalData(op);
@@ -33207,7 +33353,7 @@ static void ResolveMapLookupMarkersPlan(LogicalOperator &op, LogicalOperator *pa
 			// Generate it reads)
 			set<pair<idx_t, idx_t>> aliased;
 			if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-				aliased = NestedAliasColumns(op);
+				aliased = NestedAliasColumns(context, op);
 			} else if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 				vector<const Expression *> read;
 				LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { read.push_back(expr->get()); });
@@ -33227,30 +33373,13 @@ static void ResolveMapLookupMarkersPlan(LogicalOperator &op, LogicalOperator *pa
 		LogicalOperatorVisitor::EnumerateExpressions(
 		    op, [&](unique_ptr<Expression> *expr) { ResolveMapLookupMarkersExpression(*expr, local); });
 	}
-	std::set<std::pair<idx_t, idx_t>> child_sort_only;
-	bool order = (op.type == LogicalOperatorType::LOGICAL_ORDER_BY || op.type == LogicalOperatorType::LOGICAL_TOP_N) &&
-	             op.children.size() == 1 && op.children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION;
-	if (order) {
-		std::set<std::pair<idx_t, idx_t>> sorted, above;
-		LogicalOperatorVisitor::EnumerateExpressions(
-		    op, [&](unique_ptr<Expression> *expr) { AddReferencedColumns(**expr, sorted); });
-		if (parent) {
-			LogicalOperatorVisitor::EnumerateExpressions(
-			    *parent, [&](unique_ptr<Expression> *expr) { AddReferencedColumns(**expr, above); });
-		}
-		for (auto &column : sorted) {
-			// (with no operator above, every column is the result's)
-			if (parent && !above.count(column)) {
-				child_sort_only.insert(column);
-			}
-		}
-	}
+	auto child_sort_only = SortOnlyColumns(op, parent);
 	for (auto &child : op.children) {
-		ResolveMapLookupMarkersPlan(*child, &op, order ? &child_sort_only : nullptr);
+		ResolveMapLookupMarkersPlan(context, *child, &op, child_sort_only.empty() ? nullptr : &child_sort_only);
 	}
 }
 
-void ResolveMapLookupMarkersPlan(LogicalOperator &op) {
+void ResolveMapLookupMarkersPlan(ClientContext &context, LogicalOperator &op) {
 	unordered_map<idx_t, LogicalOperator *> definitions;
 	std::function<void(LogicalOperator &)> collect = [&](LogicalOperator &node) {
 		if (node.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && !node.children.empty()) {
@@ -33263,7 +33392,7 @@ void ResolveMapLookupMarkersPlan(LogicalOperator &op) {
 	collect(op);
 	auto saved = size_cte_definitions;
 	size_cte_definitions = &definitions;
-	ResolveMapLookupMarkersPlan(op, nullptr, nullptr);
+	ResolveMapLookupMarkersPlan(context, op, nullptr, nullptr);
 	size_cte_definitions = saved;
 }
 
@@ -36958,8 +37087,8 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 	return b.Cast(b.Call("length", ToSparkString(b, std::move(e))), LogicalType::INTEGER);
 }
 
-//! rlike / regexp / regexp_like (s, p, name): DuckDB's regexp_matches, except for a constant pattern that does not
-//! compile: Spark compiles the pattern when it evaluates a row, so a NULL subject is NULL and any other subject raises
+//! rlike / regexp / regexp_like (s, p, name): DuckDB's regexp_matches for a constant pattern RE2 matches as Java does.
+//! One that does not compile: Spark compiles the pattern when it evaluates a row, so a NULL subject is NULL and any other subject raises
 //! INVALID_PARAMETER_VALUE.PATTERN (DuckDB's regexp_matches raises when it binds)
 //! The pattern has a lambda function (transform, filter, ...): Spark evaluates it interpreted, where a pattern that does
 //! not compile is the bare java.util.regex.PatternSyntaxException. The grammar passes the 4th argument (interpreted)
@@ -36977,16 +37106,10 @@ ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
 		interpreted = !flag.IsNull() && flag.GetValue<bool>();
 	}
 	if (pattern->IsFoldable() && !pattern->HasParameter() && name->IsFoldable()) {
-		auto value = ExpressionExecutor::EvaluateScalar(b.context, *pattern);
-		if (!value.IsNull()) {
+		Value value; // (a pattern whose evaluation fails, fails when the query runs)
+		if (FoldScalar(b.context, *pattern, value) && !value.IsNull()) {
 			auto text = value.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>();
-			bool compiles = true;
-			try {
-				auto probe = b.Call("regexp_matches", b.Constant(Value("")), b.Constant(Value(text)));
-				ExpressionExecutor::EvaluateScalar(b.context, *probe);
-			} catch (std::exception &) {
-				compiles = false;
-			}
+			bool compiles = SparkRegexCompiles(text);
 			if (!compiles) {
 				auto function = ExpressionExecutor::EvaluateScalar(b.context, *name).ToString();
 				auto message = interpreted
@@ -36997,10 +37120,14 @@ ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
 				auto raise = b.Cast(b.Call("error", b.Constant(Value(message))), LogicalType::BOOLEAN);
 				return b.Case(b.IsNull(std::move(subject)), b.NullOf(LogicalType::BOOLEAN), std::move(raise));
 			}
+			string re2;
+			if (SparkRe2Pattern(text, false, false, re2)) {
+				return b.Call("regexp_matches", std::move(subject), b.Constant(Value(re2)));
+			}
 		}
 	}
-	if (!pattern->IsFoldable() && name->IsFoldable()) {
-		// a pattern per row: Spark's message (the bare exception when it is evaluated interpreted)
+	if (name->IsFoldable()) {
+		// a pattern per row, or one RE2 does not match as Java does: Spark's message (the bare exception when it is evaluated interpreted)
 		auto label = interpreted ? b.Constant(Value("")) : std::move(name);
 		vector<ExprP> call;
 		call.push_back(std::move(subject));
@@ -38039,6 +38166,22 @@ ExprP BindAsTextOrBinary(FunctionBindExpressionInput &input) {
 		return e;
 	}
 	return ToSparkString(b, std::move(e));
+}
+
+//! row_if_not_null(a, b, ...): the row of the arguments, NULL when one of them is: what count(DISTINCT a, b) counts
+ExprP BindRowIfNotNull(FunctionBindExpressionInput &input) {
+	Builder b(input.context);
+	unique_ptr<BoundConjunctionExpression> any_null;
+	vector<ExprP> fields;
+	any_null = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+	any_null->GetChildrenMutable().push_back(b.Constant(Value::BOOLEAN(false)));
+	for (idx_t i = 0; i < input.children.size(); i++) {
+		any_null->GetChildrenMutable().push_back(b.IsNull(input.children[i]->Copy()));
+		fields.push_back(Arg(input, i));
+	}
+	auto row = b.Call("row", std::move(fields));
+	auto null_row = b.NullOf(row->GetReturnType());
+	return b.Case(std::move(any_null), std::move(null_row), std::move(row));
 }
 
 //! pad_operand(x, other): an operand of lpad / rpad with a padding; binary when both are BINARY (an untyped NULL is
@@ -39445,7 +39588,7 @@ ExprP BindOverlayReplace(FunctionBindExpressionInput &input) {
 	return b.Spark("as_text_or_binary", Arg(input, 0));
 }
 
-//! regex_pattern_arg(subject, pattern, name): the pattern of a regexp function. A constant one RE2 rejects is not
+//! regex_pattern_arg(subject, pattern, name): the pattern of a regexp function. A constant one that does not compile is not
 //! compiled while binding (DuckDB's regexp functions would raise there): Spark compiles it inside eval, after the NULL
 //! checks, so a NULL subject is NULL and a row with a subject raises INVALID_PARAMETER_VALUE.PATTERN when the query
 //! runs (regex_checked_pattern). Any other pattern is returned as it is (a valid constant stays one).
@@ -39461,10 +39604,7 @@ ExprP BindRegexPatternArg(FunctionBindExpressionInput &input) {
 		return pattern;
 	}
 	auto text = StringValue::Get(value);
-	duckdb_re2::RE2::Options options;
-	options.set_log_errors(false);
-	duckdb_re2::RE2 re(text, options);
-	if (re.ok() || SparkJavaOnlyRegex(text)) {
+	if (SparkRegexCompiles(text)) {
 		return pattern;
 	}
 	vector<ExprP> args;
@@ -39487,25 +39627,32 @@ ExprP BindOverlayLength(FunctionBindExpressionInput &input) {
 	return b.Cast(b.Call("length", b.Spark("as_string", std::move(replace))), LogicalType::BIGINT);
 }
 
-//! regexp_extract_index(s, p, i): DuckDB's regexp_extract for a constant group index, the per-row kernel otherwise
-//! (Spark's idx can be a column)
+//! The RE2 text of a constant pattern that DuckDB's regexp functions match as Java does (SparkRe2Pattern)
+bool ConstantRe2Pattern(ClientContext &context, const Expression &pattern, bool groups, bool all, string &re2) {
+	Value value;
+	return pattern.IsFoldable() && !pattern.HasParameter() && FoldScalar(context, pattern, value) && !value.IsNull() &&
+	       SparkRe2Pattern(value.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>(), groups, all, re2);
+}
+
+//! regexp_extract_index(s, p, i): DuckDB's regexp_extract for a constant group index and a constant pattern RE2 matches
+//! as Java does, the per-row kernel otherwise
 ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "regexp_extract_index", 3, 3);
 	Builder b(input.context);
 	if (input.children[2]->IsFoldable()) {
 		auto index = b.Cast(input.children[2]->Copy(), LogicalType::INTEGER);
 		Value folded;
+		string re2;
 		// DuckDB's regexp_extract takes a group 0-9 and rejects others while binding; Spark checks the group index
 		// against the pattern when the query runs (REGEX_GROUP_INDEX): the row kernel does
 		// a constant index whose cast fails (ANSI 'a', 4294967297L) fails when the query runs, as in Spark
 		// (RegExpExtract does not evaluate its index during analysis): the row kernel casts it there
-		bool constant = index->IsFoldable() && FoldScalar(input.context, *index, folded);
-		bool group_0_9 =
-		    constant && (folded.IsNull() || (folded.GetValue<int32_t>() >= 0 && folded.GetValue<int32_t>() <= 9));
-		if (!index->IsFoldable() || group_0_9) {
+		if (index->IsFoldable() && FoldScalar(input.context, *index, folded) && !folded.IsNull() &&
+		    folded.GetValue<int32_t>() >= 0 && folded.GetValue<int32_t>() <= 9 &&
+		    ConstantRe2Pattern(input.context, *input.children[1], folded.GetValue<int32_t>() > 0, false, re2)) {
 			vector<ExprP> args;
 			args.push_back(Arg(input, 0));
-			args.push_back(Arg(input, 1));
+			args.push_back(b.Constant(Value(re2)));
 			args.push_back(std::move(index));
 			return b.Call("regexp_extract", std::move(args));
 		}
@@ -40442,6 +40589,18 @@ ExprP BindCalendarIntervalCast(FunctionBindExpressionInput &input) {
 		                     SparkCalendarIntervalType(), StringToCalendarIntervalKernel);
 		return b.Kernel(parse,
 		                b.Cast(std::move(e), LogicalType::VARCHAR));
+	}
+	if (e->GetReturnType().id() == LogicalTypeId::INTERVAL && InStrictDialect(input.context)) {
+		// Cast.canCast has no ANSI interval to CalendarInterval
+		auto kind = IntervalKindOf(b, *e, IntervalSources());
+		int start, end;
+		if (kind == IntervalKind::YEAR_MONTH || kind == IntervalKind::DAY_TIME) {
+			string range = SparkIntervalRange(e->GetReturnType(), start, end)
+			                   ? StringUtil::Upper(SparkIntervalRangeName(start, end))
+			                   : string(kind == IntervalKind::YEAR_MONTH ? "YEAR TO MONTH" : "DAY TO SECOND");
+			throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
+			                      "mismatch: cannot cast \"INTERVAL %s\" to \"INTERVAL\".", range);
+		}
 	}
 	return b.Cast(b.Spark("cast_value", std::move(e), b.NullOf(LogicalType::INTERVAL)), SparkCalendarIntervalType());
 }
@@ -41489,6 +41648,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"to_number_value", BindToNumber<false>},
 	    {"percentile_result", BindPercentileResult},
 	    {"pad_operand", BindPadOperand},
+	    {"row_if_not_null", BindRowIfNotNull},
 	    {"as_string_constant", BindAsStringConstant},
 	    {"shiftleft", BindShift<0>},
 	    {"elem_array", BindArrayElementArg<true>},
@@ -42025,6 +42185,21 @@ ExprP SparkConstructorItem(ClientContext &context, ExprP base, ExprP index) {
 	}
 	// the grammar writes the literal array() / array(NULL, ...) subscript as void_subscript (BindVoidSubscript)
 	return void_items ? TagVoidItem(context, std::move(result)) : std::move(result);
+}
+
+bool SparkCastMayBeNull(const LogicalType &from, const LogicalType &to) {
+	return SparkModelForceNullable(from, to);
+}
+
+vector<bool> SparkNonNullableItems(LogicalOperator &plan) {
+	vector<bool> result;
+	if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto nonnull = ValuesNonNullColumns(plan);
+		for (auto &expr : plan.expressions) {
+			result.push_back(NonNullableExpression(*expr) || NonNullableOverColumns(*expr, nonnull));
+		}
+	}
+	return result;
 }
 
 bool SparkNonNullable(const Expression &expr) {

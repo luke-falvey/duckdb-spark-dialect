@@ -46,22 +46,19 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 40,
-      "ids": 20,
-      "cases": 120,
+      "entries": 37,
+      "ids": 17,
+      "cases": 111,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-one-distinct-plan": 33,
         "decimal-sum-distinct-partitions": 3,
-        "duckdb-derived-duplicate-names": 1,
         "duckdb-struct-duplicate-field-names": 2,
         "duckdb-zero-column-result": 2,
         "float-signed-zero-ties": 4,
         "histogram-numeric-partitions": 9,
         "parquet-file-statistics": 7,
         "plan-dependent-join-deferral": 0,
-        "regex-lookahead-count": 1,
-        "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
         "spark-defect-element-at-int-min-index": 3,
         "spark-defect-in-subquery-in-aggregate": 7,
@@ -83,9 +80,9 @@
     }
   },
   "xfail": {
-    "entries": 59,
-    "ids": 26,
-    "cases": 196
+    "entries": 56,
+    "ids": 23,
+    "cases": 187
   },
   "run": {
     "spark": {

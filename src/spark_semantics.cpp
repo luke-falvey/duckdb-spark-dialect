@@ -2015,6 +2015,7 @@ private:
 			UnpivotExcludeNulls(select.from_table);
 			RepeatedUsingKeys(select);
 			TableRefs(*select.from_table, scope);
+			PivotAsAggregates(select.from_table);
 			RelationAsColumn(select);
 			LambdaParameterFields(select);
 			AliasedJoinDuplicates(select);
@@ -3951,8 +3952,354 @@ private:
 			}
 			if (types.size() == 1 && types[0].id() != LogicalTypeId::STRUCT) {
 				PivotColumnValues(column, types[0]);
+			} else if (types.size() == columns.size() && types.size() > 1) {
+				PivotStructValues(pivot, column, types);
+			} else {
+				for (auto &entry : column.entries) {
+					vector<ExprPtr> key;
+					vector<Value> value;
+					vector<LogicalType> key_types;
+					if (entry.expr) {
+						key.push_back(entry.expr->Copy());
+					}
+					if (!key.empty() && ConstantValues(std::move(key), value, key_types)) {
+						if (entry.alias.empty()) {
+							entry.alias = Identifier(value[0].IsNull() ? string("null") : value[0].ToString());
+						}
+						entry.values = std::move(value);
+						entry.expr = nullptr;
+					}
+				}
 			}
 		}
+	}
+
+	//! PIVOT (... FOR (a, b) IN (('1', 'x'))): the fields cast to the pivot columns' types. The names are the parser's.
+	void PivotStructValues(PivotRef &pivot, PivotColumn &column, const vector<LogicalType> &types) {
+		// Cast.canCast of a struct: a field that may be NULL (NULL, '2' or 2.5 as an INT) does not fit a pivot column that
+		// is not nullable
+		vector<bool> required;
+		if (settings.strict) {
+			try {
+				auto probe = make_uniq<SelectNode>();
+				vector<const ParsedExpression *> columns;
+				for (auto &expr : column.pivot_expressions) {
+					PivotParts(*expr, columns);
+				}
+				for (auto expr : columns) {
+					probe->select_list.push_back(expr->Copy());
+				}
+				probe->from_table = pivot.source->Copy();
+				SelectStatement statement;
+				statement.node = std::move(probe);
+				auto bound = ProbeBind(context, statement.Cast<SQLStatement>());
+				if (bound.plan) {
+					required = SparkNonNullableItems(*bound.plan);
+				}
+			} catch (std::exception &ex) {
+				RethrowFatalProbeError(ex);
+			}
+		}
+		for (auto &entry : column.entries) {
+			vector<const ParsedExpression *> parts;
+			if (entry.expr) {
+				PivotParts(*entry.expr, parts);
+			}
+			if (parts.size() != types.size()) {
+				continue;
+			}
+			{
+				vector<ExprPtr> written;
+				for (auto part : parts) {
+					written.push_back(part->Copy());
+				}
+				for (auto part : parts) {
+					written.push_back(SparkCast(*part, LogicalType::VARCHAR));
+				}
+				vector<Value> fields;
+				vector<LogicalType> field_types;
+				if (ConstantValues(std::move(written), fields, field_types)) {
+					string name;
+					for (idx_t i = 0; i < parts.size(); i++) {
+						auto &text = fields[parts.size() + i];
+						name += (i ? ", " : "") + (text.IsNull() ? string("null") : text.ToString());
+					}
+					if (entry.alias.empty()) {
+						entry.alias = Identifier("{" + name + "}");
+					}
+					for (idx_t i = 0; i < parts.size() && required.size() == parts.size(); i++) {
+						if (required[i] && (fields[i].IsNull() || SparkCastMayBeNull(field_types[i], types[i]))) {
+							throw BinderException("[PIVOT_VALUE_DATA_TYPE_MISMATCH] Invalid pivot value 'struct(%s)': value "
+							                      "data type does not match pivot column data type.",
+							                      name);
+						}
+					}
+				}
+			}
+			vector<ExprPtr> keys;
+			for (idx_t i = 0; i < parts.size(); i++) {
+				vector<FunctionArgument> args;
+				args.emplace_back(SparkCast(*parts[i], types[i]));
+				keys.push_back(make_uniq<FunctionExpression>(
+				    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("pivot_key")),
+				    std::move(args)));
+			}
+			vector<Value> values;
+			vector<LogicalType> value_types;
+			if (ConstantValues(std::move(keys), values, value_types)) {
+				entry.values = std::move(values);
+				entry.expr = nullptr;
+			}
+		}
+	}
+
+	//! Whether a call is an aggregate's
+	bool IsPivotAggregate(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.IsOperator()) {
+			return false;
+		}
+		if (SparkIsAggregateName(StringUtil::Lower(func.FunctionName().GetIdentifierName()))) {
+			return true;
+		}
+		EntryLookupInfo lookup(CatalogType::AGGREGATE_FUNCTION_ENTRY, func.GetQualifiedName(), expr);
+		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+		return entry && entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY;
+	}
+
+	//! Calls `visit` on the aggregate calls of a PIVOT aggregate; a column outside of them is Spark's error
+	void PivotAggregateCalls(ExprPtr &expr, const std::function<void(FunctionExpression &)> &visit) {
+		if (IsPivotAggregate(*expr)) {
+			visit(expr->Cast<FunctionExpression>());
+			return;
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1006] Aggregate expression required for pivot, but '%s' did not "
+			                      "appear in any aggregate function.",
+			                      expr->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { PivotAggregateCalls(child, visit); });
+	}
+
+	static void RelationNames(const TableRef &ref, case_insensitive_set_t &names) {
+		if (ref.type == TableReferenceType::JOIN) {
+			auto &join = ref.Cast<JoinRef>();
+			RelationNames(*join.left, names);
+			RelationNames(*join.right, names);
+		} else if (!ref.alias.empty()) {
+			names.insert(ref.alias.GetIdentifierName());
+		} else if (ref.type == TableReferenceType::BASE_TABLE) {
+			names.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+		}
+	}
+
+	//! PIVOT as the aggregation Spark's ResolvePivot plans; the columns no aggregate and not the pivot reads are its
+	//! groups. When every aggregate is a number or BOOLEAN, they are computed per group and pivot value first and then
+	//! spread over the columns (PivotFirst), so a value without rows is NULL (a count too); a value repeated in the list
+	//! (2, 2 AS c, '02') is in its last column only, and in none past the number of different values (an error under ANSI).
+	//! Otherwise each column has its own aggregates over the value's rows (a count is 0, collect_list is []). A PIVOT
+	//! only DuckDB has (several FOR lists, GROUP BY, an enum) stays DuckDB's.
+	void PivotAsAggregates(unique_ptr<TableRef> &ref) {
+		if (!ref || ref->type != TableReferenceType::PIVOT) {
+			return;
+		}
+		auto &pivot = ref->Cast<PivotRef>();
+		if (!pivot.source || pivot.pivots.size() != 1 || !pivot.unpivot_names.empty() || !pivot.groups.empty() ||
+		    pivot.aggregates.empty() || pivot.pivots[0].subquery || !pivot.pivots[0].pivot_enum.empty()) {
+			return;
+		}
+		auto &column = pivot.pivots[0];
+		for (auto &entry : column.entries) {
+			if (entry.expr || entry.values.size() != column.pivot_expressions.size()) {
+				return;
+			}
+		}
+		// the source's columns
+		vector<LogicalType> types;
+		vector<Identifier> columns;
+		{
+			auto probe = make_uniq<SelectNode>();
+			probe->select_list.push_back(make_uniq<StarExpression>());
+			probe->from_table = pivot.source->Copy();
+			if (!NodeTypes(*probe, types, &columns)) {
+				return;
+			}
+		}
+		case_insensitive_set_t column_names, relations, read;
+		for (auto &name : columns) {
+			column_names.insert(name.GetIdentifierName());
+		}
+		RelationNames(*pivot.source, relations);
+		std::function<void(const ParsedExpression &)> reads = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+				idx_t k = 0;
+				while (k + 1 < names.size() && (!column_names.count(names[k].GetIdentifierName()) ||
+				                                (k == 0 && relations.count(names[0].GetIdentifierName()) &&
+				                                 column_names.count(names[1].GetIdentifierName())))) {
+					k++;
+				}
+				read.insert(names[k].GetIdentifierName());
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, reads);
+		};
+		for (auto &aggregate : pivot.aggregates) {
+			PivotAggregateCalls(aggregate, [](FunctionExpression &) {});
+			reads(*aggregate);
+		}
+		for (auto &expr : column.pivot_expressions) {
+			reads(*expr);
+		}
+		{
+			auto probe = make_uniq<SelectNode>();
+			for (auto &aggregate : pivot.aggregates) {
+				probe->select_list.push_back(aggregate->Copy());
+			}
+			probe->from_table = pivot.source->Copy();
+			if (!NodeTypes(*probe, types)) {
+				return;
+			}
+		}
+		bool pivot_first = true;
+		for (auto &type : types) {
+			auto id = type.id();
+			pivot_first = pivot_first &&
+			              (id == LogicalTypeId::BOOLEAN || id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT ||
+			               id == LogicalTypeId::INTEGER || id == LogicalTypeId::BIGINT || id == LogicalTypeId::FLOAT ||
+			               id == LogicalTypeId::DOUBLE || id == LogicalTypeId::DECIMAL);
+		}
+		vector<string> keys;
+		unordered_map<string, idx_t> last;
+		for (auto &entry : column.entries) {
+			string key;
+			for (auto &value : entry.values) {
+				auto text = value.IsNull() ? string() : value.ToString();
+				key += (value.IsNull() ? "n" : "v") + to_string(text.size()) + ":" + text;
+			}
+			last[key] = keys.size();
+			keys.push_back(std::move(key));
+		}
+		if (pivot_first && last.size() < keys.size()) {
+			if (SparkAnsiEnabled(context)) {
+				throw InvalidInputException("[INVALID_ARRAY_INDEX] The index %llu is out of bounds. The array has %llu "
+				                            "elements. Use the SQL function `get()` to tolerate accessing element at invalid "
+				                            "index and return NULL instead.",
+				                            (unsigned long long)last.size(), (unsigned long long)last.size());
+			}
+			for (auto &entry : last) {
+				if (entry.second >= last.size() && pivot.aggregates.size() > 1) {
+					throw BinderException("PIVOT: a value written more than once with several aggregates: Spark writes such "
+					                      "a value into another aggregate's column, or outside its buffer. Write each value "
+					                      "once.");
+				}
+			}
+		}
+
+		auto aggregation = make_uniq<SelectNode>();
+		auto spread = make_uniq<SelectNode>();
+		auto grouped = [](SelectNode &node, ExprPtr group) {
+			node.groups.group_expressions.push_back(group->Copy());
+			node.select_list.push_back(std::move(group));
+		};
+		for (auto &name : columns) {
+			if (!read.count(name.GetIdentifierName())) {
+				grouped(*aggregation, make_uniq<ColumnRefExpression>(name));
+				grouped(*spread, make_uniq<ColumnRefExpression>(name));
+			}
+		}
+		auto key_name = [](idx_t i) { return Identifier("__spark_pivot_key" + to_string(i)); };
+		auto value_name = [](idx_t i) { return Identifier("__spark_pivot_value" + to_string(i)); };
+		if (pivot_first) {
+			for (idx_t k = 0; k < column.pivot_expressions.size(); k++) {
+				grouped(*aggregation, column.pivot_expressions[k]->Copy());
+				aggregation->select_list.back()->SetAlias(key_name(k));
+			}
+			for (idx_t a = 0; a < pivot.aggregates.size(); a++) {
+				aggregation->select_list.push_back(pivot.aggregates[a]->Copy());
+				aggregation->select_list.back()->SetAlias(value_name(a));
+			}
+		}
+		for (idx_t i = 0; i < column.entries.size(); i++) {
+			auto &entry = column.entries[i];
+			auto condition = [&]() {
+				ExprPtr filter;
+				for (idx_t k = 0; k < entry.values.size(); k++) {
+					ExprPtr key = pivot_first ? make_uniq<ColumnRefExpression>(key_name(k)) : column.pivot_expressions[k]->Copy();
+					ExprPtr test = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOT_DISTINCT_FROM, std::move(key),
+					                                               ConstantExpression::FromValue(entry.values[k]));
+					filter = filter ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(filter),
+					                                                    std::move(test))
+					                : std::move(test);
+				}
+				return filter;
+			};
+			bool filled = !pivot_first || (last[keys[i]] == i && i < last.size());
+			for (idx_t a = 0; a < pivot.aggregates.size(); a++) {
+				ExprPtr item;
+				if (pivot_first) {
+					vector<ExprPtr> args;
+					args.push_back(make_uniq<ColumnRefExpression>(value_name(a)));
+					auto value = make_uniq<FunctionExpression>(
+					    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("max")),
+					    std::move(args));
+					value->FilterMutable() = filled ? condition() : ConstantExpression::FromValue(Value::BOOLEAN(false));
+					item = std::move(value);
+				} else {
+					item = pivot.aggregates[a]->Copy();
+					PivotAggregateCalls(item, [&](FunctionExpression &call) {
+						auto name = StringUtil::Lower(call.FunctionName().GetIdentifierName());
+						if ((name == "first" || name == "last" || name == "first_value" || name == "last_value" ||
+						     name == "any_value") &&
+						    call.GetArguments().size() == 1) {
+							// (Spark reads the value's rows as if(<value>, x, NULL) and skips NULLs)
+							call.GetArgumentsMutable().emplace_back(ConstantExpression::FromValue(Value::BOOLEAN(true)));
+						}
+						// (on the arguments, not a FILTER: collect_list and others are macros)
+						auto &arguments = call.GetArgumentsMutable();
+						if (arguments.empty() || arguments[0].GetExpression().GetExpressionClass() == ExpressionClass::STAR) {
+							arguments.clear();
+							arguments.emplace_back(ConstantExpression::Integer(1));
+							call.SetQualifiedName(QualifiedName(Identifier("count")));
+						}
+						for (idx_t k = 0; k < arguments.size(); k++) {
+							auto &argument = arguments[k].GetExpressionMutable();
+							if (k > 0 && argument->GetExpressionClass() == ExpressionClass::CONSTANT) {
+								continue;
+							}
+							auto choice = make_uniq<CaseExpression>();
+							CaseCheck check;
+							check.when_expr = condition();
+							check.then_expr = std::move(argument);
+							choice->CaseChecksMutable().push_back(std::move(check));
+							choice->ElseMutable() = ConstantExpression::Null();
+							argument = std::move(choice);
+						}
+					});
+				}
+				auto name = entry.alias.GetIdentifierName();
+				if (pivot.aggregates.size() > 1) {
+					name += "_" + pivot.aggregates[a]->GetAlias().GetIdentifierName();
+				}
+				item->SetAlias(Identifier(name));
+				spread->select_list.push_back(std::move(item));
+			}
+		}
+		if (pivot_first) {
+			aggregation->from_table = std::move(pivot.source);
+			auto inner = make_uniq<SelectStatement>();
+			inner->node = std::move(aggregation);
+			spread->from_table = make_uniq<SubqueryRef>(std::move(inner));
+		} else {
+			spread->from_table = std::move(pivot.source);
+		}
+		auto select = make_uniq<SelectStatement>();
+		select->node = std::move(spread);
+		auto subquery = make_uniq<SubqueryRef>(std::move(select), ref->alias);
+		subquery->column_name_alias = std::move(ref->column_name_alias);
+		ref = std::move(subquery);
 	}
 
 	//! The constants a list of expressions without columns evaluates to; false when it does not bind
@@ -4128,10 +4475,12 @@ private:
 			if (join.left) {
 				UnpivotExcludeNulls(join.left);
 				TableRefs(*join.left, scope);
+				PivotAsAggregates(join.left);
 			}
 			if (join.right) {
 				UnpivotExcludeNulls(join.right);
 				TableRefs(*join.right, scope);
+				PivotAsAggregates(join.right);
 			}
 			NaturalJoinColumns(join);
 			if (settings.null_in_empty_list_legacy) {
@@ -4148,6 +4497,7 @@ private:
 			auto &pivot = ref.Cast<PivotRef>();
 			if (pivot.source) {
 				TableRefs(*pivot.source, scope);
+				PivotAsAggregates(pivot.source);
 				PivotColumnTypes(pivot);
 			}
 			break;
@@ -4483,10 +4833,376 @@ private:
 		}
 	}
 
+	//! What Spark's type coercion must convert in an operand (CoercedStringArithmetic): pairs of expressions that must have
+	//! one type, or an expression and the type it must have
+	struct Coercions {
+		vector<ExprPtr> probes;
+		struct Need {
+			idx_t probe;
+			idx_t other; // (INVALID_INDEX: `types`)
+			vector<string> types;
+			bool numbers = false; // (only of two numbers or strings: not a TIMESTAMP + INTERVAL)
+		};
+		vector<Need> needs;
+
+		idx_t Add(const ParsedExpression &expr) {
+			probes.push_back(expr.Copy());
+			return probes.size() - 1;
+		}
+		void Same(const ParsedExpression &a, idx_t other, bool numbers = false) {
+			auto probe = Add(a);
+			Need need {probe, other, {}};
+			need.numbers = numbers;
+			needs.push_back(std::move(need));
+		}
+		void Is(const ParsedExpression &a, vector<string> types) {
+			auto probe = Add(a);
+			Need need {probe, DConstants::INVALID_INDEX, std::move(types)};
+			needs.push_back(std::move(need));
+		}
+		//! The argument under the grammar's checks, whose names tell the type of the parameter
+		void Argument(const ParsedExpression &argument) {
+			static const unordered_map<string, vector<string>> CHECKS = {
+			    {"as_string", {"STRING"}}, {"concat_ws_arg", {"STRING"}}, {"narrow_int", {"INT"}}};
+			reference<const ParsedExpression> inner = argument;
+			const vector<string> *types = nullptr;
+			while (inner.get().GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &func = inner.get().Cast<FunctionExpression>();
+				auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+				auto check = CHECKS.find(name);
+				if (func.GetArguments().empty() || (check == CHECKS.end() && name != "check_arg")) {
+					break;
+				}
+				types = check == CHECKS.end() ? types : &check->second;
+				inner = func.GetArguments()[0].GetExpression();
+			}
+			if (types) {
+				Is(inner, *types);
+			}
+		}
+		void Collect(const ParsedExpression &expr) {
+			switch (expr.GetExpressionClass()) {
+			case ExpressionClass::CAST:
+				Collect(expr.Cast<CastExpression>().Child());
+				return;
+			case ExpressionClass::CONJUNCTION:
+			case ExpressionClass::OPERATOR:
+				ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) { Collect(child); });
+				return;
+			case ExpressionClass::FUNCTION:
+				break;
+			default:
+				return; // (a CASE here is decode's)
+			}
+			static const unordered_set<string> COMPARISONS = {"cmp_eq", "cmp_ne", "cmp_lt",        "cmp_le",
+			                                                  "cmp_gt", "cmp_ge", "in_list_value", "cmp_eq_null_safe"};
+			static const unordered_set<string> ARITHMETIC = {"add", "subtract", "multiply"};
+			static const unordered_map<string, idx_t> CHOICES = {
+			    {"coalesce", 0}, {"coalesce_value", 0}, {"nvl", 0},    {"ifnull", 0}, {"ifnull_value", 0},
+			    {"if", 1},       {"if_value", 1},       {"nvl2", 1},   {"nullif", 0}, {"elt_value", 1},
+			    {"elt", 1}};
+			static const unordered_set<string> TEXTS = {"concat", "||", "concat_op"};
+			static const unordered_set<string> TEXT_OR_BINARY = {"substring", "substr", "left", "right", "lpad", "rpad"};
+			auto &func = expr.Cast<FunctionExpression>();
+			auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+			auto &arguments = func.GetArguments();
+			auto argument = [&](idx_t i) -> const ParsedExpression & { return arguments[i].GetExpression(); };
+			if (name == "cast_value" && !arguments.empty()) {
+				auto type = arguments.size() == 2 && argument(1).GetExpressionClass() == ExpressionClass::CAST
+				                ? optional_ptr<const ParsedExpression>(argument(1).Cast<CastExpression>().Child())
+				                : nullptr;
+				if (!type || type->GetExpressionClass() != ExpressionClass::CAST) {
+					Collect(argument(0)); // (string(x) is a function, IsShorthandCast)
+				}
+			} else if (name == "case_when") {
+				auto result = Add(expr);
+				for (idx_t i = 0; i < arguments.size(); i++) {
+					bool condition = i % 2 == 0 && i + 1 < arguments.size();
+					bool no_else = i % 2 == 0 && !condition && argument(i).GetExpressionClass() == ExpressionClass::CONSTANT &&
+					               argument(i).Cast<ConstantExpression>().GetLiteral().ToValue().IsNull();
+					Collect(argument(i));
+					if (!condition && !no_else) {
+						Same(argument(i), result);
+					}
+				}
+			} else if (COMPARISONS.count(name) || ARITHMETIC.count(name)) {
+				if (arguments.size() < 2) {
+					return;
+				}
+				auto first = Add(argument(0));
+				Collect(argument(0));
+				for (idx_t i = 1; i < arguments.size(); i++) {
+					Collect(argument(i));
+					Same(argument(i), first, ARITHMETIC.count(name) > 0);
+				}
+			} else if (name == "divide") {
+				for (idx_t i = 0; i < arguments.size(); i++) {
+					Collect(argument(i));
+					Is(argument(i), {"DOUBLE", "DECIMAL"});
+				}
+			} else {
+				// a call: Spark makes the function once its arguments are resolved, so only its own parameters count
+				auto choice = CHOICES.find(name);
+				if (choice != CHOICES.end()) {
+					auto result = Add(expr);
+					for (idx_t i = choice->second; i < arguments.size(); i++) {
+						Same(argument(i), result);
+					}
+				}
+				for (idx_t i = 0; i < arguments.size(); i++) {
+					if (i == 0 && TEXT_OR_BINARY.count(name)) {
+						auto check = &argument(i);
+						if (check->GetExpressionClass() == ExpressionClass::FUNCTION &&
+						    StringUtil::CIEquals(check->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+						                         "check_arg")) {
+							check = &check->Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+						}
+						Is(*check, {"STRING", "BINARY"});
+					} else if (TEXTS.count(name)) {
+						Is(argument(i), {"STRING"});
+					} else {
+						Argument(argument(i));
+					}
+				}
+			}
+		}
+	};
+
+	static bool IsPlusOrMinus(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		return (name == "add" || name == "subtract" || name == "+" || name == "-") && func.GetArguments().size() == 2;
+	}
+
+	//! The operands of a chain of + and - that are none themselves; false when none of them can need a coercion (only
+	//! columns, literals and intervals)
+	static bool CoercibleChain(const ParsedExpression &expr, vector<const ParsedExpression *> &leaves) {
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF ||
+		    expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+			leaves.push_back(&expr);
+			return false;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &func = expr.Cast<FunctionExpression>();
+			auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+			if (name == "interval_typed" || name == "typed_literal") {
+				leaves.push_back(&expr);
+				return false;
+			}
+			if (IsPlusOrMinus(expr)) {
+				bool left = CoercibleChain(func.GetArguments()[0].GetExpression(), leaves);
+				bool right = CoercibleChain(func.GetArguments()[1].GetExpression(), leaves);
+				return left || right;
+			}
+		}
+		leaves.push_back(&expr);
+		return true;
+	}
+
+	//! The types of the probe's select list where the expression stands: in its lambdas, over this SELECT's FROM and, in
+	//! a correlated subquery, the outer ones
+	bool OperandTypes(unique_ptr<SelectNode> probe, vector<LogicalType> &types) {
+		if (!lambda_calls.empty()) {
+			// in a lambda: the row of the items for each element of the lists around it
+			auto item = ExprPtr(make_uniq<FunctionExpression>(Identifier("row"), std::move(probe->select_list)));
+			probe->select_list.clear();
+			for (idx_t i = lambda_calls.size(); i-- > 0;) {
+				static const unordered_set<string> OVER_LIST = {"list_transform", "list_filter", "exists", "forall"};
+				auto call = lambda_calls[i];
+				if (!call || call->GetArguments().size() != 2 ||
+				    !OVER_LIST.count(StringUtil::Lower(call->FunctionName().GetIdentifierName())) ||
+				    call->GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::LAMBDA) {
+					return false;
+				}
+				auto lambda = call->GetArguments()[1].GetExpression().Copy();
+				lambda->Cast<LambdaExpression>().RightMutable() = std::move(item);
+				vector<ExprPtr> list;
+				list.push_back(call->GetArguments()[0].GetExpression().Copy());
+				list.push_back(std::move(lambda));
+				item = make_uniq<FunctionExpression>(Identifier("list_transform"), std::move(list));
+			}
+			probe->select_list.push_back(std::move(item));
+		}
+		// (the FROM of this SELECT; for a correlated subquery the outer one's too)
+		unique_ptr<TableRef> from;
+		bool bound = false;
+		for (idx_t i = enclosing_froms.size(); i-- > 0 && !bound;) {
+			auto outer = enclosing_froms[i] ? enclosing_froms[i]->Copy() : make_uniq<EmptyTableRef>();
+			if (from && from->type != TableReferenceType::EMPTY_FROM) {
+				auto both = make_uniq<JoinRef>(JoinRefType::CROSS);
+				both->left = std::move(outer);
+				both->right = std::move(from);
+				from = std::move(both);
+			} else {
+				from = std::move(outer);
+			}
+			probe->from_table = from->Copy();
+			bound = NodeTypes(*probe, types);
+			if (!bound) {
+				// (next to an aggregate: a column is a group)
+				auto grouped = unique_ptr_cast<QueryNode, SelectNode>(probe->Copy());
+				GroupingSet all;
+				for (auto &item : grouped->select_list) {
+					ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(*item, [&](const ColumnRefExpression &column) {
+						all.insert(ProjectionIndex(grouped->groups.group_expressions.size()));
+						grouped->groups.group_expressions.push_back(column.Copy());
+					});
+				}
+				grouped->groups.grouping_sets.push_back(std::move(all));
+				bound = NodeTypes(*grouped, types);
+			}
+		}
+		if (!bound) {
+			return false;
+		}
+		for (idx_t i = 0; i < lambda_calls.size(); i++) {
+			if (types.size() != 1 || types[0].id() != LogicalTypeId::LIST) {
+				return false;
+			}
+			auto element = ListType::GetChildType(types[0]);
+			types = {element};
+		}
+		if (!lambda_calls.empty()) {
+			if (types[0].InternalType() != PhysicalType::STRUCT) {
+				return false;
+			}
+			auto fields = StructType::GetChildTypes(types[0]);
+			types.clear();
+			for (auto &field : fields) {
+				types.push_back(field.second);
+			}
+		}
+		return true;
+	}
+
+	//! spark_strict: + and - of a STRING and a day-time interval or a date, where the string (or the date) is an expression
+	//! with an implicit cast in it: concat(i, '') + INTERVAL '1' DAY, g - coalesce(NULL, dt), CAST(i + 1L AS STRING) + ....
+	//! Spark's analyzer turns a + of known types into the datetime expression before its type coercion runs; an operand
+	//! that the coercion itself resolves is too late for that, the STRING is made a DOUBLE and the query rejected. Not when
+	//! a cast needs the time zone (a DATE or TIMESTAMP to STRING), which leaves the operand for the next round, not for a
+	//! cast below a function's argument (the function is resolved in the next round too), and not under ANSI.
+	//! Whether a + or - below it as its operand has nothing to coerce either (it is not looked at again)
+	bool CoercedStringArithmetic(const ParsedExpression &expr) {
+		if (!IsPlusOrMinus(expr) || enclosing_froms.empty()) {
+			return false;
+		}
+		if (SparkAnsiEnabled(context)) {
+			return true;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		bool minus = name == "-" || name == "subtract";
+		vector<const ParsedExpression *> leaves;
+		if (!CoercibleChain(expr, leaves)) {
+			return true;
+		}
+		{
+			auto probe = make_uniq<SelectNode>();
+			for (auto leaf : leaves) {
+				if (leaf->HasSubquery()) {
+					return leaves.size() > 64;
+				}
+				probe->select_list.push_back(leaf->Copy());
+			}
+			vector<LogicalType> types;
+			if (!OperandTypes(std::move(probe), types)) {
+				return leaves.size() > 64;
+			}
+			bool text = false, time = false;
+			for (auto &type : types) {
+				auto name = StringUtil::Upper(SparkTypeNameOf(type));
+				text = text || name == "STRING" || name == "VOID";
+				time = time || name == "DATE" || StringUtil::StartsWith(name, "TIMESTAMP") ||
+				       StringUtil::StartsWith(name, "INTERVAL");
+			}
+			if (!text || !time || leaves.size() > 64) {
+				return true;
+			}
+		}
+		Coercions sides[2];
+		for (idx_t side = 0; side < 2; side++) {
+			auto &operand = func.GetArguments()[side].GetExpression();
+			if (operand.GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    operand.Cast<ConstantExpression>().GetLiteral().ToValue().type().IsNumeric()) {
+				return false;
+			}
+			sides[side].Add(operand);
+			sides[side].Collect(operand);
+		}
+		if (sides[0].needs.empty() && sides[1].needs.empty()) {
+			return false;
+		}
+		auto probe = make_uniq<SelectNode>();
+		for (auto &side : sides) {
+			for (auto &item : side.probes) {
+				if (item->HasSubquery()) {
+					return false;
+				}
+				probe->select_list.push_back(std::move(item));
+			}
+		}
+		vector<LogicalType> types;
+		if (!OperandTypes(std::move(probe), types)) {
+			return false;
+		}
+		auto type_of = [&](idx_t side, idx_t i) {
+			auto type = StringUtil::Upper(SparkTypeNameOf(types[(side ? sides[0].probes.size() : 0) + i]));
+			return StringUtil::StartsWith(type, "DECIMAL") ? string("DECIMAL") : type;
+		};
+		auto is_date = [](const string &type) { return type == "DATE" || type == "TIMESTAMP"; };
+		auto is_interval = [](const string &type) {
+			return StringUtil::StartsWith(type, "INTERVAL ") && type.find("YEAR") == string::npos &&
+			       type.find("MONTH") == string::npos;
+		};
+		string operands[2] = {type_of(0, 0), type_of(1, 0)};
+		bool interval = (operands[0] == "STRING" && is_interval(operands[1])) ||
+		                (!minus && is_interval(operands[0]) && operands[1] == "STRING");
+		bool dates = minus && ((operands[0] == "STRING" && is_date(operands[1])) ||
+		                       (is_date(operands[0]) && operands[1] == "STRING"));
+		for (idx_t side = 0; side < 2 && (interval || dates); side++) {
+			if (is_interval(operands[side])) {
+				continue; // (only the string is in time or too late)
+			}
+			bool cast = false, zone = false;
+			for (auto &need : sides[side].needs) {
+				auto type = type_of(side, need.probe);
+				vector<string> wanted = need.types;
+				if (need.other != DConstants::INVALID_INDEX) {
+					wanted.push_back(type_of(side, need.other));
+				}
+				auto is_number = [&](const string &operand) {
+					return !is_date(operand) && operand != "TIMESTAMP_NTZ" && !StringUtil::StartsWith(operand, "INTERVAL");
+				};
+				if (need.numbers && !(is_number(type) && is_number(wanted[0]))) {
+					continue;
+				}
+				if (std::find(wanted.begin(), wanted.end(), type) == wanted.end()) {
+					cast = true;
+					zone = zone || (type != "VOID" && wanted[0] != "VOID" && (is_date(type) || is_date(wanted[0])));
+				}
+			}
+			if (cast && !zone) {
+				throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+				                      "mismatch: Parameter 1 requires the %s type, however an operand has the type "
+				                      "\"DOUBLE\".",
+				                      expr.ToString(),
+				                      interval ? "\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\"" : "\"DATE\"");
+			}
+		}
+		return false;
+	}
+
 	void Expression(ExprPtr &expr, const Scope &scope) {
 		if (!expr) {
 			return;
 		}
+		// (an operand of a chain that has nothing to coerce has nothing either)
+		bool saved_plain = plain_arithmetic;
+		plain_arithmetic = settings.strict && !(plain_arithmetic && IsPlusOrMinus(*expr)) ? CoercedStringArithmetic(*expr)
+		                                                                                 : settings.strict;
 		UnpackStarArguments(*expr);
 		MergeStructNames(*expr);
 		OffsetWindowFrame(*expr);
@@ -4515,11 +5231,19 @@ private:
 				names.insert(param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
 			}
 			lambda_params.push_back(std::move(names));
+			lambda_calls.push_back(enclosing_call);
 		}
+		auto saved_call = enclosing_call;
+		enclosing_call = expr->GetExpressionClass() == ExpressionClass::FUNCTION
+		                     ? optional_ptr<const FunctionExpression>(expr->Cast<FunctionExpression>())
+		                     : nullptr;
 		ParsedExpressionIterator::EnumerateChildren(
 		    *expr, [&](unique_ptr<ParsedExpression> &child) { Expression(child, scope); });
+		enclosing_call = saved_call;
+		plain_arithmetic = saved_plain;
 		if (lambda) {
 			lambda_params.pop_back();
+			lambda_calls.pop_back();
 		}
 		if (settings.one_row_subquery && expr.get() != table_function_argument) {
 			InlineOneRowSubquery(expr);
@@ -5135,6 +5859,11 @@ private:
 	//===--------------------------------------------------------------------===//
 	//! the parameters of the lambdas around the current expression
 	vector<case_insensitive_set_t> lambda_params;
+	//! the calls those lambdas are an argument of, and the call around the current expression
+	vector<optional_ptr<const FunctionExpression>> lambda_calls;
+	optional_ptr<const FunctionExpression> enclosing_call;
+	//! the expression around the current one is a + or - with nothing to coerce (CoercedStringArithmetic)
+	bool plain_arithmetic = false;
 
 	struct OneRowColumn {
 		string name;
@@ -6912,7 +7641,7 @@ private:
 
 	//! A bound type as a parsed type that binds again: the extension's alias types (TIMESTAMP_NTZ, interval ranges)
 	//! become references to system.spark.<alias>, also inside arrays, maps and structs
-	bool NodeTypes(QueryNode &node, vector<LogicalType> &types) {
+	bool NodeTypes(QueryNode &node, vector<LogicalType> &types, vector<Identifier> *names = nullptr) {
 		try {
 			auto probe = node.Copy();
 			for (auto &scope : cte_scopes) {
@@ -6926,6 +7655,9 @@ private:
 			statement.node = std::move(probe);
 			auto bound = ProbeBind(context, statement.Cast<SQLStatement>());
 			types = bound.types;
+			if (names) {
+				names->assign(bound.names.begin(), bound.names.end());
+			}
 			return true;
 		} catch (std::exception &ex) {
 			RethrowFatalProbeError(ex);

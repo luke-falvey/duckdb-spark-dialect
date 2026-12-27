@@ -34,13 +34,6 @@ dialects = ["spark"]
 cases = ["174-176", "179-181", 187]
 
 [[xfail]]
-id = "regex-lookbehind"
-reason = "a Java regular expression with lookbehind ((?<=...), (?<!...)): DuckDB's RE2 has no lookaround and the std::regex fallback (ECMAScript) no lookbehind; it would need a Java-compatible regex engine"
-file = "sweep_findings.sql"
-config = ""
-cases = ["16-22"]
-
-[[xfail]]
 id = "struct-empty-field-name"
 reason = "the result type of a struct with an empty field name (named_struct('', v), struct(v AS ``)): DuckDB's STRUCT reads empty field names as an unnamed ROW and cannot mix them with named fields, so the dialect names the field __spark_empty_name; its values, field access, to_json and typeof show Spark's empty name, the result column's type does not"
 file = "sweep_findings.sql"
@@ -152,13 +145,6 @@ reason = "partition-dependent (Spark expert, live 3.5.10): var_pop / var_samp / 
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = ""
 cases = [34]
-
-[[xfail]]
-id = "regex-lookahead-count"
-reason = "a Java regular expression with lookahead ((?= / (?!) in regexp_count: DuckDB's RE2 has no lookaround and regexp_count has no std::regex fallback; needs a Java-compatible regex engine (decision D4, with regex-lookbehind)"
-file = "spark_corpus__regexp-functions.sql"
-config = ""
-cases = [53]
 
 [[xfail]]
 id = "grammar-out-of-scope"
@@ -334,13 +320,6 @@ file = "spark_corpus__udaf__udaf.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = ["3-4", 6]
-
-[[xfail]]
-id = "duckdb-derived-duplicate-names"
-reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [40]
 
 [[xfail]]
 id = "duckdb-zero-column-result"
