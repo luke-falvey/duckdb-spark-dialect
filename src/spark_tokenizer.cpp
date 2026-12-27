@@ -2029,7 +2029,8 @@ private:
 			static const case_insensitive_set_t ALIASES = {"BY", "SET", "USING", "INTO", "TO", "ON", "VIEW", "EXISTS", "VALUES"};
 			bool item = i > 1 && IsWord(ts[i - 1]) &&
 			            (IsWord(ts[i - 2], "SELECT") || IsWord(ts[i - 2], "AS") || IsOp(ts[i - 2], ",") || IsOp(ts[i - 2], ".") ||
-			             (IsOp(ts[i - 2], ")") && In(i - 1, ALIASES))); // (SELECT regexp FROM)
+			             (IsOp(ts[i - 2], ")") && In(i - 1, ALIASES)) || // (SELECT regexp FROM)
+			             (EndsOperand(ts, i - 2) && !WordAt(ts, i - 1, "DISTINCT"))); // (SELECT a where FROM)
 			bool starts = i == 0 || item || EndsOperand(ts, i - 1) || OpAt(ts, i - 1, "*") || OpAt(ts, i - 1, "(");
 			bool relation = IsName(i + 1) || OpAt(ts, i + 1, "(");
 			if (FromIsAlias(i)) {
@@ -9563,6 +9564,16 @@ Tokens JoinBindings(const Tokens &source) {
 
 void NameWindowField(Tokens &ts, idx_t begin, idx_t end, const string &column);
 
+//! The parenthesis at ts[i] is closed before the statement ends
+bool ParensClose(const Tokens &ts, idx_t i) {
+	int64_t depth = 0;
+	auto end = SkipParens(ts, i);
+	for (idx_t k = i; k < end; k++) {
+		depth += IsOp(ts[k], "(") ? 1 : IsOp(ts[k], ")") ? -1 : 0;
+	}
+	return depth == 0;
+}
+
 //! SELECT x window(t, '1 hour'): the comma is missing, and the column that replaces the call would be the alias of x
 void RejectAfterOperand(const Tokens &ts, idx_t call) {
 	if (call > 0 && EndsOperand(ts, call - 1) && !WordAt(ts, call - 1, "QUALIFY")) {
@@ -9769,8 +9780,8 @@ bool RewriteGroupingWindow(Tokens &ts) {
 				kind = StringUtil::Lower(ts[item.first].text);
 			}
 		}
-		if (call == DConstants::INVALID_INDEX) {
-			continue;
+		if (call == DConstants::INVALID_INDEX || !ParensClose(ts, call + 1)) {
+			continue; // (an unclosed call is left to the parser's syntax error)
 		}
 		auto offset = ts[call].offset;
 		auto call_end = SkipParens(ts, call + 1);
