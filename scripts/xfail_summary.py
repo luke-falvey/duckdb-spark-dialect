@@ -212,8 +212,10 @@ def main():
               "struct type has no place for it. Only SHOW CREATE TABLE shows it in Spark.",
               "- A constant date pattern that is invalid, over a table without rows: Spark raises when whole-stage code "
               "generation builds the formatter, and does not without it (codegen-dependent, D7); the dialect gives no rows.",
-              "- `date_part(NULL, x)` with `x` no date, timestamp or interval: Spark answers NULL without a look at `x`; "
-              "spark_strict rejects its type.",
+              "- The generated name of a call over an untyped NULL column (`VALUES (NULL) AS t(a)`): Spark writes the "
+              "column as `NULL` where the function wants a type, the dialect as `a`.",
+              "- `mode(x)` of tied values whose hashes share a slot of Spark's hash map, and of tied BINARY values: "
+              "Spark's answer depends on the order of the rows and on object identity.",
               "- Under ANSI, `s = 12 AND id = 1` where the first condition can raise and the second is one Spark pushes to "
               "Parquet: Spark raises for a row the second would drop, unless the file's statistics skip it first; the "
               "dialect drops the row first, as a file whose row groups hold few values would.",

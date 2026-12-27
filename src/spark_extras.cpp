@@ -1344,12 +1344,13 @@ void LocateFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto out = FlatVector::GetDataMutable<int32_t>(result);
 	for (idx_t i = 0; i < count; i++) {
 		auto si = subs.sel->get_index(i), ti = strings.sel->get_index(i), pi = starts.sel->get_index(i);
-		if (!starts.validity.RowIsValid(pi) || start_data[pi] < 1) {
+		// StringLocate.eval: a NULL start is 0 before the strings are looked at, a start below 1 only after them
+		if (!starts.validity.RowIsValid(pi)) {
 			out[i] = 0;
 		} else if (!subs.validity.RowIsValid(si) || !strings.validity.RowIsValid(ti)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 		} else {
-			out[i] = LocateFrom(sub_data[si], string_data[ti], start_data[pi]);
+			out[i] = start_data[pi] < 1 ? 0 : LocateFrom(sub_data[si], string_data[ti], start_data[pi]);
 		}
 	}
 	if (args.AllConstant()) {

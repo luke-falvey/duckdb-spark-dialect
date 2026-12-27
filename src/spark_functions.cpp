@@ -39410,6 +39410,14 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 	auto datetime = [](const LogicalType &t) {
 		return t.id() == LogicalTypeId::DATE || t.id() == LogicalTypeId::TIMESTAMP || t.id() == LogicalTypeId::TIMESTAMP_TZ;
 	};
+	if (step_arg && IsIntegral(Normalize(step_arg->GetReturnType()))) {
+		// sequence(NULL, INTERVAL 1 DAY, 1) and with the first two swapped: Spark types it by the step, a NULL array
+		auto start_type = Normalize(start->GetReturnType()), stop_type = Normalize(stop->GetReturnType());
+		if ((IsNull(start_type) && stop_type.id() == LogicalTypeId::INTERVAL) ||
+		    (IsNull(stop_type) && start_type.id() == LogicalTypeId::INTERVAL)) {
+			return b.NullOf(LogicalType::LIST(step_arg->GetReturnType()));
+		}
+	}
 	{
 		// TypeCoercion (Sequence.coercibleChildren): start, stop and a step that is no interval are cast to their
 		// common type: sequence(DATE, TIMESTAMP) is an ARRAY<TIMESTAMP>, sequence(1, 5, 2L) an ARRAY<BIGINT>, a date's
@@ -39703,6 +39711,17 @@ ExprP BindJoinCondition(FunctionBindExpressionInput &input) {
 
 //! filter_predicate(p): the lambda body of filter(array, x -> p) (spark_grammar.cpp); p itself, except that spark_strict
 //! raises Spark's analysis error for a predicate that is not a boolean (DuckDB casts it)
+//! collection_arg(a): a, the collection of transform(a, expr) / filter(a, expr) without a lambda. An untyped NULL is an
+//! ARRAY<VOID> there (Spark's implicit cast; with a lambda it is rejected)
+ExprP BindCollectionArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "collection_arg", 1, 1);
+	auto collection = Arg(input, 0);
+	if (IsNull(Normalize(collection->GetReturnType()))) {
+		return Builder(input.context).Cast(std::move(collection), LogicalType::LIST(LogicalType::SQLNULL));
+	}
+	return collection;
+}
+
 ExprP BindFilterPredicate(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "filter_predicate", 1, 1);
 	auto predicate = Arg(input, 0);
@@ -43647,6 +43666,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"join_condition", BindJoinCondition},
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},
+	    {"collection_arg", BindCollectionArg},
 	    {"null_test_operand", BindNullTestOperand},
 	    {"hof_null_guard", BindHofNullGuard},
 	    {"hof_result", BindHofResult},

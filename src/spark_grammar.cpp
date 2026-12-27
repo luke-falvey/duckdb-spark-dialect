@@ -1777,6 +1777,37 @@ ExprPtr TransformExistsQuery(PEGTransformer &t, ParseResult &pr) {
 
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name);
 
+//! A higher-order function whose function argument is no lambda (transform(NULL, 1)): Spark casts an untyped NULL
+//! collection to an array or map of VOID, where with a lambda it has no element type and is rejected
+void TypeNullCollections(const string &name, vector<ExprPtr *> args) {
+	static const unordered_map<string, bool> IS_MAP = {
+	    {"transform", false}, {"filter", false},        {"exists", false},          {"forall", false},
+	    {"zip_with", false},  {"map_filter", true},     {"transform_keys", true},   {"transform_values", true},
+	    {"map_zip_with", true}};
+	auto entry = IS_MAP.find(name);
+	if (entry == IS_MAP.end() || args.size() < 2 || (*args.back())->GetExpressionClass() == ExpressionClass::LAMBDA) {
+		return;
+	}
+	auto &function = **args.back();
+	if (function.GetExpressionClass() == ExpressionClass::CONSTANT &&
+	    (name == "map_filter" || name == "filter" || name == "exists" || name == "forall")) {
+		// (a predicate that is no BOOLEAN is rejected with the untyped NULL's class)
+		auto kind = function.Cast<ConstantExpression>().GetLiteral().kind;
+		if (kind != LiteralKind::BOOLEAN && kind != LiteralKind::NULL_LITERAL) {
+			return;
+		}
+	}
+	auto type = entry->second ? LogicalType::MAP(LogicalType::SQLNULL, LogicalType::SQLNULL)
+	                          : LogicalType::LIST(LogicalType::SQLNULL);
+	for (idx_t i = 0; i + 1 < args.size(); i++) {
+		auto &arg = *args[i];
+		if (arg->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    arg->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::NULL_LITERAL) {
+			arg = make_uniq<CastExpression>(type, std::move(arg));
+		}
+	}
+}
+
 //! exists(array, x -> predicate): the higher-order function, not EXISTS (subquery)
 template <bool STRICT>
 ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
@@ -1784,6 +1815,9 @@ ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 	vector<ExprPtr> args;
 	for (auto &item : ListItems(list.GetChild(2))) {
 		args.push_back(Expr(t, item.get()));
+	}
+	if (args.size() == 2) {
+		TypeNullCollections("exists", {&args[0], &args[1]});
 	}
 	if (args.size() == 2 && args[1]->GetExpressionClass() != ExpressionClass::LAMBDA) {
 		// exists(a, expr): an expression without a lambda is a function of no parameter
@@ -3424,6 +3458,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			// transform(a, expr), filter(a, expr): Spark takes an expression without a lambda as a function of no argument
 			params = {"__spark_x"};
 			body = std::move(args[1]);
+			args[0] = SparkCall("collection_arg", std::move(args[0]));
 		}
 		if (params.size() == 2) {
 			// DuckDB's lambda index parameter is 0-based like Spark's, but a BIGINT: Spark's is an INT
@@ -6534,7 +6569,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "null_test_operand", "hof_null_guard",
+			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "collection_arg", "null_test_operand", "hof_null_guard",
 			                                               "json_tuple_arg", "spark_nondeterministic_value",
 			                                               "spark_nondeterministic_nullable", "null_type_literal"};
 			if (name == "decided_conjunction" && args.size() >= 2) {
@@ -10963,7 +10998,7 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 		static const unordered_set<string> WRAPPERS = {
 		    "as_sum_operand",   "check_arg",      "as_string",     "as_text_or_binary",   "as_int",
 		    "as_double_param",  "as_binary",      "narrow_int",    "binary_collated",     "concat_ws_arg",
-		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg", "null_test_operand",
+		    "by_filter",        "format_arg",     "filter_predicate", "collection_arg", "json_tuple_arg", "null_test_operand",
 		    "hof_null_guard", "spark_nondeterministic_value", "spark_nondeterministic_nullable", "null_type_literal"};
 		// the operators the parser writes as functions of the spark schema (BinaryOperator, comparisons, unary minus),
 		// by Spark's pretty names: Spark's arithmetic and comparisons are no function calls
@@ -14375,6 +14410,11 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 	} else {
 		return;
 	}
+	if ((name == "date_part" || name == "datepart" || name == "extract") && arguments->size() == 2 &&
+	    (*arguments)[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+	    (*arguments)[0].GetExpression().Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::NULL_LITERAL) {
+		return; // DatePart.toEquivalentExpr: a NULL field is a NULL DOUBLE without a look at the source
+	}
 	if ((name == "aggregate" || name == "reduce") && arguments->size() >= 3 &&
 	    (*arguments)[2].GetExpression().GetExpressionClass() == ExpressionClass::LAMBDA) {
 		// ArrayAggregate reinterprets the merge lambda's result under the accumulator's field names
@@ -14771,6 +14811,16 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	FoldStackCount(pr, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr->Cast<FunctionExpression>();
+		if (func.GetQualifiedName().Schema().empty()) {
+			vector<ExprPtr *> args;
+			for (auto &arg : func.GetArgumentsMutable()) {
+				args.push_back(&arg.GetExpressionMutable());
+			}
+			TypeNullCollections(StringUtil::Lower(func.FunctionName().GetIdentifierName()), std::move(args));
+		}
 	}
 	// Spark checks foldability before an untyped NULL (ApproximatePercentile.checkInputDataTypes)
 	if (!CheckFoldableArguments(*expr)) {

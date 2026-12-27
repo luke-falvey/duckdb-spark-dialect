@@ -6,6 +6,7 @@
 #include "spark_dialect.hpp"
 #include "spark_json.hpp"
 #include "mbedtls_wrapper.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -5075,6 +5076,244 @@ static bool JavaHashCode(const Value &value, int32_t &out) {
 	}
 }
 
+//! java.math.BigInteger.hashCode
+static int32_t JavaBigIntegerHash(hugeint_t value) {
+	bool negative = value < hugeint_t(0);
+	auto magnitude = negative ? -value : value;
+	uint32_t words[4] = {uint32_t(uint64_t(magnitude.upper) >> 32), uint32_t(uint64_t(magnitude.upper)),
+	                     uint32_t(magnitude.lower >> 32), uint32_t(magnitude.lower)};
+	uint32_t hash = 0;
+	bool leading = true;
+	for (auto word : words) {
+		leading = leading && word == 0;
+		hash = leading ? 0 : 31 * hash + word;
+	}
+	return int32_t(negative ? 0 - hash : hash);
+}
+
+//! Scala's BigInt.hashCode: a value within a long as Scala hashes the number, BigInteger's beyond
+static int32_t ScalaBigIntHash(hugeint_t value) {
+	int64_t narrow;
+	if (Hugeint::TryCast(value, narrow)) {
+		return narrow == int32_t(narrow) ? int32_t(narrow)
+		                                 : int32_t(uint32_t(uint64_t(narrow) ^ (uint64_t(narrow) >> 32)));
+	}
+	return JavaBigIntegerHash(value);
+}
+
+//! Decimal.hashCode in Spark is scala.math.BigDecimal's: a whole number hashes as its BigInt, a value a double writes
+//! exactly (Double.toString) as that double, any other from its unscaled value and scale without trailing zeros
+static int32_t ScalaDecimalHash(const Value &value) {
+	uint8_t width, scale;
+	value.type().GetDecimalProperties(width, scale);
+	auto unscaled = value.DefaultCastAs(LogicalType::DECIMAL(38, scale)).GetValueUnsafe<hugeint_t>();
+	while (scale > 0 && unscaled % hugeint_t(10) == hugeint_t(0)) {
+		unscaled = unscaled / hugeint_t(10);
+		scale--;
+	}
+	if (scale == 0) {
+		return ScalaBigIntHash(unscaled);
+	}
+	auto text = Decimal::ToString(unscaled, 38, scale);
+	auto d = std::strtod(text.c_str(), nullptr);
+	auto digits = JavaDoubleDigitsAsDecimal(d);
+	if (digits == text) {
+		// Statics.doubleHash of a fraction: a float's bits when the float holds the value
+		auto f = float(d);
+		if (double(f) == d) {
+			int32_t bits;
+			memcpy(&bits, &f, sizeof(bits));
+			return bits;
+		}
+		uint64_t bits;
+		memcpy(&bits, &d, sizeof(bits));
+		return int32_t(uint32_t(bits ^ (bits >> 32)));
+	}
+	uint32_t h = uint32_t(JavaBigIntegerHash(unscaled));
+	uint32_t k = uint32_t(scale) * 0xcc9e2d51u;
+	k = ((k << 15) | (k >> 17)) * 0x1b873593u;
+	return int32_t(h ^ k);
+}
+
+//! The bytes of Spark's UnsafeRow (fields of a struct) or UnsafeArrayData: a null bit set, fixed-width values (8 bytes
+//! a field in a row, their own width in an array) and variable-length data at 8-byte boundaries, whose offset and size
+//! the fixed part holds. false for a type it does not cover
+static bool UnsafeBytes(const vector<Value> &values, const vector<LogicalType> &types, bool is_array, string &out) {
+	auto put = [&](idx_t at, uint64_t value, idx_t width) {
+		for (idx_t i = 0; i < width; i++) {
+			out[at + i] = char(uint8_t(value >> (8 * i)));
+		}
+	};
+	auto align = [&](idx_t boundary) {
+		out.resize((out.size() + boundary - 1) / boundary * boundary, '\0');
+	};
+	auto fixed_width = [](const LogicalType &type) -> idx_t {
+		int start = 2, end = 5;
+		switch (type.id()) {
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::TINYINT:
+			return 1;
+		case LogicalTypeId::SMALLINT:
+			return 2;
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::FLOAT:
+			return 4;
+		case LogicalTypeId::INTERVAL:
+			SparkIntervalRange(type, start, end);
+			return start < 2 ? 4 : 8;
+		default:
+			return 8;
+		}
+	};
+	auto count = values.size();
+	idx_t bits_at = is_array ? 8 : 0;
+	auto fixed_at = bits_at + (count + 63) / 64 * 8;
+	idx_t width = is_array && count > 0 ? fixed_width(types[0]) : 8;
+	out.assign(fixed_at + count * width, '\0');
+	if (is_array) {
+		put(0, count, 8);
+	}
+	align(8);
+	for (idx_t i = 0; i < count; i++) {
+		auto &value = values[i];
+		auto at = fixed_at + i * width;
+		if (value.IsNull()) {
+			out[bits_at + i / 8] = char(uint8_t(out[bits_at + i / 8]) | (1u << (i % 8)));
+			if (!is_array && types[i].id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(types[i]) > 18) {
+				// (a wide decimal keeps its 16 bytes for a later update)
+				put(at, uint64_t(out.size()) << 32, 8);
+				out.resize(out.size() + 16, '\0');
+			}
+			continue;
+		}
+		string data;
+		bool variable = false;
+		uint64_t word = 0;
+		switch (types[i].id()) {
+		case LogicalTypeId::BOOLEAN:
+			word = value.GetValue<bool>() ? 1 : 0;
+			break;
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT: {
+			word = uint64_t(value.GetValue<int64_t>());
+			break;
+		}
+		case LogicalTypeId::DATE:
+			word = uint32_t(value.GetValue<date_t>().days);
+			break;
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+			word = uint64_t(value.GetValue<timestamp_t>().value);
+			break;
+		case LogicalTypeId::FLOAT: {
+			auto f = value.GetValue<float>();
+			uint32_t bits = 0x7fc00000;
+			if (!std::isnan(f)) {
+				memcpy(&bits, &f, sizeof(bits));
+			}
+			word = bits;
+			break;
+		}
+		case LogicalTypeId::DOUBLE: {
+			auto d = value.GetValue<double>();
+			word = 0x7ff8000000000000ULL;
+			if (!std::isnan(d)) {
+				memcpy(&word, &d, sizeof(word));
+			}
+			break;
+		}
+		case LogicalTypeId::INTERVAL: {
+			auto interval = value.GetValue<interval_t>();
+			word = fixed_width(types[i]) == 4 ? uint64_t(uint32_t(interval.months))
+			                                  : uint64_t(Interval::GetMicro(interval));
+			break;
+		}
+		case LogicalTypeId::DECIMAL: {
+			auto scale = DecimalType::GetScale(types[i]);
+			auto unscaled = value.DefaultCastAs(LogicalType::DECIMAL(38, scale)).GetValueUnsafe<hugeint_t>();
+			if (DecimalType::GetWidth(types[i]) <= 18) {
+				word = unscaled.lower;
+			} else {
+				data = BigIntegerBytes(unscaled);
+				variable = true;
+			}
+			break;
+		}
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::BLOB:
+			data = StringValue::Get(value);
+			variable = true;
+			break;
+		case LogicalTypeId::LIST: {
+			auto &children = ListValue::GetChildren(value);
+			vector<LogicalType> child_types(children.size(), ListType::GetChildType(types[i]));
+			if (!UnsafeBytes(children, child_types, true, data)) {
+				return false;
+			}
+			variable = true;
+			break;
+		}
+		case LogicalTypeId::STRUCT: {
+			vector<LogicalType> child_types;
+			for (auto &child : StructType::GetChildTypes(types[i])) {
+				child_types.push_back(child.second);
+			}
+			if (!UnsafeBytes(StructValue::GetChildren(value), child_types, false, data)) {
+				return false;
+			}
+			variable = true;
+			break;
+		}
+		default:
+			return false;
+		}
+		if (!variable) {
+			put(at, word, width);
+			continue;
+		}
+		put(at, (uint64_t(out.size()) << 32) | uint64_t(data.size()), 8);
+		auto start = out.size();
+		out += data;
+		align(8);
+		if (!is_array && types[i].id() == LogicalTypeId::DECIMAL) {
+			out.resize(start + 16, '\0');
+		}
+	}
+	return true;
+}
+
+//! The hashCode of a Mode key of any type: JavaHashCode, a decimal, an interval (its months or microseconds), an array
+//! or a struct (Murmur3 of its unsafe bytes). A binary is a byte[] in Spark, hashed by its identity
+static bool ModeKeyHash(const Value &value, int32_t &out) {
+	switch (value.type().id()) {
+	case LogicalTypeId::DECIMAL:
+		out = ScalaDecimalHash(value);
+		return true;
+	case LogicalTypeId::INTERVAL: {
+		int start = 2, end = 5;
+		SparkIntervalRange(value.type(), start, end);
+		auto interval = value.GetValue<interval_t>();
+		return JavaHashCode(start < 2 ? Value::INTEGER(interval.months) : Value::BIGINT(Interval::GetMicro(interval)),
+		                    out);
+	}
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::STRUCT: {
+		// (the value's bytes as those of a field: its data follows the null bits and the offset)
+		string row;
+		if (!UnsafeBytes({value}, {value.type()}, false, row)) {
+			return false;
+		}
+		out = int32_t(Murmur3::HashBytes(row.substr(16), 42));
+		return true;
+	}
+	default:
+		return JavaHashCode(value, out);
+	}
+}
+
 //! The Java hashCode format_string's %h prints (Formatter: Integer.toHexString(arg.hashCode())), or false
 bool SparkJavaHashCodeOf(const Value &value, int32_t &out) {
 	return JavaHashCode(value, out);
@@ -5125,7 +5364,7 @@ void ModePickKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			int32_t hash;
 			uint32_t slot = 0;
 			auto key = key_of(entry);
-			if (JavaHashCode(key, hash)) {
+			if (ModeKeyHash(key, hash)) {
 				slot = Murmur3::HashInt(hash, 0) & uint32_t(capacity - 1);
 			}
 			if (!found || slot < best_slot) {

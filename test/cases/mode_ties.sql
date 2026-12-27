@@ -1,0 +1,87 @@
+-- mode(x): of tied values the first in the slot order of Spark's hash map (the value's Java or Scala hashCode)
+
+SELECT mode(a), mode(b), mode(c), mode(d), mode(e), mode(f), mode(g), mode(h), mode(i) FROM VALUES (1, 1L, 1.5D, CAST(1.5 AS FLOAT), 'x', DATE'2024-01-01', TIMESTAMP'2024-01-01 01:00:00', true, CAST(1 AS TINYINT)), (-7, -7L, -2.25D, CAST(2.5 AS FLOAT), 'abc', DATE'1969-01-01', TIMESTAMP'1999-01-01 01:00:00', false, CAST(-5 AS TINYINT)), (100, 99999999999L, 3D, CAST(9 AS FLOAT), 'zz', DATE'2050-01-01', TIMESTAMP'2030-01-01 01:00:00', NULL, CAST(7 AS TINYINT)) t(a,b,c,d,e,f,g,h,i);
+
+SELECT mode(a) FROM VALUES (1.5), (-2.25), (100.00) t(a);
+
+SELECT mode(a) FROM VALUES (99999.99), (-0.01), (2.25) t(a);
+
+SELECT mode(a) FROM VALUES (12345678901234567890.12), (-0.01), (2.25) t(a);
+
+SELECT mode(a) FROM VALUES (INTERVAL 1 DAY), (INTERVAL -3 DAY), (INTERVAL 0 DAY) t(a);
+
+SELECT mode(a) FROM VALUES (INTERVAL 1 MONTH), (INTERVAL -3 MONTH), (INTERVAL 0 MONTH) t(a);
+
+SELECT mode(a) FROM VALUES (array(1)), (array(3,4)), (array()) t(a);
+
+SELECT mode(a) FROM VALUES (array('a')), (array('b','c')), (array(NULL)) t(a);
+
+SELECT mode(a) FROM VALUES (named_struct('a',1)), (named_struct('a',2)), (named_struct('a',7)) t(a);
+
+SELECT 'dec52', mode(x) FROM VALUES (CAST('713.34' AS DECIMAL(5,2))), (CAST('9.38' AS DECIMAL(5,2))), (CAST('-85.89' AS DECIMAL(5,2))) t(x);
+
+SELECT 'dec52', mode(x) FROM VALUES (CAST('42.50' AS DECIMAL(5,2))), (CAST('0.92' AS DECIMAL(5,2))), (CAST('-720.42' AS DECIMAL(5,2))), (CAST('-24.68' AS DECIMAL(5,2))), (CAST('0.67' AS DECIMAL(5,2))) t(x);
+
+SELECT 'dec182', mode(x) FROM VALUES (CAST('96222.77' AS DECIMAL(18,2))), (CAST('-5344435.58' AS DECIMAL(18,2))), (CAST('-61983941025544.26' AS DECIMAL(18,2))) t(x);
+
+SELECT 'dec182', mode(x) FROM VALUES (CAST('212209914409.24' AS DECIMAL(18,2))), (CAST('5107456.12' AS DECIMAL(18,2))), (CAST('96908676570.21' AS DECIMAL(18,2))), (CAST('-446281549238853.73' AS DECIMAL(18,2))), (CAST('1.11' AS DECIMAL(18,2))) t(x);
+
+SELECT 'dec385', mode(x) FROM VALUES (CAST('-0.00076' AS DECIMAL(38,5))), (CAST('0.00048' AS DECIMAL(38,5))), (CAST('-4437929608726055819135546.44404' AS DECIMAL(38,5))) t(x);
+
+SELECT 'dec385', mode(x) FROM VALUES (CAST('9164953535697133667.80151' AS DECIMAL(38,5))), (CAST('-151136092824.26010' AS DECIMAL(38,5))), (CAST('32966629363958625067717011266984.42165' AS DECIMAL(38,5))), (CAST('3779120302115.47270' AS DECIMAL(38,5))), (CAST('19217264886906364023144.57063' AS DECIMAL(38,5))) t(x);
+
+SELECT 'dec380', mode(x) FROM VALUES (CAST('-41929293811299879146496840996825' AS DECIMAL(38,0))), (CAST('-3541858866149234754247139388238041' AS DECIMAL(38,0))), (CAST('77160' AS DECIMAL(38,0))) t(x);
+
+SELECT 'dec380', mode(x) FROM VALUES (CAST('-32820791' AS DECIMAL(38,0))), (CAST('926' AS DECIMAL(38,0))), (CAST('260353602077763013358860284' AS DECIMAL(38,0))), (CAST('-23061504' AS DECIMAL(38,0))), (CAST('-357498744966945' AS DECIMAL(38,0))) t(x);
+
+SELECT 'dec3020', mode(x) FROM VALUES (CAST('-0.00000000043624161750' AS DECIMAL(30,20))), (CAST('0.00000000710326589787' AS DECIMAL(30,20))), (CAST('-0.06656223295968030977' AS DECIMAL(30,20))) t(x);
+
+SELECT 'dec3020', mode(x) FROM VALUES (CAST('-0.00000000000005515952' AS DECIMAL(30,20))), (CAST('-0.00000000000000002091' AS DECIMAL(30,20))), (CAST('269.79594235720693475387' AS DECIMAL(30,20))), (CAST('0.00000000663404161172' AS DECIMAL(30,20))), (CAST('-7.20224333211450794410' AS DECIMAL(30,20))) t(x);
+
+SELECT 'ids', mode(x) FROM VALUES (INTERVAL '2 18:6:42' DAY TO SECOND), (INTERVAL '39 5:52:1' DAY TO SECOND), (INTERVAL '34 3:1:54' DAY TO SECOND) t(x);
+
+SELECT 'ids', mode(x) FROM VALUES (INTERVAL '5 21:30:53' DAY TO SECOND), (INTERVAL '80 9:37:19' DAY TO SECOND), (INTERVAL '93 2:2:49' DAY TO SECOND), (INTERVAL '63 16:33:45' DAY TO SECOND), (INTERVAL '21 3:35:47' DAY TO SECOND) t(x);
+
+SELECT 'iym', mode(x) FROM VALUES (INTERVAL '206' MONTH), (INTERVAL '233' MONTH), (INTERVAL '97' MONTH) t(x);
+
+SELECT 'iym', mode(x) FROM VALUES (INTERVAL '920' MONTH), (INTERVAL '891' MONTH), (INTERVAL '960' MONTH), (INTERVAL '808' MONTH), (INTERVAL '282' MONTH) t(x);
+
+SELECT 'ai', mode(x) FROM VALUES (CAST(array(-19,-648) AS ARRAY<INT>)), (CAST(array(NULL,NULL) AS ARRAY<INT>)), (CAST(array(NULL,1976796800,865,748,588) AS ARRAY<INT>)) t(x);
+
+SELECT 'ai', mode(x) FROM VALUES (CAST(array(443,771,-134,-811) AS ARRAY<INT>)), (CAST(array(-74,-709520279) AS ARRAY<INT>)), (CAST(array(NULL,198,-778189700) AS ARRAY<INT>)), (CAST(array() AS ARRAY<INT>)), (CAST(array(NULL,NULL,NULL,NULL,384) AS ARRAY<INT>)) t(x);
+
+SELECT 'as', mode(x) FROM VALUES (CAST(array('a886','8b','5585') AS ARRAY<STRING>)), (CAST(array(NULL,'e80é0','6é') AS ARRAY<STRING>)), (CAST(array() AS ARRAY<STRING>)) t(x);
+
+SELECT 'as', mode(x) FROM VALUES (CAST(array('é') AS ARRAY<STRING>)), (CAST(array('ba','47bb16b','a11d690') AS ARRAY<STRING>)), (CAST(array('d5db32839','2a454cb7') AS ARRAY<STRING>)), (CAST(array('adacaéb9b','409495b636','é7d6','6é65é') AS ARRAY<STRING>)), (CAST(array('18952é6','','a8') AS ARRAY<STRING>)) t(x);
+
+SELECT 'al', mode(x) FROM VALUES (CAST(array(NULL,1634645608,-1849501436) AS ARRAY<BIGINT>)), (CAST(array(NULL,145,-4) AS ARRAY<BIGINT>)), (CAST(array(NULL) AS ARRAY<BIGINT>)) t(x);
+
+SELECT 'al', mode(x) FROM VALUES (CAST(array(-2110856837,543766347,NULL) AS ARRAY<BIGINT>)), (CAST(array(95) AS ARRAY<BIGINT>)), (CAST(array(-202,-1653155936,NULL) AS ARRAY<BIGINT>)), (CAST(array() AS ARRAY<BIGINT>)), (CAST(array(-985) AS ARRAY<BIGINT>)) t(x);
+
+SELECT 'ab', mode(x) FROM VALUES (CAST(array(true,false,true) AS ARRAY<BOOLEAN>)), (CAST(array(true,true,true,true,false,false,false,true,true) AS ARRAY<BOOLEAN>)), (CAST(array() AS ARRAY<BOOLEAN>)) t(x);
+
+SELECT 'ab', mode(x) FROM VALUES (CAST(array(NULL,false,NULL,false,NULL,false,NULL,true) AS ARRAY<BOOLEAN>)), (CAST(array(false,NULL,NULL,true,NULL,false,true) AS ARRAY<BOOLEAN>)), (CAST(array(true,false,false,NULL,true,true,true) AS ARRAY<BOOLEAN>)), (CAST(array(true,false,true,false,false,true,false,true,false) AS ARRAY<BOOLEAN>)), (CAST(array(true,false,true,NULL) AS ARRAY<BOOLEAN>)) t(x);
+
+SELECT 'ash', mode(x) FROM VALUES (CAST(array(921) AS ARRAY<SMALLINT>)), (CAST(array(-754,901,872,27,-186,725,-565) AS ARRAY<SMALLINT>)), (CAST(array(-618,546,-922,-330,22) AS ARRAY<SMALLINT>)) t(x);
+
+SELECT 'ash', mode(x) FROM VALUES (CAST(array(-212,803,744) AS ARRAY<SMALLINT>)), (CAST(array() AS ARRAY<SMALLINT>)), (CAST(array(-178,-248,-202) AS ARRAY<SMALLINT>)), (CAST(array(-636,-416,-486) AS ARRAY<SMALLINT>)), (CAST(array(-460,-891,422,978,-303) AS ARRAY<SMALLINT>)) t(x);
+
+SELECT 'ad', mode(x) FROM VALUES (CAST(array(-35.34D,-20.21D,12.93D,-34.81D) AS ARRAY<DOUBLE>)), (CAST(array(-12.52D,-45.81D,-15.27D) AS ARRAY<DOUBLE>)), (CAST(array(12.33D) AS ARRAY<DOUBLE>)) t(x);
+
+SELECT 'ad', mode(x) FROM VALUES (CAST(array(9.29D,8.41D,17.80D,-21.15D) AS ARRAY<DOUBLE>)), (CAST(array(48.84D,33.60D) AS ARRAY<DOUBLE>)), (CAST(array(42.37D,-7.70D) AS ARRAY<DOUBLE>)), (CAST(array(23.51D,-14.93D,-2.12D,6.72D) AS ARRAY<DOUBLE>)), (CAST(array(-20.46D) AS ARRAY<DOUBLE>)) t(x);
+
+SELECT 'ade', mode(x) FROM VALUES (CAST(array(NULL,-25.30D,29.08D,NULL) AS ARRAY<DECIMAL(30,4)>)), (CAST(array(NULL) AS ARRAY<DECIMAL(30,4)>)), (CAST(array(NULL,NULL,-33.47D) AS ARRAY<DECIMAL(30,4)>)) t(x);
+
+SELECT 'ade', mode(x) FROM VALUES (CAST(array(NULL,-12.76D) AS ARRAY<DECIMAL(30,4)>)), (CAST(array(0.42D,47.80D,-24.25D) AS ARRAY<DECIMAL(30,4)>)), (CAST(array(NULL,NULL,NULL,NULL) AS ARRAY<DECIMAL(30,4)>)), (CAST(array(NULL,34.78D,-24.30D,NULL) AS ARRAY<DECIMAL(30,4)>)), (CAST(array(NULL) AS ARRAY<DECIMAL(30,4)>)) t(x);
+
+SELECT 'aa', mode(x) FROM VALUES (array(CAST(array() AS ARRAY<INT>), array(-2175196, 1))), (array(CAST(array(516) AS ARRAY<INT>), array(NULL, 1))), (array(CAST(array(-2089978237,-874709453,NULL,NULL) AS ARRAY<INT>), array(-911, 1))) t(x);
+
+SELECT 'aa', mode(x) FROM VALUES (array(CAST(array() AS ARRAY<INT>), array(NULL, 1))), (array(CAST(array(NULL,-384,-259,1214233233,1881230832) AS ARRAY<INT>), array(580477019, 1))), (array(CAST(array(-475,332,NULL,-177,6058545) AS ARRAY<INT>), array(NULL, 1))), (array(CAST(array(-304,1078413997,968472067,77) AS ARRAY<INT>), array(NULL, 1))), (array(CAST(array(NULL,-424884860,NULL) AS ARRAY<INT>), array(-591, 1))) t(x);
+
+SELECT 'st', mode(x) FROM VALUES (named_struct('a', CAST(429 AS INT), 'b', CAST('a07e5879e33' AS STRING), 'c', -26.57D)), (named_struct('a', CAST(-714118059 AS INT), 'b', CAST('434' AS STRING), 'c', 26.62D)), (named_struct('a', CAST(-1410000242 AS INT), 'b', CAST('é' AS STRING), 'c', 22.97D)) t(x);
+
+SELECT 'st', mode(x) FROM VALUES (named_struct('a', CAST(NULL AS INT), 'b', CAST('0d5a58' AS STRING), 'c', 14.98D)), (named_struct('a', CAST(NULL AS INT), 'b', CAST('903cc986' AS STRING), 'c', -33.56D)), (named_struct('a', CAST(749 AS INT), 'b', CAST('01' AS STRING), 'c', 17.50D)), (named_struct('a', CAST(NULL AS INT), 'b', CAST('da4' AS STRING), 'c', -19.84D)), (named_struct('a', CAST(NULL AS INT), 'b', CAST('93941c0' AS STRING), 'c', -46.48D)) t(x);
+
+SELECT 'st2', mode(x) FROM VALUES (named_struct('a', CAST(-41.39D AS DECIMAL(30,3)), 'b', array(47.74D), 'c', DATE'2059-01-01', 'd', true)), (named_struct('a', CAST(NULL AS DECIMAL(30,3)), 'b', array(31.97D), 'c', DATE'2027-01-01', 'd', true)), (named_struct('a', CAST(-11.80D AS DECIMAL(30,3)), 'b', array(28.04D), 'c', DATE'2014-01-01', 'd', true)) t(x);
+
+SELECT 'st2', mode(x) FROM VALUES (named_struct('a', CAST(NULL AS DECIMAL(30,3)), 'b', array(6.10D), 'c', DATE'2039-01-01', 'd', true)), (named_struct('a', CAST(NULL AS DECIMAL(30,3)), 'b', array(-31.70D), 'c', DATE'2024-01-01', 'd', true)), (named_struct('a', CAST(-41.27D AS DECIMAL(30,3)), 'b', array(-42.76D), 'c', DATE'2063-01-01', 'd', true)), (named_struct('a', CAST(NULL AS DECIMAL(30,3)), 'b', array(-35.81D), 'c', DATE'2029-01-01', 'd', true)), (named_struct('a', CAST(14.43D AS DECIMAL(30,3)), 'b', array(-9.56D), 'c', DATE'2087-01-01', 'd', true)) t(x);
