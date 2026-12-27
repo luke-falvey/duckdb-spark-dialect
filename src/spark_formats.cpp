@@ -3929,15 +3929,31 @@ void HllEstimateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //===----------------------------------------------------------------------===//
-// monotonically_increasing_id: unique, increasing within the process
+// monotonically_increasing_id: unique within the query, from 0; every call written counts for itself
 //===----------------------------------------------------------------------===//
-std::atomic<int64_t> monotonic_counter {0};
+struct RowIdData : public FunctionData {
+	shared_ptr<std::atomic<int64_t>> next = make_shared_ptr<std::atomic<int64_t>>(0);
 
-void MonotonicIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	unique_ptr<FunctionData> Copy() const override {
+		auto copy = make_uniq<RowIdData>();
+		copy->next = next;
+		return std::move(copy);
+	}
+	bool Equals(const FunctionData &) const override {
+		return true;
+	}
+};
+
+unique_ptr<FunctionData> BindMonotonicId(BindScalarFunctionInput &) {
+	return make_uniq<RowIdData>();
+}
+
+void MonotonicIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<int64_t>(result);
-	auto start = monotonic_counter.fetch_add(int64_t(count));
+	auto &data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<RowIdData>();
+	auto start = data.next->fetch_add(int64_t(count));
 	for (idx_t i = 0; i < count; i++) {
 		out[i] = start + int64_t(i);
 	}
@@ -4369,6 +4385,7 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("hll_estimate"), {LogicalType::BLOB}, LogicalType::BIGINT, HllEstimateKernel));
 	ScalarFunction monotonic(Identifier("monotonically_increasing_id"), {}, LogicalType::BIGINT, MonotonicIdKernel);
+	monotonic.SetBindCallback(BindMonotonicId);
 	monotonic.SetVolatile();
 	RegisterFallible(loader, monotonic);
 	for (auto name : {"from_json", "from_csv", "to_csv", "schema_of_csv", "sentences",

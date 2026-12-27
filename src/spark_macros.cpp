@@ -216,10 +216,10 @@ const SparkMacro SPARK_MACROS[] = {
                      S "session_exact_utc_or('UTC', strftime(" S "session_wall_instant(w), '%Z'))) ELSE " S "format_datetime(w, f) END)"},
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
-    {"to_date", "(s) AS " S "as_date_text(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
-    {"to_timestamp", "(s) AS " S "as_timestamp_gap_text(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
-    {"to_timestamp_ltz", "(s) AS " S "as_timestamp_text(s), (s, f) AS " S "parse_ltz_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
-    {"to_timestamp_ntz", "(s) AS " S "as_timestamp(s, true), (s, f) AS " S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 3))"},
+    {"to_date", "(s) AS " S "as_date_text(s), (s, f) AS " S "ansi_not_null(" S "parse_with_format(s, f, CAST(NULL AS DATE)), s, f)"},
+    {"to_timestamp", "(s) AS " S "as_timestamp_gap_text(s), (s, f) AS " S "ansi_not_null(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP)), s, f)"},
+    {"to_timestamp_ltz", "(s) AS " S "as_timestamp_text(s), (s, f) AS " S "ansi_not_null(" S "parse_ltz_with_format(s, f, CAST(NULL AS TIMESTAMP)), s, f)"},
+    {"to_timestamp_ntz", "(s) AS " S "as_timestamp(s, true), (s, f) AS " S "ansi_not_null(" S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 3)), s, f)"},
     {"try_to_timestamp", "(s) AS " S "as_timestamp_try(s), (s, f) AS " S "parse_ltz_with_format(s, f, CAST(NULL AS TIMESTAMP), 0)"},
     // to_timestamp / try_to_timestamp under spark.sql.timestampType=TIMESTAMP_NTZ (ParseToTimestamp with the session's
     // timestamp type; the grammar calls these in their place, named as the function called)
@@ -235,8 +235,8 @@ const SparkMacro SPARK_MACROS[] = {
                        "WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), __l_x) - INTERVAL 30 MINUTE) = __l_x THEN timezone(current_setting('TimeZone'), __l_x) - INTERVAL 30 MINUTE ELSE timezone(current_setting('TimeZone'), __l_x) END))[1] END"},
     {"epoch_seconds_wall", "(n) AS CAST(timezone('UTC', " S "epoch_seconds_wrap(n)) AS TIMESTAMP)"},
     {"unix_timestamp", "() AS CAST(floor(epoch(now())) AS BIGINT), "
-                       "(t) AS " S "instant_seconds_trunc(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1), current_setting('TimeZone'), " S "as_string(t)) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END), "
-                       "(t, f) AS " S "instant_seconds_trunc(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_with_format(t, f, CAST(NULL AS TIMESTAMP), 1), current_setting('TimeZone'), t) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)"},
+                       "(t) AS " S "ansi_not_null(" S "instant_seconds_trunc(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1), current_setting('TimeZone'), " S "as_string(t)) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END), t), "
+                       "(t, f) AS " S "ansi_not_null(" S "instant_seconds_trunc(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_with_format(t, f, CAST(NULL AS TIMESTAMP), 1), current_setting('TimeZone'), t) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END), t, f)"},
     {"to_unix_timestamp", "(t) AS " S "unix_timestamp(t), (t, f) AS " S "unix_timestamp(t, f)"},
     {"add_months", "(d, n) AS " S "date_plus_interval(" S "as_date(d), to_months(CAST(n AS INTEGER)))"},
     {"date_add", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
@@ -287,12 +287,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"extract", "(f, t) AS " S "date_part_value(f, t)"},
     {"regr_count", "(y, x) AS CAST(regr_count(y, x) AS BIGINT)"},
     {"uuid", "() AS CAST(uuid() AS VARCHAR)"},
-    {"make_timestamp", "(y, mo, d, h, mi, s) AS " S "normalize_wall(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6)))), "
+    {"make_timestamp", "(y, mo, d, h, mi, s) AS " S "ansi_not_null(" S "normalize_wall(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6)))), y, mo, d, h, mi, s), "
                        "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), " S "wall_to_instant(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6))), " S "zone_id(tz))) AS TIMESTAMP)"},
     
-    {"make_timestamp_ltz", "(y, mo, d, h, mi, s) AS " S "normalize_wall(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6)))), "
+    {"make_timestamp_ltz", "(y, mo, d, h, mi, s) AS " S "ansi_not_null(" S "normalize_wall(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6)))), y, mo, d, h, mi, s), "
                            "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), " S "wall_to_instant(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6))), " S "zone_id(tz))) AS TIMESTAMP)"},
-    {"make_timestamp_ntz", "(y, mo, d, h, mi, s) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6))))"},
+    {"make_timestamp_ntz", "(y, mo, d, h, mi, s) AS " S "ansi_not_null(" S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6)))), y, mo, d, h, mi, s)"},
     // make_timestamp under spark.sql.timestampType=TIMESTAMP_NTZ: MakeTimestamp with TIMESTAMP_NTZ ignores the zone
     {"ntz_make_timestamp", "(y, mo, d, h, mi, s) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6)))), "
                            "(y, mo, d, h, mi, s, tz) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DECIMAL(16, 6))))"},

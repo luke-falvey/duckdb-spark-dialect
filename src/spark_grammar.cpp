@@ -2825,6 +2825,9 @@ ExprPtr FoldSizeOfConstructor(FunctionExpression &func, const string &name) {
 
 bool SparkNameText(const ParsedExpression &expr, string &out);
 
+//! The alias of the null-safe equalities decode(x, k, v, ...) is rewritten to: tells its name from a written CASE's
+static constexpr const char *DECODE_CONDITION = "__spark_decode";
+
 ExprPtr RewriteFunction(ExprPtr expr) {
 	if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
@@ -3322,17 +3325,18 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	if (name == "decode" && func.GetArguments().size() > 2) {
 		// decode(expr, search1, result1, ..., default): null-safe equality
 		auto args = TakeArguments(func);
-		auto result = make_uniq<CaseExpression>();
+		// (a CaseWhen of Spark's: its values are pushed into and simplified as a written CASE's)
+		vector<ExprPtr> choice;
 		idx_t i = 1;
 		for (; i + 1 < args.size(); i += 2) {
-			CaseCheck check;
-			check.when_expr = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOT_DISTINCT_FROM,
-			                                                  args[0]->Copy(), std::move(args[i]));
-			check.then_expr = std::move(args[i + 1]);
-			result->CaseChecksMutable().push_back(std::move(check));
+			auto equal = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOT_DISTINCT_FROM, args[0]->Copy(),
+			                                             std::move(args[i]));
+			equal->SetAlias(DECODE_CONDITION);
+			choice.push_back(std::move(equal));
+			choice.push_back(std::move(args[i + 1]));
 		}
-		result->ElseMutable() = i < args.size() ? std::move(args[i]) : ConstantExpression::Null();
-		return std::move(result);
+		choice.push_back(i < args.size() ? std::move(args[i]) : ConstantExpression::Null());
+		return SparkCall("case_when", std::move(choice));
 	}
 	if (name == "concat_ws") {
 		auto args = TakeArguments(func);
@@ -3937,6 +3941,36 @@ bool IsBinaryValueExpr(const ParsedExpression &expr) {
 //! arguments as written, and the default arguments the analyzer fills in. Defaults are {first optional position,
 //! values}; a call with fewer arguments gets the values from its own arity on.
 const FunctionExpression *NamedCall(const ParsedExpression &expr, const char *name, idx_t arguments);
+
+//! decode(x, k1, v1, ..., [default]), from the case_when it is rewritten to
+bool DecodeName(const vector<FunctionArgument> &args, string &out) {
+	string value, text;
+	for (idx_t i = 0; i + 1 < args.size(); i += 2) {
+		auto &when = args[i].GetExpression();
+		if (when.GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM || when.GetAlias() != DECODE_CONDITION) {
+			return false;
+		}
+		auto &comparison = when.Cast<ComparisonExpression>();
+		string key, result;
+		if (!SparkNameText(comparison.Left(), value) || !SparkNameText(comparison.Right(), key) ||
+		    !SparkNameText(args[i + 1].GetExpression(), result)) {
+			return false;
+		}
+		text += ", " + key + ", " + result;
+	}
+	// (the NULL of a missing default has no location)
+	auto &otherwise = args.back().GetExpression();
+	if (otherwise.HasQueryLocation() || otherwise.GetExpressionClass() != ExpressionClass::CONSTANT ||
+	    !otherwise.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+		string part;
+		if (!SparkNameText(otherwise, part)) {
+			return false;
+		}
+		text += ", " + part;
+	}
+	out = "decode(" + value + text + ")";
+	return true;
+}
 
 bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p, string &out) {
 	auto name = name_p;
@@ -6479,6 +6513,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				auto range = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
 				return SparkIntervalLiteralName(args[0].GetExpression(), range, out);
 			}
+			if (name == "case_when" && args.size() >= 3 && DecodeName(args, out)) {
+				return true;
+			}
 			if (name == "case_when" && args.size() >= 3 && args.size() % 2 == 1) {
 				// CASE WHEN c THEN v ... [ELSE e] END (CasePost; a missing ELSE is a NULL literal)
 				string text = "CASE";
@@ -7274,7 +7311,6 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (ArraysZipName(expr.Cast<CaseExpression>(), out)) {
 			return true;
 		}
-		// decode(x, k1, v1, ..., [default]) is a CASE of null-safe equalities with x
 		auto &case_expr = expr.Cast<CaseExpression>();
 		auto &checks = case_expr.CaseChecks();
 		if (checks.empty()) {
@@ -7283,31 +7319,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (NullGuardedZipName(case_expr, out)) {
 			return true;
 		}
-		string value, text;
-		for (auto &check : checks) {
-			if (check.when_expr->GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-				return false;
-			}
-			auto &comparison = check.when_expr->Cast<ComparisonExpression>();
-			string left, key, result;
-			if (!SparkNameText(comparison.Left(), left) || !SparkNameText(comparison.Right(), key) ||
-			    !SparkNameText(*check.then_expr, result) || (!value.empty() && left != value)) {
-				return false;
-			}
-			value = left;
-			text += ", " + key + ", " + result;
-		}
-		auto &otherwise = case_expr.Else();
-		if (!(otherwise.GetExpressionClass() == ExpressionClass::CONSTANT &&
-		      otherwise.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull())) {
-			string part;
-			if (!SparkNameText(otherwise, part)) {
-				return false;
-			}
-			text += ", " + part;
-		}
-		out = "decode(" + value + text + ")";
-		return true;
+		return false;
 	}
 	case ExpressionClass::SUBQUERY: {
 		// Spark names a subquery by its expression class: scalarsubquery(), exists(), x IN (listquery())
