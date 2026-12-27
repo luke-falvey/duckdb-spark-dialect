@@ -4923,7 +4923,25 @@ vector<SparkProperty> PartitionSpecList(const Tokens &ts, idx_t open) {
 			// DELETE: an INTERNAL "BindingAlias is not set", nightly fuzz)
 			throw ParserException(QueryLocation(ts[open].offset, 1), "[PARSE_SYNTAX_ERROR] Syntax error at or near '='.");
 		}
-		if (!property.has_value || property.string_value) {
+		if (!property.has_value) {
+			continue;
+		}
+		auto &raw = property.raw;
+		if (!(lex_flags & SPARK_LEX_KEEP_PARTITION_SPEC) && raw.size() >= 3 && (raw[0] == 'X' || raw[0] == 'x') && raw[1] == '\'' && raw.back() == '\'') {
+			// X'41': the binary value cast to a string
+			auto digits = raw.substr(2, raw.size() - 3);
+			digits = digits.size() % 2 ? "0" + digits : digits;
+			string bytes;
+			for (idx_t k = 0; k < digits.size(); k += 2) {
+				bytes += static_cast<char>(StringUtil::GetHexValue(digits[k]) * 16 + StringUtil::GetHexValue(digits[k + 1]));
+			}
+			if (Value::StringIsValid(bytes)) {
+				property.value = bytes;
+				property.string_value = true;
+				continue;
+			}
+		}
+		if (property.string_value) {
 			continue;
 		}
 		// a suffixed number literal (10L, 1.5D) arrives as the typed literal an earlier pass wrote for it
@@ -10402,6 +10420,170 @@ void RenameWindowCalls(Tokens &ts) {
 	}
 }
 
+//! The value of a partition spec at [begin, end) as Spark's grammar has it: a constant. A date or timestamp literal is
+//! replaced by the text of its value
+void CheckPartitionValue(Tokens &ts, idx_t &begin, idx_t &end) {
+	auto syntax_error = [&](idx_t k) {
+		throw ParserException::SyntaxError(string(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '" + ts[k].text + "'",
+		                                   QueryLocation(ts[k].offset, ts[k].length));
+	};
+	auto is_string = [&](idx_t k) {
+		return ts[k].type == TokenType::STRING_LITERAL || (!ts[k].text.empty() && ts[k].text[0] == '"');
+	};
+	if (begin == end) {
+		syntax_error(end);
+	}
+	auto &first = ts[begin];
+	if (IsWord(first, "DEFAULT") && end == begin + 1) {
+		throw ParserException(QueryLocation(first.offset, first.length),
+		                      "[REF_DEFAULT_VALUE_IS_NOT_ALLOWED_IN_PARTITION] References to DEFAULT column values are not "
+		                      "allowed within the PARTITION clause.");
+	}
+	if (is_string(begin)) {
+		bool empty = true;
+		for (idx_t k = begin; k < end; k++) {
+			if (!is_string(k)) {
+				syntax_error(k);
+			}
+			empty = empty && (ts[k].text.size() == 2 || StringUtil::CIEquals(ts[k].text, "x''"));
+		}
+		if (empty) {
+			throw BinderException(QueryLocation(first.offset, first.length),
+			                      "[_LEGACY_ERROR_TEMP_1076] Partition spec is invalid. The spec contains an empty partition "
+			                      "column value.");
+		}
+		return;
+	}
+	if (IsOp(first, "?") || IsOp(first, ":") || IsOp(first, "$") || first.text[0] == '$' || first.text[0] == ':' || first.text[0] == '?') {
+		return; // (a parameter)
+	}
+	idx_t number = IsOp(first, "-") ? begin + 1 : begin;
+	if (number < end && ts[number].type == TokenType::NUMBER_LITERAL) {
+		// (a suffix may be its own token: 1 L is none)
+		for (idx_t k = number + 1; k < end; k++) {
+			if (ts[k].offset != ts[k - 1].offset + ts[k - 1].length || IsOp(ts[k], "+") || IsOp(ts[k], "-") || IsOp(ts[k], "(")) {
+				syntax_error(k);
+			}
+		}
+		return;
+	}
+	if (!IsWord(first)) {
+		syntax_error(begin);
+	}
+	if (IsWord(first, "INTERVAL") && end > begin + 1) {
+		throw NotImplementedException("[UNSUPPORTED_FEATURE] An interval literal as the value of a partition column");
+	}
+	if (end == begin + 1) {
+		if (!IsWord(first, "NULL") && !IsWord(first, "TRUE") && !IsWord(first, "FALSE") &&
+		    !(first.text.size() > 2 && first.text.back() == '\'')) { // (X'41' as one token)
+			syntax_error(end);
+		}
+		return;
+	}
+	if (!is_string(begin + 1) || end > begin + 2) {
+		syntax_error(is_string(begin + 1) ? begin + 2 : begin + 1);
+	}
+	bool date = IsWord(first, "DATE");
+	static const case_insensitive_set_t TYPED = {"DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "X", "R"};
+	if (!TYPED.count(first.text)) {
+		throw ParserException(QueryLocation(first.offset, first.length),
+		                      "[UNSUPPORTED_TYPED_LITERAL] Literals of the type \"" + StringUtil::Upper(first.text) +
+		                          "\" are not supported. Supported types are \"DATE\", \"TIMESTAMP_NTZ\", "
+		                          "\"TIMESTAMP_LTZ\", \"TIMESTAMP\", \"INTERVAL\", \"X\".");
+	}
+	if ((!date && !IsWord(first, "TIMESTAMP") && !IsWord(first, "TIMESTAMP_NTZ") && !IsWord(first, "TIMESTAMP_LTZ")) ||
+	    (lex_flags & SPARK_LEX_KEEP_PARTITION_SPEC)) {
+		return;
+	}
+	auto text = LiteralText(ts[begin + 1]);
+	auto invalid = [&]() {
+		throw ParserException(QueryLocation(first.offset, first.length),
+		                      "[INVALID_TYPED_LITERAL] The value of the typed literal \"" + StringUtil::Upper(first.text) +
+		                          "\" is invalid: '" + text + "'.");
+	};
+	if (text.find_first_not_of("0123456789-:. ") != string::npos) {
+		static const case_insensitive_set_t SPECIAL = {"epoch", "now", "today", "tomorrow", "yesterday"};
+		auto word = text;
+		StringUtil::Trim(word);
+		if (word.find_first_of("0123456789") == string::npos && !SPECIAL.count(word)) {
+			invalid();
+		}
+		return;
+	}
+	auto value = Value(text).DefaultTryCastAs(date ? LogicalType::DATE : LogicalType::TIMESTAMP);
+	if (value && !value->IsNull()) {
+		MatcherToken plain(DuckStringLiteral(value->ToString()), first.offset, TokenType::STRING_LITERAL);
+		Replace(ts, begin, end, {plain});
+		end = begin + 1;
+	} else {
+		invalid();
+	}
+}
+
+//! PARTITION (p = 1, q): Spark's partitionSpec, checked on the tokens as written: a malformed one must not name a
+//! partition (p = 1 2 is no partition 12). `p == 1` is `p = 1`
+void CheckPartitionSpecs(Tokens &ts) {
+	static const case_insensitive_set_t COMMANDS = {"ALTER", "TRUNCATE", "ANALYZE", "DESCRIBE", "DESC",
+	                                                "SHOW",  "LOAD",     "MSCK",    "REFRESH"};
+	static const case_insensitive_set_t TARGETS = {"INTO", "TABLE", "OVERWRITE"};
+	auto syntax_error = [&](idx_t k) {
+		throw ParserException::SyntaxError(string(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '" + ts[k].text + "'",
+		                                   QueryLocation(ts[k].offset, ts[k].length));
+	};
+	bool command = !ts.empty() && IsWord(ts[0]) && COMMANDS.count(ts[0].text);
+	int64_t depth = 0;
+	for (idx_t i = 0; i + 1 < ts.size(); i++) {
+		depth += IsOp(ts[i], "(") ? 1 : IsOp(ts[i], ")") ? -1 : 0;
+		if (!IsWord(ts[i], "PARTITION") || !OpAt(ts, i + 1, "(") || i < 2 || !ParensClose(ts, i + 1)) {
+			continue;
+		}
+		idx_t name = i - 1;
+		while (name > 1 && OpAt(ts, name - 1, ".")) {
+			name -= 2;
+		}
+		if (!(command && depth == 0) && !(name > 0 && IsWord(ts[name - 1]) && TARGETS.count(ts[name - 1].text))) {
+			continue;
+		}
+		idx_t k = i + 2;
+		unordered_set<string> keys;
+		while (true) {
+			if (!(IsWord(ts[k]) || (!ts[k].text.empty() && (ts[k].text[0] == '`' || ts[k].text[0] == '"')))) {
+				syntax_error(k);
+			}
+			auto key = LiteralText(ts[k]);
+			if (!keys.insert(key).second) {
+				throw ParserException(QueryLocation(ts[k].offset, ts[k].length),
+				                      "[DUPLICATE_KEY] Found duplicate keys `" + key + "`.");
+			}
+			k++;
+			if (OpAt(ts, k, "=") || OpAt(ts, k, "==")) {
+				idx_t equals = k;
+				idx_t begin = k + 1;
+				if (OpAt(ts, k, "=") && OpAt(ts, begin, "=") && ts[begin].offset == ts[k].offset + 1) {
+					ts.erase(ts.begin() + NumericCast<int64_t>(begin));
+				}
+				ts[equals].text = "=";
+				idx_t end = begin;
+				int64_t nested = 0;
+				while (nested > 0 || (!OpAt(ts, end, ",") && !OpAt(ts, end, ")"))) {
+					nested += OpAt(ts, end, "(") ? 1 : OpAt(ts, end, ")") ? -1 : 0;
+					end++;
+				}
+				CheckPartitionValue(ts, begin, end);
+				k = end;
+			}
+			if (OpAt(ts, k, ")")) {
+				break;
+			}
+			if (!OpAt(ts, k, ",")) {
+				syntax_error(k);
+			}
+			k++;
+		}
+		i = k;
+	}
+}
+
 void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 	if (strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
@@ -10476,6 +10658,7 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 					QuotedNameChains(statement);
 				}
 			}
+			CheckPartitionSpecs(statement);
 			QuoteClauseNames(statement);
 			QuoteDefaultNames(statement);
 			RelationScan(statement, strict).Run();

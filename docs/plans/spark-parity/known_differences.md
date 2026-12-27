@@ -72,6 +72,8 @@ Trade-offs the dialect makes on purpose; no differential case covers them.
 - Two windows of one WINDOW clause whose names differ only in case (`WINDOW w AS ..., W AS ...`): Spark keeps both; DuckDB refuses the second as already defined.
 - The generated name of a scalar subquery whose outer reference sits in a WITH of a derived table (``SELECT (SELECT count(*) FROM (WITH v AS (SELECT * FROM t) SELECT * FROM v WHERE c = o.c)) FROM o``) is `scalarsubquery()`, not `scalarsubquery(c)`.
 - A correlated condition that is NULL whatever the row (`HAVING NULL = o.c`): Spark gives the aggregate's value over no rows, the dialect NULL.
+- `PARTITION (p = INTERVAL ...)`: Spark names the partition after the interval's text; the dialect refuses it.
+- An empty string in a NOT NULL partition column: Spark writes it as NULL and fails when the table is read; the dialect fails at the INSERT.
 - `LATERAL VIEW explode(r) join e`: Spark reads `join` as the view's name; the dialect reads a join.
 - EXISTS / IN correlated over a GROUP BY: Spark 3.5.10 raises an IllegalStateException while optimizing some of them; the dialect returns the rows the query asks for.
 - `to_csv` of a one-field struct whose field is NULL: Spark 3.5.10's generated code raises a NullPointerException (over `range()` or a table), its interpreted path (VALUES) and a folded literal give NULL; codegen-dependent (D7), the dialect answers NULL. Fuzzer known difference.

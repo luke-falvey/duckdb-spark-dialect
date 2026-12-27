@@ -11499,6 +11499,103 @@ void StrictInSubqueryOverAggregate(ProbeState &state, LogicalOperator &op) {
 	}
 }
 
+//! An empty string as a partition value is NULL: Spark's writer turns it into the default partition (Empty2Null)
+void EmptyToNullKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(
+	    args.data[0], result, args.size(), [](string_t value) -> optional<string_t> {
+		    return value.GetSize() == 0 ? optional<string_t>() : optional<string_t>(value);
+	    });
+	StringVector::AddHeapReference(result, args.data[0]);
+}
+
+void EmptyPartitionValuesPlan(Builder &b, Binder &binder, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		EmptyPartitionValuesPlan(b, binder, *child);
+	}
+	optional_ptr<LogicalInsert> insert;
+	vector<pair<string, LogicalType>> columns;
+	vector<string> partitions;
+	if (op.type == LogicalOperatorType::LOGICAL_INSERT) {
+		insert = op.Cast<LogicalInsert>();
+		partitions = SparkMetaList(SparkTag(insert->table, "spark.partition_columns"));
+		if (partitions.empty()) {
+			return;
+		}
+		for (auto &column : insert->table.GetColumns().Physical()) {
+			columns.emplace_back(column.Name().GetIdentifierName(), column.Type());
+		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+		auto &base = op.Cast<LogicalCreateTable>().info->Base();
+		auto tag = base.tags.find("spark.partition_columns");
+		if (tag == base.tags.end()) {
+			return;
+		}
+		partitions = SparkMetaList(tag->second);
+		for (auto &column : base.Cast<CreateTableInfo>().columns.Physical()) {
+			columns.emplace_back(column.Name().GetIdentifierName(), column.Type());
+		}
+	}
+	if (partitions.empty() || op.children.size() != 1) {
+		return;
+	}
+	auto wrap = [&](ExprP &expr) {
+		auto type = expr->GetReturnType();
+		if (type.id() != LogicalTypeId::VARCHAR && type.id() != LogicalTypeId::BLOB) {
+			return;
+		}
+		auto alias = expr->GetAlias();
+		ScalarFunction kernel(Identifier("spark_empty_to_null@@"), {type}, type, EmptyToNullKernel);
+		vector<ExprP> args;
+		args.push_back(std::move(expr));
+		expr = b.Kernel(kernel, std::move(args));
+		expr->SetAlias(alias);
+	};
+	unordered_set<idx_t> inputs;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		bool partition = false;
+		for (auto &name : partitions) {
+			partition = partition || StringUtil::CIEquals(name, columns[i].first);
+		}
+		if (!partition || (columns[i].second.id() != LogicalTypeId::VARCHAR && columns[i].second.id() != LogicalTypeId::BLOB)) {
+			continue;
+		}
+		if (insert && !insert->column_index_map.empty()) {
+			auto mapped = insert->column_index_map[PhysicalIndex(i)];
+			if (mapped == DConstants::INVALID_INDEX) {
+				if (i < insert->bound_defaults.size() && insert->bound_defaults[i]) {
+					wrap(insert->bound_defaults[i]);
+				}
+				continue;
+			}
+			inputs.insert(mapped);
+		} else {
+			inputs.insert(i);
+		}
+	}
+	if (inputs.empty()) {
+		return;
+	}
+	auto &child = op.children[0];
+	if (child->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		child->ResolveOperatorTypes();
+		auto bindings = child->GetColumnBindings();
+		vector<ExprP> values;
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			values.push_back(make_uniq<BoundColumnRefExpression>(child->types[i], bindings[i]));
+		}
+		auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(values));
+		projection->children.push_back(std::move(child));
+		child = std::move(projection);
+	}
+	auto &projection = child->Cast<LogicalProjection>();
+	for (auto i : inputs) {
+		if (i < projection.expressions.size()) {
+			wrap(projection.expressions[i]);
+		}
+	}
+	child->ResolveOperatorTypes();
+}
+
 //! The mark set by spark_strict's parser on a CREATE TABLE without USING. The parse and the execution can run in
 //! different dialects (RESET current_dialect later in the script), so the mark never reaches the catalog.
 void CheckHiveTableMark(LogicalOperator &op, bool strict) {
@@ -30070,6 +30167,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
+	EmptyPartitionValuesPlan(b, input.optimizer.binder, *plan);
 	if (char_as_string) {
 		CharVarcharAsStringPlan(*plan);
 	}

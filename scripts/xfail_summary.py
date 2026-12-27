@@ -253,6 +253,9 @@ def main():
               "`scalarsubquery()`, not `scalarsubquery(c)`.",
               "- A correlated condition that is NULL whatever the row (`HAVING NULL = o.c`): Spark gives the aggregate's "
               "value over no rows, the dialect NULL.",
+              "- `PARTITION (p = INTERVAL ...)`: Spark names the partition after the interval's text; the dialect refuses it.",
+              "- An empty string in a NOT NULL partition column: Spark writes it as NULL and fails when the table is read; "
+              "the dialect fails at the INSERT.",
               "- `LATERAL VIEW explode(r) join e`: Spark reads `join` as the view's name; the dialect reads a join.",
               "- EXISTS / IN correlated over a GROUP BY: Spark 3.5.10 raises an IllegalStateException while optimizing "
               "some of them; the dialect returns the rows the query asks for.",

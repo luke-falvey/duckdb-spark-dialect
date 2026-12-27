@@ -2868,6 +2868,22 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 			                      table_name);
 		}
 	}
+	bool dynamic = false;
+	for (auto &column : partition_columns) {
+		for (auto &item : spec) {
+			if (!StringUtil::CIEquals(column, item.first)) {
+				continue;
+			}
+			if (item.second == string("\x01dynamic", 8)) {
+				dynamic = true;
+			} else if (dynamic && !SparkIsHiveTable(relation.entry->tags)) {
+				throw BinderException("[_LEGACY_ERROR_TEMP_1147] The ordering of partition columns is [%s]. All partition "
+				                      "columns having constant values need to appear before other partition columns that do "
+				                      "not have an assigned constant value.",
+				                      StringUtil::Join(partition_columns, ","));
+			}
+		}
+	}
 	auto result = make_uniq<StaticPartitionData>();
 	idx_t next_input = 0;
 	auto &columns = relation.entry->Cast<TableCatalogEntry>().GetColumns();
