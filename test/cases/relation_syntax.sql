@@ -370,3 +370,39 @@ SELECT intersect FROM (SELECT intersect FROM VALUES (2) AS t(intersect));
 SELECT array_sort(array(2, 1), (left, right) -> CASE WHEN left IS NULL THEN 0 WHEN left < right THEN -1 ELSE 1 END);
 
 SELECT minus + 1, 1 left, 2 natural FROM (SELECT 1 AS minus);
+
+CREATE TABLE rs_l (a INT, limit INT, offset INT, s STRING) USING parquet;
+
+INSERT INTO rs_l VALUES (1, 5, 2, 'x'), (2, 1, 2, 'y');
+
+SELECT a FROM rs_l WHERE limit IN (5);
+
+SELECT a FROM rs_l WHERE limit NOT IN (5, 6) AND a > 0;
+
+SELECT a FROM rs_l WHERE offset IN (2);
+
+SELECT a FROM rs_l WHERE limit LIKE '5';
+
+SELECT a FROM rs_l WHERE limit NOT RLIKE '5';
+
+SELECT a FROM rs_l WHERE limit IN (SELECT 5);
+
+SELECT a FROM rs_l x WHERE limit IN (5);
+
+SELECT a FROM rs_l x WHERE limit LIKE '5';
+
+SELECT a FROM rs_l WHERE rs_l.limit IN (5);
+
+SELECT a FROM rs_l WHERE (limit IN (5));
+
+SELECT x.a FROM rs_l x JOIN rs_l WHERE limit IN (5);
+
+SELECT x.a FROM rs_l x JOIN rs_l y ON x.a = y.a WHERE x.limit IN (5);
+
+SELECT * FROM ORDER BY 1;
+
+SELECT * FROM LIMIT 5;
+
+SELECT 1, * FROM WHERE true;
+
+SELECT 1 AS a, rs_l.* FROM WHERE true;

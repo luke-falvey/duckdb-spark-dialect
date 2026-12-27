@@ -1144,6 +1144,13 @@ void QuoteClauseNames(Tokens &ts) {
 				return;
 			}
 			k = SkipParens(ts, k);
+			// (explode(m) AS left, using)
+			for (idx_t name = k; name < ts.size() && (WordAt(ts, name, "AS") || (name > k && OpAt(ts, name, ","))); name += 2) {
+				if (clause_word(name + 1) && !(WordAt(ts, name + 1, "AS") && name + 2 < ts.size() && IsWord(ts[name + 2]) &&
+				                               !clause_word(name + 2))) {
+					QuoteName(ts, name + 1);
+				}
+			}
 			bool last = k + 1 >= ts.size() || OpAt(ts, k + 1, ")");
 			bool join = WordAt(ts, k + 1, "JOIN") || WordAt(ts, k + 1, "OUTER") || WordAt(ts, k + 1, "SEMI") ||
 			            WordAt(ts, k + 1, "ANTI");
@@ -1236,6 +1243,25 @@ public:
 	}
 
 	void Run() {
+		// (a, ), SELECT a, : Spark's lists end with an item
+		for (idx_t i = 0; strict && i < ts.size(); i++) {
+			if (IsWord(ts[i], "LATERAL") && WordAt(ts, i + 1, "VIEW")) {
+				NotGenerator(WordAt(ts, i + 2, "OUTER") ? i + 3 : i + 2);
+			}
+			if (IsWord(ts[i], "FILTER") && i > 0 && OpAt(ts, i - 1, ")") && OpAt(ts, i + 1, "(") && i + 3 < ts.size() &&
+			    !WordAt(ts, i + 2, "WHERE") && !IsOp(ts[i + 3], ",") && !IsOp(ts[i + 3], ")")) {
+				SyntaxError(i + 1); // (sum(a) FILTER (a > 1), without WHERE)
+			}
+			if (IsWord(ts[i], "SELECT") && OpAt(ts, i + 1, "(") && OpAt(ts, i + 2, ")")) {
+				SyntaxError(i + 2);
+			}
+			if (IsOp(ts[i], ",") && (AtEnd(i + 1) || IsOp(ts[i + 1], ")") || IsOp(ts[i + 1], "]"))) {
+				if (AtEnd(i + 1)) {
+					throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near end of input.");
+				}
+				SyntaxError(i + 1);
+			}
+		}
 		if (WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "TABLE")) {
 			AlterTable();
 			return;
@@ -1301,6 +1327,10 @@ private:
 		bool select = false;
 		//! In the list of GROUP BY / ORDER BY / PARTITION BY ...
 		bool by_list = false;
+		//! The relation is an inline table
+		bool rows = false;
+		//! ... or a function's: Spark's grammar has no TABLESAMPLE for either
+		bool function = false;
 	};
 	//! `text` before token `start`, or that token removed (no text)
 	struct Edit {
@@ -1315,6 +1345,22 @@ private:
 	vector<Edit> edits;
 	//! Tokens before it belong to an inline table's rows or an alias: only their parentheses are looked into
 	idx_t skip_until = 0;
+
+	//! LATERAL VIEW f(...) of a built-in function that is no generator
+	void NotGenerator(idx_t name) const {
+		if ((WordAt(ts, name, "ALL") || WordAt(ts, name, "DISTINCT")) && OpAt(ts, name + 1, "(")) {
+			throw BinderException("[ROUTINE_NOT_FOUND] The function `%s` cannot be found.", StringUtil::Lower(ts[name].text));
+		}
+		static const case_insensitive_set_t GENERATORS = {
+		    "EXPLODE", "EXPLODE_OUTER", "POSEXPLODE", "POSEXPLODE_OUTER", "INLINE", "INLINE_OUTER", "JSON_TUPLE", "STACK"};
+		if (name < ts.size() && IsWord(ts[name]) && OpAt(ts, name + 1, "(") && !GENERATORS.count(ts[name].text) &&
+		    IsSparkFunction(StringUtil::Lower(ts[name].text))) {
+			throw BinderException(QueryLocation(ts[name].offset, ts[name].length),
+			                      "[UNSUPPORTED_GENERATOR.NOT_GENERATOR] The generator is not supported: `%s` is expected to be a "
+			                      "generator.",
+			                      StringUtil::Lower(ts[name].text));
+		}
+	}
 
 	//! ALTER TABLE using ADD COLUMNS (using INT)
 	void AlterTable() {
@@ -1407,7 +1453,12 @@ private:
 	}
 	//! SELECT a FROM WHERE b > 1: a whole clause follows FROM, which is the alias of `a`
 	bool FromIsAlias(idx_t i) const {
-		if (i == 0 || !EndsOperand(ts, i - 1)) {
+		static const case_insensitive_set_t BEFORE_STAR = {"SELECT", "DISTINCT", "ALL"};
+		bool star = i > 1 && OpAt(ts, i - 1, "*") &&
+		            (In(i - 2, BEFORE_STAR) || OpAt(ts, i - 2, ",") || OpAt(ts, i - 2, "."));
+		// (SELECT a, as FROM ORDER BY a: the column `as`)
+		bool column = i > 1 && WordAt(ts, i - 1, "AS") && (OpAt(ts, i - 2, ",") || WordAt(ts, i - 2, "SELECT"));
+		if (i == 0 || (!star && !column && !EndsOperand(ts, i - 1))) {
 			return false;
 		}
 		if (i > 1 && IsName(i - 1) && (WordAt(ts, i - 2, "AS") || EndsOperand(ts, i - 2))) {
@@ -1510,6 +1561,14 @@ private:
 			// (DuckDB's joins; ASOF needs a condition there)
 			return !strict && JoinType(i + 1) && (WordAt(ts, i, "POSITIONAL") || HasCondition(i + 1));
 		}
+		if (levels.back().rows && NameList(i + 1) && Follows(Past(i + 1)) && !WordAt(ts, i, "SELECT")) {
+			// VALUES (1) limit(b), where(b): these rows' columns are col1, col2, ...
+			for (idx_t k = i + 2; k < match[i + 1]; k += 2) {
+				if (!StringUtil::StartsWith(StringUtil::Lower(ts[k].text), "col")) {
+					return false;
+				}
+			}
+		}
 		if (NameList(i + 1)) {
 			// FROM t WHERE (a) has the alias `where` with a column `a` in Spark, and no filter. The lenient dialect filters
 			// there, and reads the alias only where no clause can end before the next word: u where (a) USING (a)
@@ -1542,12 +1601,43 @@ private:
 		                                   QueryLocation(ts[i].offset, ts[i].length));
 	}
 
+	//! FROM t WHERE limit IN (3): t has no alias, so Spark takes WHERE for it and reads LIMIT in(3), a call that fails
+	//! (LIMIT LIKE '5' is a literal of a type LIKE). The lenient dialect filters by the column.
+	void ClauseWordOperand(idx_t i) const {
+		static const case_insensitive_set_t FILTERS = {"WHERE", "HAVING"};
+		static const case_insensitive_set_t WORDS = {"LIMIT", "OFFSET", "HAVING"};
+		static const case_insensitive_set_t MATCHES = {"LIKE", "ILIKE", "RLIKE", "REGEXP"};
+		static const case_insensitive_set_t QUERY = {"SELECT", "WITH", "FROM", "VALUES", "TABLE", "MAP", "REDUCE"};
+		if (!strict || !In(i, FILTERS) || !In(i + 1, WORDS)) {
+			return;
+		}
+		idx_t k = WordAt(ts, i + 2, "NOT") ? i + 3 : i + 2;
+		if (WordAt(ts, k, "IN") && OpAt(ts, k + 1, "(") && !In(k + 2, QUERY)) {
+			throw BinderException(QueryLocation(ts[k].offset, ts[k].length),
+			                      "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `in` requires 0 parameters: `%s` is the alias of the "
+			                      "relation before it, and `%s` starts a clause",
+			                      ts[i].text, ts[i + 1].text);
+		}
+		if (In(k, MATCHES) && k + 1 < ts.size() && ts[k + 1].type == TokenType::STRING_LITERAL) {
+			throw ParserException::SyntaxError(string(),
+			                                   "[UNSUPPORTED_TYPED_LITERAL] Literals of the type \"" +
+			                                       StringUtil::Upper(ts[k].text) + "\" are not supported",
+			                                   QueryLocation(ts[k].offset, ts[k].length));
+		}
+	}
+
 	//! Past the alias at ts[i] (AS or not) and its column names, or `i` where there is none
 	idx_t Alias(idx_t i) {
 		idx_t name = WordAt(ts, i, "AS") ? i + 1 : i;
-		if (name > i && ((In(name, ByWords()) && WordAt(ts, name + 1, "BY")) || (In(name, JoinWords()) && JoinType(name)))) {
+		if (name > i && ((In(name, ByWords()) && WordAt(ts, name + 1, "BY")) || (In(name, JoinWords()) && JoinType(name)) ||
+		                 (WordAt(ts, name, "WHERE") && IsName(name + 1) && !Follows(name + 1) && !AtEnd(name + 2) &&
+		                  !OpAt(ts, name + 2, ")") && !Follows(name + 2)))) {
 			QuoteName(ts, i); // (FROM t as ORDER BY a: the alias `as`)
 			return name;
+		}
+		if (name > i && NameList(name)) {
+			QuoteName(ts, i); // (FROM t as(a, b))
+			return Past(name);
 		}
 		if (!IsName(name)) {
 			return i;
@@ -1562,10 +1652,66 @@ private:
 		    !WordAt(ts, i + 1, "ASOF") && !WordAt(ts, i + 1, "POSITIONAL") && !In(i + 1, ClauseWords())) {
 			return i; // (VERSION AS OF 1 and others the grammar decides)
 		}
-		if (In(name, ClauseWords())) {
-			QuoteName(ts, name);
+		if (In(name, ClauseWords()) || (NameList(name + 1) && IsWord(ts[name]))) {
+			QuoteName(ts, name); // (t table(a), t row(a) are no calls)
 		}
 		return NameList(name + 1) ? Past(name + 1) : name + 1;
+	}
+
+	//! ts[open] opens (a, b, ...)
+	bool IsTuple(idx_t open) const {
+		bool list = false;
+		for (idx_t k = open + 1; k + 1 < Past(open); k = OpAt(ts, k, "(") || OpAt(ts, k, "[") ? Past(k) : k + 1) {
+			list = list || OpAt(ts, k, ",");
+		}
+		return list && !StartsQuery(open + 1);
+	}
+	//! VALUES ((1, 2), 3): the cell (1, 2) is a struct of col1 and col2, where DuckDB has a tuple without names (which an
+	//! INSERT assigns to a struct column by position)
+	void StructCells(idx_t open) {
+		if (!OpAt(ts, open, "(") || WordAt(ts, 0, "INSERT") || WordAt(ts, 0, "MERGE") || StartsQuery(open + 1)) {
+			return;
+		}
+		idx_t close = Past(open) - 1;
+		for (idx_t k = open + 1; k < close; k = OpAt(ts, k, "(") || OpAt(ts, k, "[") ? Past(k) : k + 1) {
+			bool cell = OpAt(ts, k, "(") && (k == open + 1 || OpAt(ts, k - 1, ",")) &&
+			            (Past(k) == close || OpAt(ts, Past(k), ","));
+			if (cell && IsTuple(k)) {
+				edits.push_back({k, "struct"});
+				StructCells(k);
+			}
+		}
+	}
+
+	//! VALUES ((1, 2)), VALUES (struct(1, 2)): Spark's parser takes the fields of an unnamed struct as the row's columns,
+	//! however many parentheses it has. Drops the outer ones of the row [row, end)
+	bool StructRow(idx_t row, idx_t end) {
+		idx_t open = row, close = end;
+		auto inner_struct = [&](idx_t at, idx_t to) {
+			return WordAt(ts, at, "STRUCT") && OpAt(ts, at + 1, "(") && Past(at + 1) == to && to > at + 3;
+		};
+		while (OpAt(ts, open, "(") && Past(open) == close && close > open + 2 &&
+		       ((OpAt(ts, open + 1, "(") && Past(open + 1) == close - 1) || inner_struct(open + 1, close - 1))) {
+			open++;
+			close--;
+		}
+		if (open == row) {
+			return false;
+		}
+		bool is_struct = inner_struct(open, close);
+		if (!is_struct) {
+			if (!IsTuple(open)) {
+				return false;
+			}
+		}
+		StructCells(open + is_struct);
+		for (idx_t k = row; k < open + is_struct; k++) {
+			edits.push_back({k, string()});
+		}
+		for (idx_t k = close; k < end; k++) {
+			edits.push_back({k, string()});
+		}
+		return true;
 	}
 
 	//! VALUES at ts[i] starts rows: those that are no parenthesized list get parentheses; the token past the last row
@@ -1583,11 +1729,23 @@ private:
 			bool interval = false;
 			while (!AtEnd(k) && !IsOp(ts[k], ",") && !IsOp(ts[k], ")") && !IsOp(ts[k], "]")) {
 				if (IsOp(ts[k], "(") || IsOp(ts[k], "[")) {
+					if (strict && k == row && OpAt(ts, k + 1, ")")) {
+						if (row == i + 1 && !OpAt(ts, k + 2, ",")) {
+							throw BinderException("[UNRESOLVABLE_TABLE_VALUED_FUNCTION] Could not resolve `VALUES` to a table-valued "
+							                      "function.");
+						}
+						SyntaxError(k + 1);
+					}
+					if (strict && k > row && IsOp(ts[k], "(") && IsOp(ts[k - 1], ")")) {
+						SyntaxError(k); // (VALUES (1)(a) has no alias)
+					}
 					k = Past(k);
 					continue;
 				}
 				// (VALUES (1) between(a): an alias and its column)
-				bool alias = NameList(k + 1) && Follows(Past(k + 1)) && !WordAt(ts, k, "IN") && !WordAt(ts, k, "NOT");
+				// (but in Spark (1) and(a), (1) like(a) are expressions)
+				static const case_insensitive_set_t OPERATORS = {"AND", "OR", "LIKE", "ILIKE", "RLIKE", "REGEXP", "DIV"};
+				bool alias = NameList(k + 1) && Follows(Past(k + 1)) && !WordAt(ts, k, "IN") && !(strict && In(k, OPERATORS));
 				if (k > row && cases == 0 && IsName(k) && EndsOperand(ts, k - 1) && (alias || !In(k, INFIX)) &&
 				    !(interval && In(k, UNITS)) && !WordAt(ts, k - 1, "INTERVAL")) {
 					break;
@@ -1603,7 +1761,11 @@ private:
 			if (k == row) {
 				return i; // (no row: a syntax error)
 			}
-			if (WordAt(ts, row, "STRUCT") && OpAt(ts, row + 1, "(") && Past(row + 1) == k && k > row + 3) {
+			if (StructRow(row, k)) {
+				// (its own parentheses are the row's)
+			} else if (OpAt(ts, row, "(") && Past(row) == k) {
+				StructCells(row);
+			} else if (WordAt(ts, row, "STRUCT") && OpAt(ts, row + 1, "(") && Past(row + 1) == k && k > row + 3) {
 				edits.push_back({row, string()}); // Spark's CreateNamedStruct, the same row as (a, b)
 			} else if (!OpAt(ts, row, "(") || Past(row) != k) {
 				edits.push_back({row, "("});
@@ -1749,6 +1911,28 @@ private:
 		                                      (level.select && i + 1 < ts.size() && !StartsOperand(i + 1) && !AtEnd(i + 1))
 		                                : !IsWord(t, "SELECT") && ((item && In(i, JoinWords())) ||
 		                                                           (In(i, ClauseWords()) && (item || Infix(i + 1))));
+		if (level.place != Place::RELATION && operand && OpAt(ts, i + 1, ".") && IsWord(t, "NULL") && IsName(i + 2)) {
+			throw BinderException(QueryLocation(t.offset, t.length),
+			                      "[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"NULL\". Need a complex type "
+			                      "[STRUCT, ARRAY, MAP] but got \"VOID\".");
+		}
+		// (SELECT as[0]; array(summarize), SELECT summarize > 1)
+		if (IsWord(t, "FROM") && operand && WordAt(ts, i + 1, "AS") && i > 1 &&
+		    (WordAt(ts, i - 2, "CAST") || WordAt(ts, i - 2, "TRY_CAST"))) {
+			QuoteName(ts, i); // (CAST(from AS INT))
+			return;
+		}
+		bool subscript = operand && IsWord(t, "AS") && (OpAt(ts, i + 1, "[") || OpAt(ts, i + 1, "."));
+		bool summarize = IsWord(t, "SUMMARIZE") && i > 0 && !IsName(i + 1) &&
+		                 !(i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL);
+		if (level.place != Place::RELATION && (subscript || summarize)) {
+			QuoteName(ts, i);
+			return;
+		}
+		if (strict && level.select && IsWord(t, "FROM") && i > 0 && OpAt(ts, i - 1, ",")) {
+			QuoteName(ts, i); // (SELECT a, FROM t: an item with the alias t)
+			return;
+		}
 		if (operand && column) {
 			QuoteName(ts, i);
 			return;
@@ -1789,11 +1973,21 @@ private:
 				skip_until = Rows(i);
 			}
 		} else if (IsWord(t, "FROM") && level.select) {
-			bool starts = i == 0 || EndsOperand(ts, i - 1) || OpAt(ts, i - 1, "*") || OpAt(ts, i - 1, "(");
+			static const case_insensitive_set_t ALIASES = {"BY", "SET", "USING", "INTO", "TO", "ON", "VIEW", "EXISTS", "VALUES"};
+			bool item = i > 1 && IsWord(ts[i - 1]) &&
+			            (IsWord(ts[i - 2], "SELECT") || IsWord(ts[i - 2], "AS") || IsOp(ts[i - 2], ",") || IsOp(ts[i - 2], ".") ||
+			             (IsOp(ts[i - 2], ")") && In(i - 1, ALIASES))); // (SELECT regexp FROM)
+			bool starts = i == 0 || item || EndsOperand(ts, i - 1) || OpAt(ts, i - 1, "*") || OpAt(ts, i - 1, "(");
 			bool relation = IsName(i + 1) || OpAt(ts, i + 1, "(");
 			if (FromIsAlias(i)) {
+				if (OpAt(ts, i - 1, "*") && !SetOperation(i + 1) && !WordAt(ts, i + 1, "FROM")) {
+					throw BinderException(QueryLocation(ts[i].offset, ts[i].length),
+					                      "[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid usage of '*' in expression `alias`: `%s` is its "
+					                      "alias where `%s` starts a clause",
+					                      ts[i].text, ts[i + 1].text);
+				}
 				QuoteName(ts, i);
-			} else if (starts && relation && !(i > 0 && WordAt(ts, i - 1, "DISTINCT"))) {
+			} else if (starts && relation && !(i > 0 && !item && WordAt(ts, i - 1, "DISTINCT"))) {
 				level.place = Place::RELATION;
 				level.select = false;
 				level.by_list = false;
@@ -1818,9 +2012,16 @@ private:
 				                      "syntax: LATERAL can only be used with subquery and table-valued functions.");
 			}
 		}
-		if (WordAt(ts, i, "VALUES") && !OpAt(ts, i + 1, ".") && !WordAt(ts, i + 1, "AS") && !Follows(i + 1)) {
+		// FROM values v: a table and its alias, not a row (the lenient dialect keeps a row of a constant's name)
+		static const case_insensitive_set_t CONSTANTS = {"NULL", "TRUE", "FALSE", "DEFAULT", "CURRENT_DATE", "CURRENT_TIME",
+		                                                 "CURRENT_TIMESTAMP", "CURRENT_USER", "USER", "LOCALTIME",
+		                                                 "LOCALTIMESTAMP", "NOW", "SESSION_USER", "CURRENT_CATALOG"};
+		bool aliased = IsName(i + 1) && !WordAt(ts, i + 1, "FROM") && Follows(i + 2) && (strict || !In(i + 1, CONSTANTS)) &&
+		               !(OpAt(ts, i + 2, ",") && !IsName(i + 3) && !OpAt(ts, i + 3, "(")); // (VALUES null, 1: rows)
+		if (WordAt(ts, i, "VALUES") && !OpAt(ts, i + 1, ".") && !WordAt(ts, i + 1, "AS") && !Follows(i + 1) && !aliased) {
 			skip_until = Rows(i);
 			level.place = skip_until > i ? Place::AFTER_RELATION : Place::NONE;
+			level.rows = true;
 			return;
 		}
 		idx_t end = i;
@@ -1838,6 +2039,8 @@ private:
 		}
 		skip_until = end + 1;
 		level.place = Place::AFTER_RELATION;
+		level.rows = false;
+		level.function = call && !IsWord(ts[i], "IDENTIFIER");
 		if (call) {
 			// (its parentheses hold arguments)
 			skip_until = MaxValue<idx_t>(skip_until, Past(end + 1));
@@ -1846,9 +2049,16 @@ private:
 
 	void AfterRelation(idx_t i) {
 		auto &level = levels.back();
+		if (WordAt(ts, i, "TABLESAMPLE") && (level.rows || level.function) && level.place == Place::AFTER_RELATION &&
+		    NameList(i + 1)) {
+			QuoteName(ts, i); // (VALUES (1) tablesample(a): these relations have no sample, it is the alias)
+			skip_until = Past(i + 1);
+			level.place = Place::AFTER_ALIAS;
+			return;
+		}
 		if (WordAt(ts, i, "TABLESAMPLE") && OpAt(ts, i + 1, "(")) {
-			if (level.place == Place::AFTER_ALIAS && strict) {
-				SyntaxError(i);
+			if (strict && (level.place == Place::AFTER_ALIAS || level.rows || level.function)) {
+				SyntaxError(level.place == Place::AFTER_ALIAS ? i : i + 2);
 			}
 			// t TABLESAMPLE (...) u: DuckDB has the alias first
 			idx_t sample = Past(i + 1);
@@ -1873,6 +2083,13 @@ private:
 			idx_t end = Past(open);
 			skip_until = end;
 			level.place = Place::AFTER_ALIAS;
+			for (idx_t k = open + 1; k + 2 < end; k++) {
+				if (WordAt(ts, k, "FOR") && WordAt(ts, k + 1, "JOIN") && WordAt(ts, k + 2, "IN")) {
+					QuoteName(ts, k + 1);
+				} else if (WordAt(ts, k, "FOR") && (OpAt(ts, k + 1, ")") || OpAt(ts, k + 1, ","))) {
+					QuoteName(ts, k); // (max(for))
+				}
+			}
 			bool unpivot = WordAt(ts, i, "UNPIVOT");
 			if (unpivot && WordAt(ts, end, "AS") && IsName(end + 1)) {
 				// (any name: the alias of UNPIVOT is no strictIdentifier)
@@ -1909,6 +2126,7 @@ private:
 			return;
 		}
 		if (level.place == Place::AFTER_RELATION) {
+			ClauseWordOperand(i);
 			idx_t end = Alias(i);
 			if (end > i) {
 				level.place = Place::AFTER_ALIAS;
@@ -6561,6 +6779,9 @@ static void StrictWindowAndLateral(const Tokens &ts, idx_t i, bool window_word, 
 		if (!after_call || i + 1 >= ts.size() || !IsNameToken(ts[i + 1]) || OpAt(ts, i + 2, "(")) {
 			return;
 		}
+		if (WordAt(ts, i + 1, "FROM")) {
+			return; // (count(1) over FROM t: an alias)
+		}
 		if (!window_names.built) {
 			window_names.built = true;
 			for (idx_t w = 0; w < ts.size(); w++) {
@@ -7146,7 +7367,12 @@ void StrictSparkSyntax(Tokens &ts) {
 			// a column alias list: AS x("a", ...)
 			if (!name && (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
 				auto k = enclosing(i);
-				name = k != DConstants::INVALID_INDEX && k >= 2 && IsWord(ts[k - 1]) && WordAt(ts, k - 2, "AS");
+				if (k != DConstants::INVALID_INDEX && k >= 2 &&
+				    (IsWord(ts[k - 1]) || ts[k - 1].type == TokenType::IDENTIFIER)) {
+					// (or (...) x("a", ...))
+					name = WordAt(ts, k - 2, "AS") || (OpAt(ts, k - 2, ")") && EndsOperand(ts, k - 1) &&
+					                                   (OpAt(ts, i + 1, ",") || OpAt(ts, i + 1, ")")));
+				}
 			}
 			// a function name: "f"(...)
 			// a function name, "f"(...) or "db".f(...): a quoted name for the first parse, so that the statement parses
@@ -9451,6 +9677,11 @@ idx_t RewritePivotValues(Tokens &ts, idx_t for_idx, idx_t end) {
 		return end;
 	}
 	auto list_end = SkipParens(ts, in_idx + 1); // after ')'
+	for (idx_t k = for_idx + 1; k < in_idx; k++) {
+		if (WordAt(ts, k, "TRUE") || WordAt(ts, k, "FALSE") || WordAt(ts, k, "NULL")) {
+			QuoteName(ts, k); // (the pivot column is a name)
+		}
+	}
 	bool multi = OpAt(ts, for_idx + 1, "(") && SkipParens(ts, for_idx + 1) == in_idx;
 	// the values, last first so earlier positions stay valid
 	auto values = SplitTopLevel(ts, in_idx + 2, list_end - 1);
@@ -9568,7 +9799,9 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 	if (strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
 		for (idx_t i = 0; i + 1 < tokens.size(); i++) {
-			if (IsWord(tokens[i], "ROW") && OpAt(tokens, i + 1, "(")) {
+			// (VALUES (1) row(a): an alias)
+			if (IsWord(tokens[i], "ROW") && OpAt(tokens, i + 1, "(") &&
+			    !(i > 0 && (EndsOperand(tokens, i - 1) || WordAt(tokens, i - 1, "AS")))) {
 				throw ParserException(QueryLocation(tokens[i].offset, tokens[i].text.size()),
 				                      "[UNRESOLVED_ROUTINE] Cannot resolve function `row`: Spark SQL does not support "
 				                      "ROW(...); use struct(...)");
