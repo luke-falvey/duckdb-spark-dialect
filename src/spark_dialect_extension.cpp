@@ -2,6 +2,7 @@
 #include "spark_files.hpp"
 #include "spark_hive.hpp"
 #include "spark_text_files.hpp"
+#include "spark_script.hpp"
 #include "spark_write.hpp"
 
 #include "duckdb/main/config.hpp"
@@ -82,6 +83,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterSparkTextFiles(loader);
 	RegisterSparkWrite(loader);
 	RegisterSparkHive(loader);
+	RegisterSparkScript(loader);
 	RegisterSparkMacros(loader);
 	FreezeSparkOverrides();
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());

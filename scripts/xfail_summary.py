@@ -221,19 +221,21 @@ def main():
               "dialect drops the row first, as a file whose row groups hold few values would.",
               "- Without ANSI, a RANGE frame whose bound (key plus offset) leaves the range of its integer type (live "
               "3.5.10): Spark wraps the bound, which empties or widens the frame of rows next to the type's extremes; "
-              "the dialect computes the bound without a wrap.",
+              "the dialect computes the bound without a wrap, so a row next to the extremes can have another frame.",
               "- `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT` followed by an INSERT in the same Spark session: Spark "
               "can still use the column's earlier default from its cached relation; the dialect uses the new one.",
               "- Two correlated `count(*)` relations of one LATERAL subquery (`t, LATERAL (SELECT c, d FROM (SELECT "
               "count(*) c ...) y, (SELECT count(*) d ...) z)`) fail with an internal error of DuckDB's "
               "projection_pullup optimizer rule, which stock DuckDB raises too.",
-              "- A lambda whose body reads the alias of a scalar subquery of the same select list, and a lambda over a "
-              "column of untyped NULLs that does not read its parameter (`transform(a, x -> 1)`; Spark: "
-              "DATATYPE_MISMATCH, the dialect: NULL).",
-              "- `levenshtein(a, b, NULL)` over an inline table: Spark's interpreted path answers -1 or 0, its generated "
-              "code (tables, `range()`) NULL; codegen-dependent (D7), the dialect answers NULL.",
-              "- `JOIN ... USING (id) WHERE b.id IN (SELECT ...)` where the alias `b` is also the name of a column of "
-              "both tables: Spark raises AMBIGUOUS_REFERENCE; the dialect resolves `b.id` and returns the rows.",
+              "- A lambda whose body reads the alias of a scalar subquery of the same select list. A higher-order function "
+              "over a column of untyped NULLs is an error in Spark (DATATYPE_MISMATCH) and in spark_strict; the lenient "
+              "dialect answers NULL.",
+              "- `ADD ARCHIVE` of an existing file raises UNSUPPORTED_FEATURE: Spark unpacks it for its executors.",
+              "- A script `TRANSFORM` starts one process for the whole input, where Spark starts one per partition: a "
+              "script that keeps state between rows (`wc -l`, `awk 'END ...'`) answers as Spark with one partition.",
+              "- A decimal sum next to one DISTINCT set follows Spark's sums per key (D10); after 10,240 rows below 10^25 "
+              "only values above that are still summed per key, so an overflow that Spark raises for a key of many "
+              "small values in a very large input is not raised.",
               "- A table's TIMESTAMP values written under one `spark.sql.session.timeZone` and read under another: the "
               "dialect stores the session's wall clock (docs/perf-log.md), so the wall clock stays and the instant "
               "moves, where Spark keeps the instant.",

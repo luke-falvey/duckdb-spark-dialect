@@ -90,11 +90,8 @@ RESET spark.task.cpus;
 
 SET spark.executor.memory=2g;
 
--- @xfail explain-set-setting Spark plans EXPLAIN of a SET / RESET of a setting (Execute SetCommand); the dialect raises a syntax error
 EXPLAIN SET a.b=1;
 
--- @xfail explain-set-setting Spark plans EXPLAIN of a SET / RESET of a setting (Execute SetCommand); the dialect raises a syntax error
 EXPLAIN RESET a.b;
 
--- @xfail explain-set-setting Spark plans EXPLAIN of a SET / RESET of a setting (Execute SetCommand); the dialect raises a syntax error
 EXPLAIN EXTENDED SET a.b=1;

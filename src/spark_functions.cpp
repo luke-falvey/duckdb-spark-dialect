@@ -2187,6 +2187,9 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 			}
 		}
 	}
+	if (SparkAnyClassFunction() && StringUtil::StartsWith(message, "Window function macro bodies must contain")) {
+		return "[CANNOT_LOAD_FUNCTION_CLASS] "; // f(x) OVER (...) of CREATE FUNCTION f AS 'class'
+	}
 	auto not_aggregate = message.find(" is not an aggregate function");
 	if (error.Type() == ExceptionType::CATALOG && not_aggregate != string::npos && not_aggregate > 0 &&
 	    message.find(' ') == not_aggregate) {
@@ -12647,18 +12650,27 @@ void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 				}
 				auto &bound = expr->Cast<BoundAggregateExpression>();
 				// a DISTINCT sum / avg is summed in the final, ungrouped aggregate (single-partition Spark; with
-				// more partitions its partial sums are grouped too). Next to one distinct column set without FILTER
-				// the class of the others depends on the data (a partial sum of one distinct key that overflows is
-				// the grouped class, a total that does not fit the ungrouped one): the sum of the distinct column
-				// itself (count(DISTINCT x), sum(x)) is taken as grouped, others as ungrouped.
-				bool grouped = false;
+				// more partitions its partial sums are grouped too). With Expand the others are summed in one
+				// group (the grouped variant); next to one distinct column set without FILTER they are summed per
+				// distinct key first (the keyed variant, given the distinct columns as more arguments).
 				if (!bound.IsDistinct() && !key_sets.empty()) {
-					grouped = expand || (bound.GetChildren().size() == 1 &&
-					                     same_set(bound.GetChildren(), key_sets[0]->GetChildren()));
+					if (expand) {
+						continue;
+					}
+					auto &keys = key_sets[0]->GetChildren();
+					vector<LogicalType> key_types;
+					for (auto &key : keys) {
+						key_types.push_back(key->GetReturnType());
+					}
+					if (bound.StateExportMode() == AggregateStateExportMode::NONE &&
+					    SparkKeyedDecimalAggregate(bound.FunctionMutable(), key_types, ansi)) {
+						for (auto &key : keys) {
+							bound.GetChildrenMutable().push_back(key->Copy());
+						}
+						continue;
+					}
 				}
-				if (!grouped) {
-					SparkUngroupedDecimalAggregate(bound.FunctionMutable(), ansi);
-				}
+				SparkUngroupedDecimalAggregate(bound.FunctionMutable(), ansi);
 			}
 		}
 	}
@@ -19124,6 +19136,20 @@ void UnusedUnionColumnsPlan(LogicalOperator &op, const unordered_set<idx_t> &ref
 
 void CartesianProductErrorKernel(DataChunk &args, ExpressionState &, Vector &) {
 	ThrowCartesianProduct(args.data[0].GetValue(0).ToString());
+}
+
+//! SELECT TRANSFORM over columns of an outer query (CheckAnalysis: an outer reference is allowed in no operator but a
+//! few; DuckDB would run the script once per outer row, and its operator has no end of the input then)
+void CorrelatedScriptError(const LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CorrelatedScriptError(*child);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_GET && !op.Cast<LogicalGet>().projected_input.empty() &&
+	    op.Cast<LogicalGet>().function.GetName() == Identifier("spark_script_transform")) {
+		throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED] "
+		                      "Unsupported subquery expression: Accessing outer query column is not allowed in this "
+		                      "location: ScriptTransformation.");
+	}
 }
 
 //! spark.sql.crossJoin.enabled=false (Spark's CheckCartesianProducts, an optimizer rule: raised when the query runs,
@@ -30007,6 +30033,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		                           }),
 		            rules.end());
 	}
+	CorrelatedScriptError(*plan);
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
 		CartesianProductErrorPlan(input.context, *plan);
 	}
@@ -35789,6 +35816,16 @@ static bool IsMapLookupMarker(const Expression &expr) {
 	return kernel && StringUtil::StartsWith(kernel->key, "spark_map_lookup_case(") && func.GetChildren().size() == 2;
 }
 
+//! A choice made in a Project or a grouping expression only (BindLevenshteinThreshold)
+static bool IsLocalProjectMarker(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto kernel = func.BindInfo() ? dynamic_cast<const SparkKernelData *>(func.BindInfo().get()) : nullptr;
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_local_project_case(") && func.GetChildren().size() == 2;
+}
+
 static bool IsNestedAliasMarker(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -36189,9 +36226,9 @@ static void ResolveNestedAliasMarkers(LogicalOperator &op, unique_ptr<Expression
 	}
 }
 
-static void ResolveMapLookupMarkersExpression(unique_ptr<Expression> &expr, bool local) {
+static void ResolveMapLookupMarkersExpression(unique_ptr<Expression> &expr, bool local, bool local_project) {
 	ExpressionIterator::EnumerateChildren(
-	    *expr, [&](unique_ptr<Expression> &child) { ResolveMapLookupMarkersExpression(child, local); });
+	    *expr, [&](unique_ptr<Expression> &child) { ResolveMapLookupMarkersExpression(child, local, local_project); });
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		// a higher-order function's lambda body: decided as its operator (transform(array(1), x -> map('a', x, 'a',
 		// id)['a']) returns rows over a table, live 3.5.10)
@@ -36199,14 +36236,16 @@ static void ResolveMapLookupMarkersExpression(unique_ptr<Expression> &expr, bool
 		if (info) {
 			if (auto lambda = dynamic_cast<ListLambdaBindData *>(info.get())) {
 				if (lambda->lambda_expr) {
-					ResolveMapLookupMarkersExpression(lambda->lambda_expr, local);
+					ResolveMapLookupMarkersExpression(lambda->lambda_expr, local, local_project);
 				}
 			}
 		}
 	}
-	if (!IsMapLookupMarker(*expr)) {
+	bool project_marker = IsLocalProjectMarker(*expr);
+	if (!project_marker && !IsMapLookupMarker(*expr)) {
 		return;
 	}
+	local = project_marker ? local_project : local;
 	auto alias = expr->GetAlias();
 	ExprP chosen = std::move(expr->Cast<BoundFunctionExpression>().GetChildrenMutable()[local ? 1 : 0]);
 	expr = std::move(chosen);
@@ -36249,11 +36288,17 @@ static void ResolveMapLookupMarkersPlan(ClientContext &context, LogicalOperator 
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < op.expressions.size(); i++) {
 			bool sort_key = sort_only->count(std::make_pair(idx_t(projection.table_index.index), i)) > 0;
-			ResolveMapLookupMarkersExpression(op.expressions[i], local && !sort_key);
+			ResolveMapLookupMarkersExpression(op.expressions[i], local && !sort_key, local && !sort_key);
 		}
 	} else {
+		if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && PushOverLocalData(*op.children[0])) {
+			for (auto &group : op.Cast<LogicalAggregate>().groups) {
+				ResolveMapLookupMarkersExpression(group, true, true);
+			}
+		}
+		bool project = local && op.type == LogicalOperatorType::LOGICAL_PROJECTION;
 		LogicalOperatorVisitor::EnumerateExpressions(
-		    op, [&](unique_ptr<Expression> *expr) { ResolveMapLookupMarkersExpression(*expr, local); });
+		    op, [&](unique_ptr<Expression> *expr) { ResolveMapLookupMarkersExpression(*expr, local, project); });
 	}
 	auto child_sort_only = SortOnlyColumns(op, parent);
 	for (auto &child : op.children) {
@@ -38638,6 +38683,42 @@ unique_ptr<FunctionData> GeneratorFieldBind(BindScalarFunctionInput &input) {
 	}
 	input.GetBoundFunction().SetReturnType(LogicalType::LIST(element));
 	return make_uniq<GeneratorFieldData>(field);
+}
+
+//! spark_script_line(delimiter, null text, inputs...) (BaseScriptTransformationExec.inputExpressionsWithoutSerde and
+//! processRowsWithoutSerde): an ARRAY, MAP or STRUCT as to_json writes it, any other value as its cast to STRING, a NULL
+//! as the null text, joined with the delimiter
+ExprP BindScriptLine(FunctionBindExpressionInput &input) {
+	Builder b(input.context);
+	auto delimiter = Arg(input, 0);
+	auto null_text = Arg(input, 1);
+	vector<ExprP> parts;
+	for (idx_t i = 2; i < input.children.size(); i++) {
+		auto value = Arg(input, i);
+		auto type = value->GetReturnType();
+		if ((type.IsNested() || StructType::IsStruct(type.id()))) {
+			auto format = b.Constant(Value("yyyy-MM-dd'T'HH:mm:ss.SSSXXX"));
+			vector<ExprP> args;
+			args.push_back(b.Spark("json_zoned", std::move(value), format->Copy()));
+			args.push_back(std::move(format));
+			auto ignore_nulls = SparkConfBool(input.context, "spark.sql.jsonGenerator.ignoreNullFields");
+			args.push_back(b.Constant(Value((ignore_nulls ? "" : "\x01") + string("yyyy-MM-dd"))));
+			value = b.Spark("to_json_impl", std::move(args));
+		} else {
+			value = ToSparkString(b, std::move(value));
+		}
+		if (i > 2) {
+			parts.push_back(delimiter->Copy());
+		}
+		vector<ExprP> choice;
+		choice.push_back(std::move(value));
+		choice.push_back(null_text->Copy());
+		parts.push_back(b.Coalesce(std::move(choice)));
+	}
+	if (parts.empty()) {
+		return b.Constant(Value(""));
+	}
+	return parts.size() == 1 ? std::move(parts[0]) : b.Call("concat", std::move(parts));
 }
 
 ScalarFunction GeneratorFunction(const string &name, vector<LogicalType> args, scalar_function_t kernel,
@@ -41083,6 +41164,19 @@ ExprP BindCollectionArg(FunctionBindExpressionInput &input) {
 	return collection;
 }
 
+//! typed_collection(x, 'function'): a higher-order function's collection; spark_strict rejects an untyped NULL (which has
+//! no element type for the lambda)
+ExprP BindTypedCollection(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "typed_collection", 2, 2);
+	auto collection = Arg(input, 0);
+	if (InStrictDialect(input.context) && IsNull(Normalize(collection->GetReturnType()))) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type mismatch: "
+		                      "Parameter 1 requires a collection type, however the argument has the type \"VOID\".",
+		                      ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString());
+	}
+	return collection;
+}
+
 ExprP BindFilterPredicate(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "filter_predicate", 1, 1);
 	auto predicate = Arg(input, 0);
@@ -42874,6 +42968,28 @@ ExprP BindArraySetNull(FunctionBindExpressionInput &input) {
 	auto local = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("spark_eval_discard"), std::move(discard));
 	Builder b(input.context);
 	return SparkLocalDataChoice(b, std::move(null_value), std::move(local));
+}
+
+//! levenshtein_threshold(t), levenshtein's third argument: a NULL one makes the call NULL, but the interpreted
+//! evaluation of a Project over VALUES data (ConvertToLocalRelation) reads it as 0 (Levenshtein.eval)
+static ExprP BindLevenshteinThreshold(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "levenshtein_threshold", 1, 1);
+	auto threshold = Arg(input, 0);
+	if (threshold->IsFoldable() || threshold->IsVolatile() || ContainsSubquery(*threshold)) {
+		return threshold;
+	}
+	Builder b(input.context);
+	vector<ExprP> values;
+	values.push_back(threshold->Copy());
+	values.push_back(b.Constant(Value::INTEGER(0)));
+	// (not in a Filter, whose predicate is generated code, but in the Project that computes a grouping expression)
+	ScalarFunction marker(Identifier("spark_local_project_case"), {LogicalType::INTEGER, LogicalType::INTEGER},
+	                      LogicalType::INTEGER, IdentityKernel);
+	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	vector<ExprP> choice;
+	choice.push_back(std::move(threshold));
+	choice.push_back(b.Coalesce(std::move(values)));
+	return b.Kernel(marker, std::move(choice));
 }
 
 static ExprP BindArrayWidenValue(FunctionBindExpressionInput &input) {
@@ -44985,6 +45101,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"unname_struct", BindUnnameStruct},
 	    {"array_widen", BindArrayWiden},
 	    {"array_set_null", BindArraySetNull},
+	    {"levenshtein_threshold", BindLevenshteinThreshold},
 	    {"map_zip_keys", BindMapZipKeys},
 	    {"nanvl_impl", BindMarkedConditional<BindNanvl>},
 	    {"width_bucket_impl", BindWidthBucket},
@@ -45046,6 +45163,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},
 	    {"collection_arg", BindCollectionArg},
+	    {"typed_collection", BindTypedCollection},
 	    {"null_test_operand", BindNullTestOperand},
 	    {"hof_null_guard", BindHofNullGuard},
 	    {"hof_result", BindHofResult},
@@ -45125,6 +45243,14 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"inline_outer_as_rows", BindInlineAsRows<true>},
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
+	{
+		// spark_script_line(delimiter, null text, inputs...): a row as SELECT TRANSFORM writes it to its script
+		ScalarFunction line(Identifier("spark_script_line"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
+		                    LogicalType::VARCHAR, NotExecutable, nullptr, nullptr, nullptr, LogicalType::ANY);
+		line.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		line.SetBindExpressionCallback(BindScriptLine);
+		loader.RegisterFunction(line);
+	}
 	loader.RegisterFunction(ScalarFunction(Identifier("spark_right"), {LogicalType::VARCHAR, LogicalType::INTEGER},
 	                                       LogicalType::VARCHAR, SparkRightKernel));
 	{

@@ -29,6 +29,7 @@ set(EXTENSION_SOURCES
     src/spark_csv.cpp
     src/spark_text_files.cpp
     src/spark_write.cpp
+    src/spark_script.cpp
     src/spark_hive.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})

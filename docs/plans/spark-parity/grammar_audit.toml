@@ -243,7 +243,6 @@ rule = "statement"
 alt = "setNamespaceLocation"
 sql = "ALTER DATABASE audit_db SET LOCATION '/tmp/spark_dialect_grammar_audit_loc'"
 pop = 1
-scope = "D1: file source (LOCATION)"
 case = false
 
 [[e]]
@@ -898,7 +897,6 @@ rule = "statement"
 alt = "createFunction"
 sql = "CREATE FUNCTION f1 AS 'org.example.MyUDF' USING JAR '/nonexistent/udf.jar'"
 pop = 2
-scope = "JVM UDF"
 
 [[e]]
 rule = "statement"
@@ -906,7 +904,6 @@ alt = "createFunction TEMPORARY"
 g4 = "#createFunction"
 sql = "CREATE TEMPORARY FUNCTION f2 AS 'org.example.MyUDF'"
 pop = 2
-scope = "JVM UDF"
 
 [[e]]
 rule = "statement"
@@ -1253,7 +1250,6 @@ g4 = "#manageResource"
 sql = "ADD JAR '/nonexistent/spark_dialect_audit.jar'"
 note = "Spark expert: SparkContext.addJar logs the FileNotFoundException and adds nothing (SparkContext.scala:2095-2107, via resources.scala:30-35); LIST JARS then lists nothing"
 pop = 2
-scope = "JVM UDF: ADD JAR"
 
 [[e]]
 rule = "statement"
@@ -1262,7 +1258,6 @@ g4 = "#manageResource"
 sql = "ADD FILE '/nonexistent/spark_dialect_audit.txt'"
 note = "Spark expert: SparkContext.addFile (SparkContext.scala:1750) raises Hadoop's FileNotFoundException unwrapped: no error class; an execution failure of the eagerly run command"
 pop = 1
-scope = "cluster: distributed files"
 
 [[e]]
 rule = "statement"
@@ -1270,7 +1265,6 @@ alt = "manageResource LIST JARS"
 g4 = "#manageResource"
 sql = "LIST JARS"
 pop = 1
-scope = "JVM UDF: ADD JAR"
 
 [[e]]
 rule = "statement"
@@ -1278,7 +1272,6 @@ alt = "manageResource LIST FILES"
 g4 = "#manageResource"
 sql = "LIST FILES"
 pop = 1
-scope = "cluster: distributed files"
 
 # ---------------------------------------------------------------- unsupportedHiveNativeCommands
 
@@ -1579,7 +1572,6 @@ alt = "transformQuerySpecification"
 sql = "SELECT TRANSFORM(a, b) USING 'cat' AS (x, y) FROM t"
 note = "Spark expert: runs without Hive as SparkScriptTransformationExec (SparkStrategies.scala:762-763), starting /bin/bash -c script (BaseScriptTransformationExec.scala:79-81)"
 pop = 1
-scope = "script TRANSFORM"
 
 [[e]]
 rule = "transformClause"
@@ -1587,7 +1579,6 @@ alt = "MAP ... USING"
 g4 = "kind=MAP setQuantifier? expressionSeq"
 sql = "FROM t MAP a, b USING 'cat' AS (x, y)"
 pop = 1
-scope = "script TRANSFORM"
 
 [[e]]
 rule = "transformClause"
@@ -1595,7 +1586,6 @@ alt = "REDUCE ... USING"
 g4 = "kind=REDUCE setQuantifier? expressionSeq"
 sql = "FROM t REDUCE a, b USING 'cat' AS (x, y)"
 pop = 1
-scope = "script TRANSFORM"
 
 [[e]]
 rule = "selectClause"

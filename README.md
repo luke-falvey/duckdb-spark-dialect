@@ -524,8 +524,14 @@ Spark truncates it, the dialect rounds it through a double (9.99999999999999999 
 
 - files of other formats than Parquet, CSV, JSON, text and binary files (see "Files");
 - Hive's metastore, and SerDes other than those of text, CSV and Parquet (see "Hive tables");
-- JVM UDFs (`CREATE FUNCTION ... USING JAR`, `ADD JAR`);
-- script `TRANSFORM`.
+- running JVM code: `CREATE FUNCTION f AS 'class' [USING JAR ...]` is recorded (`SHOW`, `DESCRIBE`, `REFRESH` and
+  `DROP FUNCTION` work) and a call of it raises `CANNOT_LOAD_FUNCTION_CLASS`; `ADD ARCHIVE` does not unpack an archive.
+
+Script `TRANSFORM` (also `MAP` and `REDUCE ... USING 'script'`) runs the script with `/bin/bash -c`, as Spark does without
+Hive, on Linux and macOS. So SQL text can run any shell command with the rights of the DuckDB process: do not run
+untrusted SQL without `SET enable_external_access = false`, which turns scripts and `ADD FILE | JAR` off. One process
+reads the whole input (Spark: one per partition). The files of `ADD FILE` are in the
+script's directory.
 
 `UPDATE`, `DELETE` and `MERGE INTO`, which Spark 3.5 rejects for session-catalog tables, raise Spark's error in
 `spark_strict` and run as DuckDB's in the lenient dialect.

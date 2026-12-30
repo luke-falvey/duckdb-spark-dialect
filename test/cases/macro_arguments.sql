@@ -47,7 +47,6 @@ SELECT levenshtein(NULL, 'a', 1), levenshtein('a', NULL, 1), levenshtein('a', 'b
 
 SELECT a, b, t, levenshtein(a, b, t) FROM VALUES ('kitten', 'sitting', 2), ('kitten', 'sitting', 5), (NULL, 'x', 1), ('ab', 'ba', 1) AS v(a, b, t);
 
--- @xfail levenshtein-null-threshold Spark's interpreted eval reads a NULL threshold as 0 (-1 here, the golden: a local relation is evaluated without codegen); codegen and the NullIntolerant folding give NULL, like the dialect
 SELECT a, b, t, levenshtein(a, b, t) FROM VALUES ('ab', 'ba', NULL), ('ab', 'ba', 1) AS v(a, b, t);
 
 SELECT levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(levenshtein(string(1), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1)), 'b', 1);

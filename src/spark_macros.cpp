@@ -104,7 +104,7 @@ const SparkMacro SPARK_MACROS[] = {
     // U+0000 in `to` deletes (TranslateKernel)
     {"translate", "(s, f, t) AS " S "translate_impl(s, f, t)"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
-                    "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
+                    "(a, b, t) AS " S "levenshtein_impl(a, b, " S "levenshtein_threshold(" S "as_int(t)))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
     // the substring first, as Spark evaluates it (locate_impl is instr with its arguments swapped)
     {"locate", "(sub, s) AS CAST(" S "locate_impl(" S "binary_collated(sub), " S "binary_collated(s)) AS INTEGER), "

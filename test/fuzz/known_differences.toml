@@ -28,16 +28,6 @@ Where both sides are evaluated and the value is out of range, both engines raise
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
 
 [[difference]]
-signature = "mismatch|levenshtein|null_vs_value"
-reason = """Spark 3.5.10 defect (plan-dependent, not a target): levenshtein(a, b, threshold) with a NULL threshold is NULL
-when Spark folds a literal NULL (Levenshtein is NullIntolerant, NullPropagation) and in generated code
-(genCodeWithThreshold null-checks it), but the interpreted eval (stringExpressions.scala:2201-2214) unboxes the NULL
-with asInstanceOf[Int] as 0, so where Spark evaluates rows without codegen (a VALUES inline table, ConvertToLocalRelation)
-the result is -1 (or 0 for equal strings). The dialect follows the codegen and literal answer, NULL (Spark expert,
-live 3.5.10)."""
-example = "SELECT levenshtein('kitten', 'sitting', x) FROM VALUES (CAST(NULL AS INT)), (2) AS t(x)"
-
-[[difference]]
 signature = "mismatch|*"
 sql = '(?i)(CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)|\bstring\(\s*(\w+\.)?bin\s*\))'
 reason = """A BINARY cast to STRING whose bytes are not valid UTF-8: Spark's UTF8String keeps the bytes, DuckDB's VARCHAR must

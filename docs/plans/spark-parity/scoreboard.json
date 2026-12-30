@@ -34,24 +34,22 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 17,
-      "ids": 4,
-      "cases": 74,
+      "entries": 5,
+      "ids": 3,
+      "cases": 8,
       "by_id": {
         "grammar-lenient-dml": 4,
-        "grammar-out-of-scope": 66,
         "join-keyword-alias": 1,
         "strict-double-quoted-relation": 3
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 37,
-      "ids": 17,
-      "cases": 111,
+      "entries": 33,
+      "ids": 16,
+      "cases": 78,
       "by_id": {
         "central-moment-partitions": 2,
-        "decimal-sum-distinct-one-distinct-plan": 33,
         "decimal-sum-distinct-partitions": 3,
         "duckdb-struct-duplicate-field-names": 2,
         "duckdb-zero-column-result": 2,
@@ -80,9 +78,9 @@
     }
   },
   "xfail": {
-    "entries": 56,
-    "ids": 23,
-    "cases": 187
+    "entries": 40,
+    "ids": 21,
+    "cases": 88
   },
   "run": {
     "spark": {
