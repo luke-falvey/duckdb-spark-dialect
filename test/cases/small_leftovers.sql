@@ -402,3 +402,67 @@ SELECT max(v) AS m, k + 1 AS k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAV
 SELECT count(DISTINCT v) AS c FROM VALUES (1, 2), (2, 4) t(k, v) HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = c);
 
 SELECT count(*) FILTER (WHERE k > 1) AS c FROM VALUES (1, 2), (2, 4) t(k, v) HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = c);
+
+SELECT window(DATE '2024-01-01', '5 minutes';
+
+SELECT window(DATE '2024-01-01', '5 minutes' is;
+
+SELECT window(DATE '2024-01-01', '5 minutes' FROM range(1);
+
+SELECT window(DATE '2024-01-01';
+
+SELECT session_window(DATE '2024-01-01', '5 minutes';
+
+SELECT abs(1;
+
+SELECT transform(array(1), x -> x;
+
+SELECT cast(1 AS int;
+
+SELECT trim(BOTH FROM 'a';
+
+SELECT position('a' IN 'b';
+
+SELECT extract(DAY FROM DATE '2024-01-01';
+
+SELECT array(1;
+
+SELECT struct(1 AS a;
+
+SELECT count(*;
+
+SELECT if(true, 1, 2;
+
+SELECT date_add(DAY, 1, DATE '2024-01-01';
+
+SELECT timestampadd(DAY, 1, DATE '2024-01-01';
+
+SELECT named_struct('a', 1;
+
+SELECT first(1 IGNORE NULLS;
+
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY 1;
+
+SELECT 1 IN (1, 2;
+
+SELECT (1;
+
+SELECT * FROM VALUES (1;
+
+SELECT * FROM (SELECT 1;
+
+SELECT sum(1) OVER (ORDER BY 1;
+
+SELECT * FROM range(3;
+
+SELECT TRANSFORM(1 USING 'cat';
+
+SELECT * FROM VALUES (1) LATERAL VIEW explode(array(1) t;
+
+SELECT map(1, 2;
+
+SELECT overlay('a' PLACING 'b' FROM 1;
+
+SELECT substring('a' FROM 1;
+
+SELECT try_cast(1 AS int;

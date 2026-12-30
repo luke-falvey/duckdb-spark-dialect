@@ -10414,7 +10414,7 @@ bool RewriteSelectWindow(Tokens &ts) {
 					continue;
 				}
 				if ((IsWord(ts[k], "window") || IsWord(ts[k], "session_window")) && OpAt(ts, k + 1, "(") &&
-				    !(k > 0 && OpAt(ts, k - 1, "."))) {
+				    ParensClose(ts, k + 1) && !(k > 0 && OpAt(ts, k - 1, "."))) {
 					RejectAfterOperand(ts, k);
 					string text;
 					for (idx_t m = k; m < SkipParens(ts, k + 1); m++) {
