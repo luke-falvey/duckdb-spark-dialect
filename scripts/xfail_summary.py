@@ -230,6 +230,8 @@ def main():
               "- A lambda whose body reads the alias of a scalar subquery of the same select list. A higher-order function "
               "over a column of untyped NULLs is an error in Spark (DATATYPE_MISMATCH) and in spark_strict; the lenient "
               "dialect answers NULL.",
+              "- A subquery in HAVING that reads an outer column that is neither grouped nor aggregated is an error in both, "
+              "with another MISSING_ATTRIBUTES subclass or MISSING_GROUP_BY in the dialect.",
               "- `ADD ARCHIVE` of an existing file raises UNSUPPORTED_FEATURE: Spark unpacks it for its executors.",
               "- A script `TRANSFORM` starts one process for the whole input, where Spark starts one per partition: a "
               "script that keeps state between rows (`wc -l`, `awk 'END ...'`) answers as Spark with one partition.",

@@ -36296,7 +36296,13 @@ static void ResolveMapLookupMarkersPlan(ClientContext &context, LogicalOperator 
 				ResolveMapLookupMarkersExpression(group, true, true);
 			}
 		}
-		bool project = local && op.type == LogicalOperatorType::LOGICAL_PROJECTION;
+		// (a SELECT without FROM is OneRowRelation, no LocalRelation: a NULL literal is propagated there)
+		reference<LogicalOperator> source(op);
+		while (source.get().type == LogicalOperatorType::LOGICAL_PROJECTION && !source.get().children.empty()) {
+			source = *source.get().children[0];
+		}
+		bool project = local && op.type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		               source.get().type != LogicalOperatorType::LOGICAL_DUMMY_SCAN;
 		LogicalOperatorVisitor::EnumerateExpressions(
 		    op, [&](unique_ptr<Expression> *expr) { ResolveMapLookupMarkersExpression(*expr, local, project); });
 	}
@@ -42975,7 +42981,9 @@ ExprP BindArraySetNull(FunctionBindExpressionInput &input) {
 static ExprP BindLevenshteinThreshold(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "levenshtein_threshold", 1, 1);
 	auto threshold = Arg(input, 0);
-	if (threshold->IsFoldable() || threshold->IsVolatile() || ContainsSubquery(*threshold)) {
+	bool null_threshold = threshold->IsFoldable() &&
+	                      ExpressionExecutor::EvaluateScalar(input.context, *threshold).IsNull();
+	if ((threshold->IsFoldable() && !null_threshold) || threshold->IsVolatile() || ContainsSubquery(*threshold)) {
 		return threshold;
 	}
 	Builder b(input.context);
@@ -42986,6 +42994,9 @@ static ExprP BindLevenshteinThreshold(FunctionBindExpressionInput &input) {
 	ScalarFunction marker(Identifier("spark_local_project_case"), {LogicalType::INTEGER, LogicalType::INTEGER},
 	                      LogicalType::INTEGER, IdentityKernel);
 	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	if (null_threshold) {
+		marker.SetVolatile(); // (else the binder folds the call over the constants before the plan is known)
+	}
 	vector<ExprP> choice;
 	choice.push_back(std::move(threshold));
 	choice.push_back(b.Coalesce(std::move(values)));

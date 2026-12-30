@@ -62,6 +62,7 @@ Trade-offs the dialect makes on purpose; no differential case covers them.
 - `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT` followed by an INSERT in the same Spark session: Spark can still use the column's earlier default from its cached relation; the dialect uses the new one.
 - Two correlated `count(*)` relations of one LATERAL subquery (`t, LATERAL (SELECT c, d FROM (SELECT count(*) c ...) y, (SELECT count(*) d ...) z)`) fail with an internal error of DuckDB's projection_pullup optimizer rule, which stock DuckDB raises too.
 - A lambda whose body reads the alias of a scalar subquery of the same select list. A higher-order function over a column of untyped NULLs is an error in Spark (DATATYPE_MISMATCH) and in spark_strict; the lenient dialect answers NULL.
+- A subquery in HAVING that reads an outer column that is neither grouped nor aggregated is an error in both, with another MISSING_ATTRIBUTES subclass or MISSING_GROUP_BY in the dialect.
 - `ADD ARCHIVE` of an existing file raises UNSUPPORTED_FEATURE: Spark unpacks it for its executors.
 - A script `TRANSFORM` starts one process for the whole input, where Spark starts one per partition: a script that keeps state between rows (`wc -l`, `awk 'END ...'`) answers as Spark with one partition.
 - A decimal sum next to one DISTINCT set follows Spark's sums per key (D10); after 10,240 rows below 10^25 only values above that are still summed per key, so an overflow that Spark raises for a key of many small values in a very large input is not raised.

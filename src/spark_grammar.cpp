@@ -1785,6 +1785,10 @@ void TypeNullCollections(const string &name, vector<ExprPtr *> args) {
 	    {"zip_with", false},  {"map_filter", true},     {"transform_keys", true},   {"transform_values", true},
 	    {"map_zip_with", true}};
 	auto entry = IS_MAP.find(name);
+	if (args.size() == 1 && name == "array_sort" && (*args[0])->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		*args[0] = SparkCall("typed_collection", std::move(*args[0]), ConstantExpression::String(name));
+		return;
+	}
 	if (args.size() >= 2 && (*args.back())->GetExpressionClass() == ExpressionClass::LAMBDA &&
 	    (entry != IS_MAP.end() || name == "aggregate" || name == "reduce" || name == "array_sort")) {
 		// (spark_strict: a column of untyped NULLs is rejected too)

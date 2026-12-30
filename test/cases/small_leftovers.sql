@@ -186,3 +186,219 @@ SELECT * FROM VALUES (1, array(1, 2)) t(x, r) LATERAL VIEW explode(r) order by x
 SELECT * FROM VALUES (1, array(1, 2)) t(x, r) LATERAL VIEW explode(r) f AS e LATERAL VIEW explode(r) join g;
 
 SELECT * FROM (SELECT * FROM VALUES (1, array(1, 2)) t(x, r) LATERAL VIEW explode(r) f AS e) q JOIN VALUES (1) u(y) ON y = e;
+
+SELECT levenshtein('kitten', 'sitting', CAST(NULL AS INT)) FROM VALUES (1) t(a);
+
+SELECT levenshtein('kitten', 'sitting', NULL) FROM VALUES (1) t(a);
+
+SELECT levenshtein('kitten', 'sitting', NULL);
+
+SELECT levenshtein('kitten', 'kitten', CAST(NULL AS INT)) FROM VALUES (1) t(a);
+
+SELECT levenshtein(a, 'sitting', CAST(NULL AS INT)) FROM VALUES ('b') t(a);
+
+SELECT levenshtein(a, 'sitting', NULL) FROM VALUES ('b') t(a);
+
+SELECT levenshtein('kitten', 'sitting', NULL), id FROM range(1);
+
+SELECT levenshtein(a, 'sitting', NULL) FROM VALUES ('b') t(a) WHERE a > 'a';
+
+SELECT levenshtein(a, 'sitting', NULL) FROM (SELECT concat(a, a) AS a FROM VALUES ('b') t(a));
+
+SELECT array_sort(NULL);
+
+SELECT array_sort(CAST(NULL AS ARRAY<INT>));
+
+SELECT array_sort(a) FROM VALUES (NULL), (array(2, 1)) t(a);
+
+SELECT a FROM VALUES ('b') t(a) WHERE levenshtein(a, 'sitting', NULL) IS NULL;
+
+SELECT levenshtein(a, 'sitting', NULL), count(*) FROM VALUES ('b') t(a) GROUP BY levenshtein(a, 'sitting', NULL);
+
+SELECT levenshtein(a, 'sitting', NULL) FROM VALUES ('b') t(a) GROUP BY a;
+
+SELECT max(levenshtein(a, 'sitting', NULL)) FROM VALUES ('b') t(a);
+
+SELECT levenshtein(a, 'sitting', NULL) AS x FROM VALUES ('b') t(a) ORDER BY x;
+
+SELECT levenshtein(a, 'sitting', 1 + NULL) FROM VALUES ('b') t(a);
+
+SELECT coalesce(levenshtein('a', 'b', NULL), 9) FROM VALUES (1) t(a) JOIN VALUES (1) u(b);
+
+SELECT levenshtein(a, 'sitting', NULL) FROM (SELECT 'b' AS a);
+
+SELECT levenshtein(a, 'sitting', t) FROM (SELECT 'b' AS a, CAST(NULL AS INT) AS t);
+
+SELECT levenshtein(a, 'sitting', t) FROM VALUES ('b', CAST(NULL AS INT)) q(a, t);
+
+SELECT levenshtein(a, 'b', NULL) FROM VALUES ('b') t(a) LIMIT 1;
+
+SELECT levenshtein(a, 'c', NULL) FROM VALUES ('b') t(a) UNION ALL SELECT levenshtein('a', 'b', NULL);
+
+SELECT transform(a, x -> 1) FROM VALUES (array()), (NULL) t(a);
+
+SELECT transform(a, x -> 1) FROM VALUES (array(1)), (NULL) t(a);
+
+SELECT transform(a, x -> x) FROM VALUES (NULL) t(a);
+
+SELECT transform(a.b, x -> 1) FROM VALUES (named_struct('b', NULL)) t(a);
+
+SELECT aggregate(a, 0, (s, x) -> s) FROM VALUES (NULL) t(a);
+
+SELECT zip_with(a, array(1), (x, y) -> y) FROM VALUES (NULL) t(a);
+
+SELECT zip_with(array(1), a, (x, y) -> x) FROM VALUES (NULL) t(a);
+
+SELECT array_sort(a, (x, y) -> 0) FROM VALUES (NULL) t(a);
+
+SELECT array_sort(a) FROM VALUES (NULL) t(a);
+
+SELECT filter(a, x -> true), exists(a, x -> true), forall(a, x -> true) FROM VALUES (NULL) t(a);
+
+SELECT map_filter(a, (k, v) -> true) FROM VALUES (NULL) t(a);
+
+SELECT transform_keys(m, (k, v) -> k + 1) FROM VALUES (map(1, 2)) t(m);
+
+SELECT transform(arr, x -> x + 1) FROM VALUES (array(1, 2)) t(arr) GROUP BY arr;
+
+SELECT transform(arr, x -> x + 1) AS q FROM VALUES (array(1, 2)) t(arr) ORDER BY transform(arr, x -> x + 1);
+
+SELECT k, max(v) AS m FROM VALUES (1, 2), (1, 3), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (3) u(z) WHERE z = m);
+
+SELECT k, max(v) AS m FROM VALUES (1, 2), (1, 3), (2, 4) t(k, v) GROUP BY k HAVING m IN (SELECT z FROM VALUES (3) u(z));
+
+SELECT k, max(v) + 1 AS m FROM VALUES (1, 2), (1, 3), (2, 4) t(k, v) GROUP BY k HAVING m > (SELECT min(z) FROM VALUES (4) u(z));
+
+SELECT k, max(v) AS z FROM VALUES (1, 2), (1, 3), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (3) u(z) WHERE z = 3);
+
+SELECT k AS kk, count(*) AS c FROM VALUES (1, 2), (1, 3), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1) u(z) WHERE z = kk);
+
+SELECT a.id FROM VALUES (1), (2) a(id) JOIN VALUES (1), (2) b(id) USING (id) WHERE b.id IN (SELECT 1);
+
+SELECT a.id FROM VALUES (1), (2) a(id) LEFT JOIN VALUES (1) b(id) USING (id) WHERE b.id IN (SELECT 1) OR b.id IS NULL;
+
+SELECT id FROM VALUES (1), (2) a(id) LEFT JOIN VALUES (1) b(id) USING (id) WHERE b.id NOT IN (SELECT 2);
+
+SELECT id FROM VALUES (1), (2) a(id) FULL JOIN VALUES (1), (3) b(id) USING (id) WHERE a.id IN (SELECT b.id) ORDER BY id;
+
+SELECT CASE WHEN a > 0 THEN 1 ELSE 1 END, CASE WHEN 1/0 > 0 THEN a ELSE a END FROM VALUES (1) t(a);
+
+SELECT CASE WHEN a > 0 THEN a IN (SELECT 1) END FROM VALUES (1), (-1) t(a);
+
+SELECT IF(a > 0, a IN (SELECT 1), a IN (SELECT 1)) AS r, a FROM VALUES (1), (-1), (NULL) t(a) ORDER BY a;
+
+SELECT sum(id) OVER (W ROWS 1 PRECEDING), sum(id) OVER w FROM range(4) WINDOW w AS (ORDER BY id), W AS (ORDER BY id DESC);
+
+SELECT id AS window, sum(id) OVER w FROM range(4) WINDOW w AS (ORDER BY id), W AS (ORDER BY id DESC);
+
+SELECT sum(id) OVER w AS w, max(id) OVER W AS W FROM range(4) WINDOW w AS (ORDER BY id), W AS (ORDER BY id DESC);
+
+SELECT sum(id) OVER `W` FROM range(4) WINDOW `w` AS (ORDER BY id), `W` AS (ORDER BY id DESC);
+
+SELECT (SELECT max(s) FROM (SELECT sum(id) OVER W AS s FROM range(4) WINDOW w AS (ORDER BY id), W AS (ORDER BY id DESC)));
+
+SELECT x, sum(x) OVER W FROM VALUES (1), (2) t(x) WINDOW w AS (ORDER BY x) UNION ALL SELECT x, sum(x) OVER W FROM VALUES (1), (2) t(x) WINDOW w AS (ORDER BY x), W AS (ORDER BY x DESC);
+
+SELECT sum(DISTINCT a), sum(CAST(b AS DECIMAL(38, 0))), avg(CAST(b AS DECIMAL(38, 2))) FROM VALUES (1, 1), (1, 2), (2, NULL) t(a, b);
+
+SELECT count(DISTINCT a), sum(CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0))) FROM VALUES (1), (2) t(a);
+
+SELECT levenshtein('kitten', 'sitting', CAST(NULL AS INT)), levenshtein(a, b, 2) FROM VALUES ('ab', 'cd'), ('ab', 'cde') t(a, b);
+
+SELECT sum(id) OVER w3 FROM range(3) WINDOW w AS (ORDER BY id), w2 AS w, w3 AS w2;
+
+SELECT sum(id) OVER w2 FROM range(3) WINDOW w2 AS w, w AS (ORDER BY id);
+
+SELECT sum(id) OVER w2 FROM range(3) WINDOW w AS (ORDER BY id), w2 AS (w);
+
+SELECT sum(id) OVER w3 FROM range(3) WINDOW w AS (ORDER BY id), w2 AS (w), w3 AS (w2);
+
+SELECT 1 FROM range(3) WINDOW w AS (ORDER BY id), w2 AS nope;
+
+SELECT sum(id) OVER w3 FROM range(3) WINDOW w AS (ORDER BY id), W AS w, w3 AS W;
+
+SELECT sum(id) OVER W FROM range(3) WINDOW w AS (ORDER BY id), W AS w;
+
+SELECT window(window(DATE '2024-01-01', ));
+
+SELECT window(DATE '2024-01-01', );
+
+SELECT abs(1, );
+
+SELECT 'ab' IN ('ab', any('ab', ''));
+
+SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 PRECEDING) FROM range(5);
+
+SELECT sum(id) OVER (ORDER BY id RANGE BETWEEN 2 PRECEDING AND 3 PRECEDING) FROM range(5);
+
+SELECT median(rows), percentile(rows, 0.25), percentile(rows, array(0.5, 1.0)) FROM VALUES (INTERVAL '1' MONTH), (INTERVAL '10' MONTH), (INTERVAL '2-3' YEAR TO MONTH) long(rows);
+
+SELECT k, max(v) AS m FROM VALUES (1, 2), (1, 3), (2, 4) t(k, v) GROUP BY k HAVING 3 = (SELECT sum(c) FROM (SELECT z AS c FROM VALUES (1), (2) u(z) WHERE z <= k UNION ALL SELECT z FROM VALUES (1), (2) u(z) WHERE z > k));
+
+SELECT k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = (SELECT max(w) FROM VALUES (1), (2) x(w) WHERE w = k));
+
+SELECT k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT z FROM VALUES (1), (5) u(z) GROUP BY z HAVING z = k);
+
+SELECT k AS z FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT z FROM VALUES (1), (5) u(z) GROUP BY z HAVING z = 5);
+
+SELECT K FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (WITH c AS (SELECT 1 AS z) SELECT z FROM c WHERE z = k);
+
+SELECT k AS q FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1) u(z) JOIN VALUES (2) w(y) ON z = k AND y > z);
+
+SELECT k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING k IN (SELECT z FROM VALUES (1), (2) u(z) WHERE z >= k) ORDER BY k;
+
+SELECT k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING k IN (SELECT k FROM VALUES (1), (5) u(k)) ORDER BY k;
+
+SELECT k, count(*) AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING (SELECT max(z) FROM VALUES (1), (5) u(z) WHERE z > c) > k;
+
+SELECT t.k FROM VALUES (1, 2), (2, 4) t(k, v) JOIN VALUES (1) s(k) ON t.k = s.k GROUP BY t.k HAVING EXISTS (SELECT 1 FROM VALUES (1) u(z) WHERE z = t.k);
+
+SELECT k FROM (SELECT 1 AS k) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1) u(z) WHERE z = k);
+
+SELECT k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (WITH c AS (SELECT 1 AS z) SELECT z FROM c WHERE z = k);
+
+SELECT K FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT z FROM VALUES (1) c(z) WHERE z = k);
+
+SELECT K FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT z FROM VALUES (1) c(z) WHERE z = K);
+
+WITH c AS (SELECT 1 AS z) SELECT K FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT z FROM c WHERE z = k);
+
+SELECT k, count(*) AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = c);
+
+SELECT k, count(1) + 1 AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = c);
+
+SELECT k, sum(1) AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = c);
+
+SELECT k, count(v) AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = c);
+
+SELECT k, 1 AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = c);
+
+SELECT k + 1 AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = c);
+
+SELECT k + 1 AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k + 1 HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = c);
+
+SELECT k, max(v) + 1 AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (3), (5) u(z) WHERE z = c);
+
+SELECT k, max(v) + k AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (3), (5) u(z) WHERE z = c);
+
+SELECT 1 AS c FROM VALUES (1, 2), (2, 4) t(k, v) HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = c);
+
+SELECT k AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY c HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = c);
+
+SELECT k + 1 AS c FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY c HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = c);
+
+SELECT count(*) AS c FROM VALUES (1, 2), (2, 4) t(k, v) HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = c);
+
+SELECT max(v) AS k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = k);
+
+SELECT max(v) AS v FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING v = 2;
+
+SELECT k + 1 AS k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = k);
+
+SELECT count(*) AS c, sum(1) AS s FROM VALUES (1, 2), (NULL, 4) t(k, v) HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = c AND z = s);
+
+SELECT max(v) AS m, k + 1 AS k FROM VALUES (1, 2), (2, 4) t(k, v) GROUP BY k HAVING m IN (SELECT z FROM VALUES (2), (4) u(z) WHERE z = 2 * k);
+
+SELECT count(DISTINCT v) AS c FROM VALUES (1, 2), (2, 4) t(k, v) HAVING EXISTS (SELECT 1 FROM VALUES (2), (5) u(z) WHERE z = c);
+
+SELECT count(*) FILTER (WHERE k > 1) AS c FROM VALUES (1, 2), (2, 4) t(k, v) HAVING EXISTS (SELECT 1 FROM VALUES (1), (5) u(z) WHERE z = c);
