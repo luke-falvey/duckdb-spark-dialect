@@ -10973,7 +10973,9 @@ private:
 				j = SkipParens(ts, j) - 1;
 				continue;
 			}
-			bool name = ts[j].type == TokenType::IDENTIFIER && !OPERATORS.count(StringUtil::Upper(ts[j].text));
+			bool name = (ts[j].type == TokenType::IDENTIFIER ||
+			             (j > list && ts[j].type == TokenType::KEYWORD && ts[j - 1].type == TokenType::IDENTIFIER)) &&
+			            !OPERATORS.count(StringUtil::Upper(ts[j].text));
 			bool after = j > list && (OpAt(ts, j - 1, ")") || OpAt(ts, j - 1, "]") ||
 			                          ts[j - 1].type == TokenType::NUMBER_LITERAL ||
 			                          ts[j - 1].type == TokenType::STRING_LITERAL ||
@@ -11252,6 +11254,16 @@ private:
 			           WordAt(ts, i, "SORT") || WordAt(ts, i, "LIMIT") || WordAt(ts, i, "OFFSET") || WordAt(ts, i, "UNION") ||
 			           WordAt(ts, i, "EXCEPT") || WordAt(ts, i, "MINUS") || WordAt(ts, i, "INTERSECT") || starts_body(i)) {
 				break;
+			}
+		}
+		for (idx_t k = tail; k < i; k++) {
+			// (a clause without its body, which DuckDB's parser reads as none)
+			if ((WordAt(ts, k, "FROM") || WordAt(ts, k, "WHERE")) &&
+			    (k + 1 == i || (WordAt(ts, k, "FROM") && WordAt(ts, k + 1, "WHERE")))) {
+				SyntaxError(k + 1);
+			}
+			if (OpAt(ts, k, "(")) {
+				k = SkipParens(ts, k) - 1;
 			}
 		}
 		// FROM ... SELECT TRANSFORM ...: the FROM before it, after which other bodies can come

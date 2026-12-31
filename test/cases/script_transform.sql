@@ -278,3 +278,31 @@ FROM st_a INSERT INTO st_b SELECT TRANSFORM(a + 20, b) USING 'cat' AS (a INT, b 
 SELECT * FROM st_b ORDER BY a, b;
 
 SELECT * FROM st_c ORDER BY a, b;
+
+SELECT TRANSFORM(a partition, b) USING 'cat' AS (x, y) FROM VALUES (1, 2) t(a, b);
+
+SELECT TRANSFORM(a AS partition, b) USING 'cat' AS (x, y) FROM VALUES (1, 2) t(a, b);
+
+SELECT TRANSFORM(a c, b) USING 'cat' AS (x, y) FROM VALUES (1, 2) t(a, b);
+
+SELECT TRANSFORM(1) USING 'cat' AS (x INT) FROM;
+
+SELECT TRANSFORM(1) USING 'cat' AS (x INT) WHERE;
+
+SELECT TRANSFORM(1) USING 'cat' AS (x INT) FROM VALUES (1) t(a) WHERE;
+
+SELECT TRANSFORM(1) USING 'cat' AS (x INT) foo;
+
+SELECT TRANSFORM() USING 'cat';
+
+SELECT TRANSFORM(1,) USING 'cat';
+
+SELECT TRANSFORM(*) USING 'cat' AS (x, y) FROM VALUES (1, 2) t(a, b);
+
+SELECT TRANSFORM(1) USING 'cat' AS (x INT) FROM VALUES (1) t(a) GROUP BY;
+
+SELECT TRANSFORM(a IS NULL, NOT b, CASE a WHEN 1 THEN 2 END, a BETWEEN 1 AND 2, a IN (1), a DIV 2, INTERVAL 1 DAY, DATE '2024-01-01', a = b, current_date IS NULL, a IS DISTINCT FROM b) USING 'cat' FROM VALUES (1, true) t(a, b);
+
+SELECT TRANSFORM(a IS NULL, NOT c, CASE a WHEN 1 THEN 2 END, a BETWEEN 1 AND 2, a IN (1), a DIV 2, DATE '2024-01-01', a = b, a IS DISTINCT FROM b, s COLLATE x) USING 'cat' FROM VALUES (1, 2, true, 'q') t(a, b, c, s);
+
+SELECT TRANSFORM(a IS NULL, NOT c, CASE a WHEN 1 THEN 2 END, a BETWEEN 1 AND 2, a IN (1), a DIV 2, DATE '2024-01-01', a = b, a IS DISTINCT FROM b, a IS NOT NULL AND c OR c, s RLIKE 'q', s NOT LIKE 'x' ESCAPE '/') USING 'cat' FROM VALUES (1, 2, true, 'q') t(a, b, c, s);
