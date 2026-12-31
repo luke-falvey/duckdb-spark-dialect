@@ -36081,7 +36081,8 @@ static unordered_map<idx_t, LogicalOperator *> *size_cte_definitions = nullptr;
 //! CollapseProject, ApplyCharTypePadding.scala; live: SELECT id, size(map(ch, 3L)) FROM t raises NULL_MAP_KEY,
 //! GROUP BY g ... sum(size(map(ch, 3L))) does not, SELECT size(map(s, 0)) FROM (SELECT max(s) s FROM t GROUP BY id)
 //! raises)
-static bool SizeOperandAttribute(LogicalOperator &projection, const BoundColumnRefExpression &ref, bool ansi) {
+static bool SizeOperandAttribute(LogicalOperator &projection, const BoundColumnRefExpression &ref, bool ansi,
+                                 bool char_padding) {
 	auto key = ref.Binding();
 	idx_t count = 0;
 	// (the references Spark's Project has: a marker's copies are one: the size it keeps, a lookup's CaseKeyWhen)
@@ -36187,7 +36188,7 @@ static bool SizeOperandAttribute(LogicalOperator &projection, const BoundColumnR
 		if (node->type == LogicalOperatorType::LOGICAL_GET) {
 			// (the scan's CHAR(n) padding Project, collapsed into a projection that reads the column once)
 			auto &type = ref.GetReturnType();
-			bool char_n = SparkCharLength(type) >= 0;
+			bool char_n = char_padding && SparkCharLength(type) >= 0;
 			return !(char_n && count == 1);
 		}
 		return true;
@@ -36198,9 +36199,10 @@ static bool SizeOperandAttribute(LogicalOperator &projection, const BoundColumnR
 //! spark_nested_alias_size(<pair count>, <size>, <ansi>, <operand columns>...): the count where every operand column is
 //! an attribute when ConstantFolding runs (`aliased`: the struct columns NestedColumnAliasing makes attributes there)
 static void ResolveNestedAliasMarkers(LogicalOperator &op, unique_ptr<Expression> &expr,
-                                      const set<pair<idx_t, idx_t>> &aliased, bool local) {
-	ExpressionIterator::EnumerateChildren(
-	    *expr, [&](unique_ptr<Expression> &child) { ResolveNestedAliasMarkers(op, child, aliased, local); });
+                                      const set<pair<idx_t, idx_t>> &aliased, bool local, bool char_padding) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		ResolveNestedAliasMarkers(op, child, aliased, local, char_padding);
+	});
 	if (!IsNestedAliasMarker(*expr)) {
 		return;
 	}
@@ -36215,7 +36217,7 @@ static void ResolveNestedAliasMarkers(LogicalOperator &op, unique_ptr<Expression
 			                                     column->Binding().column_index.GetIndex())) > 0;
 		} else if (core.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 		           op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-			count = SizeOperandAttribute(op, core.Cast<BoundColumnRefExpression>(), ansi);
+			count = SizeOperandAttribute(op, core.Cast<BoundColumnRefExpression>(), ansi, char_padding);
 		}
 	}
 	auto alias = expr->GetAlias();
@@ -36280,8 +36282,11 @@ static void ResolveMapLookupMarkersPlan(ClientContext &context, LogicalOperator 
 				LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { read.push_back(expr->get()); });
 				aliased = AliasableStructColumns(read);
 			}
-			LogicalOperatorVisitor::EnumerateExpressions(
-			    op, [&](unique_ptr<Expression> *expr) { ResolveNestedAliasMarkers(op, *expr, aliased, local); });
+			// (charVarcharAsString: a CHAR(n) column is a STRING, read without padding)
+			bool char_padding = !SparkConfBool(context, "spark.sql.legacy.charVarcharAsString");
+			LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+				ResolveNestedAliasMarkers(op, *expr, aliased, local, char_padding);
+			});
 		}
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && sort_only) {

@@ -279,7 +279,7 @@ example = "SELECT ti FROM VALUES (true, CAST(-128 AS TINYINT), CAST(NULL AS DECI
 
 [[difference]]
 signature = "duck_error|*"
-sql = '''(?is)^\s*SELECT\s+(?:-?\d+(?:\.\d+)?[LDYS]?|true|false|NULL|'[^']*')(?:\s+AS\s+\w+)?(?:\s*,\s*(?:-?\d+(?:\.\d+)?[LDYS]?|true|false|NULL|'[^']*')(?:\s+AS\s+\w+)?)*(?:\s+FROM\s+(?:\w+|VALUES\b[^()]*\([^()]*\)[^()]*?)(?:\s+(?:AS\s+)?\w+(?:\([^()]*\))?)?)?\s+(?:INTERSECT|EXCEPT|MINUS)(?:\s+DISTINCT)?\s+SELECT\b'''
+sql = '''(?is)^\s*SELECT\s+(?:-?\d+(?:\.\d+)?[LDYS]?|true|false|NULL|CAST\(NULL AS \w+\)|'[^']*')(?:\s+AS\s+\w+)?(?:\s*,\s*(?:-?\d+(?:\.\d+)?[LDYS]?|true|false|NULL|CAST\(NULL AS \w+\)|'[^']*')(?:\s+AS\s+\w+)?)*(?:\s+FROM\s+(?:\w+|VALUES\b[^()]*\([^()]*\)[^()]*?)(?:\s+(?:AS\s+)?\w+(?:\([^()]*\))?)?)?\s+(?:INTERSECT|EXCEPT|MINUS)(?:\s+DISTINCT)?\s+SELECT\b'''
 reason = """Not reproducible in Spark: an error on the right side of INTERSECT / EXCEPT [DISTINCT] whose left side selects only
 literals depends on the right side's row order. Spark rewrites the operation to a LeftSemi (INTERSECT) or LeftAnti
 (EXCEPT, MINUS) join (the left side may also have no FROM); FoldablePropagation turns the join condition into one on the right side alone (1.0 <=> pow(...)),
