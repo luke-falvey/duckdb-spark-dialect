@@ -363,3 +363,22 @@ raising where Spark succeeds. Masking risk (accepted by the coordinator): Spark'
 "long overflow" message, which the dialect keeps, so a genuine over-raise elsewhere in a statement with sum( is
 covered too; the signature cannot tell where the overflow came from."""
 example = "SELECT sum(v) FROM VALUES (9223372036854775807L), (1L), (-1L) AS t(v)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '''(?i)\b(var_pop|var_samp|variance|stddev_pop|stddev_samp|stddev|std)\s*\((?:(?!\bFROM\b).)*\bxxhash64\s*\('''
+reason = """Plan-dependent (tables fuzz seed 7006): a variance or standard deviation of a 64-bit hash plus a small number. The
+values are near 10^18, where neighbouring doubles are 128 to 1024 apart, so the result is the rounding of the inputs and
+follows Spark's partition layout (live 3.5.10, the example's rows: 416.0 in one partition, 369.5
+under REPARTITION(3), 161.9 under REPARTITION(5); exact 119.3)."""
+example = "SELECT stddev_pop(x + xxhash64(0)) FROM (SELECT /*+ REPARTITION(3) */ * FROM VALUES (10), (200), (90), (300), (33), (365), (128), (77) AS v(x))"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)\barray\s*\(\s*\)\s*\['
+conf = { "spark.sql.ansi.enabled" = "true" }
+reason = """An element of the empty literal array() under ANSI (tables fuzz seed 7006). Spark raises INVALID_ARRAY_INDEX for
+any index, except inside a CASE branch, where the call is NULL. The value has no type and no row, and Spark declares it
+never NULL; a function that DuckDB evaluates as a macro (find_in_set, split_part, array_position) then takes its answer
+for "not found" (0, or the whole text) where Spark raises or gives NULL."""
+example = "SELECT CASE WHEN b THEN find_in_set(s, array()[1]) END FROM VALUES ('a', true), ('b', false) AS t(s, b)"
