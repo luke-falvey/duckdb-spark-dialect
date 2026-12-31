@@ -500,13 +500,13 @@ INSERT INTO dcx_a8 (j) VALUES (1);
 
 INSERT INTO dcx_a8 VALUES (2, DEFAULT);
 
-SELECT * FROM dcx_a8 ORDER BY j;
+SELECT j, m = date_add(current_date(), 1) AS tomorrow FROM dcx_a8 ORDER BY j;
 
 INSERT INTO dcx_a9 (j) VALUES (1);
 
 INSERT INTO dcx_a9 VALUES (2, DEFAULT);
 
-SELECT * FROM dcx_a9 ORDER BY j;
+SELECT j, m = date_add(current_date(), 1) AS tomorrow FROM dcx_a9 ORDER BY j;
 
 INSERT INTO dcx_b1 (j) VALUES (1);
 

@@ -147,54 +147,12 @@ config = ""
 cases = [34]
 
 [[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__transform.sql"
-config = ""
-cases = ["4-21", "23-40", 42, 44, "50-52"]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__udaf__udaf.sql"
-config = ""
-cases = [2, 5]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__udf__udf-udaf.sql"
-config = ""
-cases = [2, 5]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as recorded in the audit (docs/plans/spark-parity/grammar_audit.md)"
-file = "grammar_audit.sql"
-config = ""
-cases = [132, 182, "184-185", "226-228"]
-
-[[xfail]]
 id = "grammar-lenient-dml"
 reason = "the lenient dialect runs UPDATE / MERGE INTO on a session-catalog table, which Spark 3.5 rejects (UNSUPPORTED_FEATURE.TABLE_OPERATION / _LEGACY_ERROR_TEMP_2096, cases 13-15, recorded live): the later reads see the updated rows (3 where Spark has 1). Lenient keeps DuckDB's DML by plan decision D1; spark_strict raises Spark's errors and passes"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 dialects = ["spark"]
 cases = ["16-19"]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "fails only because an earlier out-of-scope statement of the file was rejected (CREATE FUNCTION of a JVM class, which DESCRIBE FUNCTION then describes); owner: phase 5, D1"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [72]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [60, 71]
 
 [[xfail]]
 id = "histogram-numeric-partitions"
@@ -232,13 +190,6 @@ config = "ansi.enabled=true"
 cases = [12520]
 
 [[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "grammar_audit.sql"
-config = ""
-cases = [151]
-
-[[xfail]]
 id = "central-moment-partitions"
 reason = "partition-dependent (Spark expert, live 3.5.10): var_pop / var_samp / stddev follow CentralMomentAgg, whose last digits depend on the split: local[2] scans these 4 VALUES rows as two 2-row partitions and merges to exactly 2.5 (the golden); local[1] and local[4] give 2.5000000049670534. Equal only for one partitioning, not a property of Spark (plan section 6). The dialect's 2.5000000055879354 matches no Spark partitioning: its update does not follow CentralMomentAgg's sequential one either (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
@@ -246,40 +197,11 @@ config = "ansi.enabled=true"
 cases = [34]
 
 [[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__udaf__udaf.sql"
-config = ""
-cases = ["7-8"]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__udf__udf-udaf.sql"
-config = ""
-cases = ["7-8"]
-
-[[xfail]]
 id = "histogram-numeric-partitions"
 reason = "depends on Spark's partition layout: NumericHistogram.add merges an equal value into its bin within a partition (NumericHistogram.java:235-236), but merge() of partial histograms only trims when over nbins (:157-198), so equal values from different partitions stay separate bins; VALUES is split into min(rows, defaultParallelism) partitions (LocalTableScanExec.scala:52-54). local[1] gives the dialect's merged bins."
 file = "spark_corpus__group-by.sql"
 config = ""
 cases = [67]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [74]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [133, 183]
 
 [[xfail]]
 id = "strict-double-quoted-relation"
@@ -314,14 +236,6 @@ dialects = ["spark_strict"]
 cases = [17]
 
 [[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__udaf__udaf.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["3-4", 6]
-
-[[xfail]]
 id = "duckdb-zero-column-result"
 reason = "a quoted regex column name that matches no column (spark.sql.parser.quotedRegexColumnNames=true, `(e|f)`): Spark selects zero columns (an empty schema, one empty row per input row; Spark expert, live 3.5.10), DuckDB has no result without columns (src/planner/binder/expression/bind_star_expression.cpp, Binder::ExpandStarExpression: a star or COLUMNS that expands to no column raises \"resulted in an empty set of columns\", and a SELECT list cannot be empty): upstream U16 (docs/plans/spark-parity/upstream_drafts.md)"
 file = "spark_corpus__query_regex_column.sql"
@@ -349,38 +263,6 @@ reason = "a struct field named `` (struct(1 AS ``)): Spark's type is struct<:int
 file = "empty_names.sql"
 config = ""
 cases = [8]
-
-[[xfail]]
-id = "decimal-sum-distinct-one-distinct-plan"
-reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
-file = "ansi__values_exact_ansi.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["220-221"]
-
-[[xfail]]
-id = "decimal-sum-distinct-one-distinct-plan"
-reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
-file = "decimal_sum_beside_distinct.sql"
-config = ""
-dialects = ["spark", "spark_strict"]
-cases = [1, "3-4", 8, 10, "12-14", 16, 18]
-
-[[xfail]]
-id = "decimal-sum-distinct-one-distinct-plan"
-reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
-file = "ansi__decimal_sum_beside_distinct_ansi.sql"
-config = ""
-dialects = ["spark"]
-cases = ["3-4", 8, 10, "12-14", 16, 18]
-
-[[xfail]]
-id = "decimal-sum-distinct-one-distinct-plan"
-reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
-file = "ansi__decimal_sum_beside_distinct_ansi.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [1, "3-4", 8, 10, "12-18"]
 
 [[xfail]]
 id = "plan-dependent-join-deferral"

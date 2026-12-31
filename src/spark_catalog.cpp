@@ -52,6 +52,10 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -832,6 +836,8 @@ static void CheckExistingEntries(ClientContext &context, LogicalOperator &plan) 
 			bool found = false;
 			if (entry) {
 				entry->Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &) { found = true; });
+				entry->Scan(context, CatalogType::SCALAR_FUNCTION_ENTRY,
+				            [&](CatalogEntry &function) { found = found || !function.internal; });
 			}
 			if (found) {
 				throw CatalogException("[SCHEMA_NOT_EMPTY] Cannot drop a schema `%s` because it contains objects. Use DROP "
@@ -1807,7 +1813,16 @@ static unique_ptr<TableRef> DescribeDatabaseBind(ClientContext &context, TableFu
 	rows.AddLiterals({"Namespace Name", SparkDatabaseName(schema_name)});
 	rows.Add({RowsBuilder::Literal("Comment"), comment});
 	auto location = SparkTag(*schema, "spark.location");
-	rows.AddLiterals({"Location", location.empty() ? "file:/spark-warehouse" + string(schema_name == "main" ? "" : "/" + schema_name + ".db") : location});
+	auto created_location = SparkSqlString(
+	    location.empty() ? "file:/spark-warehouse" + string(schema_name == "main" ? "" : "/" + schema_name + ".db") : location);
+	if (!side.empty()) {
+		// ALTER DATABASE ... SET LOCATION: the last one (a relative path is in the warehouse)
+		created_location = "coalesce((SELECT CASE WHEN system.main.regexp_matches(l, '^[a-zA-Z][a-zA-Z0-9+.-]*:') THEN l WHEN "
+		                   "system.main.starts_with(l, '/') THEN 'file:' || l ELSE 'file:/spark-warehouse/' || l END FROM "
+		                   "(SELECT last(value ORDER BY seq) AS l FROM " + side + " WHERE id = " + SparkSqlString(id) +
+		                   " AND kind = 'dblocation') AS __spark_location WHERE l IS NOT NULL), " + created_location + ")";
+	}
+	rows.Add({RowsBuilder::Literal("Location"), created_location});
 	rows.AddLiterals({"Owner", "root"});
 	if (extended) {
 		rows.Add({RowsBuilder::Literal("Properties"), "system.spark.spark_meta_db_props_text(" + props + ")"});
@@ -2130,10 +2145,148 @@ static const SparkFunctionDoc SPARK_FUNCTION_DOCS[] = {
 #include "spark_function_docs.inc"
 };
 
-static unique_ptr<TableRef> DescribeFunctionBind(ClientContext &, TableFunctionBindInput &input) {
+static string ConstantArgument(FunctionBindExpressionInput &input, idx_t index);
+
+//! The class of a function CREATE FUNCTION f AS 'class' made, its name in `name`; empty: another macro
+static string ClassFunction(const CatalogEntry &entry, string &name) {
+	if (entry.type != CatalogType::MACRO_ENTRY || entry.internal) {
+		return string();
+	}
+	auto &macros = entry.Cast<MacroCatalogEntry>().macros;
+	if (macros.size() != 1 || macros[0]->type != MacroType::SCALAR_MACRO) {
+		return string();
+	}
+	auto &body = *macros[0]->Cast<ScalarMacroFunction>().expression;
+	if (body.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return string();
+	}
+	auto &call = body.Cast<FunctionExpression>();
+	auto &arguments = call.GetArguments();
+	if (call.FunctionName() != Identifier("spark_class_function") || arguments.size() < 2) {
+		return string();
+	}
+	auto text = [&](idx_t i) {
+		return arguments[i].GetExpression().Cast<ConstantExpression>().GetLiteral().text;
+	};
+	name = text(1);
+	return text(0);
+}
+
+static mutex class_function_lock;
+static std::atomic<bool> any_class_function {false};
+
+static unordered_set<string> &ClassFunctionNames() {
+	static unordered_set<string> names;
+	return names;
+}
+
+void SparkAddClassFunction(const string &stored_name) {
+	lock_guard<mutex> guard(class_function_lock);
+	ClassFunctionNames().insert(stored_name);
+	any_class_function = true;
+}
+
+bool SparkAnyClassFunction() {
+	return any_class_function;
+}
+
+bool SparkIsClassFunction(const string &stored_name) {
+	if (!any_class_function) {
+		return false;
+	}
+	lock_guard<mutex> guard(class_function_lock);
+	return ClassFunctionNames().count(stored_name) > 0;
+}
+
+static optional_ptr<SchemaCatalogEntry> FunctionSchema(ClientContext &context, const Value &database) {
+	CheckDatabase(context, database);
+	auto name = database.IsNull() ? string() : database.ToString();
+	auto schema = StringUtil::CIEquals(name, "default") ? string("main") : name;
+	if (database.IsNull()) {
+		schema = ClientData::Get(context).catalog_search_path->GetDefault().GetSchema().GetIdentifierName();
+	}
+	CatalogEntryRetriever retriever(context);
+	// (not the schema `main` of DuckDB's own catalogs)
+	auto catalog = Identifier(DatabaseManager::GetDefaultDatabase(context));
+	return Catalog::GetSchema(retriever,
+	                          EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(catalog, Identifier(schema), Identifier())),
+	                          OnEntryNotFound::RETURN_NULL);
+}
+
+//! The class functions of a database, by name: name -> class
+static std::map<string, string> ClassFunctions(ClientContext &context, const Value &database, string &database_name) {
+	std::map<string, string> result;
+	auto schema = FunctionSchema(context, database);
+	if (!schema) {
+		return result;
+	}
+	database_name = SparkDatabaseName(schema->name.GetIdentifierName());
+	schema->Scan(context, CatalogType::SCALAR_FUNCTION_ENTRY, [&](CatalogEntry &entry) {
+		string name;
+		auto class_name = ClassFunction(entry, name);
+		if (!name.empty()) {
+			result[name] = class_name;
+		}
+	});
+	return result;
+}
+
+//! spark_check_new_function(database, stored name, name, mode): true, or ROUTINE_ALREADY_EXISTS
+static unique_ptr<Expression> CheckNewFunctionBind(FunctionBindExpressionInput &input) {
+	auto database = ConstantArgument(input, 0);
+	auto schema = FunctionSchema(input.context, database.empty() ? Value() : Value(database));
+	if (schema && ConstantArgument(input, 3) == "error" &&
+	    schema->GetEntry(schema->GetCatalogTransaction(input.context), CatalogType::MACRO_ENTRY,
+	                     Identifier(ConstantArgument(input, 1)))) {
+		throw CatalogException("[ROUTINE_ALREADY_EXISTS] Cannot create the function `%s`.`%s` because it already exists. Choose "
+		                       "a different name, drop or replace the existing function, or add the IF NOT EXISTS clause to "
+		                       "tolerate a pre-existing function.",
+		                       SparkDatabaseName(schema->name.GetIdentifierName()), ConstantArgument(input, 2));
+	}
+	SparkAddClassFunction(ConstantArgument(input, 1));
+	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+}
+
+//! spark_class_function(class, name, arguments...): a call of a function of CREATE FUNCTION f AS 'class'
+static unique_ptr<Expression> ClassFunctionBind(FunctionBindExpressionInput &input) {
+	throw BinderException("[CANNOT_LOAD_FUNCTION_CLASS] Cannot load class %s when registering the function `%s`, please make "
+	                      "sure it is on the classpath.",
+	                      ConstantArgument(input, 0), ConstantArgument(input, 1));
+}
+
+//! REFRESH FUNCTION loads the function's class again
+static unique_ptr<TableRef> RefreshFunctionBind(ClientContext &context, TableFunctionBindInput &input) {
+	auto name = input.inputs[0].GetValue<string>();
+	string database_name;
+	auto functions = ClassFunctions(context, input.inputs[1], database_name);
+	auto entry = functions.find(StringUtil::Lower(name));
+	if (entry == functions.end()) {
+		throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
+		                      "`system`.`session`, `spark_catalog`.`default`].",
+		                      name);
+	}
+	throw BinderException("[CANNOT_LOAD_FUNCTION_CLASS] Cannot load class %s when registering the function "
+	                      "`spark_catalog`.`%s`.`%s`, please make sure it is on the classpath.",
+	                      entry->second, database_name, entry->first);
+}
+
+static unique_ptr<TableRef> DescribeFunctionBind(ClientContext &context, TableFunctionBindInput &input) {
 	auto name = input.inputs[0].GetValue<string>();
 	bool extended = input.inputs[1].GetValue<bool>();
+	auto &database = input.inputs[2];
 	RowsBuilder rows({"function_desc"});
+	string database_name;
+	auto functions = ClassFunctions(context, database, database_name);
+	auto created = functions.find(StringUtil::Lower(name));
+	if (created != functions.end() && (!database.IsNull() || !IsSparkFunction(created->first))) {
+		rows.AddLiterals({"Function: spark_catalog." + database_name + "." + created->first});
+		rows.AddLiterals({"Class: " + created->second});
+		rows.AddLiterals({"Usage: N/A."});
+		if (extended) {
+			rows.AddLiterals({"Extended Usage:\n    No example/argument for " + created->first + ".\n"});
+		}
+		return rows.Build();
+	}
 	for (auto &doc : SPARK_FUNCTION_DOCS) {
 		if (!StringUtil::CIEquals(doc.name, name)) {
 			continue;
@@ -2153,16 +2306,31 @@ static unique_ptr<TableRef> DescribeFunctionBind(ClientContext &, TableFunctionB
 	                      name);
 }
 
-static unique_ptr<TableRef> ShowFunctionsBind(ClientContext &, TableFunctionBindInput &input) {
+static unique_ptr<TableRef> ShowFunctionsBind(ClientContext &context, TableFunctionBindInput &input) {
 	auto kind = input.inputs[0].GetValue<string>();
 	auto pattern = input.inputs[1];
-	RowsBuilder rows({"function"});
+	vector<string> names;
 	if (kind != "user") {
 		for (auto &doc : SPARK_FUNCTION_DOCS) {
 			if (pattern.IsNull() || SparkNameMatches(doc.name, pattern.ToString())) {
-				rows.AddLiterals({doc.name});
+				names.emplace_back(doc.name);
 			}
 		}
+	}
+	if (kind != "system") {
+		string database_name;
+		for (auto &function : ClassFunctions(context, input.inputs[2], database_name)) {
+			if (pattern.IsNull() || SparkNameMatches(function.first, pattern.ToString())) {
+				names.push_back("spark_catalog." + database_name + "." + function.first);
+			}
+		}
+	} else {
+		CheckDatabase(context, input.inputs[2]);
+	}
+	std::sort(names.begin(), names.end());
+	RowsBuilder rows({"function"});
+	for (auto &name : names) {
+		rows.AddLiterals({name});
 	}
 	return rows.Build();
 }
@@ -2280,6 +2448,44 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 			}
 			statements.push_back(InsertRows(side, id, "tblprop", keys, true, filter));
 		}
+		return statements;
+	}
+	if (kind == "create_class_function") {
+		// arguments: database (or ''), name, class, what to do when it exists. The macro takes any arguments (its unused
+		// parameters keep DuckDB from binding the body before it is called)
+		auto name = StringUtil::Lower(arg(2));
+		auto database = StringUtil::CIEquals(arg(1), "default") ? string("main") : arg(1);
+		auto stored = (IsSparkFunction(name) ? SPARK_CLASS_FUNCTION_PREFIX : "") + name;
+		statements.push_back("SET VARIABLE __spark_check = system.spark.spark_check_new_function(" + SparkSqlString(arg(1)) +
+		                     ", " + SparkSqlString(stored) + ", " + SparkSqlString(name) + ", " + SparkSqlString(arg(4)) + ")");
+		statements.push_back("RESET VARIABLE __spark_check");
+		vector<string> parameters, arguments;
+		for (idx_t i = 0; i < 64; i++) {
+			parameters.push_back("__p" + to_string(i) + " := NULL");
+			arguments.push_back("__p" + to_string(i));
+		}
+		statements.push_back("CREATE " + string(arg(4) == "replace" ? "OR REPLACE " : "") + "MACRO " +
+		                     (arg(4) == "ignore" ? "IF NOT EXISTS " : "") +
+		                     (database.empty() ? "" : SparkSqlIdentifier(database) + ".") + SparkSqlIdentifier(stored) + "(" +
+		                     StringUtil::Join(parameters, ", ") + ") AS system.spark.spark_class_function(" +
+		                     SparkSqlString(arg(3)) + ", " + SparkSqlString(name) + ", " + StringUtil::Join(arguments, ", ") +
+		                     ")");
+		return statements;
+	}
+	if (kind == "set_dblocation") {
+		auto side = SideTableFor(string());
+		EnsureSideTable(statements, side);
+		statements.push_back(InsertRows(side, "system.spark.spark_entry_id(" + SparkSqlString(arg(1)) + ", 'database')",
+		                                "dblocation", {{"location", arg(2)}}));
+		return statements;
+	}
+	if (kind == "add_resources") {
+		vector<string> calls;
+		for (idx_t i = 2; i < args.size(); i++) {
+			calls.push_back("system.spark.spark_add_resource(" + SparkSqlString(arg(1)) + ", " + SparkSqlString(args[i]) + ")");
+		}
+		statements.push_back("SET VARIABLE __spark_check = " + StringUtil::Join(calls, " AND "));
+		statements.push_back("RESET VARIABLE __spark_check");
 		return statements;
 	}
 	if (kind == "set_dbproperties" || kind == "comment_database") {
@@ -3924,6 +4130,15 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	constant_helper("spark_entry_tag", {varchar, varchar, varchar}, varchar, EntryTagBind);
 	constant_helper("spark_check_change_column", {varchar, varchar, varchar, varchar, varchar}, LogicalType::BOOLEAN,
 	                CheckChangeColumnBind);
+	constant_helper("spark_check_new_function", {varchar, varchar, varchar, varchar}, LogicalType::BOOLEAN,
+	                CheckNewFunctionBind);
+	{
+		ScalarFunction class_function(Identifier("spark_class_function"), {varchar, varchar}, LogicalType::SQLNULL, nullptr,
+		                              nullptr, nullptr, nullptr, LogicalType::ANY);
+		class_function.SetBindExpressionCallback(ClassFunctionBind);
+		class_function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		loader.RegisterFunction(class_function);
+	}
 	constant_helper("spark_check_partition", {varchar, varchar, varchar}, LogicalType::BOOLEAN,
 	                CheckPartitionBind);
 	constant_helper("spark_check_partition_spec", {varchar, varchar}, LogicalType::BOOLEAN, CheckPartitionSpecBind);
@@ -4002,7 +4217,9 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	table_function("spark_show_columns", {{"relation", varchar}}, ShowColumnsBind);
 	table_function("spark_show_create_table", {{"relation", varchar}, {"serde", LogicalType::BOOLEAN}},
 	               ShowCreateTableBind);
-	table_function("spark_describe_function", {{"name", varchar}, {"extended", LogicalType::BOOLEAN}},
+	table_function("spark_refresh_function", {{"name", varchar}, {"database", varchar}}, RefreshFunctionBind);
+	table_function("spark_describe_function",
+	               {{"name", varchar}, {"extended", LogicalType::BOOLEAN}, {"database", varchar}},
 	               DescribeFunctionBind);
 	table_function("spark_show_table_extended", {{"database", varchar}, {"pattern", varchar}, {"spec", varchar}},
 	               ShowTableExtendedBind);
@@ -4012,7 +4229,8 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	               {{"relation", varchar}, {"path", varchar}, {"local", LogicalType::BOOLEAN}, {"spec", varchar}}, LoadDataBind);
 	table_function("spark_bind_error", {{"message", varchar}}, BindErrorBind);
 	table_function("spark_repair_table", {{"relation", varchar}, {"mode", varchar}}, RepairTableBind);
-	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}}, ShowFunctionsBind);
+	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}, {"database", varchar}},
+	               ShowFunctionsBind);
 }
 
 } // namespace duckdb

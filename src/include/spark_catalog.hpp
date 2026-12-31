@@ -9,6 +9,15 @@
 
 namespace duckdb {
 
+//! CREATE FUNCTION f AS 'class' is a macro f; with the name of a built-in function, which it must not hide, one with
+//! this before its name
+static constexpr const char *SPARK_CLASS_FUNCTION_PREFIX = "__spark_class_function_";
+//! The stored names of the class functions this process has made: what the parser, which has no catalog, lets a query of
+//! spark_strict call besides Spark's own functions
+void SparkAddClassFunction(const string &stored_name);
+bool SparkIsClassFunction(const string &stored_name);
+bool SparkAnyClassFunction();
+
 struct CreateTableInfo;
 class Binder;
 class LogicalOperator;

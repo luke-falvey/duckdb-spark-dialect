@@ -1785,6 +1785,22 @@ void TypeNullCollections(const string &name, vector<ExprPtr *> args) {
 	    {"zip_with", false},  {"map_filter", true},     {"transform_keys", true},   {"transform_values", true},
 	    {"map_zip_with", true}};
 	auto entry = IS_MAP.find(name);
+	if (args.size() == 1 && name == "array_sort" && (*args[0])->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		*args[0] = SparkCall("typed_collection", std::move(*args[0]), ConstantExpression::String(name));
+		return;
+	}
+	if (args.size() >= 2 && (*args.back())->GetExpressionClass() == ExpressionClass::LAMBDA &&
+	    (entry != IS_MAP.end() || name == "aggregate" || name == "reduce" || name == "array_sort")) {
+		// (spark_strict: a column of untyped NULLs is rejected too)
+		idx_t collections = name == "zip_with" || name == "map_zip_with" ? 2 : 1;
+		for (idx_t i = 0; i < collections && i + 1 < args.size(); i++) {
+			auto &arg = *args[i];
+			if (arg->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				arg = SparkCall("typed_collection", std::move(arg), ConstantExpression::String(name));
+			}
+		}
+		return;
+	}
 	if (entry == IS_MAP.end() || args.size() < 2 || (*args.back())->GetExpressionClass() == ExpressionClass::LAMBDA) {
 		return;
 	}
@@ -2034,7 +2050,7 @@ void CheckSparkFunctionName(const string &name, QueryLocation location) {
 	// percentile_cont / percentile_disc are Spark functions (WITHIN GROUP syntax) that SHOW FUNCTIONS does not list, nor
 	// timestampadd / timestampdiff (grammar rules in Spark)
 	if (!IsSparkFunction(lower) && !StringUtil::StartsWith(lower, "__spark_") && lower != "percentile_cont" &&
-	    lower != "percentile_disc" && lower != "timestampadd" && lower != "timestampdiff") {
+	    lower != "percentile_disc" && lower != "timestampadd" && lower != "timestampdiff" && !SparkIsClassFunction(lower)) {
 		throw BinderException(location, "[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: it is not a Spark SQL function",
 		                      name);
 	}
@@ -6594,7 +6610,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "collection_arg", "null_test_operand", "hof_null_guard",
+			                                               "concat_ws_arg", "schema_of_input", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate", "collection_arg", "typed_collection", "null_test_operand", "hof_null_guard",
 			                                               "json_tuple_arg", "spark_nondeterministic_value",
 			                                               "spark_nondeterministic_nullable", "null_type_literal"};
 			if (name == "decided_conjunction" && args.size() >= 2) {
@@ -9186,11 +9202,6 @@ bool HasSubquery(ParsedExpression &expr);
 //! With GROUPING SETS, ROLLUP or CUBE Spark names a select-list column that is a grouping column as the grouping
 //! column is written in GROUP BY (its Expand output: SELECT A ... GROUP BY ROLLUP (a) is column `a`)
 bool KeepWrittenColumnNames(SelectNode &node, bool grouping_sets) {
-	if (node.having && HasSubquery(*node.having)) {
-		// DuckDB's binder refuses a select-list alias in a correlated subquery of HAVING ("Having clause cannot
-		// reference alias ... in correlated subquery"), which an added alias of the column's own name would trigger
-		return false;
-	}
 	bool added = false;
 	// a reference to another item's alias (Spark's lateral column alias: SELECT a + 1 AS total, total) must not get
 	// an alias of its own name: DuckDB would resolve it to itself
@@ -11037,7 +11048,7 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 		static const unordered_set<string> WRAPPERS = {
 		    "as_sum_operand",   "check_arg",      "as_string",     "as_text_or_binary",   "as_int",
 		    "as_double_param",  "as_binary",      "narrow_int",    "binary_collated",     "concat_ws_arg",
-		    "by_filter",        "format_arg",     "filter_predicate", "collection_arg", "json_tuple_arg", "null_test_operand",
+		    "by_filter",        "format_arg",     "filter_predicate", "collection_arg", "typed_collection", "json_tuple_arg", "null_test_operand",
 		    "hof_null_guard", "spark_nondeterministic_value", "spark_nondeterministic_nullable", "null_type_literal"};
 		// the operators the parser writes as functions of the spark schema (BinaryOperator, comparisons, unary minus),
 		// by Spark's pretty names: Spark's arithmetic and comparisons are no function calls
@@ -14130,7 +14141,7 @@ ExprPtr StarCall(PEGTransformer &t, ParseResult &pr, ParsedExpression &expr) {
 		name = StringUtil::Lower((window ? expr.Cast<WindowExpression>().FunctionName()
 		                                 : expr.Cast<FunctionExpression>().FunctionName())
 		                             .GetIdentifierName());
-		if (name == "count_star" || (name == "count" && args.size() <= 1) || StringUtil::StartsWith(name, "__spark_")) {
+		if (name == "count_star" || name == "spark_script_line" || (name == "count" && args.size() <= 1) || StringUtil::StartsWith(name, "__spark_")) {
 			return nullptr;
 		}
 	} else if (expr.GetExpressionClass() == ExpressionClass::OPERATOR || expr.GetExpressionClass() == ExpressionClass::CASE) {

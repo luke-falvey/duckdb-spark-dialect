@@ -455,12 +455,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
-    "exc": "ParserException",
+    "error": "Binder Error: [_LEGACY_ERROR_TEMP_1012] Cannot write into v1 table: `spark_catalog`.`default`.`ins`.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1012 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'"
+    "error_class": "_LEGACY_ERROR_TEMP_1012",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -487,21 +487,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: INSERT OVERWRITE DIRECTORY (writing files); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "Binder Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] INSERT OVERWRITE DIRECTORY with the Hive format is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\".",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: INSERT OVERWRITE DIRECTORY (writin"
+    "error_class": "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: INSERT OVERWRITE DIRECTORY (writing files); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "Binder Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] INSERT OVERWRITE DIRECTORY with the Hive format is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\".",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
+    "error_class": "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -517,26 +517,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: INSERT OVERWRITE DIRECTORY (writing files); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: INSERT OVERWRITE DIRECTORY (writing files); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"num\", \"1\"]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: INSERT OVERWRITE DIRECTORY (writing files); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: INSERT OVERWRITE DIRECTORY (writing files); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"num\", \"1\"]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "17": {
@@ -975,26 +975,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "31": {
@@ -1879,21 +1879,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SKEWED'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TABLE ... SKEWED BY.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SKEWED'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SKEWED'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TABLE ... SKEWED BY.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -2075,7 +2075,7 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\".",
+    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\". (here: SET spark_hive_support = true, before SET current_dialect)",
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT",
@@ -2086,7 +2086,7 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\".",
+    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\". (here: SET spark_hive_support = true, before SET current_dialect)",
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT",
@@ -2107,7 +2107,7 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\".",
+    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\". (here: SET spark_hive_support = true, before SET current_dialect)",
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT",
@@ -2118,7 +2118,7 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\".",
+    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\". (here: SET spark_hive_support = true, before SET current_dialect)",
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT",
@@ -2139,7 +2139,7 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\".",
+    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\". (here: SET spark_hive_support = true, before SET current_dialect)",
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT",
@@ -2150,7 +2150,7 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\".",
+    "error": "Parser Error: [NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\". (here: SET spark_hive_support = true, before SET current_dialect)",
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT",
@@ -2439,12 +2439,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
-    "exc": "ParserException",
+    "error": "Binder Error: [UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table `spark_catalog`.`default`.`ct1` does not support REPLACE TABLE. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which is",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark UNSUPPORTED_FEATURE.TABLE_OPERATION (0A000), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'"
+    "error_class": "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -3133,12 +3133,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
-    "exc": "ParserException",
+    "error": "Binder Error: [UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table `spark_catalog`.`default`.`alt` does not support REPLACE COLUMNS. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which ",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark UNSUPPORTED_FEATURE.TABLE_OPERATION (0A000), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'"
+    "error_class": "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -3163,26 +3163,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "96": {
@@ -3198,21 +3198,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "Binder Error: [_LEGACY_ERROR_TEMP_1248] Operation not allowed: ALTER TABLE SET SERDE is not supported for tables created with the datasource API.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1248 (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / S"
+    "error_class": "_LEGACY_ERROR_TEMP_1248",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "Binder Error: [_LEGACY_ERROR_TEMP_1248] Operation not allowed: ALTER TABLE SET SERDE is not supported for tables created with the datasource API.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
+    "error_class": "_LEGACY_ERROR_TEMP_1248",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -3366,26 +3366,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / SERDEPROPERTIES / FILEFORMAT (file-based tables); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "102": {
@@ -3801,21 +3801,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LOAD DATA (reading files into a table); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "Binder Error: [_LEGACY_ERROR_TEMP_1261] LOAD DATA is not supported for datasource tables: `spark_catalog`.`default`.`ins`.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1261 (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LOAD DATA (reading files into a ta"
+    "error_class": "_LEGACY_ERROR_TEMP_1261",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LOAD DATA (reading files into a table); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "Binder Error: [_LEGACY_ERROR_TEMP_1261] LOAD DATA is not supported for datasource tables: `spark_catalog`.`default`.`ins`.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
+    "error_class": "_LEGACY_ERROR_TEMP_1261",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -3833,12 +3833,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'INDEX'",
-    "exc": "ParserException",
+    "error": "Binder Error: [_LEGACY_ERROR_TEMP_1332] CreateIndex is not supported in this table default.t.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1332 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'INDEX'"
+    "error_class": "_LEGACY_ERROR_TEMP_1332",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -3865,12 +3865,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'",
-    "exc": "ParserException",
+    "error": "Binder Error: [_LEGACY_ERROR_TEMP_1332] DropIndex is not supported in this table default.t.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1332 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'"
+    "error_class": "_LEGACY_ERROR_TEMP_1332",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -4167,21 +4167,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: a temporary view over files (CREATE TEMPORARY VIEW ... USING with a path): file-based data sources are not emulated by the Spark dialects.",
-    "exc": "ParserException",
+    "error": "Binder Error: [PATH_NOT_FOUND] Path does not exist: file:/nonexistent/spark_dialect_audit.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark PATH_NOT_FOUND (42K03), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: a temporary view over files (CREAT"
+    "error_class": "PATH_NOT_FOUND",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: a temporary view over files (CREATE TEMPORARY VIEW ... USING with a path): file-based data sources are not emulated by the Spark dialects.",
-    "exc": "ParserException",
+    "error": "Binder Error: [PATH_NOT_FOUND] Path does not exist: file:/nonexistent/spark_dialect_audit.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
+    "error_class": "PATH_NOT_FOUND",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -4197,26 +4197,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "127": {
@@ -4232,21 +4232,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "Binder Error: [CANNOT_LOAD_FUNCTION_CLASS] Cannot load class org.example.MyUDF when registering the function `f2`, please make sure it is on the classpath.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark CANNOT_LOAD_FUNCTION_CLASS (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implem"
+    "error_class": "CANNOT_LOAD_FUNCTION_CLASS",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "Binder Error: [CANNOT_LOAD_FUNCTION_CLASS] Cannot load class org.example.MyUDF when registering the function `f2`, please make sure it is on the classpath.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
+    "error_class": "CANNOT_LOAD_FUNCTION_CLASS",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -4671,7 +4671,7 @@
    "line": 174,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Mon Dec 07 10:18:57 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nStatistics: 0 bytes\\nLocation: file:/tmp/spark-warehous",
+    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Wed Dec 30 23:24:31 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nStatistics: 0 bytes\\nLocation: file:/tmp/spark-warehous",
     "types": [
      "string",
      "string",
@@ -4689,7 +4689,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[]",
+    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Wed Dec 30 23:24:56 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nLocation: file:/spark-warehouse/ct1\\nSchema: root\\n |--",
     "error": null,
     "exc": null,
     "stage": null,
@@ -4700,7 +4700,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[]",
+    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Wed Dec 30 23:24:57 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nLocation: file:/spark-warehouse/ct1\\nSchema: root\\n |--",
     "error": null,
     "exc": null,
     "stage": null,
@@ -4878,24 +4878,24 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[]",
+    "rows": "[[[\"str\", \"spark_catalog.default.f1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "rows differ\n      spark:  [[('str', 'spark_catalog.default.f1')]]\n      duckdb: []"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[]",
+    "rows": "[[[\"str\", \"spark_catalog.default.f1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "rows differ\n      spark:  [[('str', 'spark_catalog.default.f1')]]\n      duckdb: []"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "146": {
@@ -5331,7 +5331,7 @@
    "line": 170,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"== Physical Plan ==\\n*(1) ColumnarToRow\\n+- FileScan parquet spark_catalog.default.t[a#5841] Batched: true, DataFilters: [], Format: Parquet, Location: InMemoryFileIndex(1 paths)[file:/tmp/spark-warehouse-ljc9opdg/t], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<a:int>\\n\\n\"",
+    "rows": "[[[\"str\", \"== Physical Plan ==\\n*(1) ColumnarToRow\\n+- FileScan parquet spark_catalog.default.t[a#5841] Batched: true, DataFilters: [], Format: Parquet, Location: InMemoryFileIndex(1 paths)[file:/tmp/spark-warehouse-8vv_qe4s/t], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<a:int>\\n\\n\"",
     "types": [
      "string"
     ],
@@ -5405,7 +5405,7 @@
    "line": 170,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"== Physical Plan ==\\n* ColumnarToRow (2)\\n+- Scan parquet spark_catalog.default.t (1)\\n\\n\\n(1) Scan parquet spark_catalog.default.t\\nOutput [1]: [a#5841]\\nBatched: true\\nLocation: InMemoryFileIndex [file:/tmp/spark-warehouse-ljc9opdg/t]\\nReadSchema: struct<a:int>\\n\\n(2) ColumnarToRow [cod",
+    "rows": "[[[\"str\", \"== Physical Plan ==\\n* ColumnarToRow (2)\\n+- Scan parquet spark_catalog.default.t (1)\\n\\n\\n(1) Scan parquet spark_catalog.default.t\\nOutput [1]: [a#5841]\\nBatched: true\\nLocation: InMemoryFileIndex [file:/tmp/spark-warehouse-8vv_qe4s/t]\\nReadSchema: struct<a:int>\\n\\n(2) ColumnarToRow [cod",
     "types": [
      "string"
     ],
@@ -5524,12 +5524,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOGICAL'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: EXPLAIN LOGICAL.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOGICAL'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -5626,7 +5626,7 @@
    "line": 214,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"spark.app.id\"], [\"str\", \"local-1796638727185\"]], [[\"str\", \"spark.app.name\"], [\"str\", \"pyspark-shell\"]], [[\"str\", \"spark.app.startTime\"], [\"str\", \"1796638726559\"]]] ... (21 rows)",
+    "rows": "[[[\"str\", \"spark.app.id\"], [\"str\", \"local-1798673061628\"]], [[\"str\", \"spark.app.name\"], [\"str\", \"pyspark-shell\"]], [[\"str\", \"spark.app.startTime\"], [\"str\", \"1798673061044\"]]] ... (21 rows)",
     "types": [
      "string",
      "string"
@@ -6016,12 +6016,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to include special characters in key, or include semicolon in value, please use backquotes, e.g., SET `key`=`value`.",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: SET ROLE.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "INVALID_SET_SYNTAX",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb INVALID_SET_SYNTAX (42000); Parser Error: [INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you w"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6046,26 +6046,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ADD JAR / FILE / ARCHIVE (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ADD JAR / FILE / ARCHIVE (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ADD JAR / FILE / ARCHIVE (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ADD JAR / FILE / ARCHIVE (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "177": {
@@ -6081,21 +6081,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ADD JAR / FILE / ARCHIVE (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "IO Error: File file:/nonexistent/spark_dialect_audit.txt does not exist",
+    "exc": "IOException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark None (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ADD JAR / FILE / ARCHIVE (JVM reso"
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ADD JAR / FILE / ARCHIVE (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
+    "error": "IO Error: File file:/nonexistent/spark_dialect_audit.txt does not exist",
+    "exc": "IOException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
+    "error_class": null,
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6115,26 +6115,26 @@
     "schema": "struct<Results:string>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LIST JARS / FILES / ARCHIVES (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LIST JARS / FILES / ARCHIVES (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LIST JARS / FILES / ARCHIVES (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LIST JARS / FILES / ARCHIVES (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "179": {
@@ -6152,26 +6152,26 @@
     "schema": "struct<Results:string>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LIST JARS / FILES / ARCHIVES (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LIST JARS / FILES / ARCHIVES (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LIST JARS / FILES / ARCHIVES (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LIST JARS / FILES / ARCHIVES (JVM resources); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "180": {
@@ -6187,12 +6187,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLE'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE ROLE.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLE'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6219,12 +6219,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'GRANT'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: GRANT.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'GRANT'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6251,12 +6251,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Catalog Error: Table with name GRANT does not exist!",
-    "exc": "CatalogException",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: SHOW GRANT.",
+    "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb None (None); Catalog Error: Table with name GRANT does not exist!"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6283,12 +6283,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'EXPORT'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: EXPORT TABLE.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'EXPORT'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6315,12 +6315,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'START'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: START TRANSACTION.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'START'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": true,
@@ -6347,12 +6347,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMIT'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: COMMIT.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMIT'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": true,
@@ -6379,12 +6379,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLLBACK'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: ROLLBACK.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLLBACK'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6411,12 +6411,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOCK'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: LOCK TABLE.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOCK'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6443,12 +6443,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'MACRO'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TEMPORARY MACRO.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'MACRO'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6475,12 +6475,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'CLUSTERED'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: ALTER TABLE CLUSTERED BY.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'CLUSTERED'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6507,12 +6507,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TOUCH'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: ALTER TABLE TOUCH.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TOUCH'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6539,12 +6539,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'DFS'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: DFS.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'DFS'"
+    "error_class": "_LEGACY_ERROR_TEMP_0035",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -6747,7 +6747,7 @@
    "line": 488,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"num\", \"1\"], [\"str\", \"x\"]]]",
+    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"]], [[\"num\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
     "types": [
      "int",
      "string"
@@ -6862,7 +6862,7 @@
    "line": 482,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [[\"num\", \"3\"]]] ... (4 rows)",
     "types": [
      "int"
     ],
@@ -6874,7 +6874,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6885,7 +6885,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"3\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6899,7 +6899,7 @@
    "line": 482,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (5 rows)",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]] ... (5 rows)",
     "types": [
      "int"
     ],
@@ -6936,7 +6936,7 @@
    "line": 482,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [[\"num\", \"3\"]]] ... (4 rows)",
     "types": [
      "int"
     ],
@@ -6948,7 +6948,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"3\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6959,7 +6959,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -7269,7 +7269,7 @@
    "line": 464,
    "spark": {
     "ok": true,
-    "rows": "[[null], [[\"num\", \"2\"]], [[\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"]], [null], [[\"num\", \"2\"]]]",
     "types": [
      "int"
     ],
@@ -7608,7 +7608,7 @@
    "line": 521,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"str\", \"1\"], [\"str\", \"x\"]]]",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
     "types": [
      "string",
      "string"
@@ -7620,26 +7620,26 @@
     "schema": "struct<x:string,y:string>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "221": {
@@ -7647,7 +7647,7 @@
    "line": 533,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"str\", \"1\"], [\"str\", \"x\"]]]",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
     "types": [
      "string",
      "string"
@@ -7659,26 +7659,26 @@
     "schema": "struct<x:string,y:string>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "222": {
@@ -7686,7 +7686,7 @@
    "line": 534,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"str\", \"1\"], [\"str\", \"x\"]]]",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
     "types": [
      "string",
      "string"
@@ -7698,26 +7698,26 @@
     "schema": "struct<x:string,y:string>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: TRANSFORM / MAP / REDUCE ... USING a script; out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "223": {
@@ -7764,7 +7764,7 @@
    "line": 601,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]], [null]]",
     "types": [
      "int"
     ],
@@ -7801,7 +7801,7 @@
    "line": 600,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]]",
     "types": [
      "int"
     ],
@@ -7838,7 +7838,7 @@
    "line": 708,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"z\"]], [[\"str\", \"y\"]], [[\"str\", \"x\"]]]",
+    "rows": "[[[\"str\", \"x\"]], [[\"str\", \"z\"]], [[\"str\", \"y\"]]]",
     "types": [
      "string"
     ],
@@ -7875,7 +7875,7 @@
    "line": 709,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"y\"]], [[\"str\", \"z\"]], [[\"str\", \"x\"]]]",
+    "rows": "[[[\"str\", \"x\"]], [[\"str\", \"y\"]], [[\"str\", \"z\"]]]",
     "types": [
      "string"
     ],
@@ -8398,12 +8398,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'",
-    "exc": "ParserException",
+    "error": "Binder Error: [UNSUPPORTED_FEATURE.TIME_TRAVEL] The feature is not supported: Time travel on the relation: `spark_catalog`.`default`.`t`.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark UNSUPPORTED_FEATURE.TIME_TRAVEL (0A000), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'"
+    "error_class": "UNSUPPORTED_FEATURE.TIME_TRAVEL",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -8430,12 +8430,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'",
-    "exc": "ParserException",
+    "error": "Binder Error: [UNSUPPORTED_FEATURE.TIME_TRAVEL] The feature is not supported: Time travel on the relation: `spark_catalog`.`default`.`t`.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark UNSUPPORTED_FEATURE.TIME_TRAVEL (0A000), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'"
+    "error_class": "UNSUPPORTED_FEATURE.TIME_TRAVEL",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -8454,7 +8454,7 @@
    "line": 616,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"z\"], null], [[\"str\", \"y\"], [\"num\", \"2\"]], [[\"str\", \"x\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"str\", \"x\"], [\"num\", \"1\"]], [[\"str\", \"z\"], null], [[\"str\", \"y\"], [\"num\", \"2\"]]]",
     "types": [
      "string",
      "bigint"
@@ -8493,7 +8493,7 @@
    "line": 617,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"z\"], null], [[\"str\", \"y\"], [\"num\", \"2\"]], [null, [\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[null, [\"num\", \"3\"]], [[\"str\", \"x\"], [\"num\", \"1\"]], [[\"str\", \"z\"], null]] ... (4 rows)",
     "types": [
      "string",
      "bigint"
@@ -8532,7 +8532,7 @@
    "line": 618,
    "spark": {
     "ok": true,
-    "rows": "[[null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [null, [\"str\", \"y\"], [\"num\", \"1\"]]] ... (10 rows)",
+    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"1\"]], [null, [\"str\", \"x\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (10 rows)",
     "types": [
      "int",
      "string",
@@ -8573,7 +8573,7 @@
    "line": 619,
    "spark": {
     "ok": true,
-    "rows": "[[null, null, [\"num\", \"1\"]], [null, [\"str\", \"y\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (7 rows)",
+    "rows": "[[null, [\"str\", \"x\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]]] ... (7 rows)",
     "types": [
      "int",
      "string",
@@ -8614,7 +8614,7 @@
    "line": 628,
    "spark": {
     "ok": true,
-    "rows": "[[null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (7 rows)",
+    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]]] ... (7 rows)",
     "types": [
      "int",
      "string",
@@ -8655,7 +8655,7 @@
    "line": 628,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"], [\"str\", \"y\"], [\"num\", \"0\"]], [[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"0\"]], [null, [\"str\", \"z\"], [\"num\", \"0\"]]] ... (10 rows)",
+    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"0\"]], [[\"num\", \"2\"], [\"str\", \"y\"], [\"num\", \"0\"]], [null, [\"str\", \"x\"], [\"num\", \"2\"]]] ... (10 rows)",
     "types": [
      "int",
      "string",
@@ -8671,7 +8671,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]]] ... (10 rows)",
+    "rows": "[[null, null, [\"num\", \"3\"]], [null, null, [\"num\", \"1\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]]] ... (10 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -8682,7 +8682,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]]] ... (10 rows)",
+    "rows": "[[null, null, [\"num\", \"3\"]], [null, null, [\"num\", \"1\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]]] ... (10 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -8696,7 +8696,7 @@
    "line": 629,
    "spark": {
     "ok": true,
-    "rows": "[[null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (7 rows)",
+    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]]] ... (7 rows)",
     "types": [
      "int",
      "string",
@@ -8737,7 +8737,7 @@
    "line": 633,
    "spark": {
     "ok": true,
-    "rows": "[[null, null, [\"num\", \"3\"]], [null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (8 rows)",
+    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (8 rows)",
     "types": [
      "int",
      "string",
@@ -8778,7 +8778,7 @@
    "line": 623,
    "spark": {
     "ok": true,
-    "rows": "[[null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]]] ... (6 rows)",
+    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"1\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]], [null, [\"str\", \"z\"], [\"num\", \"1\"]]] ... (6 rows)",
     "types": [
      "int",
      "string",
@@ -8819,7 +8819,7 @@
    "line": 624,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"z\"], [\"num\", \"1\"]], [[\"str\", \"y\"], [\"num\", \"1\"]], [[\"str\", \"x\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"str\", \"x\"], [\"num\", \"1\"]], [[\"str\", \"z\"], [\"num\", \"1\"]], [[\"str\", \"y\"], [\"num\", \"1\"]]]",
     "types": [
      "string",
      "bigint"
@@ -8858,7 +8858,7 @@
    "line": 624,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"z\"], [\"num\", \"1\"]], [[\"str\", \"y\"], [\"num\", \"1\"]], [[\"str\", \"x\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"str\", \"x\"], [\"num\", \"1\"]], [[\"str\", \"z\"], [\"num\", \"1\"]], [[\"str\", \"y\"], [\"num\", \"1\"]]]",
     "types": [
      "string",
      "bigint"
@@ -8936,7 +8936,7 @@
    "line": 729,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"], [\"float\", 1.5]], [null, [\"float\", 1.5]], [[\"num\", \"1\"], [\"float\", 1.5]]] ... (6 rows)",
+    "rows": "[[[\"num\", \"1\"], [\"float\", 1.5]], [[\"num\", \"2\"], [\"float\", 1.5]], [null, [\"float\", 1.5]]] ... (6 rows)",
     "types": [
      "int",
      "double"
@@ -8975,7 +8975,7 @@
    "line": 730,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"], null], [null, null], [[\"num\", \"1\"], [\"float\", 1.5]]]",
+    "rows": "[[[\"num\", \"1\"], [\"float\", 1.5]], [[\"num\", \"2\"], null], [null, null]]",
     "types": [
      "int",
      "double"
@@ -9361,7 +9361,7 @@
    "line": 723,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"], [\"float\", 1.5]], [null, [\"float\", 1.5]], [[\"num\", \"1\"], [\"float\", 1.5]]] ... (6 rows)",
+    "rows": "[[[\"num\", \"1\"], [\"float\", 1.5]], [[\"num\", \"2\"], [\"float\", 1.5]], [null, [\"float\", 1.5]]] ... (6 rows)",
     "types": [
      "int",
      "double"
@@ -9708,21 +9708,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TABLE'",
-    "exc": "ParserException",
+    "error": "Binder Error: [UNEXPECTED_INPUT_TYPE] Parameter 2 of function `range` requires the \"BIGINT\" type, however the table argument `spark_catalog`.`default`.`t` has the type \"STRUCT\".",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark UNEXPECTED_INPUT_TYPE (42K09), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TABLE'"
+    "error_class": "UNEXPECTED_INPUT_TYPE",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TABLE'",
-    "exc": "ParserException",
+    "error": "Catalog Error: Scalar Function with name table does not exist!",
+    "exc": "CatalogException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
+    "error_class": null,
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -9851,12 +9851,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0015] TABLESAMPLE(BUCKET x OUT OF y ON colname) is not supported.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0015 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'"
+    "error_class": "_LEGACY_ERROR_TEMP_0015",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -9883,21 +9883,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '\"100M\"'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0015] TABLESAMPLE(byteLengthLiteral) is not supported.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0015 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '\"100M\"'"
+    "error_class": "_LEGACY_ERROR_TEMP_0015",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '\"100M\"'",
-    "exc": "ParserException",
+    "error": "Binder Error: [_LEGACY_ERROR_TEMP_1028] Number of column aliases does not match number of columns. Number of column aliases: 1; number of columns: 2.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
+    "error_class": "_LEGACY_ERROR_TEMP_1028",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -10277,8 +10277,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'likeany(abc)' vs '(like(abc, a%) OR like(abc, z%))', 'likeall(abc)' vs '(like(abc, a%) AND like(abc, %c))', 'notlikeany(abc)' vs '((NOT like(abc, a%)) OR (NOT like(abc, z%)))'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -10288,8 +10288,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'likeany(abc)' vs '(like(abc, a%) OR like(abc, z%))', 'likeall(abc)' vs '(like(abc, a%) AND like(abc, %c))', 'notlikeany(abc)' vs '((NOT like(abc, a%)) OR (NOT like(abc, z%)))'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "290": {
@@ -10314,8 +10314,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'likeany(lower(ABC))' vs '(ilike(ABC, a%) OR ilike(ABC, z%))'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -10325,8 +10325,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'likeany(lower(ABC))' vs '(ilike(ABC, a%) OR ilike(ABC, z%))'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "291": {
@@ -10353,8 +10353,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'a_c LIKE a!_c' vs 'like(a_c, a!_c, !)', 'abc LIKE a!_c' vs 'like(abc, a!_c, !)'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -10364,8 +10364,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'a_c LIKE a!_c' vs 'like(a_c, a!_c, !)', 'abc LIKE a!_c' vs 'like(abc, a!_c, !)'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "292": {
@@ -10474,8 +10474,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: '(true <=> true)' vs '(true IS NOT DISTINCT FROM true)', '(NOT (NULL <=> false))' vs '(NULL IS DISTINCT FROM false)', '(true IS NOT UNKNOWN)' vs '(true IS NOT NULL)'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -10485,8 +10485,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: '(true <=> true)' vs '(true IS NOT DISTINCT FROM true)', '(NOT (NULL <=> false))' vs '(NULL IS DISTINCT FROM false)', '(true IS NOT UNKNOWN)' vs '(true IS NOT NULL)'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "295": {
@@ -10513,8 +10513,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: '(NOT (1 <=> NULL))' vs '(1 IS DISTINCT FROM NULL)', '(NULL <=> NULL)' vs '(NULL IS NOT DISTINCT FROM NULL)'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -10524,8 +10524,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: '(NOT (1 <=> NULL))' vs '(1 IS DISTINCT FROM NULL)', '(NULL <=> NULL)' vs '(NULL IS NOT DISTINCT FROM NULL)'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "296": {
@@ -10554,8 +10554,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: '(- 1)' vs '-1'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -10565,8 +10565,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: '(- 1)' vs '-1'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "297": {
@@ -10795,7 +10795,7 @@
    "line": 938,
    "spark": {
     "ok": true,
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 10:19:14.550601\"], [\"str\", \"root\"], [\"str\", \"root\"]]]",
+    "rows": "[[[\"date\", \"2026-12-30\"], [\"ts\", \"2026-12-30 23:24:49.483322\"], [\"str\", \"root\"], [\"str\", \"root\"]]]",
     "types": [
      "date",
      "timestamp",
@@ -10813,24 +10813,24 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 10:19:21.164386\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
+    "rows": "[[[\"date\", \"2026-12-30\"], [\"ts\", \"2026-12-30 23:24:57.018269\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'current_date()' vs 'CURRENT_DATE', 'current_timestamp()' vs 'CURRENT_TIMESTAMP', 'current_user()' vs 'CURRENT_USER'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 10:19:22.564527\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
+    "rows": "[[[\"date\", \"2026-12-30\"], [\"ts\", \"2026-12-30 23:24:58.582463\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'current_date()' vs 'CURRENT_DATE', 'current_timestamp()' vs 'CURRENT_TIMESTAMP', 'current_user()' vs 'CURRENT_USER'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "303": {
@@ -10952,7 +10952,7 @@
    "line": 941,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"big\"]], [[\"str\", \"none\"]], [[\"str\", \"one\"]]]",
+    "rows": "[[[\"str\", \"one\"]], [[\"str\", \"big\"]], [[\"str\", \"none\"]]]",
     "types": [
      "string"
     ],
@@ -10989,7 +10989,7 @@
    "line": 942,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"two\"]], [null], [[\"str\", \"one\"]]]",
+    "rows": "[[[\"str\", \"one\"]], [[\"str\", \"two\"]], [null]]",
     "types": [
      "string"
     ],
@@ -11125,8 +11125,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'struct(1 AS x, a AS y)' vs 'named_struct(x, 1, y, a)'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -11136,8 +11136,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'struct(1 AS x, a AS y)' vs 'named_struct(x, 1, y, a)'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "311": {
@@ -11293,7 +11293,7 @@
    "line": 950,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"num\", \"1\"], [\"str\", \"x\"]]]",
+    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"]], [[\"num\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
     "types": [
      "int",
      "string"
@@ -11447,7 +11447,7 @@
    "line": 952,
    "spark": {
     "ok": true,
-    "rows": "[[[\"bool\", false]], [[\"bool\", false]], [[\"bool\", true]]]",
+    "rows": "[[[\"bool\", true]], [[\"bool\", false]], [[\"bool\", false]]]",
     "types": [
      "boolean"
     ],
@@ -11650,7 +11650,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -11661,7 +11661,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -11905,7 +11905,7 @@
    "line": 961,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]]",
     "types": [
      "int"
     ],
@@ -12039,8 +12039,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: \"extract(YEAR FROM DATE '2024-05-06')\" vs \"date_part(YEAR, DATE '2024-05-06')\", \"extract(DOW FROM DATE '2024-05-06')\" vs \"date_part(DOW, DATE '2024-05-06')\", \"extract(SECOND FROM TIMESTAMP '2024-01-01 00:00:01.5')\" vs \"date_part(SECOND, TIMESTAMP '2024-01-01 00:00:01.5')\""
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -12050,8 +12050,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: \"extract(YEAR FROM DATE '2024-05-06')\" vs \"date_part(YEAR, DATE '2024-05-06')\", \"extract(DOW FROM DATE '2024-05-06')\" vs \"date_part(DOW, DATE '2024-05-06')\", \"extract(SECOND FROM TIMESTAMP '2024-01-01 00:00:01.5')\" vs \"date_part(SECOND, TIMESTAMP '2024-01-01 00:00:01.5')\""
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "335": {
@@ -12201,8 +12201,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'percentile_disc(0.5) WITHIN GROUP (ORDER BY a DESC)' vs '\"system\".spark.percentile_result(\"system\".spark.percentile_disc_pick(list(a ORDER BY a DESC NULLS LAST) FILTER (WHERE (a IS NOT NULL)), \"system\".spark.cast_value(\\'0.5\\', CAST(NULL AS DECIMAL(1, 1)))))'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -12212,8 +12212,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'percentile_disc(0.5) WITHIN GROUP (ORDER BY a DESC)' vs '\"system\".spark.percentile_result(\"system\".spark.percentile_disc_pick(list(a ORDER BY a DESC NULLS LAST) FILTER (WHERE (a IS NOT NULL)), \"system\".spark.cast_value(\\'0.5\\', CAST(NULL AS DECIMAL(1, 1)))))'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "339": {
@@ -12383,12 +12383,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Invalid Input Error: Values were not provided for the following parameters: 1",
-    "exc": "InvalidInputException",
+    "error": "Binder Error: [UNBOUND_SQL_PARAMETER] Found the unbound parameter: 1. Please, fix `args` and provide a mapping of the parameter to either a SQL literal or collection constructor functions such as `map()`, `array()`, `struct()`.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark UNBOUND_SQL_PARAMETER (42P02), duckdb None (None); Invalid Input Error: Values were not provided for the following parameters: 1"
+    "error_class": "UNBOUND_SQL_PARAMETER",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -12415,12 +12415,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near ':'",
-    "exc": "ParserException",
+    "error": "Binder Error: [UNBOUND_SQL_PARAMETER] Found the unbound parameter: p. Please, fix `args` and provide a mapping of the parameter to either a SQL literal or collection constructor functions such as `map()`, `array()`, `struct()`.",
+    "exc": "BinderException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark UNBOUND_SQL_PARAMETER (42P02), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near ':'"
+    "error_class": "UNBOUND_SQL_PARAMETER",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -12566,12 +12566,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [UNSUPPORTED_DATATYPE] Spark SQL does not support the data type `GEOMETRY`",
+    "error": "Parser Error: [UNSUPPORTED_TYPED_LITERAL] Literals of the type \"GEOMETRY\" are not supported. Supported types are \"DATE\", \"TIMESTAMP_NTZ\", \"TIMESTAMP_LTZ\", \"TIMESTAMP\", \"INTERVAL\", \"X\".",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "UNSUPPORTED_DATATYPE",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark UNSUPPORTED_TYPED_LITERAL (0A000), duckdb UNSUPPORTED_DATATYPE (0A000); Parser Error: [UNSUPPORTED_DATATYPE] Spark SQL does not support the data type `GEOMETRY`"
+    "error_class": "UNSUPPORTED_TYPED_LITERAL",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
@@ -12740,8 +12740,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: '5' vs '5.'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -12751,8 +12751,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: '5' vs '5.'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "353": {
@@ -12939,8 +12939,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: \"DATE '2024-01-31' + INTERVAL '1' MONTH\" vs \"(DATE '2024-01-31' + INTERVAL '1' MONTH)\", \"TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '01' HOUR\" vs \"(TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '01' HOUR)\""
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -12950,8 +12950,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: \"DATE '2024-01-31' + INTERVAL '1' MONTH\" vs \"(DATE '2024-01-31' + INTERVAL '1' MONTH)\", \"TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '01' HOUR\" vs \"(TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '01' HOUR)\""
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "358": {
@@ -12967,21 +12967,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '2'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0024] Can only have a single from-to unit in the interval literal syntax.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0024 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '2'"
+    "error_class": "_LEGACY_ERROR_TEMP_0024",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '2'",
+    "error": "Parser Error: [_LEGACY_ERROR_TEMP_0024] Can only have a single from-to unit in the interval literal syntax.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
+    "error_class": "_LEGACY_ERROR_TEMP_0024",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -13008,8 +13008,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'array(1, 2)' vs 'CAST(array(1, 2) AS ARRAY<INT>)'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -13019,8 +13019,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'array(1, 2)' vs 'CAST(array(1, 2) AS ARRAY<INT>)'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "360": {
@@ -13045,8 +13045,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'map(a, 1)' vs 'CAST(map(a, 1) AS MAP<STRING, INT>)'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -13056,8 +13056,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'map(a, 1)' vs 'CAST(map(a, 1) AS MAP<STRING, INT>)'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "361": {
@@ -13082,8 +13082,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'named_struct(a, 1, b, 2)' vs 'CAST(named_struct(a, 1, b, 2) AS STRUCT<a: INT, b: STRING>)'"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
@@ -13093,8 +13093,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "generated names differ: 'named_struct(a, 1, b, 2)' vs 'CAST(named_struct(a, 1, b, 2) AS STRUCT<a: INT, b: STRING>)'"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "362": {
@@ -13108,26 +13108,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<>'",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<>'"
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<>'",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<>'"
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "363": {
@@ -13982,7 +13982,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -13993,7 +13993,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14071,7 +14071,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"2\"]], [null, null], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"num\", \"2\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [null, null]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14099,7 +14099,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14110,7 +14110,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14327,12 +14327,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '-'",
+    "error": "Parser Error: [INVALID_IDENTIFIER] The identifier test-table is invalid. Please, consider quoting it with back-quotes as `test-table`.",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "spark_strict error class: spark INVALID_IDENTIFIER (42602), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '-'"
+    "error_class": "INVALID_IDENTIFIER",
+    "outcome": "PASS",
+    "detail": "both error"
    },
    "spark_lenient": {
     "ok": false,

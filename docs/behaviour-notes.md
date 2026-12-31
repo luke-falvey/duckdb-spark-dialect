@@ -238,9 +238,11 @@ Details of how the Spark dialects behave in areas where the emulation has edges.
   `USING hive`);
   `spark_strict` also rejects a data source Spark does not include (`USING delta`: `DATA_SOURCE_NOT_FOUND`) and `UPDATE`, `DELETE` and `MERGE`, which the lenient dialect runs as DuckDB's. Partition existence checks
   (`DESC ... PARTITION`, `ADD` / `DROP` / `RENAME PARTITION`) read the table through a connection of their own (a bind
-  cannot query its own context): inside an open explicit transaction they do not see its uncommitted rows. Out of
-  scope (plan section 2) and rejected with `[UNSUPPORTED_FEATURE]` in both dialects: `CREATE FUNCTION`, `ADD` /
-  `LIST JAR | FILE | ARCHIVE`, script `TRANSFORM`.
+  cannot query its own context): inside an open explicit transaction they do not see its uncommitted rows. `CREATE FUNCTION
+  ... AS 'class'` records the name only (no JVM: a call raises `CANNOT_LOAD_FUNCTION_CLASS`).
+- Script `TRANSFORM`, `ADD` / `LIST JAR | FILE | ARCHIVE` (`src/spark_script.cpp`): the tokenizer writes the script as
+  `spark_script_transform`, which starts `/bin/bash -c <script>` once, writes the rows as tab-separated text and reads
+  the output back. `enable_external_access = false` turns it off; Windows and wasm raise `UNSUPPORTED_FEATURE`.
 - Parquet files (`src/spark_files.cpp`, README "Files"): a query over files is rewritten to `read_parquet` with one
   `SELECT` for each schema and calendar of the files, below a projection that gives Spark's types. The files' metadata
   is read when the query is bound, through a connection of its own. DuckDB's `hive_partitioning` only supplies the text

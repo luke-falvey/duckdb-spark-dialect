@@ -383,7 +383,6 @@ SELECT a, (a IN (SELECT x FROM VALUES (1) AS s(x))) != true, (a IN (SELECT x FRO
 
 -- ===== Spark folds a CASE / IF whose branch is certain (WHEN true, equal branches) before it rewrites the subquery:
 -- the IN then becomes the null-aware Not(InSubquery); the dialect keeps the CASE and evaluates the IN as an existence =====
--- @xfail in-subquery-case-collapse Spark's SimplifyConditionals removes CASE WHEN true / IF(true, ...) / equal branches around an IN subquery before RewritePredicateSubquery, so NOT over it is null-aware; the dialect evaluates the IN inside the CASE (false for no match) and NOT gives true
 SELECT a, NOT CASE WHEN true THEN a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) END, NOT IF(true, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), false), NOT CASE WHEN a > 0 THEN a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) ELSE a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) END FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
 
 -- ===== an IN subquery over grouping columns in the select list of an aggregate: Spark 3.5's planner fails
@@ -867,7 +866,6 @@ SELECT round(15, -1), bround(15, -1), bround(25, -1), round(-25, -1), bround(-25
 SELECT round(a, -1), bround(b, -1), round(c, -2) FROM VALUES (125Y, 32765S, 2147483599), (CAST(NULL AS TINYINT), CAST(NULL AS SMALLINT), NULL) AS t(a, b, c);
 
 -- ===== a decimal sum next to a DISTINCT aggregate: Spark pre-aggregates it grouped by the distinct columns =====
--- @xfail decimal-sum-distinct-one-distinct-plan owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)
 SELECT sum(v), count(DISTINCT k) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (2, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, v));
 
 SELECT sum(v), count(DISTINCT v) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (2, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, v));
